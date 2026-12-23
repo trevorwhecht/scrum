@@ -285,6 +285,22 @@ class ControlTest(Base):
         self.assertIn("HTTP 502", msg)
         self.assertEqual([c[1] for c in self.player_calls()], ["/me/player/shuffle", "/me/player/play", "/me/player/shuffle"])
 
+    def test_spotify_shuffle(self):
+        self.assertEqual(spotify.shuffle(True, "living"), "Shuffle on.")
+        self.assertEqual(self.player_calls(), [("PUT", "/me/player/shuffle", {"state": "true", "device_id": "d1"})])
+        self.calls.clear()
+        self.assertEqual(spotify.shuffle(False), "Shuffle off.")
+        self.assertEqual(self.player_calls(), [("PUT", "/me/player/shuffle", {"state": "false"})])
+        for bad in (None, "true", 1, "off"):
+            self.calls.clear()
+            with self.assertRaises(mcp_bridge.ToolError) as cm:
+                spotify.shuffle(bad, "living")
+            self.assertEqual(str(cm.exception), "on must be true or false")
+            self.assertEqual(self.calls, [])
+        self.routes["PUT /me/player/shuffle"] = (404, {})
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "spotify_transfer"):
+            spotify.shuffle(True)
+
     def test_play_no_hit(self):
         self.routes["GET /search"] = (200, {"tracks": {"items": []}})
         with self.assertRaises(mcp_bridge.ToolError):

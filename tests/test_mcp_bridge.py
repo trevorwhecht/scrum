@@ -438,7 +438,8 @@ class BridgeTest(unittest.TestCase):
         with unittest.mock.patch.dict(sys.modules, {"soco": None}):
             for n, a in [("sonos_rooms", {}), ("sonos_play", {"room": "a", "kind": "favorite", "name": "b"}),
                          ("sonos_pause", {"room": "a"}), ("sonos_resume", {"room": "a"}), ("sonos_next", {"room": "a"}),
-                         ("sonos_volume", {"room": "a", "level": 5})]:
+                         ("sonos_volume", {"room": "a", "level": 5}), ("sonos_shuffle", {"room": "a", "on": True}),
+                         ("sonos_play", {"room": "a", "kind": "playlist", "name": "b", "shuffle": True})]:
                 r = self.call(n, a)
                 self.assertTrue(r["isError"], n)
                 self.assertIn("python3 -m pip install --user soco", r["content"][0]["text"])
@@ -456,12 +457,47 @@ class BridgeTest(unittest.TestCase):
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
         self.assertIn("spotify_play", init)
 
+    def test_shuffle_actions_listed_as_writes(self):
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
+        for n, required in (("sonos_shuffle", ["room", "on"]), ("spotify_shuffle", ["on"])):
+            self.assertIs(tools[n]["annotations"]["readOnlyHint"], False, n)
+            self.assertIs(tools[n]["annotations"]["destructiveHint"], False, n)
+            self.assertEqual(tools[n]["inputSchema"]["properties"]["on"]["type"], "boolean", n)
+            self.assertEqual(tools[n]["inputSchema"]["required"], required, n)
+        for n in ("sonos_play", "spotify_play"):
+            self.assertEqual(tools[n]["inputSchema"]["properties"]["shuffle"]["type"], "boolean", n)
+            self.assertNotIn("shuffle", tools[n]["inputSchema"]["required"], n)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        for text in (mcp_bridge.__doc__, init):
+            for phrase in ("sonos_shuffle", "spotify_shuffle", "named Spotify playlist plays with spotify_play, kind playlist"):
+                self.assertIn(phrase, text)
+        import sonos
+        import spotify
+        got = unittest.mock.Mock(return_value="ok")
+        for module, fn, action, params, want in (
+                (sonos, "shuffle", "sonos_shuffle", {"room": "OWA", "on": "true"}, unittest.mock.call("OWA", True)),
+                (spotify, "shuffle", "spotify_shuffle", {"on": False, "device": "OWA"}, unittest.mock.call(False, "OWA")),
+                (sonos, "play", "sonos_play", {"room": "OWA", "kind": "playlist", "name": "m", "shuffle": "false"},
+                 unittest.mock.call("OWA", "playlist", "m", False)),
+                (spotify, "play", "spotify_play", {"query": "beam me up", "kind": "playlist", "shuffle": True},
+                 unittest.mock.call("beam me up", "playlist", None, True))):
+            with self.subTest(action=action), unittest.mock.patch.object(module, fn, got):
+                self.assertFalse(self.call("act", {"action": action, "params": params})["isError"])
+                self.assertEqual(repr(got.call_args), repr(want))
+        got.reset_mock()
+        with unittest.mock.patch.object(sonos, "shuffle", got), unittest.mock.patch.object(spotify, "shuffle", got):
+            for action, params in (("sonos_shuffle", {"room": "OWA", "on": "maybe"}), ("spotify_shuffle", {"on": 2})):
+                r = self.call("act", {"action": action, "params": params})
+                self.assertEqual((r["isError"], r["content"][0]["text"]), (True, "on must be true or false"), action)
+        got.assert_not_called()
+
     def test_spotify_missing_config_is_a_tool_error(self):
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, {
                 "SPOTIFY_ENV_FILE": d + "/none.env", "SPOTIFY_TOKEN_FILE": d + "/none.json"}):
             calls = [("spotify_devices", {}), ("spotify_play", {"query": "x"}), ("spotify_transfer", {"device": "a"}),
                      ("spotify_pause", {}), ("spotify_resume", {}), ("spotify_next", {}), ("spotify_previous", {}),
-                     ("spotify_volume", {"level": 5}), ("spotify_now_playing", {}), ("spotify_save_current", {})]
+                     ("spotify_volume", {"level": 5}), ("spotify_now_playing", {}), ("spotify_save_current", {}),
+                     ("spotify_shuffle", {"on": True}), ("spotify_play", {"query": "x", "kind": "playlist", "shuffle": False})]
             for n, a in calls:
                 r = self.call(n, a)
                 self.assertTrue(r["isError"], n)
@@ -1990,7 +2026,7 @@ class BridgeTest(unittest.TestCase):
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
-                   "spotify_save_current", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send"}
+                   "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]

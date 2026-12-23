@@ -155,6 +155,31 @@ class SonosTest(unittest.TestCase):
         self.assertEqual(self.kitchen.calls + self.den.calls, [])
         self.assertEqual(self.kitchen.mode, "REPEAT_ONE")
 
+    def test_sonos_shuffle(self):
+        self.kitchen.mode = "REPEAT_ALL"
+        self.assertEqual(sonos.shuffle("den", True), "Shuffle on for Kitchen.")
+        self.assertEqual(self.kitchen.mode, "SHUFFLE")
+        self.assertEqual(sonos.shuffle("Den", False), "Shuffle off for Kitchen.")
+        self.assertEqual(self.kitchen.mode, "REPEAT_ALL")
+        self.kitchen.mode = "NORMAL"
+        sonos.shuffle("Kitchen", True)
+        self.assertEqual(self.kitchen.mode, "SHUFFLE_NOREPEAT")
+        self.assertEqual(self.den.calls, [])
+        self.kitchen.calls.clear()
+        self.kitchen.refuse = "play_mode"
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            sonos.shuffle("Den", False)
+        self.assertIn("Kitchen refused shuffle", str(cm.exception))
+        self.assertIn("use spotify_shuffle", str(cm.exception))
+        self.kitchen.refuse = None
+        self.found = None  # a refused value never reaches the network
+        for bad in (None, "true", 1, "off"):
+            with self.assertRaises(mcp_bridge.ToolError) as cm:
+                sonos.shuffle("Den", bad)
+            self.assertEqual(str(cm.exception), "on must be true or false")
+        self.assertEqual(self.kitchen.calls, [])
+        self.assertEqual(self.kitchen.mode, "SHUFFLE_NOREPEAT")
+
     def test_sonos_play_unknown_and_ambiguous(self):
         for room, name, msg in [("Garage", "Dinner", "Den, Kitchen"), ("Den", "Morning", "Morning Jazz, Morning Rock"),
                                 ("Den", "Opera", "Dinner")]:

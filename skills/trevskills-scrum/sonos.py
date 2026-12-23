@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Sonos (S1) control for the phone connector (mcp_bridge.py), through SoCo over the local network.
 
-rooms() lists every room with its play state, volume and group coordinator; play(room, kind, name) plays a Sonos
-favorite, Sonos playlist or radio station on the room's group coordinator; transport(room, action) pauses, resumes or
+rooms() lists every room with its play state, volume and group coordinator; play(room, kind, name, shuffle) plays a
+Sonos favorite, Sonos playlist or radio station on the room's group coordinator (a missed name points to spotify_play);
+shuffle(room, on) turns shuffle on or off there, keeping repeat; transport(room, action) pauses, resumes or
 skips on the coordinator; set_volume(room, level) sets the room's own volume. SoCo is imported only inside functions,
 so the bridge starts, and every other tool works, when SoCo is missing. Errors are mcp_bridge.ToolError.
 """
@@ -155,6 +156,17 @@ def play(room, kind, name, shuffle=None):
     if kind != "playlist":
         return done + " Shuffle was not applied: it works only on a Sonos playlist."
     return done + (" Shuffle on." if shuffle else " Shuffle off.")
+
+
+@_tool_errors
+def shuffle(room, on):
+    _need_bool(on, "on")
+    coord = _room(room).group.coordinator
+    try:
+        _set_shuffle(coord, on)
+    except Exception as e:
+        raise ToolError(f"{coord.player_name} refused shuffle: {e}. If Spotify is playing there, use spotify_shuffle")
+    return f"Shuffle {'on' if on else 'off'} for {coord.player_name}."
 
 
 @_tool_errors

@@ -184,6 +184,11 @@ SAMPLES = [
     ("resume the music in the Kitchen", "sonos-resume", {"room": "Kitchen"}),
     ("next song in the Kitchen", "sonos-next", {"room": "Kitchen"}),
     ("set OWA volume to 15", "sonos-volume", {"room": "OWA", "level": "15"}),
+    ("turn spotify shuffle on", "spotify-shuffle-on", {}),
+    ("shuffle spotify on OWA", "spotify-shuffle-on", {"device": "OWA"}),
+    ("turn off spotify shuffle", "spotify-shuffle-off", {}),
+    ("turn shuffle on in OWA", "sonos-shuffle-on", {"room": "OWA"}),
+    ("stop shuffling the music in the Kitchen", "sonos-shuffle-off", {"room": "Kitchen"}),
 ]
 
 
@@ -197,7 +202,7 @@ class DirectTest(Base):
         self.assertEqual(self.asked, [])
 
     def test_direct_missing_argument_is_quick(self):
-        for text in ("pause the music", "open order 560", "set OWA volume to 500", "set the volume to 20",
+        for text in ("pause the music", "turn shuffle on", "open order 560", "set OWA volume to 500", "set the volume to 20",
                      "print an ink label", "print an ink label on the upstairs printer", "move spotify",
                      "play   on spotify"):
             with self.subTest(text=text):

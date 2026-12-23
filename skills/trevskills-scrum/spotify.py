@@ -4,8 +4,9 @@
 Setup: a Spotify developer app (redirect URI http://127.0.0.1:8767/callback), SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET
 lines in ~/.config/secrets/spotify.env (SPOTIFY_ENV_FILE overrides), then `python3 skills/trevskills-scrum/spotify.py login`
 once, which saves the refresh token to ~/.config/secrets/spotify-token.json (SPOTIFY_TOKEN_FILE overrides, mode 600).
-devices(), play(query, kind, device), transfer(device), transport(action, device), set_volume(level, device),
-now_playing() and save_current() are what the bridge calls; errors are mcp_bridge.ToolError. Neither the client secret
+devices(), play(query, kind, device, shuffle), shuffle(on, device), transfer(device), transport(action, device),
+set_volume(level, device), now_playing() and save_current() are what the bridge calls; play with kind playlist and a
+name looks in Trevor's own and followed playlists before the public search; errors are mcp_bridge.ToolError. Neither the client secret
 nor a token is ever printed or kept in the repo.
 """
 import base64
@@ -265,6 +266,14 @@ def play(query, kind=None, device=None, shuffle=None):
     if shuffle is None:
         return done + "."
     return done + (". Shuffle on." if shuffle else ". Shuffle off.")
+
+
+@_tool_errors
+def shuffle(on, device=None):
+    if not isinstance(on, bool):
+        raise ToolError("on must be true or false")
+    _shuffle_call(on, _device_id(device))
+    return "Shuffle on." if on else "Shuffle off."
 
 
 @_tool_errors
