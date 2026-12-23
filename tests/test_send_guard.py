@@ -77,6 +77,36 @@ class SendGuardTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIsNone(self.run_guard(command))
 
+    def test_denies_sends_in_heredocs_a_shell_runs(self):
+        for command in (
+            f"bash <<'EOF'\n{IMSG} +16195550199 hi\nEOF", f"zsh -s <<EOF\n{IMSG} +16195550199 hi\nEOF",
+            f"zsh -s now <<EOF\n{IMSG} +16195550199 hi\nEOF", f"cd /tmp && sh <<-EOF 2>&1\n\t{IMSG} bob hi\n\tEOF",
+            f"bash -euo pipefail <<'EOF'\nls\n{IMSG} bob hi\nEOF", f"timeout 60 bash <<'EOF'\n{IMSG} bob hi\nEOF",
+            f"source /dev/stdin <<'EOF'\n{IMSG} bob hi\nEOF", f"cat <<'EOF' | bash\n{IMSG} bob hi\nEOF",
+            f"cat <<'EOF' |\n{IMSG} bob hi\nEOF\nbash", f"bash <<< '{IMSG} bob hi'", f"echo '{IMSG} bob hi' | bash",
+            f"printf '%s\\n' '{IMSG} bob hi' |& sh", f"printf 'ls\\nzsh {IMSG} bob hi' | bash",
+            f"echo -e '{IMSG} bob hi' | bash", f"printf %s '{IMSG} bob hi' | bash",
+            f"cat <<EOF\n$({IMSG} +16195550199 hi)\nEOF", f"cat <<EOF\nsent: `{IMSG} bob hi`\nEOF",
+            f"cat <<'A' <<B\ntext\nA\n$({IMSG} bob hi)\nB",
+            f"/usr/bin/time {IMSG} bob hi",
+        ):
+            with self.subTest(command=command):
+                self.assertIn("message_helper draft", self.run_guard(command) or "allowed")
+
+    def test_allows_heredocs_that_send_to_nobody_else(self):
+        for command in (
+            f"cat > /tmp/note <<'EOF'\n$({IMSG} bob hi)\nEOF", f'cat > /tmp/note <<"EOF"\n`{IMSG} bob hi`\nEOF',
+            f"cat > /tmp/note <<\\EOF\n$({IMSG} bob hi)\nEOF", f"cat > /tmp/note <<EOF\n{IMSG} bob hi\nEOF",
+            f"cat > /tmp/note <<EOF\n\\$({IMSG} bob hi) \\`{IMSG} bob hi\\`\nEOF",
+            f"git commit -m \"$(cat <<'EOF'\nStop {IMSG} bob hi\nEOF\n)\"",
+            f"cat > /tmp/note <<'EOF'\n{IMSG} bob hi\nEOF\nbash <<'EOF'\nls\nEOF",
+            f"cat > /tmp/note <<'EOF' || bash\n{IMSG} bob hi\nEOF", f"bash /tmp/run.sh <<'EOF'\n{IMSG} bob hi\nEOF",
+            f"bash -c cat <<'EOF'\n{IMSG} bob hi\nEOF",
+            f"bash <<'EOF'\n{IMSG} +16195550111 hi\nEOF", f"cat <<EOF\n$({IMSG} +16195550111 hi)\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.run_guard(command))
+
     def test_no_handle_on_file_denies(self):
         (self.state / "notify-to").unlink()
         (self.state / "alert-to.txt").unlink()
