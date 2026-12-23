@@ -1052,6 +1052,20 @@ class OrdersByColumnTest(MacCase):
                 self.assertEqual(lines[1:], ["No open orders."])
                 self.assertIn("read at ", lines[0])
 
+    def test_orders_by_column_carries_no_price_payment_or_contact(self):
+        self.rows([digest_row(12, nickname="Necessity")])
+        text = open_order.orders_by_column()
+        self.assertIn('#12 "Necessity" Jane Doe', text)
+        for title in ("Awaiting Payment", "Payment Needed"):  # the dashboard's own column titles
+            text = text.replace(title, "")
+        for leak in LEAKS:
+            self.assertNotRegex(text, "(?i)" + re.escape(leak))
+
+    def test_orders_by_column_test_run_reads_nothing(self):
+        del os.environ["SCRUM_ORDERS_DIGEST_CACHE"]
+        self.assertIn("not loaded yet", open_order.orders_by_column())
+        self.assertEqual(self.lookups(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
