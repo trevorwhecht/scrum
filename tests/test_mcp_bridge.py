@@ -726,20 +726,97 @@ class BridgeTest(unittest.TestCase):
         code, r = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertIn('scrum_map with note "index"', r["result"]["instructions"])
 
-    def test_open_orders_block_ends_instructions_and_phone_rules_note(self):
+    def test_open_orders_follow_know_this_and_end_phone_rules_note(self):
+        """Job 3100: the in queue and ready orders sit straight after the know-this part, the tool hints and the other
+        open orders after them; the phone rules note still ends with the whole block."""
         import open_order
-        cache = Path(tempfile.mkdtemp()) / "digest.json"
+        cache = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "digest.json"
         cache.write_text(json.dumps({"at": time.time(), "ok": True, "orders": [
             {"id": 12, "stateId": 3, "stateName": "In production", "nickname": "Necessity", "firstName": "Jane",
-             "lastName": "Doe", "company": None, "due": None, "totalQty": 50, "items": [], "prints": []}]}))
+             "lastName": "Doe", "company": None, "due": None, "totalQty": 50, "items": [], "prints": []},
+            {"id": 13, "stateId": 1, "stateName": "Order Created", "nickname": "Banner", "firstName": "Bo",
+             "lastName": "Ray", "company": None, "due": "Dec 30, 2026", "totalQty": 8,
+             "items": [{"style": "Gildan 5000", "color": "Black", "qty": 8}], "prints": []}]}))
         with unittest.mock.patch.dict(os.environ, {"SCRUM_ORDERS_DIGEST_CACHE": str(cache)}):
             block = open_order.orders_digest_text()
             init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
             note = self.call("scrum_map", {"note": "phone rules"})["content"][0]["text"]
-        self.assertIn("Necessity", block)
-        self.assertTrue(init.endswith(block), init[-300:])
         self.assertTrue(note.endswith(block), note[-300:])
         self.assertIn("50 pieces", note)
+        know = init.split("\n\n", 1)[0]
+        printing = init[len(know) + 2:].split("\n\n", 1)[0]
+        self.assertRegex(printing, r"^Open orders, read at .*\n#12 \"Necessity\" Jane Doe: In production, no due date, 50 pieces$")
+        self.assertTrue(init.endswith('\n\nAlso open (in review, quoted or picked up):\n#13 "Banner" Bo Ray: 8 pieces'), init[-200:])
+        self.assertLess(init.index(printing), init.index("This connector has three tools"))
+        self.assertLess(init.index("This connector has three tools"), init.index("Also open (in review"))
+
+    def init_text(self, orders=None, **data):
+        """The initialize instructions with the "Open orders" cache holding `orders` and `data`; neither: no cache file."""
+        env = {"SCRUM_ORDERS_DIGEST_CACHE": ""}
+        if orders is not None or data:
+            cache = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "digest.json"
+            cache.write_text(json.dumps({"at": time.time(), "ok": True, "orders": orders or [], **data}))
+            env["SCRUM_ORDERS_DIGEST_CACHE"] = str(cache)
+        with unittest.mock.patch.dict(os.environ, env):
+            return mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})["result"]["instructions"]
+
+    def test_opening_text_know_this_part(self):
+        """Job 3100: the instructions open with what every new chat must know, in order, before any order or tool hint;
+        a missing cache, an empty list and a failed read still say so straight after it."""
+        init = self.init_text()  # no cache file
+        self.assertTrue(init.startswith("Know this already"), init[:80])
+        know = init.split("\n\n", 1)[0]
+        self.assertLessEqual(len(know), 1800)
+        opened = init.index("Open orders")
+        self.assertEqual(opened, len(know) + 2)
+        for phrase in ("Message Helper", "print notes", "sonos_next", "OWA"):
+            self.assertLess(init.index(phrase), 1800, phrase)
+            self.assertLess(init.index(phrase), opened, phrase)
+        at = [know.index(p) for p in ("read aloud", "line to Scrum", "Message Helper", "connector's reply", '"print notes"',
+                                      "three parts", "sonos_next", 'scrum_map note "phone rules"')]
+        self.assertEqual(at, sorted(at))
+        for phrase in ("sonos_play", "sonos_pause", "sonos_resume", "sonos_volume", "room OWA is the shop group",
+                       "never the separate Sonos app", "never name an employee", "one save"):
+            self.assertIn(phrase, know)
+        self.assertTrue(init[opened:].startswith("Open orders: not loaded yet. Say so"), init[opened:opened + 80])
+        empty = self.init_text([])
+        self.assertRegex(empty[len(know) + 2:], r"^Open orders, read at [^\n]*\(Pacific\)\nNo open orders\. ")
+        failed = self.init_text(ok=False, error="boom")
+        self.assertRegex(failed[len(know) + 2:], r"^Open orders, read at [^\n]*\nopen orders could not be read at .*: boom\n")
+
+    def test_opening_text_keeps_printing_orders_under_the_cut(self):
+        """Job 3100: the know-this part and the in queue and ready orders end by character 3,500; Garments and Prints
+        lines go first from the latest due order, then whole orders, named by one line. The phone rules note is uncut."""
+        import open_order
+        self.assertEqual(mcp_bridge.OPENING_KEEP, 3500)
+
+        def order(n):
+            return {"id": 600 + n, "stateId": 3, "stateName": "Order In Queue", "nickname": f"Run {n}", "firstName": "Ann",
+                    "lastName": "Lee", "company": None, "due": f"{('Jan', 'Feb', 'Mar')[n // 28]} {n % 28 + 1}, 2027",
+                    "totalQty": 50, "items": [{"style": "Gildan 5000", "color": c, "qty": 10}
+                                              for c in ("Black", "White", "Navy", "Red", "Sand")],
+                    "prints": [{"location": "front", "colorCount": 2, "inkType": "plastisol"}]}
+        init = self.init_text([order(n) for n in range(1, 13)])
+        cut = init.index("\n\nThis connector has three tools")
+        self.assertLessEqual(cut, 3500)
+        for n in range(1, 13):
+            self.assertLess(init.index(f"#{600 + n} "), cut, n)
+        self.assertIn('#601 "Run 1" Ann Lee: Order In Queue, due Jan 2, 2027, 50 pieces\n  Garments: 10 Gildan 5000 Black;', init)
+        self.assertIn('#612 "Run 12" Ann Lee: Order In Queue, due Jan 13, 2027, 50 pieces\n\nThis connector', init)
+        self.assertNotIn("more orders", init)
+        many = self.init_text([order(n) for n in range(1, 81)])
+        cut = many.index("\n\nThis connector has three tools")
+        self.assertLessEqual(cut, 3500)
+        self.assertEqual(many.index("\nmore orders: read scrum_map note phone rules\n\n") + 45, cut)
+        self.assertLess(many.index("#601 "), cut)
+        self.assertNotIn("#680 ", many)
+        cache = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "digest.json"
+        cache.write_text(json.dumps({"at": time.time(), "ok": True, "orders": [order(n) for n in range(1, 81)]}))
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_ORDERS_DIGEST_CACHE": str(cache)}):
+            note = self.call("scrum_map", {"note": "phone rules"})["content"][0]["text"]
+            self.assertTrue(note.endswith(open_order.orders_digest_text()))
+        self.assertIn('#680 "Run 80" Ann Lee: Order In Queue, due Mar 25, 2027, 50 pieces\n  Garments: 10 Gildan 5000 Black;', note)
+        self.assertNotIn("more orders", note)
 
     def test_phone_rules_note_and_instruction_lines(self):
         import open_order

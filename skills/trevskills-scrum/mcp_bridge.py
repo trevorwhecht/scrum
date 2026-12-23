@@ -23,7 +23,9 @@ internet. Every request must carry the secret, either as the last path segment
 secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
 scrum_map note "phone rules" returns phone-chat-rules.md beside this file, the one rule set a phone or voice chat
-follows (its key lines are also in the initialize instructions; both end with the "Open orders" block of open_order.orders_digest_text, read from a cache file). scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
+follows; it ends with the whole "Open orders" block of open_order.orders_digest_text, read from a cache file. The
+initialize instructions (opening_text) start with its key lines (KNOW_THIS) and the orders in queue or ready, cut to end
+by OPENING_KEEP characters, then the tool hints and the other open orders. scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
 knows which repo or folder Trevor means before it hands work off. With a note name it instead returns that note of the
 linked map of his whole Claude setup (claude_map.py), built fresh from the files and writing nothing; a chat starts at
 note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read.
@@ -383,13 +385,86 @@ NOTE_NAME_MAX = 200  # a structure-map note name is at most 120 characters plus 
 STOP_WORDS = {"a", "an", "the", "and", "or", "to", "of", "for", "in", "on", "with", "on", "it", "is", "add", "fix", "make"}
 
 
+ORDERS_UNLOADED = "Open orders: could not be loaded ({}). Say so; never guess at an order."
+
+
 def orders_block():
     """The "Open orders" block (open_order.orders_digest_text): read from its cache file, never from prod."""
     try:
         import open_order  # beside this file, so on sys.path when the connector runs as a script
         return open_order.orders_digest_text()
     except Exception as e:  # noqa: BLE001 - a chat still starts without it
-        return f"Open orders: could not be loaded ({e.__class__.__name__}). Say so; never guess at an order."
+        return ORDERS_UNLOADED.format(e.__class__.__name__)
+
+
+def orders_parts():
+    """open_order.orders_digest_parts with the other orders led by their label line, or one head line saying the
+    block could not be loaded."""
+    try:
+        import open_order  # beside this file, so on sys.path when the connector runs as a script
+        head, printing, others = open_order.orders_digest_parts()
+        return head, printing, [open_order.OTHERS_HEAD, *others] if others else []
+    except Exception as e:  # noqa: BLE001 - a chat still starts without it
+        return ORDERS_UNLOADED.format(e.__class__.__name__), [], []
+
+
+# What every new chat must know before its first word (8r5g): the app may cut the opening text, so this comes first.
+KNOW_THIS = ("Know this already. Trevor talks to this chat while he prints, hands busy and away from the screen, and "
+             "every answer is read aloud: keep it to a few sentences and ask at most one question. You are his line to "
+             "Scrum: file what he asks in his words, and never build or fix it yourself. Every message to anyone but "
+             "Trevor goes through Message Helper, which also writes the wording, even an email you could send "
+             "yourself. Say queued, blocked or done, held, started or sent only as the connector's reply says it, "
+             "never before; scrum_add's reply gives the words to say. \"print notes\" means hold his notes in his "
+             "words and file them in one save when he is done; never name an employee in them. A print run is timed "
+             "in three parts (lining up, printing, finishing, cleanup included), with start, stop and pause only on "
+             "his words. Music is this connector's sonos actions (act tool): sonos_play, sonos_pause, sonos_resume, "
+             "sonos_next (skip the song) and sonos_volume, and sonos_rooms lists the rooms; room OWA is the shop "
+             "group; never the separate Sonos app. Read scrum_map note \"phone rules\" at the start of every chat and "
+             "follow it; his corrections go into that file through Scrum.")
+TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum_status, notes_read ...), act (action "
+              "scrum_add, sonos_play, send_me_text ...) and decide (action scrum_answer or scrum_job_action); every name "
+              "in these instructions is an action of one of them, passed as action. Wait until he stops talking, then "
+              "file once. Work out names and windows yourself. Sends, buys and merges need his spoken yes. A repo note "
+              "edit is a docs-only scrum job, never lane=lilguy. Trevor's scrum pipeline. scrum_waiting shows what "
+              "needs him. scrum_status shows why work is held and which Mac runs what. Read scrum_map to find the right "
+              "project or folder, and scrum_find before adding work, so nothing runs twice. Before starting a job or "
+              "explaining a problem, check sessions_search for an agent already on it in his terminals (sessions_list "
+              "and sessions_read show them), and say so instead of filing it again. To find where a Claude "
+              'instruction, rule, skill, agent, hook or memory lives, call scrum_map with note "index" and follow its '
+              "links. Read a job's question and options to him and confirm before scrum_answer, approve or run. Play a "
+              "song, album or artist with spotify_play, optionally on a Connect device. Print an ink label with "
+              "print_ink_label (an ink or a tub id, upstairs or downstairs) and tell him its answer: printed, waiting "
+              "or the choices. Put an order on a Mac's screen with open_order (an order number or a customer name, on "
+              "the main or shop Mac) and read him its answer as it is. botwork_needs says what waits in Chang's, "
+              "Weslee's or Korbin's Needs you lane. Search the local notes with notes_search before answering about "
+              "Trevor's work, and read one with notes_read; notes_list lists a folder under ~/Developer, and "
+              "notes_read reads any text file there. When he teaches a fact, save it with memory_save, or as a "
+              "knowledge save job through scrum_add, never in claude.ai memory. Never save a password or key. The "
+              'local files win over chat memory; the full rule is scrum_map note "what lives where".')
+# Characters: the know-this part and the in queue and ready orders end by here. The app cut the old opening text
+# inside order #522, at character 4,078 of it (8r5g).
+OPENING_KEEP = 3500
+MORE_ORDERS = "more orders: read scrum_map note phone rules"
+
+
+def opening_text():
+    """The initialize instructions: KNOW_THIS, the in queue and ready orders cut to end by OPENING_KEEP (Garments and
+    Prints lines go first, latest due first, then the last orders, named by MORE_ORDERS), then TOOL_HINTS and the
+    other open orders. The phone rules note ends with the whole block, uncut."""
+    head, printing, others = orders_parts()
+    printing = list(printing)
+
+    def fits(lines):
+        return len(KNOW_THIS) + 2 + len("\n".join([head, *lines])) <= OPENING_KEEP
+    for i in reversed(range(len(printing))):
+        if fits(printing):
+            break
+        printing[i] = printing[i].split("\n", 1)[0]
+    if not fits(printing):
+        while printing and not fits([*printing, MORE_ORDERS]):
+            printing.pop()
+        printing.append(MORE_ORDERS)
+    return "\n\n".join([KNOW_THIS, "\n".join([head, *printing]), TOOL_HINTS, *(["\n".join(others)] if others else [])])
 
 
 def map_note(note):
@@ -1120,37 +1195,7 @@ def rpc(msg):
         asked = params.get("protocolVersion")
         result = {"protocolVersion": asked if asked in SUPPORTED else PROTOCOL, "capabilities": {"tools": {}},
                   "serverInfo": {"name": "trevskills-scrum", "version": "1.0"},
-                  "instructions": "This connector has three tools: read (action scrum_waiting, scrum_status, notes_read ...), "
-                                  "act (action scrum_add, sonos_play, send_me_text ...) and decide (action scrum_answer "
-                                  "or scrum_job_action); every name below is an action of one of them, passed as action. "
-                                  "Trevor uses this chat by voice, away from the computer: answers are read aloud, so keep them "
-                                  "to a few sentences and ask at most one question. Say queued, blocked or done, "
-                                  "never saved or sent before it is. Wait until he stops talking, then file once. "
-                                  "Work out names and windows yourself. Sends, buys and merges need his spoken yes. "
-                                  "A repo note edit is a docs-only scrum job, never lane=lilguy. Read scrum_map note "
-                                  '"phone rules" at the start of every chat and follow it; his corrections go into '
-                                  "that file. Trevor's scrum pipeline. scrum_waiting shows what needs him. "
-                                  "scrum_status shows why work is held and which Mac runs what. Read scrum_map to find "
-                                  "the right project or folder, and scrum_find before adding work, so nothing runs "
-                                  "twice. Before starting a job or explaining a problem, check "
-                                  "sessions_search for an agent already on it in his terminals (sessions_list and "
-                                  "sessions_read show them), and say so instead of filing it again. To find where a "
-                                  "Claude instruction, rule, skill, agent, hook or memory "
-                                  'lives, call scrum_map with note "index" and follow its links. Read a job\'s '
-                                  "question and options to him and confirm before scrum_answer, approve or run. "
-                                  "Play music on his Sonos speakers with sonos_play; sonos_rooms lists the rooms. "
-                                  "Play a song, album or artist with spotify_play, optionally on a Connect device. "
-                                  "Print an ink label with print_ink_label (an ink or a tub id, upstairs or "
-                                  "downstairs) and tell him its answer: printed, waiting or the choices. "
-                                  "Put an order on a Mac's screen with open_order (an order number or a customer "
-                                  "name, on the main or shop Mac) and read him its answer as it is. "
-                                  "botwork_needs says what waits in Chang's, Weslee's or Korbin's Needs you lane. "
-                                  "Search the local notes with notes_search before answering about Trevor's work, "
-                                  "and read one with notes_read; notes_list lists a folder under ~/Developer, and "
-                                  "notes_read reads any text file there. When he teaches a fact, save it with "
-                                  "memory_save, or as a knowledge save job through scrum_add, never in claude.ai "
-                                  "memory. Never save a password or key. The local files win over chat memory; the "
-                                  'full rule is scrum_map note "what lives where".\n\n' + orders_block()}
+                  "instructions": opening_text()}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
