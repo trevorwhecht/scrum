@@ -22770,3 +22770,32 @@ class FeatureLaneClauseTest(unittest.TestCase):
         for item in ("Read the Lane: task line in board.py. Lane: fast.",
                      "Lane: fast. Then read the Lane: task line in board.py."):
             self.assertEqual(self.lanes(item + "\nmore"), ["Lane: fast"], item)
+
+    def test_clause_starting_a_line_or_sentence_pins(self):
+        for item, line in (("Lane: task. text Nick", "Lane: task"),
+                           ("Fix it. Lane: debug, re-report of job 583", "Lane: debug"),
+                           ("Fix it! Lane: fast, then more", "Lane: fast"),
+                           ("Is it? Lane: fast, then more", "Lane: fast"),
+                           ("Fix it; Lane: fast, then more", "Lane: fast"),
+                           ("Critical: Lane: fast. Fix it.", "Lane: fast")):
+            self.assertEqual(self.lanes(item), [line], item)
+        out = board.feature_text("Title\n\n## Notes\nLane: debug\n")
+        self.assertEqual(out.splitlines()[:2], ["Title", "Lane: debug"])
+
+    def test_trailing_clause_pins(self):
+        for item, line in (("Sort checks Lane: standard. Runs on: main.", "Lane: standard"),
+                           ("Never a fixed sleep (from 2634) Lane: lilguy Points: 1", "Lane: lilguy"),
+                           ("Sort checks Lane: fast", "Lane: fast"),
+                           ("Sort checks Lane: simple \u2014 mechanical rename. Complex: no \u2014 one file. (from 1-a)",
+                            "Lane: simple \u2014 mechanical rename"),
+                           ("Sort checks Lane: simple \u2014 bug, cause pinned: e.py keeps old gates (from 1-a)",
+                            "Lane: simple \u2014 bug, cause pinned: e.py keeps old gates"),
+                           ("Sort checks Lane: debug (merged: digest 3 (from 2-b); more) (via phone chat)", "Lane: debug"),
+                           ("Sort checks Lane: simple \u2014 rename (merged: digest 3. more)", "Lane: simple \u2014 rename")):
+            self.assertEqual(self.lanes(item), [line], item)
+        for item in ("Sort checks Lane: standard. Then rename it.",
+                     "Sort the Lane: simple \u2014 mechanical kind. Then rename it.",
+                     "Sort checks Lane: fast (feature.md) reads it.",
+                     "Sort checks Lane: fast \u2014 x Complex: no and then rename.",
+                     "Sort the Lane: simple \u2014 kind\nThen rename it"):
+            self.assertEqual(self.lanes(item), [], item)

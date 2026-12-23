@@ -7283,12 +7283,20 @@ def chat_only_reason(text: str) -> str | None:
 
 
 LANE_START_RE = re.compile(r"(?:(?:\A|[\n.!?;])[ \t]*|\A\s*Critical:\s*)\Z")  # what stands before a `Lane:` clause that opens the text, a line or a sentence
+# A ` — <qualifier>` stops at its sentence end, a note or the next header key, never running on into later sentences.
+_QUALIFIER = r"(?:[ \t]+— (?:(?!\.(?:\s|\Z)|\s+\((?:from|merged|via)\b|\s+(?:Complex|Runs on|Points):)[^\n])*)?"
+LANE_TAIL_RE = re.compile(  # all that may follow a mid-sentence `Lane: <word>` clause for it to pin: header matter only
+    rf"{_QUALIFIER}(?:\s|[.!?;,]|\((?:from|merged|via)\b(?:[^()]|\([^()]*\))*\)"
+    rf"|(?:Complex|Runs on):\s*\w+{_QUALIFIER}|Points:\s*\d+)*\Z")
 
 
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
     written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
     keeps a ` — <qualifier>` to its sentence end (`simple — mechanical`), never the rest of the item (job 2051).
+    A `Lane:` clause pins only when it starts the text, a line or a sentence (or follows just a `Critical:` prefix), or
+    when only header matter follows its word (LANE_TAIL_RE, a requeued item's joined header lines); a mention inside a
+    sentence is prose (job 3135).
     The last valid clause of each key wins. A key inside a backtick span or a single or double quoted span (in_quote) is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
     points (the claimed backlog item's) is written as a `Points: <n>` header line first (job 1586: a shop run's throwaway
     board has no backlog item for simple-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
@@ -7305,7 +7313,7 @@ def feature_text(text: str, points: int | None = None) -> str:
         key, rest = m[1], " ".join(m[2].split())
         words = {"Lane": LANES, "Complex": ("yes", "no")}.get(key, RUNS_ON)
         word = re.match(r"\w+", rest)[0]
-        if key == "Lane" and not LANE_START_RE.search(text[:m.start()]):
+        if key == "Lane" and not (LANE_START_RE.search(text[:m.start()]) or LANE_TAIL_RE.match(text, m.start(2) + len(word))):
             continue  # job 3135: `the feature.md Lane: task line` is prose, not a clause
         if key == "Runs on" and not re.compile(r"\w+(?:[.;]|\s*\Z)").match(text, m.start(2)):
             continue  # `Runs on: main and a non-shop job` is prose: a Runs on clause pins only when its word ends its sentence (job 2887)
