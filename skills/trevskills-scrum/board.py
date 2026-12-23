@@ -7710,6 +7710,38 @@ def simple_item_held(now=None) -> bool:
     return now - since > (SHOP_SIMPLE_MEM_HELD_SECS if mem else SHOP_SIMPLE_HELD_SECS)
 
 
+def shop_never(root, job: dict, feature: str) -> str | None:
+    """Why shop_excluded always refuses the job, with no hold that can end: its feature.md text `feature` names a
+    digest's proposals.json, or it is a task job (job_lane task: the Lilguy lane, job 2976). None for neither."""
+    if DIGEST_PROPOSALS_RE.search(feature):
+        return "it expands a digest's proposals"
+    return "task jobs run only here" if job_lane(root, job) == "task" else None
+
+
+def main_only_reason(root, job_id: str) -> str | None:
+    """Why only this Mac can run the job (job 3106), by the checks shop dispatch applies, else None: a project the shop
+    does not take (shop_project_excluded), a job shop_excluded refuses for good (shop_never), a `Runs on: main` tag, an
+    edit kind, or feature.md plus spec.md naming a main_only_terms() term. Never asks Jev and never writes, so it is
+    safe on a board build; an untagged job Jev alone would tag main reads None."""
+    jobs = read_board(root)["jobs"]
+    job = find({"jobs": jobs}, check_id(job_id))
+    folder = Path(root) / "jobs" / job_id
+    read = lambda name: (folder / name).read_text(errors="replace") if (folder / name).is_file() else ""
+    feature = read("feature.md")
+    if shop_project_excluded(root, shop=True, tunnel=True):
+        return "the shop Mac does not take this project"
+    if shop_excluded(root, job, jobs) and (why := shop_never(root, job, feature)):
+        return why
+    tag = stored_runs_on(root, job)
+    if tag:
+        return "it is marked Runs on: main" if tag == "main" else None
+    if edit_kind(feature):
+        return "edit jobs drive apps on this Mac"
+    text = f"{feature}\n\n{read('spec.md')}"
+    term = next((t for t in main_only_terms() if names_main_only(text, [t])), None)
+    return f"it needs {term}, which the shop Mac cannot run" if term else None
+
+
 def shop_excluded(root, job: dict, jobs: list) -> bool:
     """A job shop dispatch never takes: a feature.md naming a digest proposals.json, or a task job (job_lane task:
     the Lilguy lane), always; or, unless it is a
@@ -7728,7 +7760,7 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
         feature = (folder / "feature.md").read_text(errors="replace")
     except OSError:
         feature = ""  # dispatched, then failed as a step: the claim is put back
-    if DIGEST_PROPOSALS_RE.search(feature) or job_lane(root, job) == "task":  # job 2976: a Lilguy lane task runs on this Mac only
+    if shop_never(root, job, feature):
         return True
     if quick_job(root, job):  # job 3106: the shop's reserved slot takes it at once, with no hold on this Mac first
         return False
@@ -15610,8 +15642,10 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         raise LiveSession(f"job {job_id} already has a live session (pid {pid or 'unknown'})")
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") \
             and (why := hand_hold(root) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
-        why = (f"job {job_id} queued, not started on this Mac: {why}; the shop Mac takes it when a worker has "
-               "room, else it starts here once this Mac's guard clears")
+        only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
+        then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else
+                "the shop Mac takes it when a worker has room, else it starts here once this Mac's guard clears")
+        why = f"job {job_id} queued, not started on this Mac: {why}; {then}"
         note_queue_gate(root, job_id, "heavy_cap" if "heavy_cap(" in why else "hot_mac", reason=why)  # job 1780
         raise HeldStart(why)
     if account is None:
