@@ -5420,7 +5420,7 @@ def shop_tick(project, repo, root) -> bool:
     else:
         passed_over(root, heavy_held, [f"shop_heavy:{alias}"])  # job 1593: a free worker, its heavy slot taken
         passed_over(root, reserved, [f"shop_full:{alias}"], {f"shop_full:{alias}": reserved_text(alias)})
-        if not (plain and (new or mains == len(pool) and new_ok())):  # new work is never quick  # a pool of main jobs only holds no new work
+        if not (plain and (new or mains == len(pool) and new_ok())):  # a pool of main jobs only holds no new work; new work is never quick
             return False
         new, busy = True, None
         terms = board.main_only_terms()  # read before cmd_next's lock; fits never asks Jev
