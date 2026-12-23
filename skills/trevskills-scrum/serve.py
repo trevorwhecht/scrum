@@ -467,16 +467,18 @@ def held_by(root, job, stage, memo=None):
     return "; ".join(ents[g] for g in sorted(ents)) or NO_HOLD_TEXT
 
 
-HELD_BY_TTL = 15  # seconds a project root's held_by results stand (job 2973): a board request inside it makes no file stat
-HELD_BY_CACHE: dict[str, tuple[float, dict]] = {}  # str(root) -> (started at, {job id: (job state, held_by result)})
+HELD_BY_TTL = 15  # seconds each job's held_by result stands (job 2973): a board request inside it makes no file stat
+HELD_BY_BUDGET_SECS = 1  # one board.json build's time in held_by_cached; past it, a waiting job's entry for the same state is reused at any age (job 3128: 7 s of a billmeez build)
+HELD_BY_CACHE: dict[str, dict] = {}  # str(root) -> {job id: (read at, job state, held_by result)}
 HELD_BY_LOCK = threading.Lock()  # board requests run on threads
 
 
-def held_by_cached(root, job, stage, memo=None):
-    """held_by(root, job, stage), kept per project root for HELD_BY_TTL seconds (job 2973: 73 board.json requests over 5 s,
+def held_by_cached(root, job, stage, memo=None, stale_ok=False):
+    """held_by(root, job, stage), each job's result kept for HELD_BY_TTL seconds from its own read (job 2973: 73 board.json requests over 5 s,
     held_by's stats of a waiting job's gate files and project.md read 2-4 s on billmeez). A result stands while the job's
     own state it reads (stage, depends_on and their stages, pause, play queue, overlap hold, setup) is unchanged; a job that
-    is not waiting is not cached (held_by returns None for it with no file read)."""
+    is not waiting is not cached (held_by returns None for it with no file read). `stale_ok` (board_with_activity's build
+    has spent HELD_BY_BUDGET_SECS) reuses an entry for the same state of any age; a job with none still reads."""
     if job.get("stage") != "waiting":
         return held_by(root, job, stage, memo)
     deps = job.get("depends_on") or []
@@ -484,16 +486,13 @@ def held_by_cached(root, job, stage, memo=None):
              bool(job.get("overlap_hold")), job.get("setup"), job.get("runs_on"))
     now, key = time.time(), str(root)
     with HELD_BY_LOCK:
-        began, jobs = HELD_BY_CACHE.get(key) or (now, {})
-        if now - began >= HELD_BY_TTL or now < began:
-            began, jobs = now, {}
+        jobs = HELD_BY_CACHE.setdefault(key, {})
         hit = jobs.get(job.get("id"))
-        HELD_BY_CACHE[key] = (began, jobs)
-        if hit and hit[0] == state:
-            return hit[1]
+        if hit and hit[1] == state and (stale_ok or 0 <= now - hit[0] < HELD_BY_TTL):
+            return hit[2]
     result = held_by(root, job, stage, memo)
     with HELD_BY_LOCK:
-        jobs[job.get("id")] = (state, result)
+        jobs[job.get("id")] = (now, state, result)
     return result
 
 
@@ -13129,6 +13128,7 @@ def board_with_activity(root, project):
     gate_memo = {"jobs": cached.get("jobs", [])}  # one machine_ok reading per (manual, own_load), the board's jobs and one ps scan ("alive", set on first use) for this build's resume_refusal calls
     activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
     runs_on_secs = 0.0  # this build's time in cached_runs_on, against RUNS_ON_BUDGET_SECS
+    held_by_secs = 0.0  # this build's time in held_by_cached, against HELD_BY_BUDGET_SECS
     stale_queued = False  # past the budget, one stale job is queued per build so later builds reach the next
     try:  # read once per build: orchestrator_model reads it again per job, so skip that when no model line names fable
         model_lines = "\n".join(re.findall(r"^- (?:Orchestrator|Big ticket) model:.*$", (root / "project.md").read_text(), re.M))
@@ -13174,7 +13174,10 @@ def board_with_activity(root, project):
         if job.get("stage") == "waiting" and (deps := [d for d in job.get("depends_on") or []
                                                        if stage.get(d) not in ("done", "aborted")]):
             job["waitingOn"] = {"ids": deps, "why": "not merged yet"}  # parked by board.py wait-on, or a sibling's wait
-        if (gates := timed("held_by", held_by_cached, root, job, stage, gate_memo)) and not job.get("waitingOn"):
+        began = time.monotonic()
+        gates = timed("held_by", held_by_cached, root, job, stage, gate_memo, held_by_secs >= HELD_BY_BUDGET_SECS)
+        held_by_secs += time.monotonic() - began
+        if gates and not job.get("waitingOn"):
             job["heldBy"] = gates  # the dashboard's "Held by <gate>" line, in place of the stale waiting on <blocker>
         hold = job.get("overlap_hold") or {}
         if job.get("stage") == "waiting" and not job.get("waitingOn") and (
