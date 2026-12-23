@@ -11666,9 +11666,11 @@ def machine_status():
 
 def machine_usage(now):
     """The meter's usage segment: one weekly reading per board.accounts() account, {"name", "seven_day_pct",
-    "resets_at", "as_of", "stale", "max_pct", "free_reset_at"} (claude_usage's weekly %, whatever its age; as_of its written_at, stale when
+    "resets_at", "as_of", "stale", "max_pct", "free_reset_at", "pace_pct", "hours_left"} (claude_usage's weekly %, whatever its age; as_of its written_at, stale when
     older than USAGE_STALE_SECS; fable_account is the account whose dir holds usage_path(), else "main"; max_pct, where its red starts, is its 7d
-    board.account_reserve, else board.USAGE_HOLD_PCT; 100 while a free weekly reset ends the week early), then board.pick_account's claims cap, board.fable_state and the later reset
+    board.account_reserve, else board.USAGE_HOLD_PCT; 100 while a free weekly reset ends the week early;
+    pace_pct is board.elapsed_pct of its weekly reset, the share of its week already gone, and hours_left the hours to that reset, both None with no
+    weekly reset or one already past, job 3129), then board.pick_account's claims cap, board.fable_state and the later reset
     of a held window, which need usage.json under USAGE_STALE_SECS old (else null, "unknown", null). "unknown" when no
     account has a weekly reading."""
     accounts = [{"name": a.name, "seven_day_pct": (u := claude_usage(now, a.name))["weekly"],
@@ -11676,7 +11678,9 @@ def machine_usage(now):
                  "stale": board.is_num(u["as_of"]) and now - u["as_of"] > board.USAGE_STALE_SECS,
                  "max_pct": 100 if board.effective_reset(a.name, u["weekly_resets_at"], now) != u["weekly_resets_at"]
                  else dict(zip((k for k, _ in board.WINDOWS), board.account_reserve(a, now) or ())).get("seven_day", board.USAGE_HOLD_PCT),
-                 "free_reset_at": board.free_reset_at(a.name, now)}  # epoch of the unexpired free weekly reset, else None
+                 "free_reset_at": board.free_reset_at(a.name, now),  # epoch of the unexpired free weekly reset, else None
+                 "pace_pct": board.elapsed_pct("seven_day", u["weekly_resets_at"], now) if board.is_num(u["weekly_resets_at"]) else None,
+                 "hours_left": (u["weekly_resets_at"] - now) / 3600 if board.is_num(u["weekly_resets_at"]) else None}
                 for a in board.accounts()]
     if all(a["seven_day_pct"] is None for a in accounts):
         return "unknown"
