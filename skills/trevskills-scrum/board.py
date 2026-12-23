@@ -12071,7 +12071,7 @@ def cmd_approval_audit(since):
             job = f"{name} job {path.parent.name}"
             try:
                 stored = json.loads(path.read_text(encoding="utf-8"))
-                at = stored["at"][:10]
+                at = datetime.fromisoformat(stored["at"]).astimezone().date().isoformat()  # his local day
             except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
                 bad.append(f"{job}: approval.json is unreadable or has no date")
                 continue

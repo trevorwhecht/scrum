@@ -22819,6 +22819,16 @@ class ApprovalAuditTest(unittest.TestCase):
                 shutil.rmtree(self.repo / "scrum" / "jobs" / name)
         self.assertEqual(self.audit("2026-12-25")[0], 75)
 
+    def test_approval_audit_dates_are_local(self):
+        """messageManager 487 was filed the evening of 12-22 Pacific, stamped 12-23 UTC: it predates a 12-23 audit."""
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "America/Los_Angeles"
+        time.tzset()
+        self.addCleanup(lambda: (os.environ.pop("TZ") if old is None else os.environ.update(TZ=old), time.tzset()))
+        self.job("487-evening", at="2026-12-23T04:06:18+00:00", draft_id=None)
+        self.assertEqual(self.audit()[0], 75)
+        self.assertEqual(self.audit("2026-12-22")[0], 1)
+
 
 class ChatOnlyTest(unittest.TestCase):
     """Job 3014: a `Lane: task` text that reads Messages or Gmail goes to a Claude chat."""
