@@ -480,7 +480,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_add_and_backlog(self):
         self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export", "urgency": "next"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export (via phone chat)", "urgency": "next"})
         self.assertTrue(self.call("scrum_add", {"project": "vanguard", "text": "x", "urgency": "asap"})["isError"])
         items = json.loads(self.call("scrum_backlog", {"project": "vanguard"})["content"][0]["text"])
         self.assertEqual([i["text"] for i in items], ["a", "Vanguard dark mode toggle"])
@@ -502,7 +502,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: task. {text}", "urgency": "later"})
         for args in ({"lane": "scrum"}, {}):
             self.call("scrum_add", {"project": "vanguard", "text": text, **args})
-            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": text, "urgency": "later"})
+            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"{text} (via phone chat)", "urgency": "later"})
         posts = len([s for s in FakeDashboard.seen if s[0] == "POST"])
         out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "lane": "lilguy"})
                          ["content"][0]["text"])
@@ -513,6 +513,23 @@ class BridgeTest(unittest.TestCase):
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
         self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
+
+    def test_glossary_names_every_lane_and_notes_merge(self):
+        """Job 3084: initialize instructions carry a lane glossary naming every `## <name> lane` of SKILL.md; a note edit
+        joins the project's open note job instead of making another."""
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        skill = (Path(mcp_bridge.__file__).resolve().parent / "SKILL.md").read_text()
+        lanes = [m.group(1).split()[0].lower() for m in re.finditer(r"^## (.+) lane$", skill, re.M)]
+        for lane in [l for l in lanes if l not in ("edit", "ops")] + ["standard", "little guy"]:
+            self.assertIn(lane, init.lower(), lane)
+        self.assertIn("never a little guy", init)
+        with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value={"id": "n7", "text": "Lane: simple \u2014 knowledge save. A."}):
+            out = json.loads(self.call("scrum_add", {"project": "vanguard", "lane": "lilguy",
+                                                     "text": "add a line to docs/b.md saying B"})["content"][0]["text"])
+        self.assertEqual(out["id"], "n7")
+        self.assertEqual(FakeDashboard.seen[-1][3]["op"], "edit")
+        self.assertEqual(FakeDashboard.seen[-1][3]["text"],
+                         "Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B")
 
     def test_add_lilguy_repo_note_routes_to_docs_job(self):
         """Job 3064: a lilguy repo note edit is queued as a docs-only scrum job, keeping urgency, dupe check and the read refusal."""
@@ -628,7 +645,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(body, {"op": "add", "text": "Lane: task. text Nick the order is ready", "urgency": "now",
                                 "approved_by_trevor": {"recipient": "Nick Poma", "message": "Your order is ready for pickup."}})
         self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "now", "approved_by_trevor": None})
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export", "urgency": "now"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export (via phone chat)", "urgency": "now"})
 
     def test_scrum_add_approval_needs_now(self):
         posts = lambda: len([s for s in FakeDashboard.seen if s[0] == "POST"])
