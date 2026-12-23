@@ -621,20 +621,34 @@ class ServeTest(unittest.TestCase):
             out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Nick", "urgency": "now"})[1]
         self.assertEqual(set(out), {"id", "feature"})
 
+    def draft_approval(self):
+        """A live Message Helper draft in a temp dir, and the approved_by_trevor that names it."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": tmp.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+        approval = {"draft_id": "0123456789abcdef", "person": "Nick Poma", "channel": "text",
+                    "message": "Your order is ready for pickup."}
+        (Path(tmp.name) / f"{approval['draft_id']}.json").write_text(json.dumps(
+            {"person": "Nick Poma", "channel": "text", "text": approval["message"], "created": time.time(), "sent": None}))
+        return approval
+
     def test_backlog_add_now_records_approval(self):
         """Job 2983: scrum_add's approved_by_trevor lands in jobs/<id>/approval.json, never in feature.md."""
         self.keep_backlog()
+        approval = self.draft_approval()
         with mock.patch.object(self.serve, "spawn") as spawn:
             code, out = self.req("POST", "/api/p/repo/backlog", {
                 "op": "add", "text": "Text Nick that the order is ready", "urgency": "now",
-                "approved_by_trevor": {"recipient": " Nick Poma ", "message": "Your order is ready for pickup."}})
+                "approved_by_trevor": {**approval, "message": " Your order is ready  for pickup. "}})
         self.assertEqual(code, 202)
         folder = self.root / "jobs" / out["id"]
         self.assertEqual((folder / "feature.md").read_text(), "Text Nick that the order is ready\n")
         saved = json.loads((folder / "approval.json").read_text())
-        self.assertEqual(set(saved), {"recipient", "message", "approved_by", "at"})
-        self.assertEqual((saved["recipient"], saved["message"], saved["approved_by"]),
-                         ("Nick Poma", "Your order is ready for pickup.", "trevor"))
+        self.assertEqual(set(saved), {"draft_id", "person", "channel", "message", "approved_by", "at"})
+        self.assertEqual((saved["draft_id"], saved["person"], saved["channel"], saved["message"], saved["approved_by"]),
+                         ("0123456789abcdef", "Nick Poma", "text", "Your order is ready for pickup.", "trevor"))
         self.assertLess(abs(datetime.fromisoformat(saved["at"]).timestamp() - time.time()), 120)
         self.assertEqual(datetime.fromisoformat(saved["at"]).utcoffset(), timedelta(0))
         spawn.assert_called_once()
@@ -644,13 +658,13 @@ class ServeTest(unittest.TestCase):
         path = self.root / "backlog.md"
         before = path.read_text()
         jobs = lambda: {j["id"] for j in self.serve.board.read_board(self.root)["jobs"]}
-        good = {"recipient": "Nick Poma", "message": "Your order is ready."}
+        good = self.draft_approval()
         approvals = lambda: sorted(self.root.glob("jobs/*/approval.json"))  # the class shares one root across tests
         had_approvals = approvals()
         with mock.patch.object(self.serve, "spawn") as spawn, mock.patch.object(self.serve, "estimate") as est:
-            for bad in ("Nick Poma", ["Nick Poma"], None, {}, {"recipient": "Nick Poma"}, {"message": "Hi"},
-                        {"recipient": "  ", "message": "Hi"}, {"recipient": "Nick Poma", "message": "\n "},
-                        {"recipient": 3, "message": "Hi"}):
+            for bad in ("Nick Poma", ["Nick Poma"], None, {}, {"recipient": "Nick Poma", "message": good["message"]},
+                        {**good, "person": "  "}, {**good, "message": "\n "}, {**good, "person": 3},
+                        {**good, "message": "Words the chat wrote itself."}, {**good, "draft_id": "4444444444444444"}):
                 with self.subTest(bad=bad):
                     had = jobs()
                     code, out = self.post_raw("/api/p/repo/backlog", {"op": "add", "text": "Text Nick", "urgency": "now",

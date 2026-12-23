@@ -11965,14 +11965,65 @@ def wake_waiting(root, room=None, hold=None) -> dict:
 APPROVAL_FILE = "approval.json"  # jobs/<id>/approval.json, never feature.md: job text alone grants no send approval
 
 
+DRAFT_ID_RE = re.compile(r"[0-9a-f]{16}")  # message_helper.py DRAFT_ID; also keeps a path out of the drafts folder
+DRAFT_TTL_S = 3600  # message_helper.py DRAFT_TTL_S: it never sends an older draft
+NEED_DRAFT = ("approved_by_trevor takes only Message Helper's own draft: ask Message Helper for a draft "
+              "(message_draft), read it to him and pass its id as draft_id")
+
+
+def drafts_dir():
+    """Where message_helper.py keeps its drafts: $MESSAGE_HELPER_DRAFTS, else ~/.claude/message-helper-drafts."""
+    return Path(os.environ.get("MESSAGE_HELPER_DRAFTS") or Path.home() / ".claude" / "message-helper-drafts")
+
+
+def read_draft(draft_id):
+    """(the Message Helper draft record, "") or (None, why it cannot be read)."""
+    if not isinstance(draft_id, str) or not DRAFT_ID_RE.fullmatch(draft_id):
+        return None, "draft_id must be 16 lowercase hex characters"
+    try:
+        record = json.loads((drafts_dir() / f"{draft_id}.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "there is no draft with that id"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, "the draft file is unreadable"
+    if not isinstance(record, dict) or not all(isinstance(record.get(k), str) for k in ("person", "channel", "text")) \
+            or not isinstance(record.get("created"), (int, float)):
+        return None, "the draft file is unreadable"
+    return record, ""
+
+
+def draft_check(draft_id, person, channel, message):
+    """(draft record, "") when Message Helper's draft draft_id is unsent, under an hour old and holds exactly this
+    person, channel and message; else (None, the reason)."""
+    record, why = read_draft(draft_id)
+    if record is None:
+        return None, why
+    if record.get("sent") is not None:
+        return None, "that draft was already sent or replaced"
+    if not 0 <= time.time() - record["created"] < DRAFT_TTL_S:
+        return None, f"that draft is over {DRAFT_TTL_S // 60} minutes old"
+    if person != record["person"]:
+        return None, "person differs from the draft's"
+    if channel != record["channel"]:
+        return None, "channel differs from the draft's"
+    if _same_words(message) != _same_words(record["text"]):
+        return None, "message differs from the draft's words"
+    return record, ""
+
+
 def approval_record(raw):
-    """scrum_add's approved_by_trevor as the approval.json dict, or SystemExit with a plain error (job 2983)."""
+    """scrum_add's approved_by_trevor as the approval.json dict, or SystemExit with a plain error (job 2983). Only a
+    Message Helper draft counts, so a chat can never approve words it wrote itself (messageManager 483 and 487)."""
     if not isinstance(raw, dict):
-        raise SystemExit("approved_by_trevor must be an object with recipient and message")
-    for key in ("recipient", "message"):
+        raise SystemExit(f"approved_by_trevor must be an object with draft_id, person, channel and message. {NEED_DRAFT}")
+    for key in ("draft_id", "person", "channel", "message"):
         if not isinstance(raw.get(key), str) or not raw[key].strip():
-            raise SystemExit(f"approved_by_trevor.{key} must be a non-blank string")
-    return {"recipient": raw["recipient"].strip(), "message": raw["message"].strip(), "approved_by": "trevor", "at": now()}
+            raise SystemExit(f"approved_by_trevor.{key} must be a non-blank string. {NEED_DRAFT}")
+    record, why = draft_check(raw["draft_id"], raw["person"], raw["channel"], raw["message"])
+    if record is None:
+        raise SystemExit(f"approved_by_trevor refused: {why}. {NEED_DRAFT}")
+    return {"draft_id": raw["draft_id"], "person": record["person"], "channel": record["channel"],
+            "message": record["text"], "approved_by": "trevor", "at": now()}
 
 
 def _same_words(text):

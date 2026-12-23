@@ -389,11 +389,12 @@ def t_add(a):
         raise ToolError("text is required")
     approval = a.get("approved_by_trevor")  # job 2983: serve.py keeps it in jobs/<id>/approval.json for the send step
     if approval is not None:
-        if not isinstance(approval, dict):
-            raise ToolError("approved_by_trevor must be an object with recipient and message")
-        for key in ("recipient", "message"):
-            if not isinstance(approval.get(key), str) or not approval[key].strip():
-                raise ToolError(f"approved_by_trevor.{key} must be a non-blank string")
+        import board  # beside this file
+        try:
+            record = board.approval_record(approval)
+        except SystemExit as e:
+            raise ToolError(str(e))
+        approval = {k: record[k] for k in ("draft_id", "person", "channel", "message")}
         if urgency != "now":
             raise ToolError("approved_by_trevor needs urgency now: only a job started now keeps the approval")
     if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
@@ -416,8 +417,7 @@ def t_add(a):
                 "routed": "docs-only scrum job"}
     reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
                                         {"op": "add", "text": text, "urgency": urgency,
-                                         **({"approved_by_trevor": {"recipient": approval["recipient"], "message": approval["message"]}}
-                                            if approval is not None else {})}))
+                                         **({"approved_by_trevor": approval} if approval is not None else {})}))
     out = added_summary(reply, urgency)
     return {**out, "routed": "docs-only scrum job"} if routed and isinstance(out, dict) else out
 
@@ -996,18 +996,21 @@ TOOLS = {
                   "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". A lilguy note edit to a "
                   "repo doc or skill file is routed for him to a docs-only scrum job (the reply has routed). Reading his Messages "
                   "or Gmail goes to a Claude chat, never lane=lilguy (it is refused). Leave lane "
-                  "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. Fill "
-                  "approved_by_trevor only with the exact message and person Trevor OK'd in this chat (his words, not "
-                  "a draft he has not seen), with urgency now; the job's send step sends only that, else it asks him.",
+                  "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. A message to someone "
+                  "else is message_draft then message_send, not a job. Fill approved_by_trevor with "
+                  "only the id of a Message Helper draft (message_draft) Trevor heard and said yes to, with its person, "
+                  "channel and exact words, and urgency now; the job's send step sends only that, else it asks him.",
                   {"project": PROJECT, "text": {"type": "string"},
                    "urgency": {"type": "string", "enum": ["later", "next", "now"],
                                "description": "Default later; now with lane=lilguy"},
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"},
                    "for_later": {"type": "boolean", "description": "Only with lane=lilguy: the task preps now (drafts, "
                                  "research), sends nothing, and waits for Trevor's approval on the dashboard"},
-                   "approved_by_trevor": {"type": "object", "description": "Optional; needs urgency now",
-                                          "properties": {"recipient": {"type": "string"}, "message": {"type": "string"}},
-                                          "required": ["recipient", "message"], "additionalProperties": False}},
+                   "approved_by_trevor": {"type": "object", "description": "Optional; needs urgency now. A Message "
+                                          "Helper draft Trevor heard: its draft_id, person, channel and exact words",
+                                          "properties": {k: {"type": "string"} for k in ("draft_id", "person", "channel", "message")},
+                                          "required": ["draft_id", "person", "channel", "message"],
+                                          "additionalProperties": False}},
                   ["project", "text"], RW),
     "notes_search": (t_notes_search, "Search Trevor's local notes on his Mac (memory notes, CLAUDE.md and rules files, "
                      "skills, the scrum map, each project's docs) and the text files under ~/Developer for words "
