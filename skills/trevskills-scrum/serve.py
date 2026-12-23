@@ -1831,6 +1831,12 @@ SIMPLE_RESUME = ("simple job: there is no pipeline to resume. Fix: finish the ch
                  "/trevskills-commitpush, or discard it, then click Abort.")
 
 
+def task_resume_pick(job):
+    """True for a Lilguy lane (lane task) job at needs-human with an open option whose command is `resume`."""
+    return job.get("lane") == "task" and job.get("stage") == "needs-human" and any(
+        isinstance(o, dict) and (option_command(o.get("command")) or (None,))[0] == "resume" for o in job.get("options") or [])
+
+
 def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     """Why the Resume button / auto-resume must not restart this stalled job, or None. A simple job in the main
     checkout has no worktree or builder to resume; no job resumes while free RAM or disk is low
@@ -1839,11 +1845,13 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     account has usage room (board.pick_account: a limit, a reserve, the ladder or the 5h pace); a Run-all/BigBoy child
     also waits for the overlap rules `ready` applies to new claims.
     `timed` (the board.json build's step_timer; default: untimed, as start_ready's) times resume_gate, pick_account and
-    resume_blocker as resume_refusal.<call>, so a slow one names itself in the slow line (job 2595)."""
+    resume_blocker as resume_refusal.<call>, so a slow one names itself in the slow line (job 2595).
+    A Lilguy lane (lane task) job at needs-human with an open `resume` option (lanes/task.md's Mac permission stop) passes
+    to the gates below, so answering that option resumes it (job 3122); any other task job gets TASK_RESUME."""
     timed = timed or board.untimed
     if board.simple_in_checkout(job):
         return SIMPLE_RESUME
-    if board.no_pr_job(job):
+    if board.no_pr_job(job) and not task_resume_pick(job):
         return TASK_RESUME if job.get("lane") == "task" else OPS_RESUME
     global RESUME_ROOM, MACHINE_WHY
     machine = timed("resume_refusal.resume_gate", board.resume_gate, root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
@@ -6874,7 +6882,7 @@ def stuck_eligible(root, job, now, project=None, last_sweep=None):
     """True when needs-human `job` gets stuck_tick's `stuck` unblocker pass (job 2761): an open closed question (options)
     whose stopTitle is outside AUTO_ANSWER_HUMAN_TITLES, not yet `stuck`, lane not edit, not a `Digest <id>` DIGEST
     proposal, not paused, stalled, play_queued or queued_launch, not a parent (children) or ops job (board.no_pr_job),
-    no running session (given project), and not a
+    not a Lilguy lane (task) job by its board lane or feature.md's header (board.job_lane; job 3122), no running session (given project), and not a
     BUILD_CHECK_STOP auto_resume has not retried yet. A stop auto-answer may still answer (auto_answer_candidate, not
     auto_answer_blocked) waits until its sweep has offered it and left it open: `last_sweep` (auto-answer.json
     lastSweep) at or after the job's updatedAt, no sweep in flight (AUTO_ANSWER_LOCK) and not auto_answer_limited."""
@@ -6887,6 +6895,8 @@ def stuck_eligible(root, job, now, project=None, last_sweep=None):
     if job.get("paused") or board.stalled(job) or job.get("play_queued") or job.get("queued_launch"):
         return False
     if job.get("children") or board.no_pr_job(job):  # a parent or ops job: no worktree or builder to rework
+        return False
+    if board.job_lane(root, job) == "task":  # a task job's only lane has no diagnose step; a missing board lane reads feature.md
         return False
     if str(job.get("reason") or "").startswith(BUILD_CHECK_STOP) and f"{project}/{job.get('id')}" not in BUILD_CHECK_RETRIED:
         return False
