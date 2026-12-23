@@ -5334,6 +5334,21 @@ class BoardTest(unittest.TestCase):
         key = hashlib.sha1("Add rora basics #ab12".encode()).hexdigest()[:12]  # the loop guard's key counts the copied needs
         self.assertEqual(self.by_id()[job_id]["requeued"], key)
 
+    def test_requeue_keeps_the_header_lane_of_a_multi_line_feature(self):
+        """Job 3135: the header line above a body still pins its lane once the file is joined onto one backlog line."""
+        for lane, line in (("simple \u2014 mechanical", "Lane: simple \u2014 mechanical"), ("task", "Lane: task"),
+                           ("bigboy", "Lane: bigboy")):
+            _, lines = self.requeued(f"# Sort checks\n\nLane: {lane}\nComplex: no\n\n## Why\n\nThey run late\n")
+            self.assertEqual(lines[-1], f"- [ ] # Sort checks. Lane: {lane} Complex: no ## Why They run late")
+            feature = board.feature_text(board.read_backlog(self.root)[1][-1]["text"])
+            self.assertEqual(feature.splitlines()[1:], [line, "Complex: no"], lane)
+
+    def test_requeue_adds_a_stop_only_where_the_lane_needs_one(self):
+        for feature, want in (("Sort checks\nLane: fast\n", "- [ ] Sort checks Lane: fast"),
+                              ("Sort checks.\nLane: fast\nThey run\nLane: task\nlate\n",
+                               "- [ ] Sort checks. Lane: fast They run. Lane: task late")):
+            self.assertEqual(self.requeued(feature)[1][-1], want)
+
     def test_requeue_with_no_claimed_line_adds_no_marker(self):
         _, lines = self.requeued("Add rora basics\n", claimed="- [x] Other item {#othr} {p:4} {by:t} → 999-other")
         self.assertEqual(lines, ["# Backlog", "- [x] Other item {#othr} {p:4} {by:t} → 999-other", "- [ ] Add rora basics"])
@@ -22749,3 +22764,103 @@ class ChatOnlyTest(unittest.TestCase):
                      "Lane: fast. summarize the Gmail threads the sync code reads",
                      "summarize the Gmail threads the sync code reads", ""):
             self.assertIsNone(board.chat_only_reason(text), text)
+
+
+class FeatureLaneClauseTest(unittest.TestCase):
+    """Job 3135: only a `Lane:` clause of its own pins a header line, never a mention inside a sentence."""
+
+    @staticmethod
+    def lanes(text):
+        """The `Lane:` header lines feature_text adds to text."""
+        return [ln for ln in board.feature_text(text).splitlines()
+                if ln.startswith("Lane:") and ln not in text.splitlines()]
+
+    def test_prose_mention_pins_nothing(self):
+        for item in ("Board reads the feature.md Lane: task line, not only the board lane.",
+                     "A lane mentioned mid-sentence (Lane: task in prose) is not a pin.",
+                     "It was pinned Lane: simple, then ran elsewhere."):
+            self.assertEqual(board.feature_text(item), item + "\n", item)
+
+    def test_prose_never_overrides_real_clause(self):
+        for item in ("Read the Lane: task line in board.py. Lane: fast.",
+                     "Lane: fast. Then read the Lane: task line in board.py."):
+            self.assertEqual(self.lanes(item + "\nmore"), ["Lane: fast"], item)
+
+    def test_clause_starting_a_line_or_sentence_pins(self):
+        for item, line in (("Lane: task. text Nick", "Lane: task"),
+                           ("Fix it. Lane: debug, re-report of job 583", "Lane: debug"),
+                           ("Fix it! Lane: fast, then more", "Lane: fast"),
+                           ("Is it? Lane: fast, then more", "Lane: fast"),
+                           ("Fix it; Lane: fast, then more", "Lane: fast"),
+                           ("Critical: Lane: fast. Fix it.", "Lane: fast")):
+            self.assertEqual(self.lanes(item), [line], item)
+        out = board.feature_text("Title\n\n## Notes\nLane: debug\n")
+        self.assertEqual(out.splitlines()[:2], ["Title", "Lane: debug"])
+
+    def test_trailing_clause_pins(self):
+        for item, line in (("Sort checks Lane: standard. Runs on: main.", "Lane: standard"),
+                           ("Never a fixed sleep (from 2634) Lane: lilguy Points: 1", "Lane: lilguy"),
+                           ("Sort checks Lane: fast", "Lane: fast"),
+                           ("Sort checks Lane: simple \u2014 mechanical rename. Complex: no \u2014 one file. (from 1-a)",
+                            "Lane: simple \u2014 mechanical rename"),
+                           ("Sort checks Lane: simple \u2014 bug, cause pinned: e.py keeps old gates (from 1-a)",
+                            "Lane: simple \u2014 bug, cause pinned: e.py keeps old gates"),
+                           ("Sort checks Lane: debug (merged: digest 3 (from 2-b); more) (via phone chat)", "Lane: debug"),
+                           ("Sort checks Lane: simple \u2014 rename (merged: digest 3. more)", "Lane: simple \u2014 rename")):
+            self.assertEqual(self.lanes(item), [line], item)
+        for item in ("Sort checks Lane: standard. Then rename it.",
+                     "Sort the Lane: simple \u2014 mechanical kind. Then rename it.",
+                     "Sort checks Lane: fast (feature.md) reads it.",
+                     "Sort checks Lane: fast \u2014 x Complex: no and then rename.",
+                     "Sort the Lane: simple \u2014 kind\nThen rename it"):
+            self.assertEqual(self.lanes(item), [], item)
+
+
+class SyncLaneHealTest(unittest.TestCase):
+    """Job 3135: cmd_sync fills a missing board `lane` (a cloud PR body with no `Scrum lane:` line, jobs 2428, 3084)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+
+    def job(self, feature="Do it\n", promoted=None):
+        job_id = board.cmd_new(self.root, "Cloud thing")
+        d = self.root / "jobs" / job_id
+        (d / "feature.md").write_text(feature)
+        if promoted is not None:
+            (d / "promoted.md").write_bytes(promoted if isinstance(promoted, bytes) else promoted.encode())
+        return job_id
+
+    def synced_lane(self, job_id):
+        board.cmd_sync(self.root, job_id)
+        return board.find(board.read_board(self.root), job_id).get("lane")
+
+    def test_promoted_md_sets_lane(self):
+        feature = "Do it\nLane: simple\n"
+        fast = self.job(feature, "Promoted to fast: more than 30 added lines\n")
+        self.assertEqual(self.synced_lane(fast), "fast")
+        twice = self.job(feature, "Promoted to fast: binary file\nPromoted to standard: sensitive path\n")
+        self.assertEqual(self.synced_lane(twice), "standard")
+
+    def test_header_lane_fills_missing_lane(self):
+        for promoted in (None, "Kept in simple lane: line count\n", b"\xff\xfe"):
+            self.assertEqual(self.synced_lane(self.job("Do it\nLane: lilguy\n", promoted)), "simple", promoted)
+        job_id = self.job()
+        (self.root / "jobs" / job_id / "promoted.md").mkdir()  # unreadable
+        (self.root / "jobs" / job_id / "spec.md").write_text("# Spec\nLane: debug\n")
+        self.assertEqual(self.synced_lane(job_id), "debug")
+
+    def test_no_header_leaves_lane_unset(self):
+        job_id = self.job()
+        board.cmd_sync(self.root, job_id)
+        self.assertNotIn("lane", board.find(board.read_board(self.root), job_id))
+
+    def test_set_lane_is_left_unchanged(self):
+        job_id = self.job("Do it\nLane: simple\n", "Promoted to standard: sensitive path\n")
+        board.cmd_set(self.root, job_id, ["lane=debug"])
+        self.assertEqual(self.synced_lane(job_id), "debug")
+        healed = self.job("Do it\nLane: fast\n")
+        self.assertEqual(self.synced_lane(healed), "fast")
+        (self.root / "jobs" / healed / "promoted.md").write_text("Promoted to standard: later\n")
+        self.assertEqual(self.synced_lane(healed), "fast")

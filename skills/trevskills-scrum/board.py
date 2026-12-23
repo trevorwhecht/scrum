@@ -1477,6 +1477,17 @@ SHOP_ENDED = "requeue: shop session ended without a PR"  # serve.py cloud_tick's
 REQUEUE_MARKS = ("priority", "by", "needs", "setup", "added")  # the claimed line's markers a new requeue line keeps; its id moves too (requeue_job)
 
 
+def _one_line_request(raw: str) -> str:
+    """A feature.md text joined onto one backlog line, never cut to ITEM_MAX. When the join would hide the lane its own
+    `Lane:` line pins (body text follows it, no sentence end stands before it), the line before gets a full stop, so
+    feature_text still reads the clause (job 3135)."""
+    pinned = lambda text: header_in(feature_text(text), "Lane", LANES)
+    text = clean(raw, None)
+    if pinned(text) != pinned(raw):
+        text = clean(re.sub(r"(?<=[^.!?;\s])\s*\n(?=Lane:)", ".\n", raw), None)
+    return text
+
+
 def requeue_job(root, job, folder, feature):
     """Put an aborted job's item back on the backlog: its claimed line reopened in place when there is no feature.md,
     else a new line with feature.md's whole text, even over ITEM_MAX (the title with neither), the job's points
@@ -1497,7 +1508,7 @@ def requeue_job(root, job, folder, feature):
             spec_path(root, claimed["text"]).parent.mkdir(exist_ok=True)
             os.replace(folder / "spec.md", spec_path(root, claimed["text"]))
     else:
-        text = clean(drop_held(feature.read_text()) if feature.exists() else job["title"], None) or job["title"]  # never cut to ITEM_MAX
+        text = _one_line_request(drop_held(feature.read_text()) if feature.exists() else job["title"]) or job["title"]
         reason = str(job.get("reason") or "")
         if job.get("shop") and (MAIN_MAC_RE.search(reason) or reason == SHOP_ENDED) \
                 and header_in(feature_text(text), "Runs on", RUNS_ON) != "main":
@@ -7282,10 +7293,21 @@ def chat_only_reason(text: str) -> str | None:
             "scrum_messages plus the chat's own Gmail connector), not as a background job.")
 
 
+LANE_START_RE = re.compile(r"(?:(?:\A|[\n.!?;])[ \t]*|\A\s*Critical:\s*)\Z")  # what stands before a `Lane:` clause that opens the text, a line or a sentence
+# A ` — <qualifier>` stops at its sentence end, a note or the next header key, never running on into later sentences.
+_QUALIFIER = r"(?:[ \t]+— (?:(?!\.(?:\s|\Z)|\s+\((?:from|merged|via)\b|\s+(?:Complex|Runs on|Points):)[^\n])*)?"
+LANE_TAIL_RE = re.compile(  # all that may follow a mid-sentence `Lane: <word>` clause for it to pin: header matter only
+    rf"{_QUALIFIER}(?:\s|[.!?;,]|\((?:from|merged|via)\b(?:[^()]|\([^()]*\))*\)"
+    rf"|(?:Complex|Runs on):\s*\w+{_QUALIFIER}|Points:\s*\d+)*\Z")
+
+
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
     written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
     keeps a ` — <qualifier>` to its sentence end (`simple — mechanical`), never the rest of the item (job 2051).
+    A `Lane:` clause pins only when it starts the text, a line or a sentence (or follows just a `Critical:` prefix), or
+    when only header matter follows its word (LANE_TAIL_RE, a requeued item's joined header lines); a mention inside a
+    sentence is prose (job 3135).
     The last valid clause of each key wins. A key inside a backtick span or a single or double quoted span (in_quote) is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
     points (the claimed backlog item's) is written as a `Points: <n>` header line first (job 1586: a shop run's throwaway
     board has no backlog item for simple-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
@@ -7302,6 +7324,8 @@ def feature_text(text: str, points: int | None = None) -> str:
         key, rest = m[1], " ".join(m[2].split())
         words = {"Lane": LANES, "Complex": ("yes", "no")}.get(key, RUNS_ON)
         word = re.match(r"\w+", rest)[0]
+        if key == "Lane" and not (LANE_START_RE.search(text[:m.start()]) or LANE_TAIL_RE.match(text, m.start(2) + len(word))):
+            continue  # job 3135: `the feature.md Lane: task line` is prose, not a clause
         if key == "Runs on" and not re.compile(r"\w+(?:[.;]|\s*\Z)").match(text, m.start(2)):
             continue  # `Runs on: main and a non-shop job` is prose: a Runs on clause pins only when its word ends its sentence (job 2887)
         if word.lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
@@ -12249,6 +12273,16 @@ def _skipped_unrendered(d, round_dir):
     return b.is_file() and bool(BUILD_NO_RENDER_RE.search(b.read_text(encoding="utf-8", errors="replace")))
 
 
+def _promoted_lane(folder) -> str | None:
+    """The lane folder's promoted.md says the job ended on: standard on any line starting `Promoted to standard` (it can
+    follow a fast promotion), else fast on a `Promoted to fast` line; None for a missing or unreadable file or neither."""
+    try:
+        lines = (folder / "promoted.md").read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return None
+    return next((lane for lane in ("standard", "fast") if any(l.startswith(f"Promoted to {lane}") for l in lines)), None)
+
+
 def cmd_sync(root, job_id):
     d = Path(root) / "jobs" / check_id(job_id)
     if not d.is_dir():
@@ -12267,6 +12301,10 @@ def cmd_sync(root, job_id):
     with locked_board(root) as board:
         job = live(board, job_id)
         job.update(rounds=rounds, files=files, diverged=diverged(d), reviews=reviews, round=max(job["round"], last_n), updatedAt=now())
+        if not job.get("lane"):  # job 3135: a cloud PR body can miss its `Scrum lane:` line
+            lane = _promoted_lane(d) or job_lane(root, job)
+            if lane:
+                job["lane"] = lane
     complete = bool(last) and "pending" not in reviews.values()
     # Optional e2e review: counts toward verdict and invalid when present, never reported missing.
     e2e = first_word(round_dirs[-1] / "review-e2e.md", ("PASS", "CHANGES")) if round_dirs else None
