@@ -90,22 +90,12 @@ class FakeHelper:
 
 
 def by_action(tools):
-    """Per-action view of the grouped tools/list: each action with its own description line, required params and its group's annotations."""
-    out = {}
-    for t in tools:
-        lines, cur = {}, None
-        for line in t["description"].splitlines():
-            m = re.match(r"(\w+)\((.*?)\): ", line)
-            if m and m.group(1) in t["inputSchema"]["properties"]["action"]["enum"]:
-                cur = m.group(1)
-                lines[cur] = [line[m.end():], [p.strip() for p in m.group(2).split(",") if p.strip()]]
-            elif cur:
-                lines[cur][0] += "\n" + line
-        for a, (desc, req) in lines.items():
-            props = {k: v for k, v in t["inputSchema"]["properties"].items() if k in {"job_action" if q == "action" else q for q in mcp_bridge.TOOLS[a][2]}}
-            out[a] = {"name": a, "description": desc, "annotations": t["annotations"],
-                      "inputSchema": {**t["inputSchema"], "properties": props, "required": req}}
-    return out
+    """Per-action view: each entry of the "actions" read action, with its tool's annotations from tools/list."""
+    ann = {t["name"]: t["annotations"] for t in tools}
+    return {e["action"]: {"name": e["action"], "description": e["description"], "annotations": ann[e["tool"]],
+                          "inputSchema": {"type": "object", "properties": e["params"], "required": e["required"],
+                                          "additionalProperties": False}}
+            for e in json.loads(mcp_bridge.t_actions({}))}
 
 class FakeDashboard(BaseHTTPRequestHandler):
     seen = []
@@ -1060,7 +1050,7 @@ class BridgeTest(unittest.TestCase):
             self.assertTrue(r["isError"])
             self.assertIn("could not build the Claude structure map", r["content"][0]["text"])
         tool = next(t for t in mcp_bridge.tool_list() if t["name"] == "read")
-        self.assertIn('note "index"', next(l for l in tool["description"].splitlines() if l.startswith("scrum_map(")))
+        self.assertIn('note "index"', mcp_bridge.TOOLS["scrum_map"][1])
         self.assertEqual(tool["inputSchema"]["required"], ["action"])
         code, r = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertIn('scrum_map with note "index"', r["result"]["instructions"])
@@ -1156,7 +1146,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('#612 "Run 12" Ann Lee: Order In Queue, due Jan 13, 2027, 50 pieces\n\nThis connector', init)
         self.assertNotIn("more orders", init)
         self.assertNotIn("Also open", init)  # no other open order: no label line and no empty part after the hints
-        self.assertTrue(init.endswith('the full rule is scrum_map note "what lives where".'), init[-80:])
+        self.assertTrue(init.endswith('the full rule is scrum_map note "what lives where".\n\n' + mcp_bridge.action_index()), init[-80:])
         many = self.init_text([order(n) for n in range(1, 81)])
         cut = many.index("\n\nThis connector has three tools")
         self.assertLessEqual(cut, 3500)
@@ -1191,12 +1181,13 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("(a text to a customer)", rules)
         self.assertIn("with the words he said yes to", rule["31"])
         handoff = (here / "phone-chat-handoff.md").read_text()
-        for text in (handoff, mcp_bridge.__doc__, mcp_bridge.TOOL_RULES["act"]):
+        for text in (handoff, mcp_bridge.__doc__):
             self.assertIn("message_draft", text)
             self.assertIn("message_send", text)
             self.assertNotIn("Message Helper job", text)
             self.assertNotIn("a scrum job that writes it", text)
         self.assertIn("draft_id, person, channel, message", mcp_bridge.__doc__)
+        self.assertIn("goes through Message Helper", mcp_bridge.tool_list()[1]["description"])
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
         line = next(l for l in readme.splitlines() if "Add custom connector" in l)
         for phrase in ("`message_draft`", "`message_send`", "`{draft_id, person, channel, message}`", "--to <person>"):
@@ -1236,7 +1227,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertTrue(r["isError"], note)
                 self.assertNotIn("CANARY", r["content"][0]["text"])
                 self.assertIn("index", r["content"][0]["text"])
-                if note != "no such note":  # refused as a path before the map is built
+                if note not in ("no such note", 7):  # refused as a path before the map is built; 7 is read as the name "7"
                     self.assertIn("not a path", r["content"][0]["text"])
         self.assertFalse([f for f in opened if f.endswith("canary.md")])
         self.assertIn("SKILL.md", {Path(f).name for f in opened})  # the spy saw the map being built
@@ -1348,7 +1339,7 @@ class BridgeTest(unittest.TestCase):
         finally:
             mcp_bridge.subprocess.run = orig
             mcp_bridge._find_uv = orig_uv
-        tool = next(t for t in mcp_bridge.tool_list() if "contacts_search" in t["inputSchema"]["properties"]["action"]["enum"])
+        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == mcp_bridge.group_of("contacts_search"))
         self.assertEqual(tool["name"], "read")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
@@ -1371,15 +1362,17 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
             self.call("scrum_messages", {"days": 2})
             self.assertEqual(calls[-1][0][-2:], ["--days", "2"])
-            for bad in (0, 31, "3", True, 1.5):
+            self.call("scrum_messages", {"days": "3"})  # digits as text: params carries no types (job 3144)
+            self.assertEqual(calls[-1][0][-2:], ["--days", "3"])
+            for bad in (0, 31, "31", "-1", "three", True, 1.5):
                 self.assertTrue(self.call("scrum_messages", {"days": bad})["isError"])
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 3)
             R.returncode, R.stdout = 1, '{"error": "denied"}'
             self.assertIn("denied", self.call("scrum_messages", {})["content"][0]["text"])
         finally:
             mcp_bridge.subprocess.run = orig
             mcp_bridge._find_uv = orig_uv
-        tool = next(t for t in mcp_bridge.tool_list() if "scrum_messages" in t["inputSchema"]["properties"]["action"]["enum"])
+        tool = next(t for t in mcp_bridge.tool_list() if t["name"] == mcp_bridge.group_of("scrum_messages"))
         self.assertEqual(tool["name"], "read")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
@@ -1445,28 +1438,97 @@ class BridgeTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_tools_fold_into_read_act_decide(self):
-        tools = mcp_bridge.tool_list()
-        self.assertEqual([t["name"] for t in tools], ["read", "act", "decide"])
-        seen = [a for t in tools for a in t["inputSchema"]["properties"]["action"]["enum"]]
-        self.assertEqual(sorted(seen), sorted(mcp_bridge.TOOLS))
-        kind = next(t for t in tools if t["name"] == "act")["inputSchema"]["properties"]["kind"]["description"]
-        self.assertIn("sonos_play: string (favorite, playlist, station)", kind)
-        self.assertIn("(track, album, playlist, artist)", kind)
+    SAVED = Path(__file__).resolve().parent / "mcp_tools_list.json"
+
+    def raw_tool_list(self):
+        msg = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode()
+        req = urllib.request.Request(f"{self.base}/mcp/{self.secret}", data=msg, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.read()
+
+    def saved_reply(self):
+        return b'{"jsonrpc": "2.0", "id": 2, "result": ' + self.SAVED.read_bytes().rstrip(b"\n") + b"}"
+
+    def test_tools_list_never_changes(self):
+        """Job 3144: any change here makes the Claude app ask Trevor to allow the tools again. Never update
+        mcp_tools_list.json to make this pass: a new ability is a new action in TOOLS."""
+        self.assertEqual(self.raw_tool_list(), self.saved_reply())
+
+    def test_new_action_leaves_tools_list_alone(self):
+        def handler(a):
+            return f"got {a.get('word')} {a.get('loud')}"
+        entry = (handler, "A test action.", {"word": {"type": "string"}, "loud": {"type": "boolean"}}, ["word"],
+                 mcp_bridge.RW)
+        with unittest.mock.patch.dict(mcp_bridge.TOOLS, {"test_action": entry}):
+            self.assertEqual(self.raw_tool_list(), self.saved_reply())
+            listed = json.loads(self.call("read", {"action": "actions", "params": {"name": "test_action"}})["content"][0]["text"])
+            self.assertEqual((listed[0]["tool"], listed[0]["required"]), ("act", ["word"]))
+            init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+            self.assertIn("test_action(word, loud?)", init)
+            r = self.call("act", {"action": "test_action", "params": {"word": "hi", "loud": "false"}})
+            self.assertEqual(r["content"][0]["text"], "got hi False")
+
+    def test_params_object_and_flat_inputs_both_work(self):
+        for args in ({"action": "scrum_job", "params": {"project": "vanguard", "job_id": 101}},
+                     {"action": "scrum_job", "params": '{"project": "vanguard", "job_id": "101"}'},
+                     {"action": "scrum_job", "project": "vanguard", "job_id": "101"}):
+            self.assertFalse(self.call("read", args)["isError"], args)
+        for key in ("job_action", "action"):
+            r = self.call("decide", {"action": "scrum_job_action",
+                                     "params": {"project": "vanguard", "job_id": "101", key: "rework"}})
+            self.assertEqual(r["content"][0]["text"], "rework needs feedback for the builder", key)
+        r = self.call("act", {"action": "scrum_add", "params": {"project": "vanguard", "text": "x", "force": "maybe"}})
+        self.assertEqual(r["content"][0]["text"], "force must be true or false")
+        r = self.call("read", {"action": "scrum_projects", "params": [1]})
+        self.assertEqual(r["content"][0]["text"], "params must be an object")
+
+    def test_inputs_are_held_to_their_type(self):
+        """params carries no types for the client, so a number for a text input, and digits for a whole number, still work."""
+        import board
+        import ink_label
+        import open_order
+        import sonos
+        got = unittest.mock.Mock(return_value="ok")
+        cases = [
+            (open_order, "open_order", "open_order", {"order": 560, "mac": "shop"}, unittest.mock.call("560", "shop")),
+            (open_order, "open_order", "open_order", {"order": 560.0, "mac": "shop"}, unittest.mock.call("560", "shop")),
+            (sonos, "set_volume", "sonos_volume", {"room": 5, "level": " 10 "}, unittest.mock.call("5", 10)),
+            (sonos, "set_volume", "sonos_volume", {"room": "Shop", "level": 10.0}, unittest.mock.call("Shop", 10)),
+        ]
+        for module, fn, action, params, want in cases:
+            for tool, args in (("act", {"action": action, "params": params}), ("act", {"action": action, **params}), (action, params)):
+                with self.subTest(tool=tool, args=args), unittest.mock.patch.object(module, fn, got):
+                    self.assertFalse(self.call(tool, args)["isError"])
+                    self.assertEqual(repr(got.call_args), repr(want))
+        label = unittest.mock.Mock(side_effect=ink_label.LabelError("stop"))
+        with unittest.mock.patch.object(ink_label, "print_ink_label", label):
+            self.call("act", {"action": "print_ink_label", "params": {"tub": "121", "copies": "2", "order_name": 612}})
+        self.assertEqual(label.call_args.kwargs, {"ink": None, "tub": 121, "copies": 2, "printer": "upstairs", "order_name": "612"})
+        FakeDashboard.seen.clear()
+        edit = {"project": "vanguard", "id": 1234, "text": "t"}
+        self.assertFalse(self.call("act", {"action": "scrum_backlog_edit", "params": {**edit, "points": "3"}})["isError"])
+        self.assertEqual([x[3] for x in FakeDashboard.seen], [{"op": "edit", "id": "1234", "text": "t", "points": 3}])
+        FakeDashboard.seen.clear()
+        for points in ("three", "", "3.5", 3.5, True, [3]):
+            r = self.call("act", {"action": "scrum_backlog_edit", "params": {**edit, "points": points}})
+            self.assertEqual((r["isError"], r["content"][0]["text"]), (True, "points must be a whole number"), points)
+        for query in (True, ["Compa"], {"name": "Compa"}):
+            r = self.call("read", {"action": "contacts_search", "params": {"query": query}})
+            self.assertEqual((r["isError"], r["content"][0]["text"]), (True, "query must be text"), query)
+        self.assertEqual(FakeDashboard.seen, [])
+        refuse = unittest.mock.Mock(return_value=(None, "no such draft"))
+        with unittest.mock.patch.object(board, "draft_check", refuse):
+            r = self.call("act", {"action": "scrum_add", "params": {
+                "project": "vanguard", "text": "send it", "urgency": "now",
+                "approved_by_trevor": {"draft_id": 12345678, "person": "Ann", "channel": "text", "message": 560}}})
+        self.assertTrue(r["isError"])
+        self.assertEqual(refuse.call_args.args, ("12345678", "Ann", "text", "560"))
 
     def test_tool_descriptions_lead_with_the_rule(self):
-        tools = {t["name"]: t["description"].splitlines() for t in mcp_bridge.tool_list()}
-        want = {
-            "read": "Look here before asking Trevor anything: notes, contacts, messages, scrum jobs and scrum_map note phone rules "
-                    "(it ends with the open orders) often hold the answer.",
-            "act": "Every message to anyone but Trevor goes through Message Helper (message_draft, message_send), "
-                   "which writes it too; say queued, held, started or sent only as this tool's reply says it.",
-            "decide": "Read the question and its options to Trevor and take his spoken yes first; never answer for him.",
-        }
-        for name, first in want.items():
-            self.assertEqual(tools[name][0], first)
-            self.assertLessEqual(len(tools[name][0]), 200)
-            self.assertEqual(tools[name][1], f"{name} tool. Pass action plus that action's params.")
+        for t in mcp_bridge.tool_list():
+            first = t["description"].splitlines()[0]
+            self.assertLessEqual(len(first), 200)
+            self.assertFalse([a for a in mcp_bridge.TOOLS if a != "actions" and a in t["description"]], t["name"])
 
     def test_grouped_calls_route_refuse_and_keep_old_names(self):
         r = self.call("read", {"action": "scrum_projects"})
@@ -1484,7 +1546,7 @@ class BridgeTest(unittest.TestCase):
     def test_status_tool_listed_read_only(self):
         tools = self.post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[1]["result"]["tools"]
         t = next(t for t in tools if t["name"] == "read")
-        self.assertIn("scrum_status", t["inputSchema"]["properties"]["action"]["enum"])
+        self.assertEqual(mcp_bridge.group_of("scrum_status"), "read")
         self.assertTrue(t["annotations"]["readOnlyHint"])
         self.assertEqual(t["inputSchema"]["required"], ["action"])
         self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
@@ -1617,7 +1679,7 @@ class BridgeTest(unittest.TestCase):
 
     READ_ONLY_TOOLS = {"scrum_status", "scrum_projects", "scrum_waiting", "scrum_board", "scrum_job", "scrum_backlog",
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
-                       "scrum_messages", "scrum_message_find", "scrum_message_read", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
+                       "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
                        "sessions_read", "sessions_search", "botwork_needs"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",

@@ -44,6 +44,11 @@ never leave it dirty, and land changes with `/trevskills-commitpush` or the pipe
 - Agent, SKILL.md and lane edits merge like any other job, with no agent-rules stop (Trevor's choice, 2026-10-15).
   Batch rule edits; do not mix them into feature jobs.
 
+## Phone connector tools
+- `tools/list` is fixed for good (`FIXED_TOOLS` in `mcp_bridge.py`, held byte for byte by
+  `tests/mcp_tools_list.json`): the Claude app asks Trevor to allow a tool again whenever it changes.
+- A new ability is a new action (a `TOOLS` entry), never a tool change. Never edit the saved copy to make a test pass.
+
 ## Scrum map
 - `~/.claude/scrum-map.md` is the one-page reference for how the pipeline actually works (processes, Codex routing,
   lanes, pacing/caps, Focus, idle checklist). Any change to those (board.py, serve.py, continue.py, routing.json,
