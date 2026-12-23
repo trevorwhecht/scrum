@@ -649,6 +649,14 @@ class BridgeTest(unittest.TestCase):
                 FakeDashboard.add_reply = None
             self.assertEqual(posts()[start:], [{"op": "add", "text": merged, "urgency": "now"}, {"op": "delete", "index": 2}])
             self.assertEqual((out["started"], out["id"], out["merged"]), (True, "9", "into the open note job, started now"))
+            FakeDashboard.add_reply = {"id": "10", "feature": merged, "held": "hard_stop: owa at 98%"}
+            try:
+                out = json.loads(self.call("scrum_add", {**args, "urgency": "now"})["content"][0]["text"])
+            finally:
+                FakeDashboard.add_reply = None
+            self.assertFalse(out["started"])
+            self.assertEqual(out["merged"], "into the open note job, queued, not started yet")
+            self.assertIn("Queued, not started", out["say"])
             start = len(posts())
             out = json.loads(self.call("scrum_add", {**args, "urgency": "next"})["content"][0]["text"])
             self.assertEqual(posts()[start:], [{"op": "edit", "id": "n7", "text": merged}, {"op": "move", "index": 2, "to": 1}])

@@ -415,7 +415,9 @@ def merge_note(a, urgency, approval):
     if urgency == "now":
         reply = ok_or_raise(*call_dashboard("POST", path, {"op": "add", "text": merged, "urgency": "now",
                                                           **({"approved_by_trevor": approval} if approval is not None else {})}))
-        out = {**added_summary(reply, "now"), "merged": "into the open note job, started now", "routed": "docs-only scrum job"}
+        out = {**added_summary(reply, "now"), "routed": "docs-only scrum job"}
+        out["merged"] = ("into the open note job, started now" if out.get("started")
+                         else "into the open note job, queued, not started yet")
         try:  # the old line is now a job: drop it (an add "now" makes no backlog line, so a fresh read finds its index)
             idx, _ = backlog_position(a.get("project"), open_note["id"])
             if idx is not None:
