@@ -22674,14 +22674,32 @@ class TaskLaneTest(unittest.TestCase):
 class ApprovalCheckTest(unittest.TestCase):
     """Job 2983: approval-check reads jobs/<id>/approval.json, which serve.py writes from scrum_add's approved_by_trevor."""
 
+    DRAFT = "0123456789abcdef"
+    WORDS = "Your order is ready for pickup."
+
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
         self.job = "419-text-nick"
         (self.root / "jobs" / self.job).mkdir(parents=True)
+        self.drafts = self.root / "drafts"
+        self.drafts.mkdir()
+        patch = mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": str(self.drafts)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.draft()
+
+    def draft(self, **over):
+        record = {"person": "Nick Poma", "channel": "text", "text": self.WORDS, "created": time.time(), "sent": None,
+                  **over}
+        (self.drafts / f"{self.DRAFT}.json").write_text(json.dumps(record))
 
     def store(self, raw):
         (self.root / "jobs" / self.job / "approval.json").write_text(raw)
+
+    def approve(self, **over):
+        self.store(json.dumps({"draft_id": self.DRAFT, "person": "Nick Poma", "channel": "text", "message": self.WORDS,
+                               "approved_by": "trevor", "at": "2026-12-21T10:00:00+00:00", **over}))
 
     def cli(self, to, message):
         buf = io.StringIO()
@@ -22690,27 +22708,51 @@ class ApprovalCheckTest(unittest.TestCase):
         return json.loads(buf.getvalue())
 
     def test_approval_check_exact_match_only(self):
-        self.store(json.dumps({"recipient": "Nick Poma", "message": "Your order is ready  for pickup.",
-                               "approved_by": "trevor", "at": "2026-12-21T10:00:00+00:00"}))
-        self.assertEqual(self.cli("  Nick Poma ", "Your order is ready for pickup.\n"), {"approved": True, "reason": "matches the approval"})
+        self.approve()
+        ok = {"approved": True, "reason": "matches the approval", "draft_id": self.DRAFT, "person": "Nick Poma",
+              "channel": "text", "message": self.WORDS}
+        self.assertEqual(self.cli("  Nick Poma ", "Your order is ready  for pickup.\n"), ok)
         self.assertTrue(board.cmd_approval_check(self.root, self.job, "Nick\tPoma", " Your  order is\nready for pickup. ")["approved"])
-        for to, message in (("Nick Poma", "Your order is ready for collection."), ("Nick Pomas", "Your order is ready for pickup."),
-                            ("nick poma", "Your order is ready for pickup."), ("Nick Poma", "your order is ready for pickup."),
-                            ("", "Your order is ready for pickup."), ("Nick Poma", "  ")):
+        for to, message in (("Nick Poma", "Your order is ready for collection."), ("Nick Pomas", self.WORDS),
+                            ("nick poma", self.WORDS), ("Nick Poma", "your order is ready for pickup."),
+                            ("", self.WORDS), ("Nick Poma", "  ")):
             with self.subTest(to=to, message=message):
                 out = self.cli(to, message)
                 self.assertIs(out["approved"], False)
                 self.assertTrue(out["reason"].strip())
-        self.assertIn("recipient", self.cli("Nick Pomas", "Your order is ready for pickup.")["reason"])
+        self.assertIn("recipient", self.cli("Nick Pomas", self.WORDS)["reason"])
         self.assertIn("message", self.cli("Nick Poma", "Your order is ready.")["reason"])
+
+    def test_approval_check_rereads_draft(self):
+        args = ("Nick Poma", self.WORDS)
+        self.approve()
+        self.assertTrue(self.cli(*args)["approved"])
+        for why, over in (("already sent", {"sent": time.time()}), ("60 minutes", {"created": time.time() - 3601}),
+                          ("words", {"text": "Something else now."}), ("person", {"person": "Nick Pomas"}),
+                          ("channel", {"channel": "gmail"})):
+            with self.subTest(why):
+                self.draft(**over)
+                out = self.cli(*args)
+                self.assertEqual(set(out), {"approved", "reason"})
+                self.assertIs(out["approved"], False)
+                self.assertIn(why, out["reason"])
+        (self.drafts / f"{self.DRAFT}.json").unlink()
+        self.assertIn("no draft", self.cli(*args)["reason"])
+        self.draft()
+        self.store(json.dumps({"recipient": "Nick Poma", "message": self.WORDS}))  # the shape before drafts
+        out = self.cli(*args)
+        self.assertIs(out["approved"], False)
+        self.assertIn("no Message Helper draft", out["reason"])
 
     def test_approval_check_missing_or_malformed(self):
         args = ("Nick Poma", "Your order is ready.")
         out = self.cli(*args)
         self.assertEqual(out["approved"], False)
         self.assertIn("no approval", out["reason"])
-        for raw in ("", "{not json", "[]", '"Nick Poma"', '{"recipient": "Nick Poma"}',
-                    '{"recipient": 3, "message": "Your order is ready."}', '\xff'):
+        for raw in ("", "{not json", "[]", '"Nick Poma"', '{"person": "Nick Poma"}',
+                    '{"draft_id": "%s", "person": "Nick Poma", "channel": "text"}' % self.DRAFT,
+                    '{"draft_id": "%s", "person": 3, "channel": "text", "message": "Your order is ready."}' % self.DRAFT,
+                    '\xff'):
             with self.subTest(raw=raw):
                 self.store(raw)
                 out = self.cli(*args)
@@ -22718,7 +22760,7 @@ class ApprovalCheckTest(unittest.TestCase):
                 self.assertTrue(out["reason"].strip())
         (self.root / "jobs" / self.job / "approval.json").write_bytes(b"\xff\xfe{")
         self.assertIs(board.cmd_approval_check(self.root, self.job, *args)["approved"], False)
-        (self.root / "approval.json").write_text(json.dumps({"recipient": args[0], "message": args[1]}))  # outside any job folder
+        (self.root / "approval.json").write_text(json.dumps({"person": args[0], "message": args[1]}))  # outside any job folder
         self.assertEqual(board.cmd_approval_check(self.root, "..", *args), {"approved": False, "reason": "bad job id '..'"})
 
 
