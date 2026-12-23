@@ -10424,7 +10424,7 @@ class AutoResumeTest(unittest.TestCase):
         import serve
         self.serve = serve
         serve.AUTO_RESUME.clear(); serve.ORPHAN_RESPAWN.clear(); serve.STALL_RESUMED.clear(); serve.MASS_SPENT.clear(); serve.BUILD_CHECK_RETRIED.clear(); serve.GUARD_RETRIED.clear()
-        self.root = Path(tempfile.mkdtemp()); (self.root / "runs").mkdir()
+        self.root = Path(tempfile.mkdtemp()) / "scrum"; (self.root / "runs").mkdir(parents=True)  # a parent of its own: held_sweep tells its launches by cwd
         reg = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.root / "projects.json"))  # no real project's board
         reg.start(); self.addCleanup(reg.stop)
         self.jobs = []
@@ -11075,7 +11075,8 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(got, {"a": now + 1800, "b": week, "c": week})
 
     def held_sweep(self, jobs):
-        """auto_resume over `jobs` written to board.json, with board.spawn's Popen mocked: [(id, env)] it started."""
+        """auto_resume over `jobs` written to board.json, with board.spawn's Popen mocked: [(id, env)] it started.
+        Only launches with this root's cwd count (job 3148: an earlier test's thread can launch through the same mock)."""
         s = self.serve
         ServeTest.calm_machine(self)  # the resume gates read RAM, CPU and live sessions: pin them, never time a load-sensitive start
         (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
@@ -11083,7 +11084,8 @@ class AutoResumeTest(unittest.TestCase):
         with mock.patch.object(s.board.subprocess, "Popen") as popen, mock.patch.object(s, "running", return_value=False), \
                 mock.patch.object(s.board, "session_alive_fn", return_value=lambda job: False):  # ps runs through the mocked Popen
             s.auto_resume("p", self.root, jobs)
-        return [(c.args[0][2].split()[-1], c.kwargs["env"].get("CLAUDE_CONFIG_DIR")) for c in popen.call_args_list]
+        return [(c.args[0][2].split()[-1], c.kwargs["env"].get("CLAUDE_CONFIG_DIR")) for c in popen.call_args_list
+                if c.kwargs.get("cwd") == self.root.parent]
 
     def test_limit_held_job_resumes_on_the_other_account_before_the_reset(self):
         self.two_accounts()
@@ -15814,7 +15816,12 @@ class ClaimOffLimitTest(unittest.TestCase):
         self.addCleanup(s.SWEEP_SEEN.clear); self.addCleanup(s.SWEEP_HELD.clear); self.addCleanup(s.PULSE_HOLDS.clear)
         self.addCleanup(s.AUTO_RESUME.clear)
         self.addCleanup(setattr, s, "CLAIM_OFF_SINCE", None)
-        self.addCleanup(lambda: [s.RUNS.pop(k, None) for k in list(s.RUNS) if k.split("/")[0] in self.projects])
+        # job 3148: an earlier test's auto-answer thread resumes its own project "a" after that test ends, leaving a mock
+        # proc in RUNS; record_outcomes then raises and the tick skips this test's "a". Let it end, then start with no runs.
+        for t in list(s.AUTO_ANSWER_THREADS):
+            t.join(60)
+        runs = mock.patch.dict(s.RUNS, clear=True)
+        runs.start(); self.addCleanup(runs.stop)
         self.idle_calls = []
 
     def stalled_a(self, opted=False):
@@ -15861,6 +15868,7 @@ class ClaimOffLimitTest(unittest.TestCase):
             s.watchdog_tick()
             for t in list(s.WINDOW_TICK_THREADS): t.join(30)
             for t in list(s.PRUNE_WORKTREES_THREADS): t.join(30)
+            for t in list(s.AUTO_ANSWER_THREADS): t.join(30)
         return [c.args for c in spawn.call_args_list]
 
     def run_alls(self, calls):
@@ -25621,7 +25629,8 @@ class AsyncBacklogAddTest(_OwnServer, unittest.TestCase):
         self.assertEqual((self.root / "backlog.md").read_text(), before)
         code, out = self.call_json("POST", "/api/p/repo/backlog", {"op": "add", "async": True, "text": "w" * 2000})
         self.assertEqual(code, 202)
-        self.assertEqual(len(self.spooled()), 1)
+        self.assertTrue(self.wait_for(lambda: "w" * 2000 in self.texts() and self.spooled() == [], timeout=30),
+                        "the accepted add landed in backlog.md and left the spool")
 
     def test_empty_text_is_400_and_not_spooled(self):
         for body, error in (({"text": "   "}, "backlog item text is empty"),
