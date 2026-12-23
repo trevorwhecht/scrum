@@ -28242,7 +28242,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.assertEqual(sorted(n for _, n, *_ in s.SLOW_CALLS.calls), sorted([
             "free_ram_pct", "cpu_load_pct", "swap_used_pct", "free_disk_gb", "machine_ok", "machine_usage", "cooling_down",
             "live_sessions", "cpu_busy_pct", "restart_blockers_cached", "shop_stats", "memory_holders_cached", "ttd_status",
-            "credit_status"]))
+            "credit_status", "shop_limit_view"]))  # shop_limit_view: job 3098
 
 
 

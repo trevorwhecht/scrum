@@ -4835,6 +4835,23 @@ def shop_limits() -> dict:
     return shoplimit.load(board.shop_limit_path())
 
 
+def shop_limit_view() -> dict:
+    """machine_status's per-shop "limit" (job 3098; the dashboard's jobs <running>/<limit>): {alias: {"limit", "ceiling",
+    "running", "why", "since"}} for each shop.workers() worker with a shop-limit.json record: shoplimit.current's limit
+    and why under the worker's workers.txt max (its "ceiling"), its running shop jobs (board.shop_jobs_by_worker) and
+    when the stored limit took its value (None when unreadable). A worker with no record is left out."""
+    limits = shop_limits()
+    if not limits:
+        return {}
+    on, out = board.shop_jobs_by_worker(), {}
+    for w in shop.workers():
+        if (state := limits.get(w.alias)) is not None:
+            limit, why = shoplimit.current(state, w.max)
+            out[w.alias] = {"limit": limit, "ceiling": w.max, "running": on[w.alias], "why": why,
+                            "since": state["since"] if board.is_num(state.get("since")) else None}
+    return out
+
+
 def shop_worker(why=None):
     """Yield (worker, account) for each shop.workers() worker, in file order, that is out of backoff (SHOP_RETRY_AT),
     not cooled (board.cooling_down(alias): its own Cool down button; its started jobs finish), whose last cached
@@ -11577,7 +11594,8 @@ def machine_status():
     file's volume (the dashboard spans every project, and they share one disk). machine_ok re-reads each value (a few
     ms each) so its verdict is exactly the gate's, whatever checks it grows. "history" and each shop entry's are
     machine_history's sparkline readings, and each shop entry's "cooldown" is that worker's own flag (job 1185); an
-    entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one. "eta_at", here and on each
+    entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one, and "limit" (shop_limit_view:
+    its adaptive job limit, job 3098) only when its worker has a shop-limit.json record. "eta_at", here and on each
     shop entry, is cooldown_eta_tick's cached cool-down ETA (job 1994; never computed here), and each shop entry's
     "restart_waiting" is restart_blockers_cached(<its alias>) (job 2739: never a live restart_blockers call).
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
@@ -11586,6 +11604,7 @@ def machine_status():
     r = lambda v: None if v is None else round(v, 1)
     timed = request_timer("machine")
     now, ram, cpu = time.time(), r(timed("free_ram_pct", board.free_ram_pct)), r(timed("cpu_load_pct", board.cpu_load_pct))
+    limits = timed("shop_limit_view", shop_limit_view)
     return restart_when_safe_overlay({"free_ram_pct": ram, "swap_pct": r(timed("swap_used_pct", board.swap_used_pct)),
             "free_disk_gb": r(timed("free_disk_gb", board.free_disk_gb, HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
@@ -11600,7 +11619,8 @@ def machine_status():
                       "eta_at": COOLDOWN_ETA.get(s["name"]),
                       "restart_waiting": timed("restart_blockers_cached", restart_blockers_cached, s["name"]),
                       "history": machine_history(("shop", s["name"]), s["free_ram_pct"], s["cpu_load_pct"], now),
-                      **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {})}
+                      **({"note": n} if (n := SHOP_NOTES.get(s["name"])) else {}),
+                      **({"limit": limits[s["name"]]} if s["name"] in limits else {})}
                      for s in timed("shop_stats", shop_stats)], "hogs": HOGS,
             "memory_holders": timed("memory_holders_cached", memory_holders_cached),
             "ttd": timed("ttd_status", ttd_status), "credits": timed("credit_status", credit_status)})
