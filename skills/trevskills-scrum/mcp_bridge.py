@@ -71,6 +71,9 @@ front or opens the staff dashboard link through open-link, and reads the front t
 botwork_needs lists each botwork Mac's Needs you jobs (project, title, the ask, how long it has waited) through
 botwork_needs.py (imported only when it is called): one read-only ssh call per Mac over its jobs folder; a Mac
 that is asleep is said so and never hides the others. It answers nothing and changes nothing there.
+The Claude app sees only the three fixed tools of FIXED_TOOLS (read, act, decide; each takes action and params), so a
+change to TOOLS never asks Trevor to allow them again; the actions and their inputs come from the read action
+"actions" and the initialize instructions.
 scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the gates holding new work, usage and the
 running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
 scrum/inflight (a JSON-RPC method behind the same secret gate, not a tool) answers {"inflight": n}, the tools/call
@@ -514,7 +517,8 @@ def opening_text():
         while printing and not fits([*printing, MORE_ORDERS]):
             printing.pop()
         printing.append(MORE_ORDERS)
-    return "\n\n".join([KNOW_THIS, "\n".join([head, *printing]), TOOL_HINTS, *(["\n".join(others)] if others else [])])
+    return "\n\n".join([KNOW_THIS, "\n".join([head, *printing]), TOOL_HINTS, action_index(),
+                        *(["\n".join(others)] if others else [])])
 
 
 def map_note(note):
@@ -1082,6 +1086,9 @@ def t_status(_a):
 
 
 TOOLS = {
+    "actions": (lambda a: t_actions(a), "Every action of this connector with its tool, inputs and allowed values. Read "
+                "it before using an action whose inputs you don't know; name picks one.",
+                {"name": {"type": "string", "description": "One action's name; omit for all"}}, [], RO),
     "scrum_status": (t_status, "What the dashboard's top bar shows: each Mac's load and cool-down, the gates holding new "
                      "work and for how long, 5h/7d usage, the running jobs with the Mac each is on, and the shop "
                      "workers with room.", {}, [], RO),
@@ -1291,14 +1298,29 @@ TOOLS = {
 
 DECIDE_ACTIONS = ("scrum_answer", "scrum_job_action")
 TOOL_GROUPS = ("read", "act", "decide")
-# job 3100: each tool's first description line carries its top phone rule, for a voice side that sees only the tools
-TOOL_RULES = {
-    "read": "Look here before asking Trevor anything: notes, contacts, messages, scrum jobs and scrum_map note phone rules "
-            "(it ends with the open orders) often hold the answer.",
-    "act": "Every message to anyone but Trevor goes through Message Helper (message_draft, message_send), "
-           "which writes it too; say queued, held, started or sent only as this tool's reply says it.",
-    "decide": "Read the question and its options to Trevor and take his spoken yes first; never answer for him.",
-}
+# FIXED FOR GOOD (job 3144): the Claude app asks Trevor to "always allow" a tool again whenever its name,
+# description or inputs change, so tools/list is this literal and tests/mcp_tools_list.json holds it byte for byte.
+# A new ability is a new TOOLS entry (an action), never a change here. Nothing here is built from TOOLS.
+_HOW = '\nPass action, and its inputs in params. The read action "actions" says what each action takes.'
+_INPUT = {"type": "object",
+          "properties": {"action": {"type": "string", "description": "Which action to run"},
+                         "params": {"type": "object", "description": "The action's inputs", "additionalProperties": True}},
+          "required": ["action"], "additionalProperties": True}
+
+
+def _fixed(name, rule, annotations):
+    return {"name": name, "description": rule + _HOW, "annotations": annotations, "inputSchema": _INPUT}
+
+
+FIXED_TOOLS = (
+    _fixed("read", "Look here before asking Trevor anything: notes, contacts, messages, scrum jobs and the phone rules "
+                   "(they end with the open orders) often hold the answer.", {"readOnlyHint": True, "openWorldHint": False}),
+    _fixed("act", "Every message to anyone but Trevor goes through Message Helper, which writes it too; say queued, "
+                  "held, started or sent only as this tool's reply says it.",
+           {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}),
+    _fixed("decide", "Read the question and its options to Trevor and take his spoken yes first; never answer for him.",
+           {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}),
+)
 
 
 def group_of(action):
@@ -1312,39 +1334,48 @@ def _actions_of(group):
     return [a for a in TOOLS if group_of(a) == group]
 
 
+def t_actions(a):
+    """Every action with its tool and inputs, built from TOOLS on each call."""
+    name = a.get("name")
+    if name and name not in TOOLS:
+        raise ToolError(f"no action {name!r}; omit name for every action")
+    return json.dumps([{"action": n, "tool": group_of(n), "description": TOOLS[n][1],
+                        "params": {_pub(k): v for k, v in TOOLS[n][2].items()},
+                        "required": [_pub(k) for k in TOOLS[n][3]]}
+                       for n in ([name] if name else TOOLS)])
+
+
+def action_index():
+    """One line per tool for the opening text: each action with its inputs, ? marking an optional one."""
+    def sig(n):
+        return f"{n}({', '.join(_pub(k) + ('' if k in TOOLS[n][3] else '?') for k in TOOLS[n][2])})"
+    return ('Actions by tool, inputs in params (read action "actions" gives details):\n'
+            + "\n".join(f"{g}: {', '.join(map(sig, _actions_of(g)))}" for g in TOOL_GROUPS))
+
+
 def _pub(k):
     """A handler param named action is public as job_action, since the grouped tools use action to pick the handler."""
     return "job_action" if k == "action" else k
 
 
-def _prop_text(prop):
-    text = prop.get("description") or prop.get("type") or "any"
-    return f"{text} ({', '.join(map(str, prop['enum']))})" if prop.get("enum") else text
-
-
 def tool_list():
-    """Three tools (read, act, decide) built from TOOLS; a new TOOLS entry lands in one by its annotation."""
-    out = []
-    for group in TOOL_GROUPS:
-        actions = _actions_of(group)
-        props, owners = {}, {}
-        for a in actions:
-            for k, v in TOOLS[a][2].items():
-                k = _pub(k)
-                owners.setdefault(k, []).append((a, v))
-                props.setdefault(k, v)
-        for k, owned in owners.items():
-            if any(v != owned[0][1] for _, v in owned):
-                props[k] = {"description": "; ".join(f"{a}: {_prop_text(v)}" for a, v in owned)}
-        props = {"action": {"type": "string", "enum": actions, "description": "Which action to run"}, **props}
-        lines = [f"{a}({', '.join(_pub(k) for k in TOOLS[a][3])}): {TOOLS[a][1]}" for a in actions]
-        ann = RW if group != "read" else RO
-        head = f"{TOOL_RULES[group]}\n{group} tool. Pass action plus that action's params.\n"
-        out.append({"name": group, "description": head + "\n".join(lines),
-                    "annotations": ann,
-                    "inputSchema": {"type": "object", "properties": props, "required": ["action"],
-                                    "additionalProperties": False}})
-    return out
+    """The three fixed tools (read, act, decide); see FIXED_TOOLS."""
+    return list(FIXED_TOOLS)
+
+
+def _typed(action, args):
+    """The open params object carries no types for the client, so the server holds each input to its type in TOOLS:
+    a "false" string must never read as true."""
+    for k, spec in TOOLS[action][2].items():
+        v, kind = args.get(k), spec.get("type")
+        if v is None:
+            continue
+        if kind == "boolean" and not isinstance(v, bool):
+            if str(v).lower() not in ("true", "false"):
+                raise ToolError(f"{_pub(k)} must be true or false")
+            args[k] = str(v).lower() == "true"
+    if type(args.get("job_id")) is int:
+        args["job_id"] = str(args["job_id"])
 
 
 _INFLIGHT = 0
@@ -1362,6 +1393,15 @@ def call_tool(name, args):
     if name in TOOL_GROUPS:
         args = dict(args) if isinstance(args, dict) else {}
         action = args.pop("action", None)
+        params = args.pop("params", None)
+        if isinstance(params, str):
+            try:
+                params = json.loads(params or "{}")
+            except ValueError:
+                pass
+        if params is not None and not isinstance(params, dict):
+            return {"content": [{"type": "text", "text": "params must be an object"}], "isError": True}
+        args.update(params or {})  # flat inputs still work beside params, for chats opened before job 3144
         if not isinstance(action, str) or action not in TOOLS:
             return {"content": [{"type": "text", "text": f"action must be one of {', '.join(_actions_of(name))}"}],
                     "isError": True}
@@ -1379,7 +1419,9 @@ def call_tool(name, args):
     with _INFLIGHT_LOCK:
         _INFLIGHT += 1
     try:
-        result = TOOLS[name][0](args if isinstance(args, dict) else {})
+        args = dict(args) if isinstance(args, dict) else {}
+        _typed(name, args)
+        result = TOOLS[name][0](args)
     except ToolError as e:
         return {"content": [{"type": "text", "text": str(e)}], "isError": True}
     finally:
