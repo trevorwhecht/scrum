@@ -369,6 +369,8 @@ STOP_TITLES = {
                         "project's Product block does not settle, so the job waits for his answer before the spec",
     "PICK": "a job built options for Trevor (or his client) to choose from and waits for the letter or number he types "
             "before it builds the one picked",
+    "CONFIRM": "a {confirm: <question>} tag on a backlog item, a job's feature.md or project.md asks a fact only Trevor "
+               "can confirm; work goes on with the safe option until he answers, and his answer fills every tagged place",
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).

@@ -3909,8 +3909,9 @@ class ContractTest(unittest.TestCase):
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
             self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
-        self.assertEqual(len(board.STOP_TITLES), 29)
+        self.assertEqual(len(board.STOP_TITLES), 30)
         self.assertIn("PICK", board.STOP_TITLES)
+        self.assertIn("CONFIRM", board.STOP_TITLES)  # job 3087: one card per {confirm:} tag question
         writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
         for phrase in ("**Product question.**", "`PRODUCT QUESTION: <one line, at most 40 words>`", "at most 5 numbered questions",
                        "`Recommended: <answer> — <why>`", "is never asked again"):
@@ -4194,7 +4195,7 @@ class ContractTest(unittest.TestCase):
 
     def test_stops_lane_shape(self):
         stops = self.lane("stops")
-        self.assertLessEqual(len(stops.splitlines()), 18)  # +Spec question bullet, job 2494; +Pick bullet; +Gate bullet, job 3035
+        self.assertLessEqual(len(stops.splitlines()), 19)  # +Spec question bullet, job 2494; +Pick bullet; +Gate bullet, job 3035; +Confirm tag bullet, job 3087
         for phrase in ("say what happened and why it needs Trevor", "say what each button does",
                        "must read on its own", "never use a file path or a rule number, even with an explanation",
                        "or an internal term (`human-only`",
@@ -5364,6 +5365,17 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         src = next(l for l in (SKILL_DIR / "board.py").read_text().splitlines() if l.lstrip().startswith('"DEPENDENCY": "'))
         self.assertIn("moved to another repo's backlog", src)
         self.assertNotIn("finished, was aborted", src)
+
+    def test_stops_confirm_tag_carries_on(self):
+        """Job 3087: right under the Gate bullet, an unanswered {confirm:} tag never stops the job or goes public."""
+        lines = (SKILL_DIR / "lanes" / "stops.md").read_text().splitlines()
+        at = next(i for i, l in enumerate(lines) if l.startswith("- **Gate (before any `B ask`):**"))
+        line = lines[at + 1]
+        self.assertTrue(line.startswith("- **Confirm tag:**"), line)
+        for phrase in ("`{confirm: <question> | <safe choice> | <other>}`", "carries on with the safe option",
+                       "never puts the tagged text in a customer message, public page or PR body",
+                       "the safe option goes there instead", "`B confirm-scan`"):
+            self.assertIn(phrase, line, phrase)
 
     def test_stops_wrong_project_is_automatic(self):
         stops = (SKILL_DIR / "lanes" / "stops.md").read_text()
