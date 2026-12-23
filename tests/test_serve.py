@@ -3340,7 +3340,7 @@ class ServeTest(unittest.TestCase):
             s.refresh_shop_stats()
             self.assertEqual([c[2] for c in calls], ["shopmac", "mac2"])
             self.assertEqual(s.SHOP_STATS["value"][1],
-                             {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": 12.5, "cpu_cores": 8, "swap_pct": None,
+                             {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": 12.5, "load5_pct": 12.5, "cpu_cores": 8, "swap_pct": None,
                               "vm_pressure": None, "free_disk_gb": None, "boot_at": None, "at": 1300.0})
         with mock.patch.object(s.shop, "workers", return_value=workers), \
                 mock.patch.object(s.shop, "run", side_effect=KeyError("boom")):
