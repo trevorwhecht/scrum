@@ -147,5 +147,62 @@ class ToolRunnerTest(Base):
         self.assertEqual((done.returncode, done.stderr), (1, "level must be a whole number\n"))
 
 
+# one sample ask per registry entry: (ask, entry name, the arguments it yields)
+SAMPLES = [
+    ("Please print 2 copies of the ink label for tub #121 on the downstairs printer.", "print-ink-label-tub",
+     {"copies": "2", "tub": "121", "printer": "downstairs"}),
+    ("print the ink label for Warm Red", "print-ink-label", {"ink": "Warm Red"}),
+    ("open order 560 on the shop Mac", "open-order", {"order": "560", "mac": "shop"}),
+    ("list my spotify devices", "spotify-devices", {}),
+    ("play the album Animals on spotify", "spotify-play", {"kind": "album", "query": "Animals"}),
+    ("move spotify to the Office", "spotify-transfer", {"device": "Office"}),
+    ("pause spotify", "spotify-pause", {}),
+    ("resume spotify", "spotify-resume", {}),
+    ("skip this song on spotify", "spotify-next", {}),
+    ("previous track on spotify", "spotify-previous", {}),
+    ("set the spotify volume to 20%", "spotify-volume", {"level": "20"}),
+    ("what's playing on spotify?", "spotify-now-playing", {}),
+    ("save this song", "spotify-save-current", {}),
+    ("list the sonos rooms", "sonos-rooms", {}),
+    ("play the playlist Chill Mix in the Living Room", "sonos-play",
+     {"kind": "playlist", "name": "Chill Mix", "room": "Living Room"}),
+    ("  PAUSE the music in the Kitchen!  ", "sonos-pause", {"room": "Kitchen"}),
+    ("resume the music in the Kitchen", "sonos-resume", {"room": "Kitchen"}),
+    ("next song in the Kitchen", "sonos-next", {"room": "Kitchen"}),
+    ("set OWA volume to 15", "sonos-volume", {"room": "OWA", "level": "15"}),
+]
+
+
+class DirectTest(Base):
+    def test_direct_each_entry(self):
+        for text, name, args in SAMPLES:
+            with self.subTest(text=text):
+                size, entry, got = task_size.sort_ask(self.root, text)
+                self.assertEqual((size, entry and entry["name"], got), ("direct", name, args))
+        self.assertEqual({s[1] for s in SAMPLES}, {e["name"] for e in json.loads(REGISTRY.read_text())})
+        self.assertEqual(self.asked, [])
+
+    def test_direct_missing_argument_is_quick(self):
+        for text in ("pause the music", "open order 560", "set OWA volume to 500", "set the volume to 20",
+                     "print an ink label", "print an ink label on the upstairs printer", "move spotify"):
+            with self.subTest(text=text):
+                self.assertEqual(task_size.sort_ask(self.root, text), ("quick", None, {}))
+        self.assertEqual(self.asked, [])
+
+    def test_direct_optional_argument(self):
+        _, _, args = task_size.sort_ask(self.root, "pause spotify")
+        self.assertEqual(args, {})
+        _, _, args = task_size.sort_ask(self.root, "pause spotify on the Office")
+        self.assertEqual(args, {"device": "Office"})
+
+    def test_direct_first_filling_entry_wins(self):
+        reg = self.root / "reg.json"
+        entry = lambda name, pattern, *cmd: {"name": name, "patterns": [pattern], "command": list(cmd), "timeout": 5}
+        reg.write_text(json.dumps([entry("needs-x", r"go(?: (?P<x>\d+))?", "a", "x={x}"),
+                                   entry("first", "go", "b"), entry("second", "go", "c")]))
+        os.environ["SCRUM_DIRECT_TASKS"] = str(reg)
+        self.assertEqual(task_size.sort_ask(self.root, "go")[1]["name"], "first")
+
+
 if __name__ == "__main__":
     unittest.main()

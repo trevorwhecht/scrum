@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Sorts an ask into `direct` (a script, no Claude session), `quick` (one short task session) or `build` (the lanes)."""
 import json, os, re, sys  # noqa: E401
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # works through the skill symlink
 
@@ -16,12 +17,42 @@ RISK_RE = re.compile(r"\b(?:" + "|".join((
     r"product[ -]pages?", r"onewitharts\.com",
 )) + r")\b", re.I)
 BUILD = ("build", None, {})
+REGISTRY = Path(__file__).resolve().with_name("direct-tasks.json")
+PLACEHOLDER_RE = re.compile(r"\{(\w+)(\?)?\}")  # {name} is needed, {name?} is left out when nothing was captured
+OWN = ("python", "here")  # placeholders the runner fills itself: sys.executable and this module's folder
+
+
+def load_registry() -> list[dict]:
+    path = Path(os.environ.get("SCRUM_DIRECT_TASKS") or REGISTRY)
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    for entry in entries:
+        entry["regexes"] = [re.compile(p, re.I) for p in entry["patterns"]]
+    return entries
+
+
+def match_direct(text: str) -> tuple[str, dict | None, dict] | None:
+    """`direct` for the first entry, in file order, whose pattern matches the whole ask and fills every needed argument;
+    `quick` when a pattern matched but none could be filled; None when nothing matched."""
+    ask = re.sub(r"\Aplease\b[\s,]*", "", text.strip(), flags=re.I).rstrip(" .!?,:")
+    matched = False
+    for entry in load_registry():
+        places = [m for part in entry["command"] for m in PLACEHOLDER_RE.finditer(part) if m[1] not in OWN]
+        keys, needed = {m[1] for m in places}, {m[1] for m in places if not m[2]}
+        for regex in entry["regexes"]:
+            if m := regex.fullmatch(ask):
+                matched = True
+                args = {k: v.strip() for k, v in m.groupdict().items() if k in keys and v and v.strip()}
+                if needed <= set(args):
+                    return "direct", entry, args
+    return ("quick", None, {}) if matched else None
 
 
 def sort_ask(root, text: str, ask_jev: bool = True) -> tuple[str, dict | None, dict]:
     """(size, registry entry or None, args as {name: str}); the entry and args are set only for `direct`."""
     if RISK_RE.search(text):
         return BUILD
+    if found := match_direct(text):
+        return found
     return "quick", None, {}
 
 
