@@ -602,6 +602,22 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(spawn.call_args.args[2:], (job_id, "start", f"/trevskills-scrum start {job_id}"))
         self.assertEqual(path.read_text(), before)
 
+    def test_backlog_add_urgency_now_marks_urgent(self):
+        """Job 3106: only an add with urgency Now stores urgent on the job; next, later and Run now do not."""
+        self.keep_backlog()
+        jobs = lambda: {j["id"]: j for j in self.serve.board.read_board(self.root)["jobs"]}
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log"), mock.patch.object(self.serve, "estimate"):
+            out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Urgent one", "urgency": "now"})[1]
+            self.assertIs(jobs()[out["id"]].get("urgent"), True)
+            before = set(jobs())
+            for urgency in ("next", "later"):
+                self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": f"Item {urgency}", "urgency": urgency})
+            self.assertEqual(set(jobs()), before)
+            items = self.req("GET", "/api/p/repo/backlog")[1]
+            code, run = self.req("POST", "/api/p/repo/backlog/run", {"index": items[-1]["index"]})
+        self.assertEqual(code, 202)
+        self.assertNotIn("urgent", jobs()[run["id"]])
+
     def test_backlog_add_now_held_start_says_so(self):
         """Job 3100: an add-now start that spawn queued (None) answers held with the job's current gate text, else
         "queued, not started"; a start that ran answers no held."""
@@ -620,6 +636,61 @@ class ServeTest(unittest.TestCase):
         with mock.patch.object(self.serve, "spawn", return_value="runs/x.log"):
             out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Nick", "urgency": "now"})[1]
         self.assertEqual(set(out), {"id", "feature"})
+
+    def test_backlog_add_now_says_main_mac_only(self):
+        """Job 3106: a queued add-now job only this Mac can run answers a note and records the same main_only reason;
+        a started one and one the shop can take answer none."""
+        self.keep_backlog()
+
+        def add(text, started):
+            with mock.patch.object(self.serve, "spawn", return_value=started):
+                return self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": text, "urgency": "now"})[1]
+        with mock.patch.object(self.serve, "shop_tick_bg"):  # no real shop pass
+            out = add("Look up the order\nLane: task", None)
+            self.assertEqual(out.get("note"),
+                             "Main Mac only: task jobs run only here. It starts when this Mac has room.")
+            gates = self.serve.gate_entries(self.root, {"id": out["id"]})
+            self.assertEqual(gates.get("main_only"), "task jobs run only here")
+            for text, started in (("Look up the invoice\nLane: task", "runs/x.log"), ("Fix the label typo", None)):
+                out = add(text, started)
+                self.assertNotIn("note", out)
+                self.assertNotIn("main_only", self.serve.gate_entries(self.root, {"id": out["id"]}))
+
+    def test_board_names_main_only_on_urgent_queued_job(self):
+        """Job 3106: only an urgent queued job the shop cannot run carries mainOnly."""
+        jobs = [{"id": "901-u", "stage": "spec", "urgent": True, "play_queued": "2026-01-01T00:00:00Z"},
+                {"id": "902-n", "stage": "spec", "play_queued": "2026-01-01T00:00:00Z"},
+                {"id": "903-r", "stage": "spec", "urgent": True},
+                {"id": "904-s", "stage": "spec", "urgent": True, "play_queued": "2026-01-01T00:00:00Z"}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for job in jobs:
+            folder = self.root / "jobs" / job["id"]
+            folder.mkdir(parents=True, exist_ok=True)
+            folder.joinpath("feature.md").write_text("Fix it\nLane: fast\n" if job["id"] == "904-s"
+                                                     else "Look it up\nLane: task\n")
+        def rows(text):
+            with mock.patch.object(self.serve, "activity", side_effect=lambda *a, **k: {"text": text, "at": 1}):
+                return {j["id"]: j for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+        got = rows("queued, starts next")
+        self.assertEqual({i: j.get("mainOnly") for i, j in got.items()},
+                         {"901-u": "task jobs run only here", "902-n": None, "903-r": None, "904-s": None})
+        self.assertIsNone(got["901-u"]["activity"], "no second line promising it starts next")
+        self.assertEqual(got["904-s"]["activity"]["text"], "queued, starts next")
+        self.assertEqual(rows("run log updated")["901-u"]["activity"]["text"], "run log updated")
+
+    def test_board_names_a_term_only_once_tagged_main(self):
+        """Job 3106: an untagged job that names a main-only term may still go to the shop (Jev decides), so its card
+        says nothing; stored as main, it names the term."""
+        queued = {"stage": "spec", "urgent": True, "play_queued": "2026-01-01T00:00:00Z"}
+        jobs = [{"id": "905-u", **queued}, {"id": "906-m", "runs_on": "main", **queued}]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for job in jobs:
+            folder = self.root / "jobs" / job["id"]
+            folder.mkdir(parents=True, exist_ok=True)
+            folder.joinpath("feature.md").write_text("Fix the error messages\nLane: fast\n")
+        with mock.patch.object(self.serve.board, "main_only_terms", return_value=["Messages"]):
+            got = {j["id"]: j.get("mainOnly") for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+        self.assertEqual(got, {"905-u": None, "906-m": "it needs Messages, which the shop Mac cannot run"})
 
     def draft_approval(self):
         """A live Message Helper draft in a temp dir, and the approved_by_trevor that names it."""

@@ -339,12 +339,15 @@ def added_summary(reply, urgency):
             out["say"] = "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
         else:
             out["started"], out["say"] = True, "Started."
+        if "note" in reply:  # job 3106: only this Mac can run it
+            out["note"] = reply["note"]
     elif isinstance(reply, dict) and reply.get("queued"):
         item, out["say"] = {"id": reply.get("id")}, ON_BACKLOG
     for key in ("id", "text"):
         if item and item.get(key) is not None:
             out[key] = item[key]
-    return {key: out[key] for key in ("added", "id", "text", "started", "held", "say") if key in out}
+    return {key: out[key] for key in ("added", "id", "text", "started", "held", "say", "note")
+            if key in out}
 
 
 NOTE_VERB = re.compile(r"\b(add|append|save|write|update|edit|note|record|put)\b", re.I)

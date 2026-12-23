@@ -4874,12 +4874,23 @@ def shop_limit_view(states, workers, on) -> dict:
     return out
 
 
-def shop_worker(why=None):
+def shop_slot_refusal(limit, on, quick_on, quick) -> str | None:
+    """Why a shop worker whose limit is `limit`, running `on` shop jobs (`quick_on` of them quick, board.quick_job),
+    takes no job now: "full" with `limit` or more on it; "reserved" for a job that is not quick once the others already
+    fill limit - 1 (job 3106: one slot of a limit of 2 or more is a quick job's; a limit of 1 reserves none). None when
+    it has room."""
+    if on >= limit:
+        return "full"
+    return "reserved" if not quick and limit >= 2 and on - quick_on >= limit - 1 else None
+
+
+def shop_worker(why=None, quick=False):
     """Yield (worker, account) for each shop.workers() worker, in file order, that is out of backoff (SHOP_RETRY_AT),
     not cooled (board.cooling_down(alias): its own Cool down button; its started jobs finish), whose last cached
     SHOP_STATS free_disk_gb is not under board.MIN_FREE_DISK_GB (no entry or null passes; never ssh; job 1550), runs fewer
     than its limit (job 3098: shoplimit.current of its shop_limits() record under its workers.txt max; a lowered limit
-    only stops new starts) stage-cloud `shop` jobs on every board (no `worker` field: shopmac), is shop.ready(alias)
+    only stops new starts) stage-cloud `shop` jobs on every board (no `worker` field: shopmac) and, unless `quick` (for a
+    board.quick_job), has room beside its reserved quick slot (shop_slot_refusal), is shop.ready(alias)
     and has an account: pick_account's own order (soonest seven-day reset), then prefer= each of the worker's accounts
     in its listed order, until one is on the worker's line and ready there. Lazy, so shop_tick, which takes the first,
     never probes a later worker; write_shop_room lists them all.
@@ -4904,11 +4915,13 @@ def shop_worker(why=None):
     if not workers:
         return
     on = board.shop_jobs_by_worker()  # each worker's shop jobs, every board
+    quick_on = board.shop_quick_by_worker()
     limits = shop_limits()
     for w in workers:
         limit, limit_why = shoplimit.current(limits.get(w.alias), w.max)
-        if on[w.alias] >= limit:
-            why[w.alias] = f"at limit {limit} of {w.max} ({limit_why})"
+        if refusal := shop_slot_refusal(limit, on[w.alias], quick_on[w.alias], quick):
+            why[w.alias] = f"at limit {limit} of {w.max} ({limit_why})" if refusal == "full" \
+                else f"one slot of limit {limit} of {w.max} is reserved for a quick job ({limit_why})"
             continue
         if not (ready := shop.ready(alias=w.alias))["ready"]:
             why[w.alias] = part = shop_unready_part(ready)
@@ -4930,12 +4943,14 @@ def shop_worker(why=None):
             why[w.alias] = "no ready account"
 
 
-def shop_full():
-    """The alias of every shop.workers() worker already running its limit (job 3098: shoplimit.effective under its max,
-    as shop_worker) of stage-cloud shop jobs on every board (board.shop_jobs_by_worker, shop_worker's own count), in
-    file order: shop_tick's shop_full:<alias> gates (job 1558)."""
-    on, limits = board.shop_jobs_by_worker(), shop_limits()
-    return [w.alias for w in shop.workers() if on[w.alias] >= shoplimit.effective(limits.get(w.alias), w.max)]
+def shop_full(quick=False):
+    """The alias of every shop.workers() worker with no slot for a job (a board.quick_job with `quick`), by
+    shop_slot_refusal on its limit (job 3098: shoplimit.effective under its max, as shop_worker) and the stage-cloud
+    shop jobs on every board (board.shop_jobs_by_worker, shop_worker's own count), in file order: shop_tick's
+    shop_full:<alias> gates (job 1558)."""
+    on, quick_on, limits = board.shop_jobs_by_worker(), board.shop_quick_by_worker(), shop_limits()
+    return [w.alias for w in shop.workers()
+            if shop_slot_refusal(shoplimit.effective(limits.get(w.alias), w.max), on[w.alias], quick_on[w.alias], quick)]
 
 
 def write_shop_room():
@@ -5131,6 +5146,24 @@ def passed_over(root, pool, gates, why=None):
             board.note_queue_gate(root, job["id"], gate, reason=(why or {}).get(gate))
 
 
+def reserved_text(alias) -> str:
+    """The reason text of a shop_full:<alias> gate on a worker whose only free slot is a quick job's (job 3106)."""
+    return f"shop_full:{alias} (its free slot is reserved for a quick job)"
+
+
+def passed_full(root, held, otherwise, why=None):
+    """passed_over for shop_tick jobs no worker has room for: a shop_full:<alias> gate for each shop_full worker of the
+    job's kind (quick or not, board.quick_job), else the `otherwise` gates (with their `why` texts); a worker full only
+    because of its reserved quick slot says so (reserved_text)."""
+    if not held:
+        return
+    full, full_quick = shop_full(), shop_full(quick=True)
+    quick = [j for j in held if board.quick_job(root, j)]
+    reserved = {f"shop_full:{a}": reserved_text(a) for a in full if a not in full_quick}
+    for group, maxed, texts in ((quick, full_quick, {}), ([j for j in held if j not in quick], full, reserved)):
+        passed_over(root, group, [f"shop_full:{a}" for a in maxed] or otherwise, {**(why or {}), **texts})
+
+
 SHOP_TICK_LOCK = threading.Lock()  # job 1794: held while shop_tick_bg's thread runs its passes; one at a time, every project
 SHOP_TICK_THREADS = []  # every shop_tick thread shop_tick_bg started; tests join them
 # job 1794: the project whose shop_tick pass shop_tick_bg's thread runs now, and the job that pass took (shop_tick sets it)
@@ -5153,8 +5186,8 @@ def start_bg(lock, threads, name, run) -> bool:
 
 
 def shop_tick_bg(shops) -> bool:
-    """Job 1794: run shop_tick(project, repo, root) for each (project, repo, root) of `shops`, in turn, on one daemon
-    thread, so its ssh calls (each up to a STEP_TIMEOUT on a swapping or hung worker) never hold the watchdog thread and
+    """Job 1794: run shop_tick(project, repo, root) for each (project, repo, root) of `shops`, those holding a quick
+    job first (shop_quick_first, job 3106), else in turn, on one daemon thread, so its ssh calls (each up to a STEP_TIMEOUT on a swapping or hung worker) never hold the watchdog thread and
     the steps after it. One thread at a time across every project (SHOP_TICK_LOCK, non-blocking): while the last one
     runs this returns False at once and starts nothing, so no job is claimed or sent twice and two projects' passes never
     both take one worker's last slot (shop_worker counts only jobs already marked stage cloud). After a pass that took a
@@ -5174,7 +5207,7 @@ def shop_tick_bg(shops) -> bool:
                 sync()
             except (Exception, SystemExit) as e:
                 print(f"watchdog: shop cool sync: {e}", file=sys.stderr, flush=True)
-            for project, repo, root in shops:
+            for project, repo, root in sorted(shops, key=lambda s: shop_quick_first(s[0], s[2])):  # job 3106
                 for name, step in (("shop park", park), ("shop hard stop", shop_hard_stop), ("shop resume", resume)):  # job 1994: each in its own guard
                     try:
                         step(project, repo, root)
@@ -5231,6 +5264,23 @@ def shop_held_pool(project, root, jobs) -> list:
             and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)]
 
 
+def quick_order(job):
+    """Job 3106: quick jobs' send order, oldest play_queued first, then lowest numeric id."""
+    return str(job.get("play_queued") or ""), int(job["id"].split("-")[0]), job["id"]
+
+
+def shop_quick_first(project, root) -> tuple:
+    """shop_tick_bg's order of projects (job 3106): those holding a quick job (board.quick_job) the shop may take come
+    first, by their oldest one (quick_order); the rest keep their order. An unreadable board sorts with the rest."""
+    try:
+        oldest = min((quick_order(j) for j in shop_held_pool(project, root, board.read_board(root)["jobs"])
+                      if board.quick_job(root, j) and board.stored_runs_on(root, j) != "main"), default=None)
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: {project}: shop order: {e}", file=sys.stderr, flush=True)
+        return (1,)
+    return (1,) if oldest is None else (0, *oldest)
+
+
 def shop_tick(project, repo, root) -> bool:
     """Whenever a worker has a free slot, send the project's next held job (fast first, then lowest id), whether or not
     this Mac's machine guard (machine_ok, cpu_hot) is holding it; this Mac keeps launching its own work, and the claim
@@ -5240,7 +5290,8 @@ def shop_tick(project, repo, root) -> bool:
     Mac's gates have held it over board.SHOP_SIMPLE_HELD_SECS, or board.SHOP_SIMPLE_MEM_HELD_SECS for swap or
     vm_pressure; or naming a digest proposals.json), setup pending,
     nor any job of a board.shop_project_excluded project (a `- Git: none` line, or docker in
-    project.md with neither `- Shop database: ready` nor a `- Shop database: tunnel <port>` whose shop_tunnel_tick marker is fresh), nor a launch whose files are not clear_of_busy(busy_files), checked only when the pool holds a
+    project.md with neither `- Shop database: ready` nor a `- Shop database: tunnel <port>` whose shop_tunnel_tick marker is fresh), nor a launch whose files are not clear_of_busy(busy_files) (a quick job: only a shared path holds it,
+    job 3106), checked only when the pool holds a
     launch) to the first shop_worker() worker (out of backoff, room, ready, an account; later workers are not probed); for a
     `- Shop database: tunnel <port>` project, the first whose own board.shop_tunnel_fresh(port, alias) marker is fresh, each
     one passed over getting `no shop tunnel <port>` in SHOP_WHY (job 2278).
@@ -5248,7 +5299,8 @@ def shop_tick(project, repo, root) -> bool:
     with tunnel=True would not refuse it) sends nothing; its held jobs get a `shop_full:<alias>` gate (passed_over) for each
     full worker, else `shop_no_tunnel:<port>`.
     This Mac's cool-down does not stop the shop; a worker's own does (shop_worker).
-    Order (job 1314): while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
+    Order: quick jobs (board.quick_job) first, oldest play_queued then lowest id (job 3106), and shop_tick_bg gives the
+    project with the oldest one its pass first. Then (job 1314) while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
     first, then fast, then lowest id. A worker runs at most shoplimit.heavy_slots(its shop limit) heavy jobs (job 3098:
     half the limit, never under board.SHOP_HEAVY_PER_WORKER; board.shop_heavy_by_worker): with that many on it, heavy
     jobs in the pool are skipped (`shop_heavy:<alias>` when none is sent), the first light one is sent, and new work
@@ -5285,8 +5337,7 @@ def shop_tick(project, repo, root) -> bool:
         if not board.shop_project_excluded(root, shop=True, tunnel=True):  # job 2924: only the tunnel marker refuses
             jobs = board.read_board(root)["jobs"]
             held = shop_held_pool(project, root, jobs)
-            maxed = shop_full() if held else []
-            passed_over(root, held, [f"shop_full:{a}" for a in maxed] or [f"shop_no_tunnel:{board.shop_tunnel_port(root)}"])
+            passed_full(root, held, [f"shop_no_tunnel:{board.shop_tunnel_port(root)}"])
         return False
     jobs_dir = Path(root) / "jobs"
     is_child = lambda j: j["stage"] == "waiting" and bool(j.get("parent"))  # held_work's other kind is a launch
@@ -5296,7 +5347,8 @@ def shop_tick(project, repo, root) -> bool:
     pool = shop_held_pool(project, root, jobs)
     # job 2114: heavy only for the pool, with each child's parent_lane from by_id (as board.heavy_ids does), so heavy_job never re-reads board.json per job
     heavy = {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None) for j in pool}
-    pool.sort(key=lambda j: (not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
+    pool.sort(key=lambda j: (0, *quick_order(j)) if board.quick_job(root, j) else  # job 3106: quick jobs before all else
+              (1, not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
     # new work, under auto_continue_tick's own rules (opted in, its run-all not running, a claimable line), without finish_first: it holds claims for work starved by this Mac's load,
     # and the shop has its own CPU and e2e.lock
     new_ok = lambda: auto_continue(root) is not None and not running(project, "run-all") and claimable(root)
@@ -5307,7 +5359,13 @@ def shop_tick(project, repo, root) -> bool:
         busy = busy_jobs(project, root, jobs)
         kept = []
         for j in pool:
-            blocker = None if is_child(j) else busy_blocker(board.child_files(jobs_dir, j["id"]), busy)
+            files = None if is_child(j) else board.child_files(jobs_dir, j["id"])
+            if is_child(j):
+                blocker = None
+            elif board.quick_job(root, j):  # job 3106: only a shared path holds a quick job, never unknown files
+                blocker = next((i for i, b in busy if files and b and board.shared_files(files, b)), None)
+            else:
+                blocker = busy_blocker(files, busy)
             if blocker is None:
                 kept.append(j)
             else:  # job 1593: held on a running job's files; job 1958: the gate names that job
@@ -5324,26 +5382,31 @@ def shop_tick(project, repo, root) -> bool:
         except (Exception, SystemExit) as e:
             print(f"shop: {project}: {job_id}: simple-fit failed: {e}", file=sys.stderr, flush=True)
 
-    port, w, account = board.shop_tunnel_port(root), None, None
-    for w, account in shop_worker():  # the first with room, ready and an account
+    port, w, account, plain = board.shop_tunnel_port(root), None, None, True
+    quick = [j for j in pool if board.quick_job(root, j) and board.stored_runs_on(root, j) != "main"]
+    for w, account in shop_worker(quick=bool(quick)):  # the first with room, ready and an account
         if port is None or board.shop_tunnel_fresh(port, w.alias):  # job 2278: a tunnel project needs that worker's own tunnel
-            break
-        SHOP_WHY[w.alias] = f"no shop tunnel {port}"
+            plain = not quick or w.alias not in shop_full()  # job 3106: room beside the reserved quick slot
+            if plain or shop_unheld(root, quick, w.alias):
+                break
+        else:
+            SHOP_WHY[w.alias] = f"no shop tunnel {port}"
     else:
         w, account = None, None
     why = dict(SHOP_WHY)  # job 1801: only this thread fills SHOP_WHY, so no lock
     if w is None:  # job 1558: each job passed over names every full worker; job 1568: else every unready one
-        maxed = shop_full() if pool else []
         unready = [f"shop_unready:{x.alias}" for x in shop.workers()]
-        passed_over(root, pool, [f"shop_full:{a}" for a in maxed] or unready,
-                    {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
+        passed_full(root, pool, unready, {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
         return False
     alias, mains = w.alias, 0
     pool = shop_unheld(root, pool, alias)  # job 2195: a job whose clone or copy step failed here waits; the next one (or new work) goes
     # job 3098: this worker already fills its heavy slots, half its shop limit (one at a limit of 1 or 2)
     full = board.shop_heavy_by_worker()[alias] >= shoplimit.heavy_slots(shoplimit.effective(shop_limits().get(alias), w.max))
-    heavy_held = []
+    heavy_held, reserved = [], []
     for job in pool:  # the first that claims; a main job (never sent) or a child held on an overlap tries the next
+        if not plain and job not in quick:  # job 3106: the free slot here is a quick job's
+            reserved.append(job)
+            continue
         if full and heavy[job["id"]]:  # job 1314: a second heavy job never goes to one worker
             mains += 1
             heavy_held.append(job)
@@ -5356,7 +5419,8 @@ def shop_tick(project, repo, root) -> bool:
             break
     else:
         passed_over(root, heavy_held, [f"shop_heavy:{alias}"])  # job 1593: a free worker, its heavy slot taken
-        if not (new or mains == len(pool) and new_ok()):  # a pool of main jobs only holds no new work
+        passed_over(root, reserved, [f"shop_full:{alias}"], {f"shop_full:{alias}": reserved_text(alias)})
+        if not (plain and (new or mains == len(pool) and new_ok())):  # a pool of main jobs only holds no new work; new work is never quick
             return False
         new, busy = True, None
         terms = board.main_only_terms()  # read before cmd_next's lock; fits never asks Jev
@@ -13251,7 +13315,8 @@ def board_with_activity(root, project):
     (its `overlap_hold`, live holders only). A job not done or aborted whose
     board.orchestrator_model names a Fable model gets `fable: True` (the card's Fable chip). Every job gets `runsOn`
     (board.stored_runs_on; a done or aborted job its board `runs_on`), and one not done or aborted tagged shop that is
-    waiting or has a queued `start` launch gets `shopWait: True` (job 1155). A stalled or limit-held job gets
+    waiting or has a queued `start` launch gets `shopWait: True` (job 1155). An urgent queued job only this Mac can run
+    gets `mainOnly` (board.main_only_reason, job 3106). A stalled or limit-held job gets
     `nextRetryAt` (epoch seconds, or None). A cpu_held job without ram_hold gets `cpuHeldSecs` (seconds since play_queued).
     A check job with an E2E waiter over E2E_WAIT_RECORD_SECS gets `e2eWait`
     (e2e_wait_info). A job with transcript rows in the last board.JOB_COST_DAYS days gets `costUsd` and `costTokens`
@@ -13309,6 +13374,11 @@ def board_with_activity(root, project):
             if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                             or (job.get("queued_launch") or {}).get("action") == "start"):
                 job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
+            if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", board.main_only_reason,
+                                                                              root, job.get("id"))):
+                job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
+                if act and act["text"] == PLAY_QUEUED:
+                    job["activity"] = None  # no second line promising "starts next"
         else:
             job["runsOn"] = job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None  # no feature.md read
         if timed("resumable", resumable, job) and not timed("running", running, project, job.get("id")):
@@ -16124,14 +16194,26 @@ class Handler(BaseHTTPRequestHandler):
                     text = board.clean(body.get("text") or "", board.ITEM_MAX)
                     if not text:
                         raise SystemExit("backlog item text is empty")
-                    job_id = board.cmd_new(root, board.short_title(text))
+                    job_id = board.cmd_new(root, board.short_title(text), urgent=True)
                     (root / "jobs" / job_id / "feature.md").write_text(board.feature_text(text))
                     if approval:  # its own file, never feature.md, so job text alone grants no send approval
                         (root / "jobs" / job_id / board.APPROVAL_FILE).write_text(json.dumps(approval, indent=2) + "\n")
+                    board.pin_main_only(root, job_id)  # job 3106: before the start queues, so no shop pass meets it untagged
                     if spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True) is None:
                         ents = gate_entries(root, {"id": job_id})  # job 3100: say a queued start is held, and by what
-                        return 202, {"id": job_id, "feature": text,
-                                     "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started"}
+                        if board.quick_job(root, {"id": job_id, "urgent": True}):  # job 3106: no wait for the next tick
+                            try:
+                                # every project, as the tick passes them: an older quick job elsewhere goes first
+                                shop_tick_bg([(name, repo, repo / "scrum") for name, repo in board.projects().items()])  # none while one runs: the tick sends it
+                            except (Exception, SystemExit) as e:
+                                print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
+                        out = {"id": job_id, "feature": text,
+                               "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started"}
+                        only = board.main_only_reason(root, job_id)  # job 3106: say at once that no shop slot helps
+                        if only:
+                            out["note"] = f"Main Mac only: {only}. It starts when this Mac has room."
+                            board.note_queue_gate(root, job_id, "main_only", reason=only)
+                        return 202, out
                     return 202, {"id": job_id, "feature": text}
                 top = urgency == "next"
                 if body.get("async") is True:  # answer now; a drain thread runs backlog_op under the board lock

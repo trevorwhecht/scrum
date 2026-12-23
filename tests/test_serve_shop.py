@@ -2,6 +2,7 @@
 cloud_tick requeues a shop session that ended without a PR. Every shop.py function is a mock: no test reaches ssh."""
 import collections, contextlib, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -564,11 +565,11 @@ class ShopTickTest(unittest.TestCase):
                             "System-wide memory free percentage: 78%\n" + self.DF)
             on_mac2 = lambda n: [{"id": f"01{i}-x", "stage": "cloud", "shop": f"1{i}", "account": "main", "lane": "fast",
                                   "worker": "mac2"} for i in range(n)]
-            self.project("aa", on_mac2(1))
+            self.project("aa", on_mac2(0))
             for now in (t0 + 1300, t0 + 1900):  # the block on 3 ends at t0 + 1830
                 with mock.patch.object(s.time, "time", return_value=now):
-                    self.assertEqual(self.refresh(outs), ("", ""), "1 running under a limit of 2: not in use, no raise")
-            self.project("aa", on_mac2(2))
+                    self.assertEqual(self.refresh(outs), ("", ""), "0 running under a limit of 2: not in use, no raise")
+            self.project("aa", on_mac2(1))  # job 3106: the quick slot empty still counts as in use
             with mock.patch.object(s.time, "time", return_value=t0 + 1930):
                 self.assertEqual(self.refresh(outs), (
                     "shop limit: mac2 2 -> 3: raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)\n", ""))
@@ -809,6 +810,8 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.calls(), [], "two shop jobs run: not even ready() is asked")
         self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
         self.project("bb", [{"id": "020-y", "stage": "done"}])
+        self.assertEqual(self.tick(), (False, "", ""), "job 3106: the free slot is kept for a quick job")
+        self.project("aa", [{"id": "010-x", "stage": "done"}])
         self.assertIs(self.tick()[0], True)
         self.assertEqual(self.job(root, "043-a")["shop"], "4242")
 
@@ -826,16 +829,17 @@ class ShopTickTest(unittest.TestCase):
 
     def test_worker_uses_adaptive_limit(self):
         """Job 3098: shop_worker and shop_full cap shopmac at its shop-limit.json limit under the ceiling (no
-        workers.txt: shop.AUTO_CEILING, 8). With limit 3, 2 running leave room for a third job (the old fixed 2 had none);
-        3 running is `at limit 3 of 8 (<why>)`, a shop_full gate and no probe."""
+        workers.txt: shop.AUTO_CEILING, 8). With limit 3, 1 running leaves room for a second build (job 3106: the third
+        slot is a quick job's); 3 running is `at limit 3 of 8 (<why>)`, a shop_full gate and no probe."""
         why = "raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)"
         self.limit(limit=3, why=why)
         root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
-        self.busy(2)
+        self.busy(1)
         self.assertEqual(self.serve.shop_full(), [])
         got, out, err = self.tick()
         self.assertEqual((got, out, err), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
         self.sh.reset_mock()
+        self.busy(2)
         self.assertEqual(self.serve.shop_full(), ["shopmac"])
         self.assertEqual(self.tick(), (False, "", ""))
         self.assertEqual(self.calls(), [], "at its limit: never probed")
@@ -861,7 +865,7 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.serve.shop_limits(), {})
 
     def test_lowered_limit_stops_starts_only(self):
-        """Job 3098: a limit lowered to 1 under 3 running shop jobs only stops new starts: no job starts, nothing on
+        """Job 3098: a limit lowered to the floor, 2, under 3 running shop jobs only stops new starts: no job starts, nothing on
         the shop is stopped or killed, and the 3 stay in stage cloud on the shop."""
         why = "lowered to 1: free RAM 15% (under 20%)"
         self.limit(limit=1, why=why, blocked={"2": time.time() + 1800})
@@ -873,9 +877,252 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((kill.call_args_list, killpg.call_args_list), ([], []))
         self.assertEqual([(self.job(aa, f"01{i}-x")["stage"], self.job(aa, f"01{i}-x")["shop"]) for i in range(3)],
                          [("cloud", "10"), ("cloud", "11"), ("cloud", "12")])
-        self.assertEqual(self.serve.SHOP_WHY["shopmac"], f"at limit 1 of 8 ({why})")
+        self.assertEqual(self.serve.SHOP_WHY["shopmac"], "at limit 2 of 8 (held at the floor 2 (quick job slot))")
         self.assertEqual(self.serve.shop_full(), ["shopmac"])
         self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
+
+    # --- job 3106: one slot of each worker's limit is reserved for a quick job ---
+    def fast(self, job_id, urgent=False, **extra):
+        """A queued fast launch with its own Likely file; urgent=True makes it a quick job."""
+        return self.queued(job_id, lane="fast", likely=[f"src/{job_id}.py"], **({"urgent": True} if urgent else {}), **extra)
+
+    def running_builds(self, n, name="aa", **extra):
+        """n running shop builds (light, not quick) in repo `name`, each with its own Likely file."""
+        return self.project(name, [{"id": f"01{i}-{name}", "stage": "cloud", "shop": f"1{i}", "account": "main",
+                                    "lane": "fast", "likely": [f"src/{name}{i}.py"], **extra} for i in range(n)])
+
+    def started(self, job_id, alias="shopmac"):
+        return (True, f"shop: mm: {job_id}: started on {alias} (pid 4242, account owa)\n", "")
+
+    def test_long_builds_never_take_the_quick_slot(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")
+        self.running_builds(2)
+        root = self.project("mm", [self.fast("050-b")])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.job(root, "050-b")["stage"], "spec")
+        self.assertEqual(self.serve.gate_entries(root, {"id": "050-b"})["shop_full:shopmac"],
+                         "shop_full:shopmac (its free slot is reserved for a quick job)")
+        self.assertIn("reserved for a quick job", self.serve.SHOP_WHY["shopmac"])
+        root = self.project("mm", [self.fast("050-b"), self.fast("060-q", urgent=True)])
+        self.assertEqual(self.tick(), self.started("060-q"))
+        self.assertEqual(self.job(root, "050-b")["stage"], "spec")
+
+    def test_quick_slot_holds_new_backlog_work(self):
+        self.running_builds(1)  # limit 2: the free slot is the quick one
+        root = self.project("mm", [], profile=AUTO)
+        (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.board.read_board(root)["jobs"], [])
+        with self.subTest("a quick job that turns out main-only never hands its slot to new work"):
+            root = self.project("mm", [self.fast("060-q", urgent=True)], profile=AUTO)
+            (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+            with mock.patch.object(self.board, "tag_runs_on", return_value="main"):
+                self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual([j["id"] for j in self.board.read_board(root)["jobs"]], ["060-q"])
+        with self.subTest("with the other slot free, the backlog item goes"):
+            self.project("aa", [])
+            root = self.project("mm", [], profile=AUTO)
+            (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+            self.assertEqual(self.tick(), self.started("001-reword-the-widget-label"))
+
+    def test_let_through_task_job_takes_the_quick_slot(self):
+        """No second rule for a task job: once shop_excluded lets it through, the reserve treats it as quick."""
+        self.running_builds(1)
+        root = self.project("mm", [self.queued("060-t", lane="task", urgent=True, likely=["src/t.py"])])
+        self.assertEqual(self.tick(), (False, "", ""), "a task job stays home today")
+        with mock.patch.object(self.board, "shop_excluded", return_value=False):
+            self.assertEqual(self.tick(), self.started("060-t"))
+        self.assertEqual(self.job(root, "060-t")["stage"], "cloud")
+
+    def test_each_worker_keeps_its_own_reserve(self):
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("050-b")])
+        self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        self.assertEqual(self.tick(), self.started("050-b", "mac2"))
+        root = self.project("mm", [{"id": "050-b", "stage": "cloud", "shop": "4242", "worker": "mac2", "lane": "fast",
+                                    "likely": ["src/b.py"]}, self.fast("051-c")])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.serve.shop_full(), ["shopmac", "mac2"])
+        self.assertEqual(self.serve.shop_full(quick=True), [])
+        self.assertEqual(self.job(root, "051-c")["stage"], "spec")
+
+    def test_running_quick_job_leaves_a_build_slot(self):
+        """A quick job already running counts against the limit but not against the builds' share."""
+        self.running_builds(1, urgent=True)
+        self.project("mm", [self.fast("050-b")])
+        self.assertEqual(self.tick(), self.started("050-b"))
+
+    def test_quick_job_held_on_the_reserved_worker_leaves_builds_the_other(self):
+        """A quick job a failed step holds off shopmac never stops a build that only mac2 has room for."""
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        self.running_builds(1)
+        self.serve.SHOP_JOB_HOLD[("shopmac", "060-q")] = (time.time() + 600, "start")
+        self.serve.SHOP_JOB_HOLD[("mac2", "060-q")] = (time.time() + 600, "start")
+        self.project("mm", [self.fast("050-b"), self.fast("060-q", urgent=True)])
+        self.assertEqual(self.tick(), self.started("050-b", "mac2"))
+
+    def test_ceiling_one_has_no_reserve(self):
+        self.workers("shopmac 1 owa,main\n")
+        self.project("mm", [self.fast("050-b")])
+        self.assertEqual(self.tick(), self.started("050-b"))
+
+    def test_shop_room_file_omits_reserved_only_worker(self):
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        self.running_builds(1)
+        self.serve.write_shop_room()
+        self.assertEqual(self.room_file()["workers"], ["mac2"])
+
+    def since(self, secs):
+        """The play_queued stamp board.now() would have written `secs` ago."""
+        return datetime.fromtimestamp(time.time() - secs, timezone.utc).isoformat(timespec="seconds")
+
+    def test_quick_jobs_go_oldest_first_across_projects(self):
+        self.running_builds(1)  # one free slot
+        build = self.fast("040-b", play_queued=self.since(900))
+        newer = self.fast("060-q", urgent=True, play_queued=self.since(60))
+        older = self.fast("070-q", urgent=True, play_queued=self.since(600))
+        root = self.project("mm", [build, newer, older])
+        self.assertEqual(self.tick(), self.started("070-q"), "the older quick job, before an older build")
+        self.assertEqual([self.job(root, j)["stage"] for j in ("040-b", "060-q")], ["spec", "spec"])
+        with self.subTest("the same stamp: the lowest numeric id"):
+            at = self.since(300)
+            self.project("mm", [self.fast("1000-q", urgent=True, play_queued=at), self.fast("999-q", urgent=True, play_queued=at)])
+            self.assertEqual(self.tick(), self.started("999-q"))
+        with self.subTest("across projects: the oldest quick job's project has its pass first"):
+            self.sh.reset_mock()
+            self.project("mm", [self.fast("060-q", urgent=True, play_queued=self.since(60))])
+            self.project("nn", [self.fast("080-b", play_queued=self.since(900))])
+            self.project("oo", [self.fast("090-q", urgent=True, play_queued=self.since(600))])
+            shops = [(n, self.projects[n], self.projects[n] / "scrum") for n in ("nn", "mm", "oo")]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(self.serve.shop_tick_bg(shops))
+                self.join_shop_ticks()
+            self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["090-q"])
+
+    def test_main_tagged_quick_job_never_opens_the_reserved_slot(self):
+        """A held quick job marked Runs on: main never makes shopmac's reserved slot the pick: the build goes to mac2."""
+        self.workers("shopmac 2 owa,main\nmac2 2 owa,main\n")
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("050-b"),
+                                   self.fast("060-q", urgent=True, feature="Runs on: main\n\nFix the label typo\n")])
+        self.assertEqual(self.tick(), self.started("050-b", "mac2"))
+        self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+
+    def test_main_tagged_quick_job_never_orders_projects(self):
+        """An older quick job marked Runs on: main never puts its project ahead of one whose quick job the shop takes."""
+        self.project("mm", [self.fast("060-q", urgent=True, feature="Runs on: main\n\nFix the label typo\n",
+                                      play_queued=self.since(900)), self.fast("050-b")])
+        self.project("nn", [self.fast("070-q", urgent=True, play_queued=self.since(60))])
+        shops = [(n, self.projects[n], self.projects[n] / "scrum") for n in ("mm", "nn")]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(self.serve.shop_tick_bg(shops))
+            self.join_shop_ticks()
+        self.assertEqual(self.sh.start.call_args_list[0].args[1], "070-q")
+
+    def test_build_behind_a_main_only_quick_job_names_the_reserve(self):
+        """The one free slot is reserved and its quick job turns out main-only: the build still held says why."""
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("050-b"), self.fast("060-q", urgent=True)])
+        with mock.patch.object(self.board, "tag_runs_on", return_value="main"):
+            self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.serve.gate_entries(root, {"id": "050-b"}).get("shop_full:shopmac"),
+                         "shop_full:shopmac (its free slot is reserved for a quick job)")
+
+    def test_quick_job_respects_pause_and_worker_holds(self):
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("060-q", urgent=True, paused=True)])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+        root = self.project("mm", [self.fast("060-q", urgent=True)])
+        holds = (("backoff", mock.patch.dict(self.serve.SHOP_RETRY_AT, {"shopmac": time.time() + 600})),
+                 ("cooled down", mock.patch.object(self.board, "cooling_down", side_effect=lambda alias=None: alias == "shopmac")),
+                 ("low disk", mock.patch.dict(self.serve.SHOP_STATS, {"value": [{"name": "shopmac", "free_disk_gb": 1}]})))
+        for why, hold in holds:
+            with self.subTest(why), hold:
+                self.assertEqual(self.tick(), (False, "", ""))
+                self.assertIn(why, self.serve.SHOP_WHY["shopmac"])
+                self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+        self.assertEqual(self.tick(), self.started("060-q"))
+
+    def test_full_worker_takes_no_quick_job(self):
+        """Job 3106: the reserved slot is inside the limit, so a worker running its limit takes no quick job either."""
+        self.running_builds(3)  # over the limit of 2: nothing is stopped, nothing more starts
+        root = self.project("mm", [self.fast("060-q", urgent=True)])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+        self.assertEqual((root / "jobs" / "060-q" / "queue-gates.txt").read_text(), "shop_full:shopmac\n")
+
+    def add_now(self, root, text):
+        """A dashboard or phone add with urgency Now on project mm, with this Mac out of RAM (setUp), joined to its pass."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code, reply = self.serve.Handler.route(None, "mm", root, "/backlog",
+                                                   {"op": "add", "text": text, "urgency": "now", "cooldown_bypass": True})
+            self.join_shop_ticks()
+        return code, reply, out.getvalue()
+
+    def test_urgent_add_sends_quick_job_on_full_of_builds_shop(self):
+        self.running_builds(1)  # limit 2: every slot a build may take is filled
+        root = self.project("mm", [self.fast("040-b")])
+        for lane in ("standard", None):
+            with self.subTest("an add that is not quick runs no pass", lane=lane):
+                self.add_now(root, "Rebuild the whole label page" + (f"\nLane: {lane}" if lane else ""))
+                self.assertEqual(self.calls(), [])
+        code, reply, out = self.add_now(root, "Fix the label typo\nLane: fast")
+        self.assertEqual(code, 202)
+        self.assertIn("held", reply)
+        self.assertEqual(out, f"shop: mm: {reply['id']}: started on shopmac (pid 4242, account owa)\n")
+        self.assertEqual(self.job(root, reply["id"])["stage"], "cloud")
+        self.assertEqual(self.job(root, "040-b")["stage"], "spec")
+
+    def test_urgent_add_lets_an_older_quick_job_go_first(self):
+        """The add's pass covers every project, so another project's older quick job takes the one free slot."""
+        self.running_builds(1, name="bb")  # limit 2: one slot free, the quick one
+        aa = self.project("aa", [self.fast("060-q", urgent=True, play_queued=self.since(600))])
+        mm = self.project("mm", [])
+        code, reply, out = self.add_now(mm, "Fix the label typo\nLane: fast")
+        self.assertEqual(code, 202)
+        self.assertEqual(out, "shop: aa: 060-q: started on shopmac (pid 4242, account owa)\n")
+        self.assertEqual(self.job(aa, "060-q")["stage"], "cloud")
+        self.assertEqual(self.job(mm, reply["id"])["stage"], "spec")
+
+    def test_urgent_add_naming_a_main_only_term_stays_home(self):
+        """The reply's Main Mac only note holds: the job is tagged main before any pass, so Jev is never asked and
+        the shop never takes it."""
+        root = self.project("mm", [])
+        with mock.patch.object(self.board, "main_only_terms", return_value=["Messages"]), \
+                mock.patch.object(self.board, "jev_main_only", return_value=False) as jev:
+            code, reply, out = self.add_now(root, "Fix the error messages on the signup form\nLane: fast")
+            self.assertEqual(self.tick()[0], False)
+        self.assertEqual((code, out), (202, ""))
+        self.assertEqual(reply["note"], "Main Mac only: it needs Messages, which the shop Mac cannot run. "
+                                        "It starts when this Mac has room.")
+        self.assertNotIn("the shop Mac takes it", reply["held"])
+        self.assertEqual((self.job(root, reply["id"])["stage"], self.job(root, reply["id"])["runs_on"]), ("spec", "main"))
+        jev.assert_not_called()
+
+    def test_quick_job_skips_simple_hold_and_unknown_files(self):
+        unknown = {"id": "010-u", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast"}  # names no file
+        self.project("aa", [unknown])
+        root = self.project("mm", [self.queued("050-b", lane="fast")])
+        self.assertEqual(self.tick(), (False, "", ""), "a build with unknown files waits on a running job")
+        root = self.project("mm", [self.queued("060-q", lane="simple", urgent=True)])  # no gate held 900 s, no spec.md
+        self.assertEqual(self.tick(), self.started("060-q"))
+        with self.subTest("its files known, the running job's unknown"):
+            root = self.project("mm", [self.queued("061-q", lane="fast", urgent=True, likely=["src/a.py"])])
+            self.assertEqual(self.tick(), self.started("061-q"))
+        with self.subTest("its files unknown, the running job's known"):
+            self.project("aa", [{**unknown, "likely": ["src/a.py"]}])
+            self.project("mm", [{"id": "010-h", "stage": "cloud", "likely": ["src/a.py"]},
+                                self.queued("062-q", lane="fast", urgent=True)])
+            self.assertEqual(self.tick(), self.started("062-q"))
+        with self.subTest("a shared path still holds it"):
+            self.project("aa", [])
+            root = self.project("mm", [{"id": "010-h", "stage": "cloud", "likely": ["src/a.py"]},
+                                       self.queued("063-q", lane="fast", urgent=True, likely=["src/a.py"])])
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual((root / "jobs" / "063-q" / "queue-gates.txt").read_text(), "shop_busy_files:010-h\n")
 
     def test_machine_status_shop_limit(self):
         """Job 3098: each refresh's shop_limit_tick leaves its view, and each machine_status shop entry whose worker is
@@ -911,11 +1158,12 @@ class ShopTickTest(unittest.TestCase):
         down = {a: (255, "") for a in ("shopmac", "mac2", "mac3", "mac4")}  # unreachable: every limit holds
         with mock.patch.object(s.time, "time", return_value=t0):
             self.assertEqual(self.refresh(down), ("shop limit: mac2 4 -> 2: held at the ceiling 2 (workers.txt)\n"
+                                                  "shop limit: mac3 1 -> 2: held at the floor 2 (quick job slot)\n"
                                                   "shop limit: mac4 - -> 1: started at 1\n", ""))
         self.assertEqual(status(), [
             ("shopmac", {"limit": 3, "ceiling": 8, "running": 2, "why": why, "since": 1000.0}, True),
             ("mac2", {"limit": 2, "ceiling": 2, "running": 1, "why": "held at the ceiling 2 (workers.txt)", "since": t0}, True),
-            ("mac3", {"limit": 1, "ceiling": 4, "running": 0, "why": "lowered to 1: free RAM 15% (under 20%)", "since": None},
+            ("mac3", {"limit": 2, "ceiling": 4, "running": 0, "why": "held at the floor 2 (quick job slot)", "since": t0},
              True),
             ("mac4", {"limit": 1, "ceiling": 1, "running": 0, "why": "started at 1", "since": t0}, True),
             ("gone", None, False)])
@@ -1543,6 +1791,7 @@ class ShopTickTest(unittest.TestCase):
         the shop Mac's start is the only one."""
         os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
         self.addCleanup(self.serve.ORPHAN_RESPAWN.pop, "nn/043-a", None)
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         release, blocked = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
@@ -1697,6 +1946,7 @@ class ShopTickTest(unittest.TestCase):
 
     # --- criterion 4: the steps and the mark ---
     def test_dispatch_marks_job_cloud_with_pid_and_account(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         with self.subTest("waiting child"):
             root = self.project("mm", self.runall({"id": "043-a", "likely": ["src/a.py"]}, {"id": "044-b"}))
             got, out, err = self.tick()
@@ -1765,6 +2015,7 @@ class ShopTickTest(unittest.TestCase):
 
     def test_runall_child_claim_pins_simple_only_when_fit(self):
         """job 2366: a Run-all child dispatched with no Lane: line gets Lane: simple when its home verdict is fit."""
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         for name, fit, want in (("mm", True, "Reword src/a.py label\nLane: simple\n"), ("nn", False, "Reword src/a.py label\n")):
             with self.subTest(fit=fit):
                 root = self.project(name, self.runall({"id": "043-a", "feature": "Reword src/a.py label\n", "likely": ["src/a.py"]}))
@@ -1776,6 +2027,7 @@ class ShopTickTest(unittest.TestCase):
     def test_queued_launch_pins_simple_only_when_fit_and_unlaned(self):
         """job 2695: a held queued `start` launch (not a child) gets Lane: simple when fit and it has no Lane line;
         a Lane line already there (heavy, so its own test: one heavy job per worker) stays."""
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         cases = (("mm", True, "Reword src/a.py label\n", "Reword src/a.py label\nLane: simple\n"),
                  ("nn", False, "Reword src/a.py label\n", "Reword src/a.py label\n"))
         self.queued_launch_feature(cases)
@@ -1920,6 +2172,7 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.serve.SHOP_RETRY_AT, {}, "a retry that worked is no failure: no backoff")
 
     def test_dirty_clone_not_stashed_while_clone_busy(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         for busy in ({"worker": "shopmac"}, {}):  # no worker field: shopmac
             with self.subTest(busy=busy):
                 self.clear_holds()
@@ -1959,6 +2212,7 @@ class ShopTickTest(unittest.TestCase):
 
     def test_dirty_clone_stashed_while_another_project_runs_there(self):
         """Job 2252: a session in another project's clone never keeps this clone dirty."""
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         for busy in ({"worker": "shopmac"}, {}):  # no worker field: shopmac
             with self.subTest(busy=busy):
                 self.clear_holds()
@@ -2745,6 +2999,7 @@ class ShopTickTest(unittest.TestCase):
             self.assertFalse(list((root / "jobs").glob("*/queue-gates.txt")))
         with self.subTest("heavy skip"):
             self.two_live()
+            self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
             running = {"id": "010-c", "stage": "cloud", "shop": "11", "worker": "shopmac", "account": "main",
                        "likely": ["src/z.py"]}
             root = self.project("mm", [*self.STARTED, running, self.queued("060-h", likely=["src/a.py"])])
@@ -2772,6 +3027,7 @@ class ShopTickTest(unittest.TestCase):
             path.write_text(spec)
 
     def test_new_work_claimed_when_nothing_held(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         flag = self.base / "cooldown"
         for why, env in (("this Mac's guard holds", {}), ("cool down", {"SCRUM_COOLDOWN": str(flag)})):
             with self.subTest(why):
@@ -2800,7 +3056,7 @@ class ShopTickTest(unittest.TestCase):
             self.backlog(root, "Sand the lid")
             self.sh.reset_mock()
             self.assertEqual(self.tick(), (False, "", ""))
-            self.assertEqual(self.calls(), [], "two shop jobs run: not even ready() is asked")
+            self.assertEqual(self.calls(), [], "two shop jobs run beside the quick slot: not even ready() is asked")
             self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n- [ ] Sand the lid\n")
 
     def test_held_work_goes_before_new_work(self):
@@ -2988,10 +3244,10 @@ class ShopTickTest(unittest.TestCase):
         t0 = time.time()
         self.serve.write_shop_room()
         room = self.room_file()
-        self.assertEqual(room["workers"], ["shopmac", "newmac"])
+        self.assertEqual(room["workers"], ["newmac"], "job 3106: shopmac's one free slot is a quick job's")
         self.assertTrue(t0 <= room["at"] <= time.time())
-        self.assertEqual(self.sh.ready.call_args_list, [mock.call(alias=a) for a in ("shopmac", "newmac", "third")])
-        self.assertEqual(self.calls(), ["ready"] * 3, "no ssh beyond shop.ready's cached answer")
+        self.assertEqual(self.sh.ready.call_args_list, [mock.call(alias=a) for a in ("newmac", "third")])
+        self.assertEqual(self.calls(), ["ready"] * 2, "no ssh beyond shop.ready's cached answer")
         self.assertEqual(sorted(p.name for p in self.base.iterdir() if p.name.startswith("shop-room")), ["shop-room.json"])
         self.assertTrue(self.board.shop_room(self.project("mm", self.runall({"id": "043-a"}))))
 
@@ -3196,6 +3452,7 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((self.job(root, "050-q")["stage"], self.job(root, "050-q")["runs_on"]), ("cloud", "shop"))
 
     def test_main_job_never_dispatched(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         root = self.project("mm", self.runall({"id": "043-a", "feature": "Runs on: main\n\nFix the widget\n"},
                                               {"id": "044-b", "feature": "Separate the art in PhotoCraft\n"},
                                               {"id": "045-c"})
@@ -3301,6 +3558,7 @@ class ShopTickTest(unittest.TestCase):
         self.two_live()
         running = {"id": "010-c", "stage": "cloud", "shop": "11", "worker": "shopmac", "account": "main",
                    "likely": ["src/z.py"]}  # files known: a cloud job with none would hold every launch
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the free slot is a quick job's
         root = self.project("mm", [*self.STARTED, running, self.queued("060-h", likely=["src/a.py"]),
                                    self.queued("070-f", lane="fast", likely=["src/b.py"])])
         got, out, err = self.tick()
@@ -3336,7 +3594,7 @@ class ShopTickTest(unittest.TestCase):
                 else:
                     self.assertEqual((got, out, err), (False, "", ""))
                     self.assertEqual(self.job(root, "060-h")["stage"], "spec")
-                    self.assertIn("shop_heavy:shopmac", gates(root))
+                    self.assertIn("shop_heavy:shopmac" if (limit or 2) > 2 else "shop_full:shopmac", gates(root))
                     self.assertNotIn("start", self.calls())
 
     def test_heavy_cap_serve_launches_hold_heavy_and_start_light(self):

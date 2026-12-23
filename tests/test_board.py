@@ -10275,6 +10275,84 @@ class CurrentGateTextTest(unittest.TestCase):
             self.assertEqual((read()["cpu_load"]["held"], read()["swap"]["held"]), (30.0, 60.0))
 
 
+class QuickJobTest(unittest.TestCase):
+    """Job 3106: a quick job is one added with urgency Now whose lane is fast, simple or task."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "repo" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+
+    def job(self, job_id, lane=None, **extra):
+        folder = self.root / "jobs" / job_id
+        folder.mkdir()
+        (folder / "feature.md").write_text("Do it\n" + (f"Lane: {lane}\n" if lane else ""))
+        return {"id": job_id, **extra}
+
+    def test_main_only_reason(self):
+        """Job 3106: why only this Mac can run a job, by shop dispatch's own checks and with no model call."""
+        base = self.root.parent.parent
+        (base / "machine-notes-shopmac.md").write_text("# shopmac\n\n## Cannot run\n- Blender, Xcode\n")
+        env = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(base / "projects.json"))  # no workers.txt: shopmac
+        with env, mock.patch.object(board, "SHOP_NOTES", base), \
+                mock.patch.object(board, "jev_main_only", side_effect=AssertionError("no model call")):
+            cases = [("Fix the typo\nLane: fast", None),
+                     ("Look it up\nLane: task", "task jobs run only here"),
+                     ("Expand digests/3/proposals.json", "it expands a digest's proposals"),
+                     ("Runs on: main\n\nFix the typo", "it is marked Runs on: main"),
+                     ("Cut the clip\nKind: edit-reel", "edit jobs drive apps on this Mac"),
+                     ("Render it in blender", None),  # untagged: dispatch asks Jev, which may send it to the shop
+                     ("Runs on: any\n\nRender it in blender", None)]
+            for n, (text, want) in enumerate(cases):
+                with self.subTest(text=text):
+                    self.write_board(self.job(f"{n:03d}-j", urgent=True), text)
+                    self.assertEqual(board.main_only_reason(self.root, f"{n:03d}-j"), want)
+            with self.subTest("tagged main, the text names the term"):
+                self.write_board(self.job("019-s", urgent=True, runs_on="main"), "Render it in blender")
+                self.assertEqual(board.main_only_reason(self.root, "019-s"),
+                                 "it needs Blender, which the shop Mac cannot run")
+            with self.subTest("tagged main, the spec names the term"):
+                self.write_board(self.job("020-s", urgent=True, runs_on="main"), "Ship the app")
+                (self.root / "jobs" / "020-s" / "spec.md").write_text("Build it with Xcode\n")
+                self.assertEqual(board.main_only_reason(self.root, "020-s"),
+                                 "it needs Xcode, which the shop Mac cannot run")
+            with self.subTest("a task job shop dispatch lets through"), \
+                    mock.patch.object(board, "shop_excluded", return_value=False):
+                self.write_board(self.job("021-t", "task", urgent=True), "Look it up\nLane: task")
+                self.assertIsNone(board.main_only_reason(self.root, "021-t"))
+            with self.subTest("a simple job held here only for now"):
+                self.write_board(self.job("022-s", "simple"), "Fix it\nLane: simple")
+                self.assertIsNone(board.main_only_reason(self.root, "022-s"))
+            for n, line in enumerate(("- Runs on: main", "- Test: docker compose up")):
+                with self.subTest(project=line):
+                    (self.root / "project.md").write_text(f"# Project\n{line}\n")
+                    self.write_board(self.job(f"03{n}-p", "fast", urgent=True), "Fix the typo")
+                    self.assertEqual(board.main_only_reason(self.root, f"03{n}-p"),
+                                     "the shop Mac does not take this project")
+
+    def write_board(self, job, feature):
+        (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
+        (self.root / "jobs" / job["id"] / "feature.md").write_text(feature + "\n")
+
+    def test_quick_job_needs_urgent_and_short_lane(self):
+        # a project with no build or UI lowers no lane
+        (self.root / "project.md").write_text("# Project\n- Build: none\n- Has UI: no\n")
+        cases = [("fast", True, True), ("simple", True, True), ("task", True, True), ("standard", True, False),
+                 ("debug", True, False), ("bigboy", True, False), (None, True, False), ("fast", False, False)]
+        for n, (lane, urgent, want) in enumerate(cases):
+            with self.subTest(lane=lane, urgent=urgent):
+                job = self.job(f"{n + 1:03d}-a", lane, **({"urgent": True} if urgent else {}))
+                self.assertIs(board.quick_job(self.root, job), want)
+
+    def test_cmd_new_stores_urgent_only_when_asked(self):
+        first = board.cmd_new(self.root, "One", urgent=True)
+        second = board.cmd_new(self.root, "Two")
+        jobs = {j["id"]: j for j in board.read_board(self.root)["jobs"]}
+        self.assertIs(jobs[first]["urgent"], True)
+        self.assertNotIn("urgent", jobs[second])
+
+
 class SpawnTest(unittest.TestCase):
     """B spawn: the one headless `claude -p` launcher. SCRUM_CLAUDE / board.CLAUDE point at a stub that records how it ran."""
     STUB = """import json, os, sys
@@ -10462,6 +10540,32 @@ print("stub err", file=sys.stderr)
         self.assertEqual(current["hot_mac"]["text"], f"job {job_id} queued, not started on this Mac: CPU load 400% of "
                          f"{os.cpu_count()} cores (> 300%); the shop Mac takes it when a worker has room, else it starts "
                          "here once this Mac's guard clears")
+
+    def test_pin_main_only(self):
+        """Job 3106: an untagged job naming a main-only term is stored as main; a tagged or headed one, and one naming
+        no term, stay as they are."""
+        with mock.patch.object(board, "main_only_terms", return_value=["Messages"]), \
+                mock.patch.object(board, "jev_main_only", side_effect=AssertionError("no model call")):
+            for text, stored, want in (("Fix the error messages", None, "main"), ("Fix the typo", None, None),
+                                       ("Fix the error messages", "any", "any"),
+                                       ("Runs on: any\n\nFix the error messages", None, None)):
+                with self.subTest(text=text, stored=stored):
+                    job_id = self.hot_job()
+                    (self.root / "jobs" / job_id / "feature.md").write_text(text + "\n")
+                    with board.locked_board(self.root) as b:
+                        if stored:
+                            board.find(b, job_id)["runs_on"] = stored
+                    board.pin_main_only(self.root, job_id)
+                    self.assertEqual(self.job_row(job_id).get("runs_on"), want)
+
+    def test_hot_hold_message_for_main_only_job(self):
+        """Job 3106: the hold on a job only this Mac can run never says the shop Mac takes it."""
+        job_id = self.hot_job(lane="task")
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"), self.assertRaises(board.HeldStart) as cm:
+            board.spawn(self.root, job_id, "start", "/p start")
+        self.assertEqual(str(cm.exception), f"job {job_id} queued, not started on this Mac: CPU load 400% of "
+                         f"{os.cpu_count()} cores (> 300%); Main Mac only (task jobs run only here): it starts here "
+                         "once this Mac's guard clears")
 
     def test_spawn_bare_job_number(self):
         """Job 1846: a bare job number resolves to the one board id that starts `<number>-`, before every later use."""
