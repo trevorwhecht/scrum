@@ -12,6 +12,8 @@ import board  # noqa: E402
 
 START = 2  # the first limit, min(START, ceiling): the fixed 2 the shop ran before job 3098
 SETTLE_S = 600  # a raise waits this long after the last change, and every reading in the last SETTLE_S must have room
+LOWER_S = 120  # at most one lower per this many seconds
+BLOCK_S = 1800  # a lower from N to N-1 keeps a raise back to N off for this long, so the limit eases at the edge
 STALE_S = 120  # a reading read longer ago than this is unreadable: it holds the limit
 RAISE_FREE_RAM_PCT = 35  # room to raise: free RAM at least this %,
 RAISE_CPU_LOAD_PCT = 60  # CPU load (% of all cores, serve.py's cpu_load_pct) at most this,
@@ -82,11 +84,13 @@ def next_limit(state, reading, now, ceiling, running):
     """One worker's next state from its last `state` (None or malformed: a fresh start at start(ceiling)), one
     `reading` ({"free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure", "at"}), the clock `now`, its workers.txt
     `ceiling` and the shop jobs `running` on it. Returns (new state, why): why is the text of a limit move (start,
-    clamp, raise), else None. The input is never changed, and a state nothing changed comes back equal to it (same
-    "at"), so the caller writes only on a change.
+    clamp, raise, lower), else None. The input is never changed, and a state nothing changed comes back equal to it
+    (same "at"), so the caller writes only on a change. At most one move per call.
     State: "limit", "since" (when it took that value), "why" (that move's text), "at" (last change of any field),
-    "raised_at", "peak" (highest limit), "blocked" ({"<n>": until}: no raise to n before then), "healthy_since" (the
-    "at" of the first reading of the unbroken run with room; gone once one has none)."""
+    "raised_at", "lowered_at", "peak" (highest limit), "blocked" ({"<n>": until}: no raise to n before then),
+    "healthy_since" (the "at" of the first reading of the unbroken run with room; gone once one has none) and
+    "bad_since" (the "at" of the first reading of the run over a lower limit; an unreadable reading keeps it, one
+    between the bands or with room drops it)."""
     ceiling = max(1, int(ceiling))
     if _limit(state) is None:
         n = start(ceiling)
@@ -95,7 +99,10 @@ def next_limit(state, reading, now, ceiling, running):
     else:
         new, why = dict(state), None
     kind, text = verdict(reading, now)
+    bad_since = _num(new.get("bad_since"))  # the run before this reading
     _put(new, "healthy_since", (new.get("healthy_since") or reading["at"]) if kind == "room" else None)
+    if kind != "unread":
+        _put(new, "bad_since", (bad_since or reading["at"]) if kind == "bad" else None)
     limit, blocked = new["limit"], new.get("blocked") if isinstance(new.get("blocked"), dict) else {}
     if why is None and limit > ceiling:
         why = f"held at the ceiling {ceiling} (workers.txt)"
@@ -106,6 +113,11 @@ def next_limit(state, reading, now, ceiling, running):
         why = f"raised to {limit + 1}: {SETTLE_S // 60} min with room ({text})"
         new.update(limit=limit + 1, since=now, why=why, raised_at=now, peak=max(_num(new.get("peak")) or 0, limit + 1),
                    blocked={k: v for k, v in blocked.items() if (_num(v) or 0) > now})
+    elif why is None and kind == "bad" and bad_since is not None and reading["at"] > bad_since and limit > 1 \
+            and now - (_num(new.get("lowered_at")) or 0) >= LOWER_S:
+        why = f"lowered to {limit - 1}: {text}"
+        new.update(limit=limit - 1, since=now, why=why, lowered_at=now,
+                   blocked={**{k: v for k, v in blocked.items() if (_num(v) or 0) > now}, str(limit): now + BLOCK_S})
     if new != state:
         new["at"] = now
     return new, why
