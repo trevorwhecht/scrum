@@ -7435,6 +7435,12 @@ def shop_room_path() -> Path:
     return registry_path().parent / "shop-room.json"
 
 
+def shop_limit_path() -> Path:
+    """shop-limit.json beside projects.json: each shop worker's own job limit (job 3098), kept by serve.py's
+    shop_limit_tick through shoplimit.py and read back after a restart."""
+    return registry_path().parent / "shop-limit.json"
+
+
 NO_GIT_RE = re.compile(r"^- Git: *none\s*$", re.M | re.I)
 RUNS_ON_MAIN_RE = re.compile(r"^- Runs on: *main\s*$", re.M | re.I)
 EDIT_KINDS = "edit-reel|edit-animation|edit-vector|edit-photo|edit-embroidery"

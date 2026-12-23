@@ -1,6 +1,6 @@
 """Job 3098: shoplimit.py, each shop worker's own job limit. next_limit takes the clock as `now`, so no test reads the
 real one, and every file lives in a temp dir (SCRUM_REGISTRY)."""
-import os, shutil, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "trevskills-scrum"
 sys.path.insert(0, str(SKILL))
 os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))  # never the real shop-limit.json
+import board  # noqa: E402
 import shop  # noqa: E402
 import shoplimit  # noqa: E402
 
@@ -165,6 +166,94 @@ class ShopLimitTest(unittest.TestCase):
                 state, moves = feed(self.FOUR, values, T0, T0 + 7200)
                 self.assertEqual(moves, [])
                 self.assertEqual(state, self.FOUR)
+
+
+# A fresh process: loads shop-limit.json at argv[1], feeds one room reading at argv[2], prints [limit, moves].
+CONTINUE = ("import json, sys; sys.path.insert(0, sys.argv[3]); import shoplimit; now = float(sys.argv[2]); "
+            "r = {'free_ram_pct': 78.0, 'cpu_load_pct': 25.0, 'swap_pct': 0.0, 'vm_pressure': 1, 'at': now}; "
+            "states, moves = shoplimit.update(sys.argv[1], {'shopmac': r}, now, {'shopmac': 8}, {'shopmac': 9}); "
+            "print(json.dumps([states['shopmac']['limit'], [list(m) for m in moves]]))")
+
+
+class ShopLimitFileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.env = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.tmp / "projects.json"))
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def fresh(self, path, now):
+        out = subprocess.run([sys.executable, "-c", CONTINUE, str(path), str(now), str(SKILL)],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_state_persists_and_corrupt_file_resets(self):
+        """shop-limit.json sits beside projects.json and is written only on a change; a fresh process reads it back and
+        continues from it (still inside the settle window, then one step up); a corrupt, wrong-shaped or missing file
+        starts each worker at min(2, ceiling) and is replaced."""
+        path = board.shop_limit_path()
+        self.assertEqual(path, self.tmp / "shop-limit.json")
+        room = lambda now: {"shopmac": {**ROOM, "at": now}}
+        states, moves = shoplimit.update(path, room(T0), T0, {"shopmac": 8}, {"shopmac": 2})
+        self.assertEqual(moves, [("shopmac", None, 2, "started at 2")])
+        self.assertEqual(json.loads(path.read_text())["shopmac"]["limit"], 2)
+        os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+        inode = path.stat().st_ino
+        states, moves = shoplimit.update(path, room(T0 + 30), T0 + 30, {"shopmac": 8}, {"shopmac": 2})
+        self.assertEqual((moves, states["shopmac"]["limit"]), ([], 2))
+        self.assertEqual((path.stat().st_mtime_ns, path.stat().st_ino), (1_000_000_000, inode), "no change: no write")
+        states, moves = shoplimit.update(path, room(T0 + 600), T0 + 600, {"shopmac": 8}, {"shopmac": 2})
+        self.assertEqual([m[:3] for m in moves], [("shopmac", 2, 3)])
+        self.assertNotEqual(path.stat().st_mtime_ns, 1_000_000_000, "a raise is written")
+        self.assertEqual(shoplimit.load(path)["shopmac"]["since"], T0 + 600)
+        self.assertEqual(self.fresh(path, T0 + 900), [3, []], "a fresh process holds 3: 300 s since the raise")
+        limit, moves = self.fresh(path, T0 + 1200)
+        self.assertEqual((limit, [m[:3] for m in moves]), (4, [["shopmac", 3, 4]]))
+        self.assertEqual(shoplimit.load(path)["shopmac"]["limit"], 4)
+        for text in ("{not json", "[1, 2]", '{"shopmac": "four"}', '{"shopmac": {"limit": 0}}', None):
+            for ceiling, want in ((8, 2), (3, 2), (1, 1)):
+                with self.subTest(text=text, ceiling=ceiling):
+                    path.unlink(missing_ok=True)
+                    if text is not None:
+                        path.write_text(text)
+                    states, moves = shoplimit.update(path, room(T0), T0, {"shopmac": ceiling}, {"shopmac": 9})
+                    self.assertEqual(moves, [("shopmac", None, want, f"started at {want}")])
+                    self.assertEqual(json.loads(path.read_text())["shopmac"]["limit"], want)
+        path.write_text('{"gone": {"limit": 3, "peak": 3}}')
+        states, moves = shoplimit.update(path, room(T0), T0, {"shopmac": 8}, {"shopmac": 9})
+        self.assertEqual({k: v["limit"] for k, v in shoplimit.load(path).items()}, {"gone": 3, "shopmac": 2},
+                         "a worker no longer in workers.txt keeps its record")
+        path.write_text("{not json")
+        self.assertEqual(shoplimit.load(path), {})
+        path.unlink()
+        self.assertEqual(shoplimit.load(path), {})
+
+    def test_check_exit_codes(self):
+        """`shoplimit.py check` (the live check) exits 0 once shopmac's peak passed 2, else 75 (EX_TEMPFAIL), and never
+        writes the file."""
+        cases = ((None, 75), ("{not json", 75), ("[1, 2]", 75), ('{"shopmac": "four"}', 75),
+                 ('{"shopmac": {"limit": 2, "peak": 2}}', 75),
+                 ('{"other": {"limit": 3, "peak": 3}}', 75), ('{"shopmac": {"limit": 2, "peak": 3}}', 0),
+                 ('{"shopmac": {"limit": 5, "peak": 5}}', 0))
+        path = self.tmp / "shop-limit.json"
+        for text, code in cases:
+            with self.subTest(text=text):
+                path.unlink(missing_ok=True)
+                if text is not None:
+                    path.write_text(text)
+                    os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+                out = subprocess.run([sys.executable, str(SKILL / "shoplimit.py"), "check"], capture_output=True,
+                                     text=True, timeout=60)
+                self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+                self.assertIn("shop-limit.json" if text is None else "shopmac", out.stdout)
+                if code == 75 and "peak" not in (text or ""):
+                    self.assertIn("shopmac: no record in", out.stdout)
+                if text is None:
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertEqual((path.read_text(), path.stat().st_mtime_ns), (text, 1_000_000_000))
 
 
 if __name__ == "__main__":
