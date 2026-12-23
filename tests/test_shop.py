@@ -114,6 +114,24 @@ class RunTest(ShopCase):
         self.assertEqual((r.returncode, r.stdout), (124, ""))
         self.assertIn("timed out after 3 s", r.stderr)
 
+    def test_timeout_is_recorded_per_alias(self):
+        """Job 3137: a timed-out call stamps shop.TIMED_OUT[alias]; exit 255, 127 and a plain failure stamp nothing."""
+        shop.TIMED_OUT.clear()
+        self.addCleanup(shop.TIMED_OUT.clear)
+        self.answer(255, stderr=b"ssh: no route")
+        shop.run("true", 5, alias="mac2")
+        self.answer(1)
+        shop.run("true", 5, alias="mac2")
+        self.sp.side_effect = FileNotFoundError(2, "no ssh", "ssh")
+        shop.run("true", 5, alias="mac2")
+        self.assertEqual(shop.TIMED_OUT, {})
+        shop._cache.clear()
+        self.sp.side_effect = subprocess.TimeoutExpired(cmd=["ssh"], timeout=3)
+        before = time.monotonic()
+        shop.run("sleep 9", 3, alias="mac3")
+        self.assertEqual(list(shop.TIMED_OUT), ["mac3"])
+        self.assertTrue(before <= shop.TIMED_OUT["mac3"] <= time.monotonic())
+
     def test_missing_ssh_returns_127(self):
         self.sp.side_effect = FileNotFoundError(2, "No such file or directory", "ssh")
         r = shop.run("true", 5)

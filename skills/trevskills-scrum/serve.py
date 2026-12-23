@@ -4278,6 +4278,15 @@ def shop_closed(tail):
     return board.clean(f"{m.group(1).lower()}: {m.group(2).rstrip(' *_')}", 300)
 
 
+SHOP_HOME_LEFT = "shop session ended leaving"  # board._cloud_home_plan's reason: the sync brought an ended session's PR or branch home
+
+
+def shop_requeued(tail) -> bool:
+    """Job 3137: True when an ended shop session's last non-empty log line starts `requeue:` (it closed its job on purpose)."""
+    lines = [ln.strip() for ln in (tail or "").splitlines() if ln.strip()]
+    return bool(lines) and lines[-1].lower().startswith("requeue:")
+
+
 def shop_parked(job) -> bool:
     """Job 1994: True for a shop job whose ended session is not cloud_tick's to judge: shop_park_ended marked it
     reason=board.COOLDOWN_PARK, or its worker (`worker`, else shop.ALIAS) cools down now (board.cooling_down(alias):
@@ -4386,7 +4395,10 @@ def cloud_tick(project, root, jobs, now=None):
                     reset = limit_in(tail, datetime.now())[1]
                     board.note_limit(job.get("account") or board.accounts()[0].name,
                                      reset if reset and reset > now else now + AUTO_RESUME_EVERY)
+                unfinished = not (LIMIT_RE.search(tail) or billing_in(tail) or shop_parked(job) or shop_requeued(tail) or shop_closed(tail))
                 if job.get("stage") != "cloud":  # a PR or branch the sync just moved wins
+                    if unfinished and SHOP_HOME_LEFT in str(job.get("reason") or ""):  # job 3137: brought home, its session ended unfinished
+                        shop_over_limit(job.get("worker") or shop.ALIAS, f"{project} job {job_id} ended unfinished")
                     continue
                 closed = shop_closed(tail)  # the session closed its job on purpose: no requeue, no rerun
                 try:  # re-checks stage cloud under the lock
@@ -4397,6 +4409,8 @@ def cloud_tick(project, root, jobs, now=None):
                 except SystemExit as e:
                     print(f"cloud-sync: {project}: {job_id}: {e}", file=sys.stderr, flush=True)
                     continue
+                if unfinished and not closed:  # job 3137: aborted with SHOP_ENDED: its session ended unfinished
+                    shop_over_limit(job.get("worker") or shop.ALIAS, f"{project} job {job_id} ended unfinished")
                 if closed and closed.startswith("moved to "):  # its followups hold the move: bring the folder home
                     board.cloud_pending_mark(root, job_id)
                 timed("shop_pr_close", shop_pr_close, project, root, job_id)
@@ -5555,7 +5569,15 @@ def shop_tick(project, repo, root) -> bool:
         print(f"shop: {text}", file=sys.stderr, flush=True)
         SHOP_NOTES[alias] = {"text": text, "kind": kind, "at": time.time()}
 
+    def timed_out_under_load():  # job 3137: an ssh timeout on this worker during this pass while other shop jobs run there
+        try:
+            return shop.TIMED_OUT.get(alias, -1) >= t0 and board.shop_jobs_by_worker()[alias] >= 1
+        except SystemExit:
+            return False
+
     def fail(step, why=""):
+        if timed_out_under_load():
+            shop_over_limit(alias, f"{project} job {job_id}: {step} timed out")
         if child:
             try:
                 board.cmd_set(root, job_id, ["stage=waiting"], expect="spec")
@@ -11748,6 +11770,27 @@ def shop_limit_tick(value):
                                      {w.alias: w.max for w in workers}, {w.alias: on[w.alias] for w in workers})
     SHOP_LIMIT_VIEW = shop_limit_view(states, workers, on)
     for alias, old, new, why in moves:
+        print(f"shop limit: {alias} {'-' if old is None else old} -> {new}: {why}", flush=True)
+
+
+def shop_over_limit(alias: str, text: str) -> None:
+    """Job 3137: report a failure on worker `alias` (cloud_tick: a shop session ended unfinished; shop_tick: a dispatch step
+    timed out while other shop jobs ran there) to shoplimit.report, which lowers its limit by one (see shoplimit.over_limit).
+    Prints `shop limit: <alias> <old> -> <new>: <why>` on a move. An alias not in shop.workers() or a failing write prints
+    one error line and never raises. Under unittest it runs only with SCRUM_REGISTRY set, as shop_limit_tick."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return
+    try:
+        w = next((w for w in shop.workers() if w.alias == alias), None)
+        if w is None:
+            print(f"shop limit: {alias}: not a worker in workers.txt, failure not counted: {text}", file=sys.stderr, flush=True)
+            return
+        moved = shoplimit.report(board.shop_limit_path(), alias, w.max, text, time.time())
+    except (Exception, SystemExit) as e:
+        print(f"shop limit: {alias}: failure not counted ({text}): {e}", file=sys.stderr, flush=True)
+        return
+    if moved:
+        old, new, why = moved
         print(f"shop limit: {alias} {'-' if old is None else old} -> {new}: {why}", flush=True)
 
 
