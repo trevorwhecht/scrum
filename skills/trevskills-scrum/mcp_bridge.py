@@ -1105,6 +1105,14 @@ TOOLS = {
 
 DECIDE_ACTIONS = ("scrum_answer", "scrum_job_action")
 TOOL_GROUPS = ("read", "act", "decide")
+# job 3100: each tool's first description line carries its top phone rule, for a voice side that sees only the tools
+TOOL_RULES = {
+    "read": "Look here before asking Trevor anything: notes, contacts, messages, scrum jobs and scrum_map note phone rules "
+            "(it ends with the open orders) often hold the answer.",
+    "act": "Every message to anyone but Trevor goes through Message Helper, a scrum job that writes it too; "
+           "say queued, held, started or sent only as this tool's reply says it.",
+    "decide": "Read the question and its options to Trevor and take his spoken yes first; never answer for him.",
+}
 
 
 def group_of(action):
@@ -1145,7 +1153,8 @@ def tool_list():
         props = {"action": {"type": "string", "enum": actions, "description": "Which action to run"}, **props}
         lines = [f"{a}({', '.join(_pub(k) for k in TOOLS[a][3])}): {TOOLS[a][1]}" for a in actions]
         ann = RW if group != "read" else RO
-        out.append({"name": group, "description": f"{group} tool. Pass action plus that action's params.\n" + "\n".join(lines),
+        head = f"{TOOL_RULES[group]}\n{group} tool. Pass action plus that action's params.\n"
+        out.append({"name": group, "description": head + "\n".join(lines),
                     "annotations": ann,
                     "inputSchema": {"type": "object", "properties": props, "required": ["action"],
                                     "additionalProperties": False}})

@@ -1085,6 +1085,20 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("sonos_play: string (favorite, playlist, station)", kind)
         self.assertIn("(track, album, playlist, artist)", kind)
 
+    def test_tool_descriptions_lead_with_the_rule(self):
+        tools = {t["name"]: t["description"].splitlines() for t in mcp_bridge.tool_list()}
+        want = {
+            "read": "Look here before asking Trevor anything: notes, contacts, messages, scrum jobs and scrum_map note phone rules "
+                    "(it ends with the open orders) often hold the answer.",
+            "act": "Every message to anyone but Trevor goes through Message Helper, a scrum job that writes it too; "
+                   "say queued, held, started or sent only as this tool's reply says it.",
+            "decide": "Read the question and its options to Trevor and take his spoken yes first; never answer for him.",
+        }
+        for name, first in want.items():
+            self.assertEqual(tools[name][0], first)
+            self.assertLessEqual(len(tools[name][0]), 200)
+            self.assertEqual(tools[name][1], f"{name} tool. Pass action plus that action's params.")
+
     def test_grouped_calls_route_refuse_and_keep_old_names(self):
         r = self.call("read", {"action": "scrum_projects"})
         self.assertFalse(r["isError"])
