@@ -926,5 +926,46 @@ class DigestTextTest(unittest.TestCase):
             thread.assert_not_called()
 
 
+@unittest.skipUnless(NODE, "node is not installed")
+class OrdersByColumnTest(MacCase):
+    """orders_by_column, the owa_orders action: live orders under the dashboard's column titles."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.dir / "cache.json"
+        patcher = unittest.mock.patch.dict(os.environ, {"SCRUM_ORDERS_DIGEST_CACHE": str(self.cache)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, age=0, **data):
+        self.cache.write_text(json.dumps({"at": time.time() - age, "ok": True, "orders": [], **data}))
+
+    def cached(self, oid, state=3, due=None, qty=10):
+        return {"id": oid, "stateId": state, "stateName": "In production", "nickname": None, "firstName": "Jane",
+                "lastName": "Doe", "company": None, "due": due, "totalQty": qty, "items": [], "prints": []}
+
+    def test_orders_by_column_groups_all_five_columns(self):
+        self.rows([digest_row(10, state=0, nickname="Gone"), digest_row(11, state=1, qty=None),
+                   digest_row(14, state=3, qty=30), digest_row(15, state=3, qty=1, due="2026-12-30T20:00:00Z"),
+                   digest_row(16, state=3, qty=4, due="2026-12-28T20:00:00Z"), digest_row(17, state=4, qty=1),
+                   digest_row(13, state=6, nickname="Done")])
+        lines = open_order.orders_by_column().splitlines()
+        self.assertRegex(lines[0], r"^Open orders by column, read at [A-Z][a-z]{2} \d+, \d{4} \d+:\d\d [AP]M P[SD]T "
+                                   r"\(Pacific\)\. Archived and completed orders are not listed\.$")
+        self.assertEqual([ln for ln in lines[1:] if not ln.startswith("  ")], [
+            "Needs Review: 1 order, 0 pieces", "#11 Jane Doe: In production, no due date, ? pieces",
+            "Awaiting Payment: no orders.",
+            "Print Ready: 3 orders, 35 pieces", "#16 Jane Doe: In production, due Dec 28, 2026, 4 pieces",
+            "#15 Jane Doe: In production, due Dec 30, 2026, 1 pieces",
+            "#14 Jane Doe: In production, no due date, 30 pieces",
+            "Pick Up Ready: 1 order, 1 piece", "#17 Jane Doe: In production, no due date, 1 pieces",
+            "Payment Needed: no orders."])
+        first = lines.index("#16 Jane Doe: In production, due Dec 28, 2026, 4 pieces")
+        self.assertEqual(lines[first + 1:first + 3], [
+            "  Garments: 42 Gildan 5000 Black; 8 Gildan 5000 Navy; 7 Bella 3001 White",
+            "  Prints: front, 2 colors, plastisol; back, 1 color"])
+        self.assertEqual(sum(ln.startswith("  Garments: ") for ln in lines), 5)
+
+
 if __name__ == "__main__":
     unittest.main()

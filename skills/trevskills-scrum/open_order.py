@@ -152,6 +152,9 @@ PRINTING_STATES = (3, 4)  # in queue and ready for pickup: the orders on the pre
 DUE_FORMAT = "%b %d, %Y"  # open-order-lookup.mjs writes due as `Dec 30, 2026`
 OTHERS_HEAD = "Also open (in review, quoted or picked up):"
 PACIFIC = ZoneInfo("America/Los_Angeles")
+# State id: the orders board's column title, in board order. A copy of ORDER_STATE_COLUMNS in onewitharts
+# src/lib/orderStates.ts, which Python cannot import: a column renamed there needs the same edit here.
+COLUMNS = {1: "Needs Review", 2: "Awaiting Payment", 3: "Print Ready", 4: "Pick Up Ready", 5: "Payment Needed"}
 _refresh_lock = threading.Lock()
 
 
@@ -260,6 +263,31 @@ def orders_digest_text():
     """The whole "Open orders" block, uncapped: the phone rules note ends with it (mcp_bridge.opening_text caps it)."""
     head, printing, others = orders_digest_parts()
     return "\n".join([head, *printing, *([OTHERS_HEAD, *others] if others else [])])
+
+
+def _count(number, noun):
+    return f"{number} {noun}" + ("" if number == 1 else "s")
+
+
+def orders_by_column():
+    """The open orders under the dashboard's column titles (COLUMNS), soonest due first."""
+    path = _digest_cache()
+    data = _read_cache(path) if path else None
+    if path and data is None:
+        _refresh_digest(path)
+        data = _read_cache(path)
+    head = f"Open orders by column, read at {_pacific(data['at'])} (Pacific)"
+    orders = data.get("orders") or []
+    lines = [f"{head}. Archived and completed orders are not listed."]
+    for state, title in COLUMNS.items():
+        inside = sorted((o for o in orders if o.get("stateId") == state), key=_due_order)
+        if not inside:
+            lines.append(f"{title}: no orders.")
+            continue
+        pieces = sum(o.get("totalQty") or 0 for o in inside)
+        lines.append(f"{title}: {_count(len(inside), 'order')}, {_count(pieces, 'piece')}")
+        lines.extend(_digest_order(o) for o in inside)
+    return "\n".join(lines)
 
 
 def customer(o):
