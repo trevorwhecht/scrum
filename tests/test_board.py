@@ -19,13 +19,23 @@ os.environ["SCRUM_NET_UP"] = "1"  # the network lookup passes unless a test says
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
 os.environ["SCRUM_SWAP_LOG"] = os.path.join(tempfile.mkdtemp(), "swap.json")  # never the real swap log
 os.environ["SCRUM_IDLE_HOLD"] = os.path.join(tempfile.mkdtemp(), "idle-hold.json")  # never the real idle-hold file
-os.environ["SCRUM_HEAVY_STEPS_LOG"] = os.path.join(tempfile.mkdtemp(), "heavy-steps.log")  # cmd_ask never reads the real one (job 1536)
 os.environ.setdefault("SCRUM_PS", os.devnull)  # no live sessions unless a test says so, whatever this machine runs
 os.environ.setdefault("SCRUM_USAGE", os.path.join(os.devnull, "no-usage.json"))  # never Trevor's real usage.json
 os.environ.pop("SCRUM_PW_CHANNEL", None)  # E2E commands carry no --config unless a test sets it
 os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))  # job 971: finish_first reads every registered board; never the real ones
 import board  # noqa: E402
 REAL_UNNAMED_CLUE = board._unnamed_clue
+
+
+def setUpModule():
+    # cmd_ask never reads the real heavy-steps.log (job 1536). Set per module, not at import: a shard runs other modules
+    # (test_waste_log) in this process, and they must not read this file (job 3175).
+    os.environ["SCRUM_HEAVY_STEPS_LOG"] = os.path.join(tempfile.mkdtemp(), "heavy-steps.log")
+
+
+def tearDownModule():
+    os.environ.pop("SCRUM_HEAVY_STEPS_LOG", None)
+
 
 BOARD_PY = ROOT / "skills" / "trevskills-scrum" / "board.py"
 CALLER_CLAUDE_PID = board.caller_claude_pid  # the real one; fixtures patch it so the test runner's claude is never recorded
