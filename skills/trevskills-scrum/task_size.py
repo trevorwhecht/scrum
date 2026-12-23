@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sorts an ask into `direct` (a script, no Claude session), `quick` (one short task session) or `build` (the lanes)."""
-import json, os, re, sys  # noqa: E401
+import json, os, re, subprocess, sys  # noqa: E401
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # works through the skill symlink
@@ -22,6 +22,10 @@ PLACEHOLDER_RE = re.compile(r"\{(\w+)(\?)?\}")  # {name} is needed, {name?} is l
 OWN = ("python", "here")  # placeholders the runner fills itself: sys.executable and this module's folder
 
 
+COMPOUND_RE = re.compile(r"[;\r\n\u2028\u2029]|\bthen\b|\band also\b|[.!?][\"')\]]*\s+\S", re.I)
+DIRECT_MAX = 200  # a longer ask is more than one script call
+
+
 def load_registry() -> list[dict]:
     path = Path(os.environ.get("SCRUM_DIRECT_TASKS") or REGISTRY)
     entries = json.loads(path.read_text(encoding="utf-8"))
@@ -34,6 +38,8 @@ def match_direct(text: str) -> tuple[str, dict | None, dict] | None:
     """`direct` for the first entry, in file order, whose pattern matches the whole ask and fills every needed argument;
     `quick` when a pattern matched but none could be filled; None when nothing matched."""
     ask = re.sub(r"\Aplease\b[\s,]*", "", text.strip(), flags=re.I).rstrip(" .!?,:")
+    if len(text.strip()) > DIRECT_MAX or COMPOUND_RE.search(ask):  # compound or oversized: the later rules decide
+        return None
     matched = False
     for entry in load_registry():
         places = [m for part in entry["command"] for m in PLACEHOLDER_RE.finditer(part) if m[1] not in OWN]
@@ -54,6 +60,20 @@ def sort_ask(root, text: str, ask_jev: bool = True) -> tuple[str, dict | None, d
     if found := match_direct(text):
         return found
     return "quick", None, {}
+
+
+def command_of(entry: dict, args: dict) -> list[str]:
+    """entry's command with each placeholder filled, one list element each; an element holding an optional one that
+    has no value is left out. One pass, so a placeholder inside a captured value stays as typed."""
+    values = {**args, "python": sys.executable, "here": str(Path(__file__).resolve().parent)}
+    return [PLACEHOLDER_RE.sub(lambda m: str(values.get(m[1], "")), part) for part in entry["command"]
+            if all(m[1] in values for m in PLACEHOLDER_RE.finditer(part))]
+
+
+def run_direct(entry: dict, args: dict) -> tuple[bool, str, float]:
+    """Run entry's command with no shell: (exit was 0, what it printed, seconds)."""
+    done = subprocess.run(command_of(entry, args), capture_output=True, text=True, timeout=entry["timeout"])
+    return done.returncode == 0, done.stdout, 0.0
 
 
 def run_tool(name: str, pairs: list[str]) -> int:

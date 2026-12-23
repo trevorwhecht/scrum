@@ -204,5 +204,31 @@ class DirectTest(Base):
         self.assertEqual(task_size.sort_ask(self.root, "go")[1]["name"], "first")
 
 
+class CompoundTest(Base):
+    def test_compound_ask_not_direct(self):
+        self.assertEqual(self.size("play Animals on spotify"), "direct")
+        for text in ("play Animals\non spotify", "play Animals on spotify; pause spotify",
+                     "play Animals on spotify then pause spotify", "play Animals and also Meddle on spotify",
+                     "pause the music in the Kitchen. Turn it up", "pause the music in the Kitchen? Turn it up",
+                     "play " + "x" * 200 + " on spotify"):
+            with self.subTest(text=text[:60]):
+                self.assertNotEqual(self.size(text), "direct")
+
+    def test_200_characters_is_still_direct(self):
+        text = "play " + "x" * 184 + " on spotify"
+        self.assertEqual((len(text), self.size(text)), (200, "direct"))
+
+
+class RunNoShellTest(Base):
+    def test_run_direct_no_shell(self):
+        marker = self.root / "ran"
+        value = f"a; touch {marker} $(touch {marker}) {{python}} b c"
+        entry = {"command": ["{python}", "-c", "import json, sys; print(json.dumps(sys.argv[1:]))", "q={q}", "d={d?}"],
+                 "timeout": 15}
+        ok, out, _ = task_size.run_direct(entry, {"q": value})
+        self.assertEqual((ok, json.loads(out)), (True, ["q=" + value]))
+        self.assertFalse(marker.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
