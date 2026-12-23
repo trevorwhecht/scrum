@@ -1477,6 +1477,17 @@ SHOP_ENDED = "requeue: shop session ended without a PR"  # serve.py cloud_tick's
 REQUEUE_MARKS = ("priority", "by", "needs", "setup", "added")  # the claimed line's markers a new requeue line keeps; its id moves too (requeue_job)
 
 
+def _one_line_request(raw: str) -> str:
+    """A feature.md text joined onto one backlog line, never cut to ITEM_MAX. When the join would hide the lane its own
+    `Lane:` line pins (body text follows it, no sentence end stands before it), the line before gets a full stop, so
+    feature_text still reads the clause (job 3135)."""
+    pinned = lambda text: header_in(feature_text(text), "Lane", LANES)
+    text = clean(raw, None)
+    if pinned(text) != pinned(raw):
+        text = clean(re.sub(r"(?<=[^.!?;\s])\s*\n(?=Lane:)", ".\n", raw), None)
+    return text
+
+
 def requeue_job(root, job, folder, feature):
     """Put an aborted job's item back on the backlog: its claimed line reopened in place when there is no feature.md,
     else a new line with feature.md's whole text, even over ITEM_MAX (the title with neither), the job's points
@@ -1497,7 +1508,7 @@ def requeue_job(root, job, folder, feature):
             spec_path(root, claimed["text"]).parent.mkdir(exist_ok=True)
             os.replace(folder / "spec.md", spec_path(root, claimed["text"]))
     else:
-        text = clean(drop_held(feature.read_text()) if feature.exists() else job["title"], None) or job["title"]  # never cut to ITEM_MAX
+        text = _one_line_request(drop_held(feature.read_text()) if feature.exists() else job["title"]) or job["title"]
         reason = str(job.get("reason") or "")
         if job.get("shop") and (MAIN_MAC_RE.search(reason) or reason == SHOP_ENDED) \
                 and header_in(feature_text(text), "Runs on", RUNS_ON) != "main":

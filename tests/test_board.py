@@ -5334,6 +5334,21 @@ class BoardTest(unittest.TestCase):
         key = hashlib.sha1("Add rora basics #ab12".encode()).hexdigest()[:12]  # the loop guard's key counts the copied needs
         self.assertEqual(self.by_id()[job_id]["requeued"], key)
 
+    def test_requeue_keeps_the_header_lane_of_a_multi_line_feature(self):
+        """Job 3135: the header line above a body still pins its lane once the file is joined onto one backlog line."""
+        for lane, line in (("simple \u2014 mechanical", "Lane: simple \u2014 mechanical"), ("task", "Lane: task"),
+                           ("bigboy", "Lane: bigboy")):
+            _, lines = self.requeued(f"# Sort checks\n\nLane: {lane}\nComplex: no\n\n## Why\n\nThey run late\n")
+            self.assertEqual(lines[-1], f"- [ ] # Sort checks. Lane: {lane} Complex: no ## Why They run late")
+            feature = board.feature_text(board.read_backlog(self.root)[1][-1]["text"])
+            self.assertEqual(feature.splitlines()[1:], [line, "Complex: no"], lane)
+
+    def test_requeue_adds_a_stop_only_where_the_lane_needs_one(self):
+        for feature, want in (("Sort checks\nLane: fast\n", "- [ ] Sort checks Lane: fast"),
+                              ("Sort checks.\nLane: fast\nThey run\nLane: task\nlate\n",
+                               "- [ ] Sort checks. Lane: fast They run. Lane: task late")):
+            self.assertEqual(self.requeued(feature)[1][-1], want)
+
     def test_requeue_with_no_claimed_line_adds_no_marker(self):
         _, lines = self.requeued("Add rora basics\n", claimed="- [x] Other item {#othr} {p:4} {by:t} → 999-other")
         self.assertEqual(lines, ["# Backlog", "- [x] Other item {#othr} {p:4} {by:t} → 999-other", "- [ ] Add rora basics"])
@@ -22838,7 +22853,8 @@ class SyncLaneHealTest(unittest.TestCase):
 
     def test_no_header_leaves_lane_unset(self):
         job_id = self.job()
-        self.assertIsNone(self.synced_lane(job_id))
+        board.cmd_sync(self.root, job_id)
+        self.assertNotIn("lane", board.find(board.read_board(self.root), job_id))
 
     def test_set_lane_is_left_unchanged(self):
         job_id = self.job("Do it\nLane: simple\n", "Promoted to standard: sensitive path\n")
