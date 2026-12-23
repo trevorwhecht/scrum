@@ -11470,9 +11470,14 @@ def cached_machine_status():
 
 
 SHOP_STATS_TTL = 30  # seconds between background reads of the shop Macs' RAM and load; /api/machine never waits on ssh
-# shop.PROBE_CMD's load lines and the last boot (kern.boottime, job 1994), free RAM, then the shop home volume's free
-# disk (df's last line, column 4: KiB available)
-SHOP_STATS_CMD = 'sysctl -n vm.loadavg hw.ncpu kern.boottime; memory_pressure -Q; df -k "$HOME"'
+# shop.PROBE_CMD's load lines and the last boot (kern.boottime, job 1994), swap, RAM size and vm pressure (job 3098: its
+# own sysctl call, so the load lines keep their place), free RAM, then the shop home volume's free disk (df's last line,
+# column 4: KiB available)
+SHOP_STATS_CMD = ('sysctl -n vm.loadavg hw.ncpu kern.boottime; '
+                  'sysctl -n vm.swapusage hw.memsize kern.memorystatus_vm_pressure_level; memory_pressure -Q; df -k "$HOME"')
+# vm.swapusage's `used = <MiB>M` line, then hw.memsize (bytes) and the pressure level (1, 2 or 4), each on its own line:
+# board.swap_used_pct's and board.vm_pressure_level's readings, from the shop
+SHOP_SWAP_RE = re.compile(r"used = ([\d.]+)M[^\n]*\n(\d+)[ \t]*$(?:\n(\d+)[ \t]*$)?", re.M)
 SHOP_STATS = {"at": None, "busy": False, "value": []}  # at: time.monotonic() the last refresh ended
 SHOP_STATS_LOCK = threading.Lock()
 
@@ -11488,12 +11493,15 @@ def shop_stats():
 
 
 def refresh_shop_stats():
-    """{"name", "free_ram_pct", "cpu_load_pct", "cpu_cores", "free_disk_gb", "boot_at", "at"} per shop.workers() worker
-    from one shop.run each: memory_pressure's free RAM %, the 1-minute load as a % of all cores (board.cpu_load_pct's
-    unit), the core count, the shop home volume's free GB (the Available column of df -k's last line, after its
+    """{"name", "free_ram_pct", "cpu_load_pct", "cpu_cores", "swap_pct", "vm_pressure", "free_disk_gb", "boot_at", "at"}
+    per shop.workers() worker from one shop.run each: memory_pressure's free RAM %, the 1-minute load as a % of all
+    cores (board.cpu_load_pct's unit), the core count, swap in use as a % of RAM (1 place) and the kernel vm pressure
+    level (SHOP_SWAP_RE; job 3098), the shop home volume's free GB (the Available column of df -k's last line, after its
     Filesystem header, x 1024 / 1e9, 1 place; job 1550), its last boot in epoch seconds (board.parse_boottime of
     kern.boottime's line; cooldown_boot_end reads it, job 1994) and time.time() of the read. An unreadable value is null; a worker with neither a
-    RAM nor a CPU reading is unreachable and is re-read only after shop.DOWN_TTL, as shop.probe backs off a sleeping Mac."""
+    RAM nor a CPU reading is unreachable and is re-read only after shop.DOWN_TTL, as shop.probe backs off a sleeping Mac.
+    Each refresh that reads its workers ends with shop_limit_tick (job 3098); a failing one prints
+    `watchdog: shop limit: <error>` and the readings still land."""
     try:
         old, value = {e["name"]: e for e in SHOP_STATS["value"]}, []
         for w in shop.workers():
@@ -11513,15 +11521,37 @@ def refresh_shop_stats():
                 disk = round(int(lines[-1].split()[3]) * 1024 / 1e9, 1) if head is not None and head < len(lines) - 1 else None
             except (IndexError, ValueError):
                 disk = None
+            swap = SHOP_SWAP_RE.search(out)
             value.append({"name": w.alias, "free_ram_pct": float(ram.group(1)) if ram else None,
                           "cpu_load_pct": round(load / cores * 100, 1) if load is not None and cores else None,
-                          "cpu_cores": cores, "free_disk_gb": disk, "boot_at": board.parse_boottime(out),
-                          "at": time.time()})
+                          "cpu_cores": cores,
+                          "swap_pct": round(float(swap[1]) * 1048576 / int(swap[2]) * 100, 1) if swap and int(swap[2]) else None,
+                          "vm_pressure": int(swap[3]) if swap and swap[3] else None,
+                          "free_disk_gb": disk, "boot_at": board.parse_boottime(out), "at": time.time()})
         with SHOP_STATS_LOCK:
             SHOP_STATS["value"] = value
+        try:
+            shop_limit_tick(value)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: shop limit: {e}", file=sys.stderr, flush=True)
     finally:
         with SHOP_STATS_LOCK:
             SHOP_STATS.update(at=time.monotonic(), busy=False)
+
+
+def shop_limit_tick(value):
+    """Job 3098: one shoplimit.update step per shop.workers() worker from refresh_shop_stats' `value` entries (a worker
+    with no entry, or an unreachable one whose readings are null, holds its limit), its workers.txt max as the ceiling
+    and board.shop_jobs_by_worker's count as running. Writes board.shop_limit_path() only on a change and prints one
+    `shop limit: <alias> <old or -> -> <new>: <why>` line per start or move. Under unittest it runs only with
+    SCRUM_REGISTRY set, so no test writes the real file."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return
+    workers, on = shop.workers(), board.shop_jobs_by_worker()
+    _, moves = shoplimit.update(board.shop_limit_path(), {e["name"]: e for e in value}, time.time(),
+                                {w.alias: w.max for w in workers}, {w.alias: on[w.alias] for w in workers})
+    for alias, old, new, why in moves:
+        print(f"shop limit: {alias} {'-' if old is None else old} -> {new}: {why}", flush=True)
 
 
 HISTORY_EVERY = 60  # seconds between two sparkline samples of one machine

@@ -3278,6 +3278,9 @@ class ServeTest(unittest.TestCase):
         saved = dict(s.SHOP_STATS)
         s.SHOP_STATS.update({"at": None, "busy": False, "value": [], **state})
         self.addCleanup(lambda: (s.SHOP_STATS.clear(), s.SHOP_STATS.update(saved)))
+        tick = mock.patch.object(s, "shop_limit_tick")  # job 3098: test_serve_shop.py covers it; no shop-limit.json here
+        tick.start()
+        self.addCleanup(tick.stop)
 
     def test_shop_stats_reads_each_worker_and_backs_off_a_down_one(self):
         s = self.serve
@@ -3295,12 +3298,14 @@ class ServeTest(unittest.TestCase):
         with mock.patch.object(s.shop, "workers", return_value=workers), mock.patch.object(s.shop, "run", side_effect=run), \
                 mock.patch.object(s.time, "time", return_value=1000.0) as clock:
             s.refresh_shop_stats()
-            self.assertEqual(s.SHOP_STATS["value"], [
-                {"name": "shopmac", "free_ram_pct": 41.0, "cpu_load_pct": 150.0, "cpu_cores": 4, "free_disk_gb": 12.5,
-                 "boot_at": None, "at": 1000.0},
-                {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": None, "cpu_cores": None, "free_disk_gb": None,
-                 "boot_at": None, "at": 1000.0}])
-            cmd = 'sysctl -n vm.loadavg hw.ncpu kern.boottime; memory_pressure -Q; df -k "$HOME"'  # job 1994: kern.boottime
+            self.assertEqual(s.SHOP_STATS["value"], [  # job 3098: swap_pct and vm_pressure, null with no swap lines
+                {"name": "shopmac", "free_ram_pct": 41.0, "cpu_load_pct": 150.0, "cpu_cores": 4, "swap_pct": None,
+                 "vm_pressure": None, "free_disk_gb": 12.5, "boot_at": None, "at": 1000.0},
+                {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": None, "cpu_cores": None, "swap_pct": None,
+                 "vm_pressure": None, "free_disk_gb": None, "boot_at": None, "at": 1000.0}])
+            cmd = ('sysctl -n vm.loadavg hw.ncpu kern.boottime; '  # job 1994: kern.boottime
+                   'sysctl -n vm.swapusage hw.memsize kern.memorystatus_vm_pressure_level; '  # job 3098
+                   'memory_pressure -Q; df -k "$HOME"')
             self.assertEqual(calls, [(cmd, 10, "shopmac"), (cmd, 10, "mac2")])
             self.assertFalse(s.SHOP_STATS["busy"])
             calls.clear()
@@ -3314,8 +3319,8 @@ class ServeTest(unittest.TestCase):
             s.refresh_shop_stats()
             self.assertEqual([c[2] for c in calls], ["shopmac", "mac2"])
             self.assertEqual(s.SHOP_STATS["value"][1],
-                             {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": 12.5, "cpu_cores": 8, "free_disk_gb": None,
-                              "boot_at": None, "at": 1300.0})
+                             {"name": "mac2", "free_ram_pct": None, "cpu_load_pct": 12.5, "cpu_cores": 8, "swap_pct": None,
+                              "vm_pressure": None, "free_disk_gb": None, "boot_at": None, "at": 1300.0})
         with mock.patch.object(s.shop, "workers", return_value=workers), \
                 mock.patch.object(s.shop, "run", side_effect=KeyError("boom")):
             with self.assertRaises(KeyError):
