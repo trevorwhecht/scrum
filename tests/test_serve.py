@@ -3278,9 +3278,11 @@ class ServeTest(unittest.TestCase):
         saved = dict(s.SHOP_STATS)
         s.SHOP_STATS.update({"at": None, "busy": False, "value": [], **state})
         self.addCleanup(lambda: (s.SHOP_STATS.clear(), s.SHOP_STATS.update(saved)))
-        tick = mock.patch.object(s, "shop_limit_tick")  # job 3098: test_serve_shop.py covers it; no shop-limit.json here
-        tick.start()
-        self.addCleanup(tick.stop)
+        # job 3098: test_serve_shop.py covers shop_limit_tick; no shop-limit.json here, and no view a watchdog test's own
+        # background refresh left (it runs the real tick under this class's temp SCRUM_REGISTRY)
+        for p in (mock.patch.object(s, "shop_limit_tick"), mock.patch.object(s, "SHOP_LIMIT_VIEW", {})):
+            p.start()
+            self.addCleanup(p.stop)
 
     def test_shop_stats_reads_each_worker_and_backs_off_a_down_one(self):
         s = self.serve
