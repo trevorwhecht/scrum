@@ -18443,6 +18443,42 @@ class ProcessHealthTest(unittest.TestCase):
         self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])
 
+    def test_mac_permission_ask_not_resume_abort_stop(self):
+        self.board(("101-alpha", "done", "standard", None, "merged"), ("102-beta", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha", "102-beta")
+        self.lines("questions.log", [
+            {"job": j, "kind": "ask", "question": q,
+             "options": [{"command": f"resume {j}"}, {"command": f"abort {j}"}]}
+            for j, q in (("101-alpha", board.MAC_PERMISSION + "Terminal needs access."), ("102-beta", "something else broke"))])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (1, ["102-beta"]))
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha", "102-beta"])
+
+    def test_for_later_planned_approval_is_not_a_stop(self):
+        ids = ("101-a", "102-b", "103-c", "104-d", "105-e", "106-f", "107-g")
+        self.board(*[(i, "done", "standard", None, "merged") for i in ids])
+        self.digest("001", *ids)
+        later = "# T\nFor later: yes\n\n## Problem\nx\n"
+        for i, text in (("101-a", later), ("102-b", "# T\nLane: fast\n"), ("103-c", later), ("104-d", later),
+                        ("105-e", "# T\n\n## Problem\nFor later: yes\n"), ("106-f", later)):
+            self.put(f"jobs/{i}/feature.md", text)
+        appr = lambda i, *extra: {"job": i, "kind": "ask", "question": "Approve the plan?",
+                                  "options": [{"command": f"approve {i}"}, {"command": f"abort {i} --cascade"},
+                                              *({"command": c} for c in extra)]}
+        blocked = lambda i: {"job": i, "kind": "ask", "question": "blocked: x",
+                             "options": [{"command": f"resume {i}"}, {"command": f"abort {i}"}]}
+        self.lines("questions.log", [
+            appr("101-a"), blocked("101-a"),          # first skipped, later counted
+            appr("102-b"),                            # no header
+            blocked("103-c"), appr("103-c"),          # approve ask is not first
+            appr("104-d", f"rework 104-d"),           # third option
+            appr("105-e"),                            # header below heading
+            appr("107-g"),                            # no feature.md
+            {**appr("106-f"), "auto": True}, appr("106-f")])  # auto line is first ask, second counts
+        m = self.run_health("001")["metrics"]
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-a", "102-b", "103-c", "104-d", "105-e", "106-f", "107-g"])
+        self.assertEqual(m["stops_per_job"]["value"], 1.14)  # 8 hits over 7 jobs: 103-c counts twice
+
     def test_spent_ask_after_sign_out_is_not_a_stop(self):
         """Digest 076's jobs 105 and 713: a spent ask whose run log holds only the sign-out line is no stop."""
         ids = ("101-a", "102-b", "103-c")

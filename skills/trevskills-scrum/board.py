@@ -4320,6 +4320,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
     pulse.log (unused_windows skips a window whose pulse lines all have Auto continue off in every project) and
     board.json; a window counts only in the first digest, across projects, that flags it (windows_flagged_path); each carries the previous digest's value and a flag ("worse", "over twice" or null). A missing or
     broken input counts 0. auto_stalls ({"value", "jobs"}, no limit or flag) counts the auto stall lines of those jobs.
+    A For later job's first ask, when it offers only approve and abort, is its planned approval: no stops_per_job hit.
+    A macOS permission ask (MAC_PERMISSION) is no resume_abort_stops hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
     root = Path(root)
@@ -4357,6 +4359,10 @@ def cmd_process_health(root, digest_id: str) -> dict:
             open_ask.pop(q.get("job"), None)
         elif q.get("kind") == "ask":
             open_ask[q.get("job")] = i
+    first_ask = {}  # job -> index of its first ask line in the whole log, skipped lines included
+    for i, q in enumerate(qlines):
+        if q.get("kind") == "ask" or q.get("kind") is None and "question" in q:
+            first_ask.setdefault(q.get("job"), i)
     for i, q in enumerate(qlines):
         job, kind = q.get("job"), q.get("kind")
         if i in answered:
@@ -4373,7 +4379,13 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue  # every machine wait clears on its own (serve.py, cmd_ready), like an auto line
         if kind == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") and _spent_signed_out(root, job, q.get("runlog")):
             continue  # job 2793: a sign-out clears with a login, not a decision, like a machine wait
-        if not (kind == "stall" == last.get(job)):
+        planned = False  # a For later job's first ask, approve/abort only: the planned approval, no stop
+        if first_ask.get(job) == i and kind in (None, "ask") and isinstance(q.get("options"), list):
+            cmds = [str(o.get("command") or "") if isinstance(o, dict) else "" for o in q["options"]]
+            planned = any(c.startswith("approve ") for c in cmds) and any(c.startswith("abort ") for c in cmds) \
+                and all(c.startswith(("approve ", "abort ")) for c in cmds) \
+                and header_value(root / "jobs" / str(job) / "feature.md", "For later", ("yes",)) == "yes"
+        if not planned and not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
         if HEALTH_WAITING_RE.search(str(q.get("reason") or q.get("question") or "")):
@@ -4382,9 +4394,9 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         opts = q.get("options") if isinstance(q.get("options"), list) else []
         question = str(q.get("question") or "")
-        if not question.startswith("auto-resume spent in ") and \
+        if not question.startswith(("auto-resume spent in ", MAC_PERMISSION)) and \
                 resume_abort_only([str(o.get("command") or "") if isinstance(o, dict) else None for o in opts]):
-            hits["resume_abort_stops"].append(job)  # serve.py SPENT: a retry-limit ask is a stop, not a resume/abort one
+            hits["resume_abort_stops"].append(job)  # serve.py SPENT: a retry-limit ask is a stop, not a resume/abort one; a macOS permission ask only a person at the Mac clears
         if unreadable_question(question):
             hits["unreadable_asks"].append(job)
     for e in _health_file(d / "pipeline-fit.json", dict).get("jobs") or []:
