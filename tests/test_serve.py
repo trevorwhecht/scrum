@@ -24801,7 +24801,11 @@ class FreeResetScanTickTest(unittest.TestCase):
         self.addCleanup(p.stop)
         os.environ.pop("SCRUM_USAGE", None)
         self.main = serve.board.accounts()[0]
+        deadline = time.time() + 30  # a scan an earlier test's watchdog step started may still be running
+        while serve.FREE_RESET_SCANNING and time.time() < deadline:
+            time.sleep(0.01)
         for d in (serve.FREE_RESET_SCANNING, serve.FREE_RESET_SCANNED):
+            d.clear()  # a mark left behind would make this test's first tick skip that account
             self.addCleanup(d.clear)
 
     def one(self, held, stored=None):

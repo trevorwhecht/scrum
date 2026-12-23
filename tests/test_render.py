@@ -857,12 +857,29 @@ class RenderChromeTest(unittest.TestCase):
         holds = [l for l in log if " hold: " in l]
         self.assertTrue(holds and all("1 request held" in l for l in holds), log)
 
+    def _click_waits_for_held(self, want):
+        """render._click that returns once the click's `want` requests are paused: a loaded machine can take longer
+        than render.BUSY_WITHIN to send them."""
+        click = render._click
+
+        def waited(cdp, *args):
+            before = len(cdp.held)
+            text = click(cdp, *args)
+            events, deadline = [], time.monotonic() + 30
+            while text is not None and len(cdp.held) - before < want and time.monotonic() < deadline:
+                if (ev := cdp.event(0.05)) is not None:
+                    events.append(ev)
+            cdp.events.extend(events)
+            return text
+        return mock.patch.object(render, "_click", waited)
+
     def test_busy_probe_skips_risky_and_requestless_buttons(self):
         page, lines, log = self._busy_render("/busy-skip")
         self.assertEqual((page["status"], page["fails"], lines), ("ok", [], []))
         self.assertEqual(self.srv.hits, [])  # Delete order and Pay now are never clicked, Saved is disabled
         self.assertFalse([l for l in log if " hold: " in l], log)  # Show more starts no request: not checked
-        code, _, err = run_main([self.url, str(self.out), "/busy-nav"])  # never retried: a hang must fail, not skip
+        with self._click_waits_for_held(2):  # the fetch and the reload
+            code, _, err = run_main([self.url, str(self.out), "/busy-nav"])  # never retried: a hang must fail, not skip
         page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
         log = (self.out / "console.log").read_text().splitlines()
         self.assertEqual((code, page["status"], page["fails"]), (0, "ok", []), err)  # held reload: no hang, no check
