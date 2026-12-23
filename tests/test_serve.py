@@ -28967,3 +28967,10 @@ class ConfirmServeTest(unittest.TestCase):
         later = time.time() + 86400
         self.assertFalse(self.serve.auto_answer_candidate(job, later))
         self.assertFalse(self.serve.stuck_eligible(self.root, job, later, None, later))
+
+    def test_answer_while_cooling_down(self):
+        card = self.board.cmd_confirm_scan(self.root)["new"][0]
+        with mock.patch.object(self.board, "cooling_down", return_value=True):  # an answer starts no session
+            code, out = self.route(f"/jobs/{card}/answer", {"key": "a"})
+        self.assertEqual(code, 200, out)
+        self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", self.backlog())

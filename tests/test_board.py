@@ -23161,3 +23161,64 @@ class ConfirmTagTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout)["answer"], "the 3 in the photo")
         self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", (self.root / "backlog.md").read_text())
+
+    def test_marker_after_prose_keeps_every_position(self):
+        g = board.loose_item("- [ ] Text {#abcd} prose {confirm: Q? | yes} {by:t} <!-- why -->")  # ITEM_RE decides
+        self.assertEqual((g[2], g[3], g[8], g[11], g[12]), ("Text {#abcd} prose", None, "t", "why", "Q? | yes"))
+
+    def test_inline_tag_and_other_markers(self):
+        self.backlog("- [ ] Ask {confirm: Which glue?} then buy it {#ab12} {p:4} {needs #cd34} {by:t}",
+                     "- [ ] Buy glue {p:3} {confirm: Which glue? | wood glue}", "- [ ] Glue stand-in {#cd34}")
+        self.assertEqual([p["where"] for p in board.confirm_places(self.root)], ["backlog.md {#ab12}", "backlog.md line 4"])
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.assertEqual(board.find(board.read_board(self.root), card)["confirm"]["answers"], {"a": "wood glue", "b": None})
+        board.cmd_confirm_answer(self.root, card, "a")
+        self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n\n"
+                         "- [ ] Ask wood glue then buy it {#ab12} {p:4} {needs #cd34} {by:t}\n"
+                         "- [ ] Buy glue wood glue {p:3}\n- [ ] Glue stand-in {#cd34}\n")
+
+    def test_bare_tag_safe_answer_says_not_confirmed(self):
+        self.backlog("- [ ] Paint the sign {#gh78} {confirm: What colour is the sign?}")
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        board.cmd_confirm_answer(self.root, card, "a")
+        self.assertIn("- [ ] Paint the sign not confirmed: What colour is the sign? {#gh78}", (self.root / "backlog.md").read_text())
+        self.assertEqual(board.confirm_places(self.root), [])
+
+    def test_answer_refusals(self):
+        self.backlog(self.LINE)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        plain = board.cmd_new(self.root, "Plain job")
+        for job_id, answer in ((plain, "x"), (card, "   "), (card, "x" * (board.ITEM_MAX + 1))):
+            with self.subTest(job_id=job_id, answer=answer[:5]), self.assertRaises(SystemExit):
+                board.cmd_confirm_answer(self.root, job_id, answer)
+        self.assertIn(self.LINE, (self.root / "backlog.md").read_text())
+        board.cmd_confirm_answer(self.root, card, "a")
+        with self.assertRaises(SystemExit):  # already closed: a second answer writes nothing
+            board.cmd_confirm_answer(self.root, card, "b")
+        self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", (self.root / "backlog.md").read_text())
+
+    def test_backlog_add_and_edit_raise_the_card(self):
+        self.backlog("- [ ] Plain item {#cd34}")
+        board.backlog_op(self.root, "add", text="Plain two")
+        self.assertEqual(self.cards(), [])
+        board.backlog_op(self.root, "edit", id="cd34", text="Plain item {confirm: Which one is it?}")
+        self.assertEqual([c["title"] for c in self.cards()], ["Confirm: Which one is it?"])
+        board.cmd_backlog_add(self.root, ["Order spoons {confirm: Which spoons do we own? | wood}"])
+        self.assertEqual(len(self.cards()), 2)
+
+    def test_scan_failure_never_fails_the_add(self):
+        self.backlog()
+        err = io.StringIO()
+        with mock.patch.object(board, "cmd_confirm_scan", side_effect=SystemExit("board.json is broken")), redirect_stderr(err):
+            board.backlog_op(self.root, "add", text="Order spoons {confirm: Which spoons?}")
+        self.assertIn("Order spoons {confirm: Which spoons?}", (self.root / "backlog.md").read_text())
+        self.assertIn("confirm-scan: board.json is broken", err.getvalue())
+
+    def test_answer_never_cuts_a_long_item(self):
+        long_line = "- [ ] " + "x" * (board.ITEM_MAX - 5) + " {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo}"
+        self.backlog(long_line)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, card, "a")
+        self.assertIn(long_line, (self.root / "backlog.md").read_text())
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
