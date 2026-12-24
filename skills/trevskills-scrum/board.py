@@ -7599,6 +7599,12 @@ def shop_limit_path() -> Path:
     return registry_path().parent / "shop-limit.json"
 
 
+def mac_limit_path() -> Path:
+    """mac-limit.json beside projects.json (SCRUM_MAC_LIMIT overrides it): this Mac's session and heavy job limits
+    (job 3138), kept by serve.py's mac_limit_tick through shoplimit.update_mac; session_limit and heavy_limit read it."""
+    return Path(os.environ.get("SCRUM_MAC_LIMIT") or registry_path().parent / "mac-limit.json")
+
+
 NO_GIT_RE = re.compile(r"^- Git: *none\s*$", re.M | re.I)
 RUNS_ON_MAIN_RE = re.compile(r"^- Runs on: *main\s*$", re.M | re.I)
 EDIT_KINDS = "edit-reel|edit-animation|edit-vector|edit-photo|edit-embroidery"
@@ -10491,8 +10497,43 @@ def light_job(root, job: dict, project_light=None) -> bool:
         or _ask_only_ops_data(root, job)
 
 
-HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac
+HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac.
+#                   Job 3138: the start and no-file value of heavy_limit, which serve.py's mac_limit_tick moves
+HEAVY_PER_MAC_MAX = 4  # job 3138: the highest heavy_limit climbs to (the shop's most, shop.AUTO_CEILING // 2)
 SHOP_HEAVY_PER_WORKER = 1  # the fewest heavy jobs one shop worker runs at once: shoplimit.heavy_slots' floor (job 3098)
+
+
+def mac_limits() -> dict:
+    """{"sessions": state, "heavy": state} from mac_limit_path() (shoplimit.next_limit states; job 3138); {} when the
+    file is missing, unreadable or not a JSON object, and a record that is not an object is left out. Under unittest
+    it reads only with SCRUM_REGISTRY or SCRUM_MAC_LIMIT set, so no test reads the real file (as serve.shop_limits)."""
+    if "unittest" in sys.modules and not (os.environ.get("SCRUM_REGISTRY") or os.environ.get("SCRUM_MAC_LIMIT")):
+        return {}
+    try:
+        data = json.loads(mac_limit_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def _mac_limit(name):
+    """The stored limit of mac_limits()[name], or None when missing or not a positive int."""
+    v = mac_limits().get(name, {}).get("limit")
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 1 else None
+
+
+def session_limit() -> int:
+    """How many headless sessions this Mac runs at once (job 3138): the stored session limit clamped to WARN_SESSIONS
+    .. MAX_SESSIONS, or MAX_SESSIONS with none. A limit under the live count refuses new starts only."""
+    v = _mac_limit("sessions")
+    return MAX_SESSIONS if v is None else max(WARN_SESSIONS, min(v, MAX_SESSIONS))
+
+
+def heavy_limit() -> int:
+    """How many heavy jobs this Mac runs at once (job 3138): the stored heavy limit clamped to 1 .. HEAVY_PER_MAC_MAX,
+    or HEAVY_PER_MAC with none."""
+    v = _mac_limit("heavy")
+    return HEAVY_PER_MAC if v is None else max(1, min(v, HEAVY_PER_MAC_MAX))
 
 
 def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:

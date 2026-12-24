@@ -421,5 +421,126 @@ class OverLimitTest(unittest.TestCase):
         self.assertIsInstance(shoplimit.LOCK, type(threading.Lock()))
 
 
+MAC_ROOM = {"free_ram_pct": 60.0, "cpu_load_pct": 80.0, "swap_pct": 5.0, "vm_pressure": 1, "swap_pressing": False}
+MAC_TIGHT = {**MAC_ROOM, "free_ram_pct": 15.0}  # under board.MIN_FREE_RAM_PCT
+
+
+class MacLimitTest(unittest.TestCase):
+    """Job 3138: this Mac's session and heavy job limits, each stepped by next_limit on its own (update_mac)."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = self.tmp / "mac-limit.json"
+
+    def feed(self, values, start, end, running, step=30, stale=0):
+        """update_mac with one reading of `values` every `step` s from start to end (both included), read `stale` s
+        before each now. Returns {name: [(now, limit, why)]} for every move."""
+        moves, now = {"sessions": [], "heavy": []}, start
+        while now <= end:
+            _, moved = shoplimit.update_mac(self.path, {**values, "at": now - stale}, now, running)
+            for name, _old, new, why in moved:
+                moves[name].append((now, new, why))
+            now += step
+        return moves
+
+    def store(self, **states):
+        self.path.write_text(json.dumps(states))
+
+    def limits(self):
+        return {k: v["limit"] for k, v in json.loads(self.path.read_text()).items()}
+
+    def test_mac_limits_raise_one_step_while_full(self):
+        """The heavy limit starts at HEAVY_PER_MAC (2) and climbs 3, 4, one step per SETTLE_S of room while that many
+        heavy jobs run, never past HEAVY_PER_MAC_MAX (4); the session limit starts and stays at MAX_SESSIONS (14)."""
+        self.assertEqual((board.HEAVY_PER_MAC, board.HEAVY_PER_MAC_MAX, board.MAX_SESSIONS, board.WARN_SESSIONS), (2, 4, 14, 3))
+        moves = self.feed(MAC_ROOM, T0, T0 + 600, {"sessions": 14, "heavy": 2})
+        self.assertEqual([m[:2] for m in moves["heavy"]], [(T0, 2), (T0 + 600, 3)])
+        self.assertTrue(moves["heavy"][1][2].startswith("raised to 3: 10 min with room"), moves["heavy"][1][2])
+        self.assertEqual([m[:2] for m in moves["sessions"]], [(T0, 14)])
+        self.assertEqual(self.feed(MAC_ROOM, T0 + 630, T0 + 1800, {"sessions": 14, "heavy": 2}), {"sessions": [], "heavy": []},
+                         "not full: 2 heavy jobs under a limit of 3")
+        moves = self.feed(MAC_ROOM, T0 + 1830, T0 + 6000, {"sessions": 14, "heavy": 9})
+        self.assertEqual([m[:2] for m in moves["heavy"]], [(T0 + 1830, 4)], "full again: 4, and never past it")
+        self.assertEqual((moves["sessions"], self.limits()), ([], {"sessions": 14, "heavy": 4}))
+
+        lowered = {"limit": 5, "since": T0 - 5000, "why": "lowered to 5: x", "at": T0 - 5000, "peak": 14, "blocked": {}}
+        with self.subTest("a lowered session limit climbs back one step per SETTLE_S while full"):
+            self.store(sessions=lowered, heavy={**lowered, "limit": 1})
+            moves = self.feed(MAC_ROOM, T0, T0 + 1200, {"sessions": 99, "heavy": 99})
+            self.assertEqual([m[:2] for m in moves["sessions"]], [(T0 + 600, 6), (T0 + 1200, 7)])
+            self.assertEqual([m[:2] for m in moves["heavy"]], [(T0 + 600, 2), (T0 + 1200, 3)])
+        with self.subTest("never past MAX_SESSIONS"):
+            self.store(sessions={**lowered, "limit": 13})
+            moves = self.feed(MAC_ROOM, T0, T0 + 7200, {"sessions": 99, "heavy": 0})
+            self.assertEqual([m[:2] for m in moves["sessions"]], [(T0 + 600, 14)])
+        with self.subTest("not full: 4 live under a limit of 5"):
+            self.store(sessions=lowered, heavy={**lowered, "limit": 2})
+            self.assertEqual(self.feed(MAC_ROOM, T0, T0 + 7200, {"sessions": 4, "heavy": 1}), {"sessions": [], "heavy": []})
+        with self.subTest("under a blocked entry"):
+            self.store(sessions={**lowered, "blocked": {"6": T0 + 5000}}, heavy={**lowered, "limit": 2, "blocked": {"3": T0 + 5000}})
+            self.assertEqual(self.feed(MAC_ROOM, T0, T0 + 4980, {"sessions": 99, "heavy": 99}), {"sessions": [], "heavy": []})
+        for name, values, stale in (("stale reading", MAC_ROOM, 121), ("no CPU reading", {**MAC_ROOM, "cpu_load_pct": None}, 0),
+                                    ("no swap reading", {**MAC_ROOM, "swap_pct": None}, 0)):
+            with self.subTest(name):
+                self.store(sessions=lowered, heavy={**lowered, "limit": 2})
+                self.assertEqual(self.feed(values, T0, T0 + 7200, {"sessions": 99, "heavy": 99}, stale=stale),
+                                 {"sessions": [], "heavy": []})
+                self.assertEqual(self.limits(), {"sessions": 5, "heavy": 2})
+
+    def test_mac_lower_steps_from_running(self):
+        """Two tight readings lower each limit to one under what runs (sessions never under WARN_SESSIONS, heavy never
+        under 1), block the old level for BLOCK_S, and hold with nothing running."""
+        for live, heavy, want in ((6, 2, {"sessions": 5, "heavy": 1}), (2, 9, {"sessions": 3, "heavy": 1}),
+                                  (0, 0, {"sessions": 14, "heavy": 2}), (20, 1, {"sessions": 13, "heavy": 1})):
+            with self.subTest(live=live, heavy=heavy):
+                self.path.unlink(missing_ok=True)
+                moves = self.feed(MAC_TIGHT, T0, T0 + 30, {"sessions": live, "heavy": heavy})
+                self.assertEqual([m[:2] for m in moves["sessions"]], [(T0, 14)] + ([(T0 + 30, want["sessions"])] if live else []))
+                self.assertEqual(self.limits(), want)
+                state = json.loads(self.path.read_text())["sessions"]
+                if live:
+                    self.assertEqual(moves["sessions"][1][2],
+                                     f"lowered to {want['sessions']}: free RAM 15% (under 20%) ({live} running)")
+                    self.assertEqual(state["blocked"]["14"], T0 + 30 + 1800, "the old level is blocked for BLOCK_S")
+                else:
+                    self.assertEqual(state["blocked"], {}, "nothing running: held, nothing blocked")
+        with self.subTest("a lower never goes up: limit 5 with 9 live goes to 4"):
+            self.store(sessions={"limit": 5, "since": T0 - 5000, "why": "w", "at": T0 - 5000, "peak": 14, "blocked": {}})
+            moves = self.feed(MAC_TIGHT, T0, T0 + 30, {"sessions": 9, "heavy": 0})
+            self.assertEqual([m[1] for m in moves["sessions"]], [4])
+        with self.subTest("one tight reading holds"):
+            self.path.unlink()
+            self.feed(MAC_TIGHT, T0, T0, {"sessions": 6, "heavy": 2})
+            self.assertEqual(self.limits(), {"sessions": 14, "heavy": 2})
+
+    def test_shop_defaults_unchanged(self):
+        """Every new next_limit argument defaults to the shop's behaviour: full is limit - 1 (the quick slot), a lower
+        is one step from the stored limit whatever runs."""
+        state, why = shoplimit.next_limit({"limit": 4, "since": T0 - 5000, "why": "w", "at": T0 - 5000, "peak": 4,
+                                           "blocked": {}, "bad_since": T0 - 30}, {**TIGHT, "at": T0}, T0, 8, 0)
+        self.assertEqual((state["limit"], why, state["blocked"]), (3, "lowered to 3: free RAM 15% (under 20%)", {"4": T0 + 1800}))
+
+    def test_check_mac_exit_codes(self):
+        """`shoplimit.py check-mac` exits 0 once either of this Mac's limits moved (raised or lowered), else 75, and never
+        writes the file."""
+        cases = ((None, 75), ("{not json", 75), ('{"sessions": {"limit": 14, "peak": 14}, "heavy": {"limit": 2}}', 75),
+                 ('{"heavy": {"limit": 3, "raised_at": 1000}}', 0), ('{"sessions": {"limit": 5, "lowered_at": 1000}}', 0),
+                 ('{"sessions": {"limit": 14, "raised_at": null}}', 75))
+        for text, code in cases:
+            with self.subTest(text=text):
+                self.path.unlink(missing_ok=True)
+                if text is not None:
+                    self.path.write_text(text)
+                    os.utime(self.path, ns=(1_000_000_000, 1_000_000_000))
+                out = subprocess.run([sys.executable, str(SKILL / "shoplimit.py"), "check-mac"], capture_output=True, text=True,
+                                     timeout=60, env={**os.environ, "SCRUM_REGISTRY": str(self.tmp / "projects.json")})
+                self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+                self.assertIn("mac-limit.json", out.stdout)
+                if text is None:
+                    self.assertFalse(self.path.exists())
+                else:
+                    self.assertEqual((self.path.read_text(), self.path.stat().st_mtime_ns), (text, 1_000_000_000))
+
+
 if __name__ == "__main__":
     unittest.main()
