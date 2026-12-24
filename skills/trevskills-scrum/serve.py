@@ -45,6 +45,7 @@ import board  # noqa: E402
 import buildlock  # noqa: E402
 import cloud_runner  # noqa: E402
 import jev  # noqa: E402
+import limit_reset as limit_reset_driver  # noqa: E402  (serve.py has its own limit_reset function)
 import render  # noqa: E402
 import replay  # noqa: E402
 import route  # noqa: E402
@@ -10428,32 +10429,143 @@ def signin_alert_tick(now: float, send=None, background=None) -> str | None:
     return None
 
 
-FREE_RESET_ALERT_PCT = 99  # free_reset_alert_tick: text once the account's weekly used % reaches this
+FREE_RESET_ALERT_PCT = 99.9  # free_reset_due: an account's weekly used % at which its held free reset is worth using
+FREE_RESET_ROOM_PCT = 95  # free_reset_due: another account under this weekly used % has room that would expire unused
+FREE_RESET_NEAR_S = 6 * 3600  # free_reset_due: this close to its expiry a held reset is used at any weekly used % above 0
+FREE_RESET_USE_LOCK = threading.Lock()  # free-reset-use.json's read-then-write
+FREE_RESET_THREAD = None  # the one drive thread (a drive runs at a time, off the pulse)
+FREE_RESET_KEY = None  # `<account> <expiry epoch>` of FREE_RESET_THREAD's drive
+
+
+def free_reset_due(account: str, now: float) -> bool:
+    """True when the account's held free weekly reset (board.free_reset_at) should be used now: its weekly used % (claude_usage)
+    is above 0 and the expiry is FREE_RESET_NEAR_S or less away (the reset is lost otherwise), or the weekly % is at least
+    FREE_RESET_ALERT_PCT, the expiry is before the week's end and no other account has weekly room (under
+    FREE_RESET_ROOM_PCT) whose week ends sooner, since that room expires first. An unknown or 0 figure is never due."""
+    end = board.free_reset_at(account, now)
+    u = claude_usage(now, account)
+    pct, week = u["weekly"], u["weekly_resets_at"]
+    if end is None or not board.is_num(pct) or pct <= 0:
+        return False
+    if end - now <= FREE_RESET_NEAR_S:
+        return True
+    if pct < FREE_RESET_ALERT_PCT or not board.is_num(week) or end >= week:
+        return False
+    for other in board.accounts():
+        if other.name == account:
+            continue
+        o = claude_usage(now, other.name)
+        if board.is_num(o["weekly"]) and o["weekly"] < FREE_RESET_ROOM_PCT and board.is_num(o["weekly_resets_at"]) \
+                and o["weekly_resets_at"] < week:
+            return False
+    return True
+
+
+def free_reset_failure_text(name: str, why: str, end: float) -> str:
+    """The text for a free weekly reset the scrum could not use (or could not check): Trevor clicks Reset before `end`."""
+    return (f"Could not use the free weekly reset on Claude {name}: {why}. Click Reset in the usage window before"
+            f" {datetime.fromtimestamp(end):%a %-I:%M %p}: https://claude.ai/settings/usage")
+
+
+def free_reset_use_load(path: Path) -> dict:
+    """free-reset-use.json: {"<account> <expiry epoch>": {"name", "end", "at", "pct", "outcome", "text"}}, {} when unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def free_reset_use_update(path: Path, key: str, **fields) -> dict:
+    """Merge fields into the key's record under FREE_RESET_USE_LOCK (re-read first), write atomically, return the record."""
+    with FREE_RESET_USE_LOCK:
+        data = free_reset_use_load(path)
+        rec = {**(data.get(key) if isinstance(data.get(key), dict) else {}), **fields}
+        data[key] = rec
+        path.parent.mkdir(parents=True, exist_ok=True)
+        board._write_json(path, data, indent=None)
+        return rec
+
+
+def free_reset_use_one(acc, key: str, end: float, pct: float, now: float, path: Path) -> None:
+    """The drive thread's body: limit_reset.use_free_reset, then the checks. It succeeded only when the driver returned None,
+    held_free_reset then answers 0 or an expiry other than `end`, and the weekly used % after board.refresh_usage is lower
+    than `pct`. Records the outcome and its text in free-reset-use.json (the tick sends it) and, on success, clears the entry."""
+    t0 = time.monotonic()
+    try:
+        why = limit_reset_driver.use_free_reset(acc)
+        after = None
+        if why is None:
+            later = now + (time.monotonic() - t0)
+            held = board.held_free_reset(acc, later)
+            if held is None:
+                why = "could not check the reset afterwards: " + board.FREE_RESET_WHY.get(acc.name, "no answer")
+            elif held != 0 and abs(held - end) < 1:
+                why = "the reset is still held after the dialog"
+            else:
+                board.refresh_usage(acc)
+                after = claude_usage(later, acc.name)["weekly"]
+                if not board.is_num(after) or after >= pct:
+                    why = f"the weekly usage did not fall ({round(pct)}% before, {'unknown' if after is None else str(round(after)) + '%'} after)"
+        if why is None:
+            set_free_reset(acc.name, None)
+            text = f"Used the free weekly reset on Claude {acc.name}. It was at {round(pct)}% for the week, now {round(after)}%."
+            free_reset_use_update(path, key, outcome="used", text=text)
+        else:
+            free_reset_use_update(path, key, outcome="failed", text=free_reset_failure_text(acc.name, why, end))
+    except Exception as e:  # the attempt stays recorded: a crash is a failure text, never a second drive
+        free_reset_use_update(path, key, outcome="failed", text=free_reset_failure_text(acc.name, f"error {type(e).__name__}", end))
 
 
 def free_reset_alert_tick(now: float, send=None, background=None) -> str | None:
-    """Text Trevor once per account and free weekly reset (board.free_reset_at) that ends the week early (its expiry before
-    claude_usage's weekly_resets_at; a passed window reads null) when that weekly used % reaches
-    FREE_RESET_ALERT_PCT, so he clicks Reset for free at once (Trevor 2026-12-07: burn it first, then reset). Only he can
-    click the web page's button (Claude in Chrome is refused on claude.ai Settings); a chat on that account can run /limit-reset. Sent texts are keyed `<account> <expiry epoch>` in
-    free-reset-alert.json beside pulse.log (stuck_mark). Returns the text sent inline, else None (one text a pulse)."""
+    """Use each account's held free weekly reset (board.free_reset_at) when free_reset_due, and text Trevor the outcome
+    (job 3115; before it the text only asked him to click Reset). Order, one text a pulse: (1) an attempt in
+    free-reset-use.json with no outcome and no live drive thread becomes a failure text; an outcome whose text is not yet in
+    free-reset-alert.json (key `use <account> <epoch>`) is sent, so a failed send is retried without driving again; (2) a
+    drive in flight ends the tick; (3) for a due account with no attempt for this expiry, board.held_free_reset is read live:
+    0 clears the entry quietly, None drives nothing and records nothing (inside FREE_RESET_NEAR_S one `click <key>` text asks
+    Trevor to click Reset), else the attempt is written before the drive starts on FREE_RESET_THREAD, one drive per account and
+    expiry, ever. Returns the text sent inline, else None."""
+    global FREE_RESET_THREAD, FREE_RESET_KEY
     path = board.pulse_path().with_name("free-reset-alert.json")
+    use_path = path.with_name("free-reset-use.json")
     try:
         sent = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         sent = {}
+    uses = free_reset_use_load(use_path)
+    live = FREE_RESET_THREAD is not None and FREE_RESET_THREAD.is_alive()
+    for key, rec in uses.items():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("outcome") is None and not (live and key == FREE_RESET_KEY):
+            rec = free_reset_use_update(use_path, key, outcome="failed", text=free_reset_failure_text(
+                rec.get("name", key.split()[0]), "the drive did not finish", rec.get("end", now)))
+        if rec.get("text") and f"use {key}" not in sent:
+            return alert_dispatch(path, now, f"{rec.get('name', key)} free reset outcome", rec["text"], f"use {key}", send, background)
+    if live:
+        return None
     for acc in board.accounts():
         end = board.free_reset_at(acc.name, now)
-        u = claude_usage(now, acc.name)
-        pct, week = u["weekly"], u["weekly_resets_at"]
         key = f"{acc.name} {int(end)}" if end is not None else ""
-        if not key or key in sent or not board.is_num(pct) or pct < FREE_RESET_ALERT_PCT \
-                or not board.is_num(week) or end >= week:
+        if not key or key in uses or not free_reset_due(acc.name, now):
             continue
-        text = (f"Claude {acc.name} is at {round(pct)}% for the week. Click Reset for free now, before"
-                f" {datetime.fromtimestamp(end):%a %-I:%M %p}: https://claude.ai/settings/usage"
-                f" or type /limit-reset in a chat on that account")
-        return alert_dispatch(path, now, f"{acc.name} free reset ready", text, key, send, background)
+        held = board.held_free_reset(acc, now)
+        if held == 0:
+            set_free_reset(acc.name, None)
+            continue
+        if held is None:
+            if end - now <= FREE_RESET_NEAR_S and f"click {key}" not in sent:
+                why = "could not check it: " + board.FREE_RESET_WHY.get(acc.name, "no answer")
+                return alert_dispatch(path, now, f"{acc.name} free reset unchecked", free_reset_failure_text(acc.name, why, end),
+                                      f"click {key}", send, background)
+            continue
+        pct = claude_usage(now, acc.name)["weekly"]
+        free_reset_use_update(use_path, key, name=acc.name, end=end, at=now, pct=pct, outcome=None, text=None)
+        FREE_RESET_KEY = key
+        FREE_RESET_THREAD = threading.Thread(target=free_reset_use_one, args=(acc, key, end, pct, now, use_path), daemon=True)
+        FREE_RESET_THREAD.start()
+        return None
     return None
 
 
