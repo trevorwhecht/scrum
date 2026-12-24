@@ -2620,7 +2620,7 @@ class ActionLogTest(unittest.TestCase):
                         scrum_add=lambda a: {"added": True, "id": "55-foo"}):
             r1 = mcp_bridge.call_tool("read", {"action": "scrum_job", "params": {"project": "Alpha", "job_id": "101-x"}})
             r2 = mcp_bridge.call_tool("scrum_waiting", {})
-            r3 = mcp_bridge.call_tool("act", {"action": "scrum_add", "params": json.dumps({"project": "Alpha", "text": "T"})})
+            mcp_bridge.call_tool("act", {"action": "scrum_add", "params": json.dumps({"project": "Alpha", "text": "T"})})
         self.assertEqual(r1, {"content": [{"type": "text", "text": json.dumps({"ok": 1}, indent=1)}], "isError": False})
         self.assertEqual(r2["content"][0]["text"], "héllo")
         lines = self.lines()

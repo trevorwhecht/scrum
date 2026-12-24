@@ -2415,6 +2415,25 @@ class Cross:
             self.assertIn(phrase, rule, phrase)
         self.assertEqual(digester.count("**Worked around.**"), 1)
 
+    def test_digest_phone_chat_audit(self):  # job 3140
+        digester = (ROOT / "agents" / "scrum-digester.md").read_text()
+        self.assertEqual(digester.count("**Phone chat.**"), 1)
+        self.assertLess(digester.index("**Worked around.**"), digester.index("**Phone chat.**"))
+        self.assertLess(digester.index("**Phone chat.**"), digester.index("**Backlog fallback.**"))
+        self.assertIn("`DIGEST_DIR/phone.md` when present", digester)
+        rule = digester[digester.index("**Phone chat.**"):digester.index("**Backlog fallback.**")]
+        for phrase in ("no `phone.md` means no proposal",
+                       "at most 2 kind `edit` proposals on the repo's `skills/trevskills-scrum/phone-chat-rules.md`",
+                       "`why` starting `Phone chat:`", "counted in the at-most-8 cap", "refusals, errors, long replies",
+                       "a claimed send or filing with no matching call", "aborted, replaced, parked or wrong-lane jobs",
+                       "still broken goes to the **Backlog fallback** instead of getting another line",
+                       "Never edit its `## Safety` rules", "under 150 lines", "every phrase `tests/test_mcp_bridge.py` and `tests/test_contracts.py` pin",
+                       "no customer name, number or message text"):
+            self.assertIn(phrase, rule, phrase)
+        step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
+        self.assertIn("`$D/phone.md`", step1)
+        self.assertLess(step1.index("`$D/phone.md`"), step1.index("`B digest-start` also writes `$D/processes.md`"))
+
     def test_digest_reader_reads_pulse(self):
         reader = (ROOT / "agents" / "scrum-digest-reader.md").read_text()
         for phrase in ("`DIGEST_DIR/pulse.md`", "For `## Pulse`, use `DIGEST_DIR/pulse.md`", "says `No pulse lines`",
