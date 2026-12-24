@@ -2026,7 +2026,8 @@ class BridgeTest(unittest.TestCase):
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
-                   "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send"}
+                   "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send",
+                   "sessions_send", "sessions_watch"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
@@ -2527,8 +2528,13 @@ class SessionsTest(unittest.TestCase):
         perm = having("Permissions page")
         for phrase in ("no Always allow", "2026-12-21", "11:56 pm", "new or renamed tool"):
             self.assertIn(phrase, perm)
-        sess = having("cannot type")
-        for phrase in ("sessions_list", "sessions_read"):
+        self.assertEqual(having("cannot type"), "")
+        sess = rule(43)
+        act = "\n".join(lines).split("## Act or ask", 1)[1].split("\n## ", 1)[0]
+        self.assertIn(sess, act)
+        for phrase in ("sessions_send", "only when he asks for that send aloud", "only as the reply says it",
+                       "never an approval", "cannot answer a permission prompt", "he does that in the window",
+                       "texted when that chat finishes or stops to ask", "sessions_watch for a chat he did not send to"):
             self.assertIn(phrase, sess)
 
     def test_phone_rules_2026_12_22_checks(self):
@@ -2558,8 +2564,7 @@ class SessionsTest(unittest.TestCase):
 
         def rule(n):
             return next((ln for ln in lines if ln.startswith(f"{n}. ")), "")
-        self.assertIn("send_me_text", rule(43))
-        self.assertIn("for now", rule(43))
+        self.assertIn("sessions_send", rule(43))
         self.assertIn("never write the rule's wording", rule(35))
         self.assertIn("cleanup", rule(38))
         self.assertIn("never a new tool name", rule(45))
