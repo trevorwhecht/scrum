@@ -1,7 +1,7 @@
 """Job 3200: a waiting job's note textareas (the option note, "Your answer" and Send back to builder) take a dropped or
 pasted image: it uploads to that job's project and appends [screenshot: <path>] to the note, which a re-render keeps.
 The stub DOM records the listeners #actions registers, so each test fires the page's own delegated handlers."""
-import json, unittest
+import json, re, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +15,8 @@ ASK = {"key": "edit/056-cut", "project": "edit", "id": "056-cut", "title": "Cut"
        "options": [{"key": "a", "label": "Send back with a note", "command": "rework 056-cut"}]}
 PLAIN = {**ASK, "options": []}  # no options: the box shows the Send back to builder form
 TOKEN = "[screenshot: /s/attachments/aa.png]"
+HINT = ('data-agent-hint="Drop or paste images here: each uploads to scrum/attachments/ and adds a [screenshot: path] '
+        'token to the text."')
 
 # The page under test: one open job, fake textareas and buttons found by #actions, a FileReader, and a fetch that
 # records every POST and holds an upload until release() when `hold` is set.
@@ -34,10 +36,32 @@ const fire = (type, target, data) => { let stopped = false;
   for (const f of $("actions").on[type] || []) f(e);
   return stopped; };
 const type = (el, text) => { el.value = text; fire("input", el, {}); };
+const submit = (act = "rework") => {  // a click on Send back to builder (back) or Discuss first (talk), through the page's own handler
+  const btn = act === "discuss" ? talk : back; btn.dataset = act === "discuss" ? {act} : {}; btn.textContent = act;
+  const form = {dataset: {act: "rework"}, feedback, querySelector: () => btn};
+  return Promise.all($("actions").on.submit.map(f => f({target: form, submitter: btn, preventDefault() {}}))); };
 const png = {type: "image/png", data: "UE5H"};
 const drop = (el, files) => fire("drop", el, {dataTransfer: {files}});
 const paste = (el, files) => fire("paste", el, {clipboardData: {files}});
 """
+
+# The page's own poll() as realPoll, with the renderers it calls stubbed. board(list) is one poll whose board.json holds list.
+POLL = """
+for (const n of ["renderClosedChats", "renderCheckoutAlert", "renderE2eFull", "renderAutoOff", "renderClaimHold", "auditRunsChanged",
+  "renderSelect", "renderBacklog", "syncDone", "loadDone", "tickAgo", "loadRework", "renderDiverged", "renderBatchEdits", "boardFailed",
+  "render", "paintTags", "loadDigests"]) try { eval(n + " = () => {}"); } catch {}
+const reply200 = body => ({ok: true, status: 200, headers: {get: () => null}, json: async () => body, text: async () => ""});
+const board = async list => {
+  fetchImpl = async url => reply200(url === "api/projects" ? [{name: "edit"}] : url.includes("board.json") ? {jobs: list} : []);
+  await realPoll();
+  if (jobs.length !== list.length) throw new Error("the poll did not land: " + $("status").textContent); };
+"""
+
+
+def poll_src():
+    text = stub.DASHBOARD.read_text()
+    src = text[text.index("async function poll()"):]
+    return re.sub(r"\bpoll\b", "realPoll", src[:src.index("\n}\n") + 3])
 
 
 def run(tail, job=ASK):
@@ -55,7 +79,8 @@ class NoteImages(unittest.TestCase):
         self.assertEqual(sent, [["api/p/edit/attachments", {"data": "UE5H", "type": "image/png"}]])
         self.assertEqual(value, f"like this {TOKEN}")
         self.assertIn(f">like this {TOKEN}</textarea>", html, "a re-render keeps the note and token")
-        self.assertIn('<p class="note">Drop or paste images here</p>', html)
+        self.assertIn(HINT, html[html.index('<textarea name="note"'):html.index("</textarea>")])
+        self.assertNotIn('>Drop or paste', html, "no helper line on screen")
 
     def test_sent_answer_note_carries_the_token(self):
         sent, = run("""
@@ -106,7 +131,8 @@ class NoteImages(unittest.TestCase):
         self.assertIn('<button class="btn" type="submit" disabled>Send back to builder</button>', during[1])
         self.assertRegex(during[1], r'data-act="discuss"[^>]* disabled>Discuss first<')
         self.assertIn(f">redo {TOKEN}</textarea>", html)
-        self.assertIn('<p class="note">Drop or paste images here</p>', html)
+        self.assertIn(HINT, html[html.index('<textarea name="feedback"'):html.index("</textarea>")])
+        self.assertNotIn('>Drop or paste', html, "no helper line on screen")
         self.assertEqual(posted, ["api/p/edit/jobs/056-cut/rework", {"feedback": f"redo {TOKEN}", "cooldown_bypass": True}])
         self.assertNotIn("redo", cleared, "a sent note is not offered again")
 
@@ -156,6 +182,57 @@ class NoteImages(unittest.TestCase):
             const other = field("text");
             out(drop(other, [png])); out(fire("dragover", other, {})); await tick(); out(sent);""")
         self.assertEqual((prevented, over, sent), (False, False, []))
+
+    def test_draft_is_dropped_once_the_job_leaves_needs_human(self):
+        waiting, back_again, gone = run(POLL + poll_src() + """
+            const seen = () => /<textarea name="feedback"[^>]*>([^<]*)</.exec(actionsHtml(job, ""))[1];
+            type(feedback, "redo");
+            await board([{...job, title: "Renamed"}]); out(seen());
+            await board([{...job, stage: "build"}]); await board([job]); out(seen());
+            type(feedback, "redo"); await board([]); await board([job]); out(seen());""", PLAIN)
+        self.assertEqual((waiting, back_again, gone), ("redo", "", ""))
+
+    def test_drop_adds_to_the_text_on_screen_when_its_draft_was_dropped(self):
+        value, = run(POLL + poll_src() + """
+            type(feedback, "redo"); $("actions").contains = () => true;  // focus in the box: the poll leaves it as it is
+            await board([{...job, stage: "build"}]); await board([job]);
+            fetchImpl = async () => reply(); drop(feedback, [png]); await tick(); out(feedback.value);""", PLAIN)
+        self.assertEqual(value, f"redo {TOKEN}")
+
+    def test_draft_of_a_job_that_is_not_open_is_dropped_too(self):
+        html, = run(POLL + poll_src() + """
+            type(feedback, "redo"); v.open = false; v.dataset.key = "edit/other";
+            await board([{...job, stage: "build"}]); await board([job]); out(actionsHtml(job, ""));""", PLAIN)
+        self.assertNotIn("redo", html)
+
+    def test_drop_while_the_note_is_being_sent_uploads_nothing_and_keeps_the_buttons_disabled(self):
+        for act in ("rework", "discuss"):
+            with self.subTest(act):
+                prevented, posts, during, html, after = run("""
+                    type(feedback, "redo"); poll = async () => {}; hold = true; const going = submit("ACT"); await tick(); const sentNote = release;
+                    out(drop(feedback, [png])); await tick();
+                    out(sent.map(s => s[0])); out([back.disabled, talk.disabled]); out(actionsHtml(job, ""));
+                    sentNote(); await going; out(actionsHtml(job, ""));""".replace("ACT", act), PLAIN)
+                self.assertTrue(prevented)
+                self.assertEqual(posts, [f"api/p/edit/jobs/056-cut/{act}"])
+                self.assertEqual(during, [True, True])
+                self.assertRegex(html, r" disabled>Send back to builder<")
+                self.assertRegex(html, r" disabled>Discuss first<")
+                self.assertNotIn(" disabled>", after)
+
+    def test_upload_finishing_during_a_send_leaves_the_buttons_disabled(self):
+        disabled, = run("""
+            hold = true; drop(feedback, [png]); await tick(); const uploaded = release;
+            submit(); await tick(); uploaded(); await tick(); out([back.disabled, talk.disabled]);""", PLAIN)
+        self.assertEqual(disabled, [True, True])
+
+    def test_refused_send_keeps_the_draft_and_enables_the_buttons(self):
+        after, html = run("""
+            type(feedback, "redo"); reply = () => ({ok: false, status: 409, json: async () => ({error: "job is not waiting"})});
+            await submit(); out([back.disabled, talk.disabled]); out(actionsHtml(job, ""));""", PLAIN)
+        self.assertEqual(after, [False, False])
+        self.assertIn(">redo</textarea>", html)
+        self.assertNotIn(" disabled>", html)
 
 
 class EditLane(unittest.TestCase):

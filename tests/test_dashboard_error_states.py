@@ -130,7 +130,7 @@ class HeaderErrors(unittest.TestCase):
                   " lastText = '', filter = '', roadmapSteps = {}, boardLoaded = false, projectHue = {}, projectColour = {}, missed = 0, slow = true,"
                   " done = {q: '', loaded: true, busy: false, jobs: {}}, doneCounts = {}, liveJobs = [];\n"
                   "const NOOP = () => {}, renderMachine = NOOP, renderAiUsage = NOOP, renderClosedChats = NOOP, reloadIfStale = NOOP,"
-                  " renderCheckoutAlert = NOOP, renderE2eFull = NOOP, renderAutoOff = NOOP, renderClaimHold = NOOP, auditRunsChanged = NOOP,"
+                  " renderCheckoutAlert = NOOP, renderE2eFull = NOOP, renderAutoOff = NOOP, renderClaimHold = NOOP, auditRunsChanged = NOOP, pruneDrafts = NOOP,"
                   " renderSelect = NOOP, tickAgo = NOOP, render = NOOP, paintTags = NOOP, boardFailed = NOOP, renderBacklog = NOOP,"
                   " roadmapLookup = () => ({}), runsByKey = () => ({}), editingBacklog = () => false, projectHues = () => ({}),"
                   " enc = encodeURIComponent, getText = async () => '', withDone = () => [], syncDone = NOOP, loadDone = NOOP,"

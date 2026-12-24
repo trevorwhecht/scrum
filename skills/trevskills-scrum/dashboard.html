@@ -159,7 +159,6 @@ header{flex-wrap:wrap}header .btn,#filter,#laneFilter{min-height:44px}  /* every
 .stop p a{color:inherit;text-decoration:underline;overflow-wrap:anywhere}
 .stop .acts .badge{margin:0 0 0 2px;vertical-align:middle}.stop .acts .note{margin:-4px 0 0}
 .stop .sendback{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
-.stop .sendback .note,#actions form[data-act="rework"] .note{flex-basis:100%;margin:-4px 0 0}
 details.more summary{display:flex;align-items:center;min-height:44px;min-width:44px;width:max-content;cursor:pointer;color:var(--muted);font-size:13px}
 details.more form{margin-top:4px}
 #actions:empty{display:none}
@@ -1310,6 +1309,7 @@ async function poll() {
     manuals = nextManuals;
     renderSelect($("filter"), filter, true);
     if ($("rank")?.open) renderRank();
+    pruneDrafts(all);
     const text = JSON.stringify([all, runs, backlogs, roadmaps, filter, routes, projectColour, doneCounts]);
     if (text !== lastText) {
       liveJobs = all; jobs = withDone(); lastText = text; boardLoaded = true; render(); paintTags();
@@ -1638,9 +1638,15 @@ const modalStatus = job => {
 // poll re-render keeps it. actionError: a refused POST's message per job key, kept across re-renders until the next
 // POST for that job succeeds or its stage changes.
 const answerState = {}, actionError = {}, merging = {}, viewing = {};  // viewing: job keys whose View POST is in flight  // merging: job keys whose Approve POST is in flight
-// feedbackDraft: the Send back to builder text per job key, kept across re-renders. attaching: note image uploads in flight per job key.
-const feedbackDraft = {}, attaching = {};
-const DROP_LINE = '<p class="note">Drop or paste images here</p>';
+// feedbackDraft: the Send back to builder text per job key, kept across re-renders while the job waits. attaching: note image
+// uploads in flight per job key. sending: job keys whose Send back to builder or Discuss first POST is in flight.
+const feedbackDraft = {}, attaching = {}, sending = {};
+const NOTE_HINT = 'data-agent-hint="Drop or paste images here: each uploads to scrum/attachments/ and adds a [screenshot: path] token to the text."';
+// A job that left needs-human got its answer some way (this form, a Discuss session, a chat): its draft must not come back next round.
+const pruneDrafts = list => {
+  const waits = new Set(list.filter(j => j.stage === "needs-human").map(j => j.key));
+  for (const key of Object.keys(feedbackDraft)) if (!waits.has(key)) delete feedbackDraft[key];
+};
 const setActionError = (key, stage, msg) => {
   actionError[key] = {msg, stage};
   const p = $("viewer").dataset.key === key && $("actions").querySelector(":scope > .error");
@@ -1707,7 +1713,7 @@ function stopBox(job) {
   // Without options the reason's own fix (after " Fix: ") stays as the box's second line, as before.
   const fix = buttons ? "" : (job.reason || "").split(" Fix: ").slice(1).join(" Fix: ");
   const asks = specAnswer(job, job.options?.find(o => o.key === st.noteOpen)), hint = asks ? "Your answer" : "Anything the builder should know? (optional)";
-  const note = !st.noteOpen ? "" : `<div class="sendback"><textarea name="note" maxlength="2000" placeholder="${hint}" aria-label="${asks ? hint : "Note for the builder"}"${dis}>${esc(st.note || "")}</textarea>${DROP_LINE}
+  const note = !st.noteOpen ? "" : `<div class="sendback"><textarea name="note" maxlength="2000" placeholder="${hint}" aria-label="${asks ? hint : "Note for the builder"}" ${NOTE_HINT}${dis}>${esc(st.note || "")}</textarea>
     <button class="btn primary tall" type="button" data-send="${esc(st.noteOpen)}"${off || attaching[job.key] ? " disabled" : ""}>${st.pending ? "Sending…" : asks ? "Send answer" : "Send back"}</button></div>`;
   return `<div class="stop${approveStop(job) ? " approve" : ""}" role="status"
     data-agent-hint="This job stopped and needs Trevor. The first line is the agent's question in full, or what went wrong; then either the exact fix or the buttons for the ways forward, the recommended one first.">
@@ -1742,12 +1748,12 @@ function actionsHtml(job, err) {
   // A stalled job (board.py watchdog) never finished review or approval, so it resumes instead of merging.
   const noRework = /^obsolete/.test(reason) || (!!job.children?.length && !/^bigboy off track/.test(reason)), canApprove = job.worktree && !/^(blocked|spec writer|obsolete|stalled)/.test(reason);
   const resume = job.options?.length && !job.play_queued ? "" : resumeForm(job);
-  const busy = attaching[job.key] ? " disabled" : "";
+  const busy = attaching[job.key] || sending[job.key] ? " disabled" : "";
   return banner + kids + last + resume + (resume ? err : "") + (job.options?.length ? "" : ""
     + (canApprove ? `<form data-act="approve">
       ${/Hard stop: schema/.test(reason) ? '<label><input type="checkbox" name="migrated"> I already ran /trevskills-migrate (skip it)</label>' : ""}
       <button class="btn primary" type="submit"${merging[job.key] ? " disabled>Merging…" : ">Approve &amp; merge"}</button></form>` : "")
-    + (noRework ? "" : `<form data-act="rework"><textarea name="feedback" required maxlength="2000" placeholder="What should the builder change?" aria-label="Feedback for the builder">${esc(feedbackDraft[job.key] || "")}</textarea>${DROP_LINE}
+    + (noRework ? "" : `<form data-act="rework"><textarea name="feedback" required maxlength="2000" placeholder="What should the builder change?" aria-label="Feedback for the builder" ${NOTE_HINT}>${esc(feedbackDraft[job.key] || "")}</textarea>
       <button class="btn" type="submit" data-act="discuss" formnovalidate data-agent-hint="Opens an interactive Claude session in a new Terminal window that explains why the job stopped and what a rework can or cannot fix, then runs the approve or rework you agree on."${busy}>Discuss first</button>
       <button class="btn" type="submit"${busy}>Send back to builder</button></form>`)) + reworkList(job) + moreMenu(job) + (resume ? "" : err);
 }
@@ -1768,6 +1774,7 @@ $("actions").addEventListener("submit", async e => {
   const label = btn.textContent;
   btn.disabled = true;
   if (act === "approve") { merging[key] = true; btn.textContent = "Merging…"; }
+  if (act === "rework" || act === "discuss") { sending[key] = true; syncNoteButtons(key); }
   try {
     // cooldown_bypass: Trevor's click starts work while cool down holds a chat's curl (job 2021)
     const body = act === "approve" ? {migrated: !!form.migrated?.checked} : act === "abort" ? {requeue: form.requeue.checked}
@@ -1776,15 +1783,15 @@ $("actions").addEventListener("submit", async e => {
     const out = await post(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/${act}`, body);
     delete actionError[key];
     if (act === "rework") delete feedbackDraft[key];
-    if (act === "discuss") { btn.disabled = false; btn.textContent = "Opened in Terminal"; return; }
+    if (act === "discuss") { btn.disabled = false; delete sending[key]; syncNoteButtons(key); btn.textContent = "Opened in Terminal"; return; }
     await poll();
-    delete merging[key];
+    delete merging[key]; delete sending[key];
     const linked = act === "reopen" && jobs.find(j => j.key === `${job.project}/${out.id}`);
     if (linked) return open(linked);
     renderActions(jobs.find(j => j.key === key));
   } catch (err) {
-    delete merging[key];
-    btn.disabled = false; btn.textContent = label;
+    delete merging[key]; delete sending[key];
+    btn.disabled = false; btn.textContent = label; syncNoteButtons(key);
     setActionError(key, job.stage, err.message);
   }
 });
@@ -1883,25 +1890,27 @@ async function attachImages(files, {project, noun, read, write, fail, lock}) {
     finally { lock(-1); }
   }
 }
+// In place, not a redraw: the poll skips a re-render while the note has focus.
+function syncNoteButtons(key) {
+  if ($("viewer").dataset.key !== key) return;
+  for (const b of $("actions").querySelectorAll('.stop button[data-send], form[data-act="rework"] button'))
+    b.disabled = !!(attaching[key] || sending[key] || answerState[key]?.pending);
+}
 function attachNote(area, files) {
   const key = $("viewer").dataset.key, job = jobs.find(j => j.key === key);
-  if (!job || area.disabled) return;
-  const rework = area.matches(REWORK_NOTE), shown = () => $("viewer").dataset.key === key;
+  if (!job || area.disabled || sending[key]) return;
+  const rework = area.matches(REWORK_NOTE);
+  const onScreen = () => $("viewer").dataset.key === key ? $("actions").querySelector(rework ? REWORK_NOTE : STOP_NOTE) : null;
   attachImages(files, {
     project: job.project, noun: "Note",
-    read: () => (rework ? feedbackDraft[key] : answerState[key]?.note) || "",
+    read: () => onScreen()?.value ?? ((rework ? feedbackDraft[key] : answerState[key]?.note) || ""),
     write: next => {
       if (rework) feedbackDraft[key] = next; else answerState[key] = {...answerState[key], note: next};
-      const now = shown() && $("actions").querySelector(rework ? REWORK_NOTE : STOP_NOTE);
+      const now = onScreen();
       if (now) now.value = next;
     },
     fail: msg => setActionError(key, job.stage, msg),
-    lock: d => {  // in place, not a redraw: the poll skips a re-render while the note has focus
-      attaching[key] = (attaching[key] || 0) + d;
-      if (!shown()) return;
-      for (const b of $("actions").querySelectorAll('.stop button[data-send], form[data-act="rework"] button'))
-        b.disabled = !!(attaching[key] || answerState[key]?.pending);
-    },
+    lock: d => { attaching[key] = (attaching[key] || 0) + d; syncNoteButtons(key); },
   });
 }
 const noteArea = e => e.target.matches(`${STOP_NOTE}, ${REWORK_NOTE}`);
