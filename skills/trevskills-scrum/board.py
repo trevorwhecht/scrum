@@ -9287,7 +9287,7 @@ FREE_RESET_RETRY_SECS = 30 * 60  # limit_hold_until: a limit hit while a free we
 def limit_hold_until(account, reset, now):
     """The epoch a usage-limit hold on `account` and its note_limit marker keep: `reset`, or at most now +
     FREE_RESET_RETRY_SECS while the account has a free weekly reset waiting (free_reset_at). The refusal names the old
-    week's reset, days away, and Trevor's click starts a new week at once (job 2175)."""
+    week's reset, days away, and the reset's use starts a new week at once (job 2175)."""
     return min(reset, int(now) + FREE_RESET_RETRY_SECS) if free_reset_at(account, now) is not None else reset
 
 
@@ -9312,7 +9312,7 @@ def reserve_hit(acc, usage, now):
     used % is at or above its reserve value. A None value, or no reserve at all (the primary), holds only a used-up
     window (100 %, job 1216: Claude refuses it, so no account is ever picked full). None when usage.json's written_at
     is missing or older than USAGE_STALE_SECS (unknown holds nothing). A free weekly reset that ends the week early
-    lifts the 7d reserve to 100 until Trevor clicks it (Trevor 2026-12-07: burn it first, then reset)."""
+    lifts the 7d reserve to 100 until the scrum uses it (serve.py free_reset_alert_tick, job 3115; Trevor 2026-12-07: burn it first, then reset)."""
     limits = usage.get("rate_limits") if isinstance(usage, dict) else None
     at = usage.get("written_at") if isinstance(usage, dict) else None
     if not isinstance(limits, dict) or not is_num(at) or now - at > USAGE_STALE_SECS:

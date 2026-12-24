@@ -4904,6 +4904,39 @@ class ServeTest(unittest.TestCase):
         for i in ids:
             self.assertIn("free RAM 5%", jobs[i]["resumeRefusal"])
 
+    def test_board_with_activity_reads_ps_once_across_manual_and_queued_jobs(self):
+        """job 3116: a manual paused job and a paused job with play_queued (no play_queued_manual) need two machine_ok
+        keys; with the real machine_ok, one board build still reads the SCRUM_PS file once, and both get no refusal."""
+        b = self.serve.board
+        manual, queued = (b.cmd_new(self.root, t) for t in ("Manual paused", "Queued paused"))
+        for i in (manual, queued):
+            self.addCleanup(self.edit_job, i, stage="aborted", play_queued=None)  # the shared board: later builds never see them
+        self.edit_job(manual, stage="build", paused=True)
+        self.edit_job(queued, stage="build", paused=True, play_queued="2026-01-01T00:00:00+00:00")
+        ps = Path(tempfile.mkdtemp()) / "ps.txt"
+        ps.write_text("")
+        real_read = Path.read_text
+        reads = []
+
+        def read_text(path, *a, **kw):
+            if path == ps:
+                reads.append(1)
+            return real_read(path, *a, **kw)
+
+        with mock.patch.dict(os.environ, {"SCRUM_PS": str(ps), "SCRUM_FREE_RAM": "80"}), \
+                mock.patch.object(Path, "read_text", read_text), \
+                mock.patch.object(b, "swap_used_pct", return_value=None), \
+                mock.patch.object(b, "vm_pressure_reason", return_value=None), \
+                mock.patch.object(b, "free_disk_gb", return_value=1000.0), \
+                mock.patch.object(b, "cpu_busy_pct", return_value=0.0), \
+                mock.patch.object(b, "cpu_load_pct", return_value=0.0), \
+                mock.patch.object(b, "cooling_down", return_value=False):
+            data = self.serve.board_with_activity(self.root, "repo")
+        jobs = {j["id"]: j for j in data["jobs"]}
+        self.assertEqual(len(reads), 1, "one ps read for both machine_ok keys")
+        self.assertIsNone(jobs[manual]["resumeRefusal"])
+        self.assertIsNone(jobs[queued]["resumeRefusal"])
+
     def test_board_with_activity_reads_board_and_ps_once_for_every_stalled_child(self):
         """job 3024: one board build with 3 stalled child jobs calls board.resume_blocker 3 times but reads board.json
         (read_board) and scans ps (session_alive_fn) at most once for all of them, and each child still gets its refusal."""
@@ -18169,6 +18202,97 @@ class CheckoutAlertTest(unittest.TestCase):
         self.assertTrue(self.serve.checkout_alert_bg([root.parent]))  # free again
         for t in list(self.serve.CHECKOUT_ALERT_THREADS): t.join(30)
 
+    def _header_bg(self, repos, projects, **patches):
+        """Run checkout_alert_bg(repos) to the end with board.projects() = projects and checkout_alert_refresh recorded."""
+        seen, err = [], io.StringIO()
+        self.serve.HEADER_ALERTS.clear()
+        with mock.patch.object(self.serve.board, "projects", projects if callable(projects) else (lambda: projects)), \
+                mock.patch.object(self.serve, "checkout_alert_refresh", lambda r: seen.append(r)), \
+                contextlib.redirect_stderr(err):
+            with contextlib.ExitStack() as st:
+                for k, v in patches.items():
+                    st.enter_context(mock.patch.object(self.serve, k, v))
+                self.assertTrue(self.serve.checkout_alert_bg(repos))
+                for t in list(self.serve.CHECKOUT_ALERT_THREADS): t.join(30)
+        return seen, err.getvalue()
+
+    def test_board_with_activity_never_computes_header_alerts(self):
+        """job 3116: board_with_activity reads HEADER_ALERTS; the three computes are never called, and an unfilled cache gives empties."""
+        s = self.serve
+        root = self.repo()
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "board.json").write_text('{"jobs": []}')
+        boom = mock.Mock(side_effect=AssertionError("computed in the request"))
+        s.HEADER_ALERTS.clear()
+        with mock.patch.object(s, "auto_off", boom), mock.patch.object(s, "digest_alerts", boom), \
+                mock.patch.object(s, "reply_alerts", boom):
+            data = s.board_with_activity(root, "repo")
+            self.assertEqual((data["digestAlerts"], data["replyAlerts"], data["autoOff"]), ([], [], None))
+            s.HEADER_ALERTS[str(root.parent)] = {"autoOff": {"since": 5, "claimable": 2}, "digestAlerts": ["d1"], "replyAlerts": ["r1"]}
+            data = s.board_with_activity(root, "repo")
+        self.assertEqual((data["digestAlerts"], data["replyAlerts"], data["autoOff"]),
+                         (["d1"], ["r1"], {"since": 5, "claimable": 2}))
+        boom.assert_not_called()
+
+    def test_bg_thread_fills_header_alerts_per_project(self):
+        """job 3116: checkout-alert fills one HEADER_ALERTS entry per registered repo (a no-git one too), under its own name; a rerun replaces it."""
+        s = self.serve
+        a, b = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+        names = []
+        state = {"d": ["x"]}
+
+        def digest(project, root):
+            names.append((project, root))
+            return list(state["d"]) if project == "pa" else []
+        patches = {"auto_off": lambda project, root: {"since": 1, "claimable": 1} if project == "pb" else None,
+                   "digest_alerts": digest, "reply_alerts": lambda root: [f"r:{root.parent.name}"]}
+        with mock.patch.object(s.board, "no_git", return_value=True):
+            seen, err = self._header_bg([a, b], {"pa": a, "pb": b}, **patches)
+            self.assertEqual(seen, [a, b])
+            self.assertEqual(s.HEADER_ALERTS[str(a)], {"autoOff": None, "digestAlerts": ["x"], "replyAlerts": [f"r:{a.name}"]})
+            self.assertEqual(s.HEADER_ALERTS[str(b)], {"autoOff": {"since": 1, "claimable": 1}, "digestAlerts": [],
+                                                       "replyAlerts": [f"r:{b.name}"]})
+            self.assertEqual(sorted(names, key=str), sorted([("pa", a / "scrum"), ("pb", b / "scrum")], key=str))
+            state["d"] = []
+            with mock.patch.object(s.board, "projects", lambda: {"pa": a, "pb": b}), \
+                    mock.patch.object(s, "checkout_alert_refresh", lambda r: None), \
+                    mock.patch.object(s, "digest_alerts", digest), mock.patch.object(s, "auto_off", patches["auto_off"]), \
+                    mock.patch.object(s, "reply_alerts", patches["reply_alerts"]):
+                self.assertTrue(s.checkout_alert_bg([a, b]))
+                for t in list(s.CHECKOUT_ALERT_THREADS): t.join(30)
+        self.assertEqual(s.HEADER_ALERTS[str(a)]["digestAlerts"], [], "a cleared alert disappears")
+        self.assertEqual(s.HEADER_ALERTS[str(a)]["replyAlerts"], [f"r:{a.name}"])
+
+    def test_header_alerts_refresh_failure_stays_local(self):
+        """job 3116: one compute raising keeps that field's old value, the others and other projects still refresh,
+        checkout_alert_refresh still runs, and each failure prints a watchdog: line; a failing board.projects() too."""
+        s = self.serve
+        a, b = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
+
+        def digest(project, root):
+            if project == "pa":
+                raise RuntimeError("digest boom")
+            return ["ok"]
+        patches = {"auto_off": lambda project, root: {"since": 2, "claimable": 1}, "digest_alerts": digest,
+                   "reply_alerts": lambda root: ["rr"]}
+        seen, err = self._header_bg([a, b], {"pa": a, "pb": b}, **patches)
+        self.assertEqual(seen, [a, b])
+        self.assertEqual(s.HEADER_ALERTS[str(a)], {"autoOff": {"since": 2, "claimable": 1}, "digestAlerts": [], "replyAlerts": ["rr"]})
+        self.assertEqual(s.HEADER_ALERTS[str(b)]["digestAlerts"], ["ok"])
+        self.assertIn("watchdog: pa: header alerts: digestAlerts: digest boom", err)
+        # a previous value survives a failing compute
+        s.HEADER_ALERTS[str(a)] = {"autoOff": None, "digestAlerts": ["old"], "replyAlerts": []}
+        with mock.patch.object(s, "auto_off", patches["auto_off"]), mock.patch.object(s, "digest_alerts", digest), \
+                mock.patch.object(s, "reply_alerts", patches["reply_alerts"]), contextlib.redirect_stderr(io.StringIO()):
+            s.header_alerts_refresh("pa", a)
+        self.assertEqual(s.HEADER_ALERTS[str(a)]["digestAlerts"], ["old"])
+        # board.projects() failing
+        def bad():
+            raise OSError("no registry")
+        seen, err = self._header_bg([a, b], bad, **patches)
+        self.assertEqual(seen, [a, b])
+        self.assertIn("watchdog: header alerts: no registry", err)
+
     def test_watchdog_tick_starts_bg_for_every_project(self):
         """watchdog_tick hands every registered repo to checkout_alert_bg and calls checkout_alert_refresh itself nowhere
         (running the whole tick here would start real work; the thread's behaviour is the two tests above)."""
@@ -25404,6 +25528,7 @@ class AutoOffTest(unittest.TestCase):
                                     for t, a in rows))
 
     def got(self):
+        self.serve.header_alerts_refresh("repo", self.root.parent)  # job 3116: board_with_activity only reads the cache
         return self.serve.board_with_activity(self.root, "repo")["autoOff"]
 
     def test_board_auto_off(self):
@@ -27387,12 +27512,14 @@ class ReplyTickTest(unittest.TestCase):
     def test_alert_while_open(self):
         self.tick(self.fake())
         with mock.patch.object(self.serve, "checkout_alert", return_value=None):
+            self.serve.header_alerts_refresh("owa", self.root.parent)
             got = self.serve.board_with_activity(self.root, "owa")["replyAlerts"]
             self.assertEqual(got, ["sanmar.com replied: Ready for test order (after SanMar onboarding, do X)"])
             text = (self.root / "backlog.md").read_text()
             line = next(l for l in text.splitlines() if self.ITEM in l)
             (self.root / "backlog.md").write_text(text.replace(line, line.replace("- [ ]", "- [x]") + " → 002-after-sanmar"))
             self.serve.BOARD_CACHE.pop(str(self.root), None)
+            self.serve.header_alerts_refresh("owa", self.root.parent)
             self.assertEqual(self.serve.board_with_activity(self.root, "owa")["replyAlerts"], [])
 
     def test_no_hits_skips_backlog_read(self):
@@ -28936,19 +29063,15 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
                 mock.patch.object(s, "checkout_alert", return_value=None), \
                 mock.patch.object(s, "mem_alert", return_value=None), \
                 mock.patch.object(s, "hog_alert", return_value=None), \
-                mock.patch.object(s, "digest_alerts", return_value=[]), \
-                mock.patch.object(s, "reply_alerts", return_value=[]), \
                 mock.patch.object(s, "e2e_full_record", return_value=None), \
                 mock.patch.object(s, "ui_sweep_record", return_value={"at": 1, "result": "pass"}), \
                 mock.patch.object(b, "read_backlog", return_value=("", [])), \
-                mock.patch.object(s, "auto_off", return_value=None), \
                 mock.patch.object(s, "claim_hold_text", return_value=None):
             s.board_with_activity(root, "repo")
         names = [n for _, n, *_ in s.SLOW_CALLS.calls]
         self.assertEqual(sorted(names), sorted([
             "job_costs", "activity", "activity", "checkout_alert", "mem_alert", "hog_alert",
-            "digest_alerts",
-            "reply_alerts", "e2e_full_record", "ui_sweep_record", "read_backlog", "auto_off", "claim_hold_text",
+            "e2e_full_record", "ui_sweep_record", "read_backlog", "claim_hold_text",
             "cached_board"] + ["routing_log", "stored_runs_on", "resumable", "running", "waiting_on", "held_by", "cpu_held"] * 2))
         self.assertEqual({p for p, *_ in s.SLOW_CALLS.calls}, {"repo"})
 
