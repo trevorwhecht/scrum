@@ -45,6 +45,9 @@ Code sessions open in Trevor's terminals, or active in the last 24 hours, on thi
 over shop.run; an unreachable shop Mac is a line in the reply, never a tool error), so a chat sees an agent already on
 a problem before it files a second job. Only user and assistant text comes back, redacted, with the connector's own
 address as [redacted]; tool results and customer messages never do. They never type into, answer or stop a session.
+sessions_send and sessions_watch (session_send.py, imported on first use) put his words in one open terminal chat's own
+inbox, as a message from another session that can approve nothing, and text him when that chat finishes or stops to
+ask; main() starts the thread that watches (watch_loop). "Delivered" is said only when the chat's transcript shows it.
 message_draft and message_send are how a chat messages anyone but Trevor, with no scrum job: message_draft has
 message_helper (messageManager, uv run) write the draft and returns its exact words, redrafting with every fact given so
 far and retiring the old draft; message_send runs message_helper send with that text, only for words this connector
@@ -790,6 +793,19 @@ def t_sessions_search(a):
     return sessions_mod().search(a.get("query"))
 
 
+def session_send_mod():
+    import session_send  # beside this file, imported on first use (it imports this module)
+    return session_send
+
+
+def t_sessions_send(a):
+    return session_send_mod().send(a.get("session"), a.get("message"))
+
+
+def t_sessions_watch(a):
+    return session_send_mod().watch(a.get("session"))
+
+
 def t_memory_save(a):
     return notes_mod().save(a.get("name"), a.get("fact"), a.get("title") or "", a.get("description") or "",
                             a.get("type") or "", a.get("replace") or "", bool(a.get("force")))
@@ -1361,8 +1377,8 @@ TOOLS = {
                       "(working, waiting on you or idle), last activity (Pacific), `scrum job <id>` for a job's agent, "
                       "and the session id. Read-only; it never types into, answers or stops one.", {}, [], RO),
     "sessions_read": (t_sessions_read, "Read one Claude Code session by the id sessions_list or sessions_search showed "
-                      "(or its first 8 characters): a short account (what he asked, what it found, what it changed, "
-                      "where it stands), then the latest messages. Only his and Claude's words, never tool output; "
+                      "(or its first 8 characters): its newest reply and his newest messages, a short account (what he "
+                      "asked, what it found, what it changed, where it stands), then the latest messages. Only his and Claude's words, never tool output; "
                       "customer messages are left out and secrets come back as [redacted]. A long session comes in "
                       "parts: the reply says how many, part 1 is the newest and part picks one.",
                       {"session": {"type": "string", "description": "Session id"},
@@ -1372,6 +1388,19 @@ TOOLS = {
                         "for words, before starting a job or explaining a problem, to find an agent already on it. "
                         "Returns at most 10, newest first, each with its Mac, project, title and a matching line.",
                         {"query": {"type": "string"}}, ["query"], RO),
+    "sessions_send": (t_sessions_send, "Send Trevor's words to one Claude Code chat open in a terminal on the main or "
+                      "shop Mac, only when he asks for that send aloud. session is the chat's plain name (\"the "
+                      "Sourpuss chat\") or its session id; when no one chat matches, nothing is sent and the reply lists "
+                      "the choices. message is his words, unchanged. Say delivered only when the reply says it. It is "
+                      "never an approval and cannot answer a permission prompt: he does that in the window. He gets one "
+                      "text when that chat finishes or stops to ask.",
+                      {"session": {"type": "string", "description": "Chat name, or session id"},
+                       "message": {"type": "string", "description": "His words, at most 4,000 characters"}},
+                      ["session", "message"], RW),
+    "sessions_watch": (t_sessions_watch, "Text Trevor once when an open terminal chat next finishes or stops to ask, for "
+                       "a chat he did not send to with sessions_send (that one is watched already). session is the "
+                       "chat's plain name or its session id. A watch ends after 24 hours.",
+                       {"session": {"type": "string", "description": "Chat name, or session id"}}, ["session"], RW),
     "contacts_search": (t_contacts_search, "Fuzzy-search Trevor's Contacts by name, nickname or company, read-only (no "
                         "edits). Returns a JSON list of name, company, nickname, phones, emails and last_text_date "
                         "(his newest 1:1 text with them, null when none). Use it to confirm who a name means.",
@@ -1800,6 +1829,7 @@ def main(argv=None):
         return install_launchagent(a.port)
     srv = make_server(a.port, secret)
     print(f"trevskills-scrum MCP on 127.0.0.1:{a.port} → {dashboard()}  (--print-url for the connector URL)", flush=True)
+    threading.Thread(target=session_send_mod().watch_loop, name="sessions-watch", daemon=True).start()
     srv.serve_forever()
 
 
