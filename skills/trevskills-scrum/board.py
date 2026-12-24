@@ -2709,12 +2709,128 @@ def cmd_digest_start(root):
         write_drift(root, digest_id)
     except (SystemExit, OSError, ValueError, TypeError) as e:
         print(f"digest-start: drift: {e}", file=sys.stderr)
+    try:
+        write_phone(root, digest_id)
+    except (SystemExit, OSError, ValueError, TypeError) as e:
+        print(f"digest-start: phone: {e}", file=sys.stderr)
     try:  # the TTD meter's rate, refreshed by every digest of any project
         ttd_rate()
     except (SystemExit, OSError, ValueError, TypeError) as e:
         print(f"digest-start: ttd: {e}", file=sys.stderr)
     return out
 
+
+
+PHONE_RULES_REL = Path("skills") / "trevskills-scrum" / "phone-chat-rules.md"
+PHONE_MIN_SECS, PHONE_MAX_BACK_SECS, PHONE_LINES, PHONE_PARKED_SECS, PHONE_FEATURE_CHARS = 86400, 7 * 86400, 50, 3600, 200
+PHONE_TAG_END, PHONE_SAVE_START = "(via phone chat)", "Lane: simple \u2014 knowledge save."
+
+
+def mcp_actions_path() -> Path:
+    """The connector's call log (mcp_bridge.actions_log_path): $SCRUM_MCP_ACTIONS_LOG, else mcp-actions.log beside
+    projects.json."""
+    return Path(os.environ.get("SCRUM_MCP_ACTIONS_LOG") or registry_path().with_name("mcp-actions.log"))
+
+
+def _phone_calls(since, until):
+    """The mcp-actions.log.1 then mcp-actions.log lines with since <= t <= until, malformed lines skipped. Under unittest
+    with neither SCRUM_MCP_ACTIONS_LOG nor SCRUM_REGISTRY set, nothing is read (no test reads the real log)."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_MCP_ACTIONS_LOG") and not os.environ.get("SCRUM_REGISTRY"):
+        return []
+    path = mcp_actions_path()
+    return [l for f in (path.with_name(path.name + ".1"), path) for l in _json_lines(f)
+            if is_num(l.get("t")) and since <= l["t"] <= until]
+
+
+def _phone_jobs(since, until, calls):
+    """Report lines for every chat-filed job, across the registered projects, updated in [since, until]."""
+    filed = {(l.get("project"), l.get("job")) for l in calls if l.get("action") == "scrum_add" and l.get("outcome") == "ok"
+             and l.get("job")}
+    out = []
+    for name, repo in projects().items():
+        sroot = repo / "scrum"
+        asks = [(at, q) for q in _json_lines(sroot / "questions.log") if (at := _epoch(q.get("date"))) is not None]
+        try:
+            board_jobs = read_board(sroot).get("jobs") or []
+        except SystemExit:
+            continue
+        for job in board_jobs:
+            if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+                continue
+            at = _epoch(job.get("updatedAt"))
+            if at is None or not since <= at <= until:
+                continue
+            folder = sroot / "jobs" / job["id"]
+            try:
+                text = (folder / "feature.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            lines = [l.strip() for l in text.splitlines()]
+            if not (any(l.endswith(PHONE_TAG_END) or l.startswith(PHONE_SAVE_START) for l in lines)
+                    or (name, job["id"]) in filed):
+                continue
+            reason = job.get("reason") if isinstance(job.get("reason"), str) else ""
+            flags = []
+            if job.get("stage") == "aborted":
+                flags.append("aborted")
+            mine = [(t, q) for t, q in asks if str(q.get("job")) == job["id"]]
+            for i, (t, q) in enumerate(mine):
+                if q.get("kind") != "ask":
+                    continue
+                nxt = next((t2 for t2, q2 in mine[i + 1:] if q2.get("pick") is not None), None)
+                if nxt is None and job.get("stage") == "needs-human":
+                    nxt = until
+                if nxt is not None and nxt - t > PHONE_PARKED_SECS:
+                    flags.append("parked over 1 h")
+                    break
+            if (folder / "promoted.md").exists() or reason.startswith("moved to "):
+                flags.append("wrong lane")
+            first = next((l for l in lines if l), "")[:PHONE_FEATURE_CHARS] or "None"
+            out.append(f"- {name} {job['id']} [{job.get('stage')}] {', '.join(flags) or 'no flags'}; "
+                       f"reason: {reason[:PHONE_FEATURE_CHARS] or 'None'}; feature: {first}")
+    return out
+
+
+def write_phone(root, digest_id) -> None:
+    """digests/<NNN>/phone.md, the digester's "Phone chat" input (job 3140). Written only for a project whose repo holds
+    PHONE_RULES_REL, and only when the newest earlier phone.md (a digest folder with error.md does not count) ended
+    PHONE_MIN_SECS or more ago. Since is that file's Until, never more than PHONE_MAX_BACK_SECS back. `## Calls` counts
+    mcp-actions.log lines per action and outcome, the largest reply per action and the newest PHONE_LINES refused or
+    error lines; `## Jobs` lists the chat-filed jobs of every registered project updated in the window."""
+    root = Path(root)
+    if not (root.resolve().parent / PHONE_RULES_REL).is_file():
+        return
+    until = time.time()
+    last = [t for f in (root / "digests").glob("*/phone.md") if f.parent.name != str(digest_id)
+            and not f.with_name("error.md").exists()
+            for m in [re.search(r"^Until: (.+)$", f.read_text(errors="replace"), re.M)] if m
+            if (t := _epoch(m.group(1).strip())) is not None]
+    if last and until - max(last) < PHONE_MIN_SECS:
+        return
+    since = max(max(last, default=0), until - PHONE_MAX_BACK_SECS)
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+    calls = _phone_calls(since, until)
+    out = ["# Phone chat", f"Since: {iso(since)}", f"Until: {iso(until)}", "", "## Calls"]
+    if not calls:
+        out.append("No calls logged")
+    else:
+        counts, big = {}, {}
+        for l in calls:
+            a, o = str(l.get("action")), str(l.get("outcome"))
+            counts.setdefault(a, {}).setdefault(o, 0)
+            counts[a][o] += 1
+            if is_num(l.get("chars")):
+                big[a] = max(big.get(a, 0), l["chars"])
+        for a in sorted(counts):
+            out.append(f"- {a}: " + ", ".join(f"{o} {n}" for o, n in sorted(counts[a].items()))
+                       + f"; largest reply {big.get(a, 0)} chars")
+        bad = sorted((l for l in calls if l.get("outcome") in ("refused", "error")), key=lambda l: l["t"])[-PHONE_LINES:]
+        out += ["", "Newest refused or error calls:"] if bad else []
+        out += [f"- {iso(l['t'])} {l.get('action')} {l.get('outcome')} project {l.get('project')} job {l.get('job')} "
+                f"chars {l.get('chars')}" for l in reversed(bad)]
+    jobs = _phone_jobs(since, until, calls)
+    out += ["", "## Jobs"] + (jobs or ["None"])
+    (root / "digests" / str(digest_id) / "phone.md").write_text("\n".join(out) + "\n")
 
 
 PLAN_DRIFT_MARK = "Plan drift audit:"  # write_drift's backlog item, deduped by unless_open
