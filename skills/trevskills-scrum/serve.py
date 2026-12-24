@@ -308,8 +308,8 @@ DOC_SUFFIXES = (".md", ".mdx", ".txt")  # a fast job whose Likely files all end 
 def cpu_exempt(root, job):
     """A fast or debug job (board.job_lane) whose Likely files (board.child_files) are all tests or exactly one file,
     or a fast job whose Likely files all end in DOC_SUFFIXES (job 1866), while board.live_sessions() is under
-    board.session_limit() (job 3138: this Mac's adaptive limit): small enough that spawn's CPU launch gate and cpu_queue wait let it through (idle_claim's
-    machine_ok gate does not). The RAM gate still holds it."""
+    board.session_limit() (job 3138: this Mac's adaptive limit): small enough that spawn's CPU launch gate and
+    cpu_queue wait let it through (idle_claim's machine_ok gate does not). The RAM gate still holds it."""
     lane = board.job_lane(root, job)
     if lane not in ("fast", "debug"):
         return False
@@ -1770,8 +1770,8 @@ def log_slowest(step, calls, started):
 def idle_claim(project, root, jobs) -> bool:
     """Start one held job once the project has had held work (held_work) and a free slot for IDLE_CLAIM_SECS
     (IDLE_SINCE). A free slot: fewer than
-    board.session_limit() sessions (job 3138) and machine_ok(claim=True) passes. Either failing, or any launch of the project meanwhile
-    (a RUNS start), restarts the timer. The claim takes one session of the tick's budget (take_room) and starts the
+    board.session_limit() sessions (job 3138) and machine_ok(claim=True) passes. Either failing, or any launch of
+    the project meanwhile (a RUNS start), restarts the timer. The claim takes one session of the tick's budget (take_room) and starts the
     held job with the fewest Likely files (child_files; ties: lowest id) whose files share none with a running job (a
     live_ids run, a WATCHED leaf job whose session is alive, or a stage-cloud leaf job: a claude.ai or shop Mac
     session); a running job with unreadable files blocks all, and

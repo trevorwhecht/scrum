@@ -139,8 +139,9 @@ def next_limit(state, reading, now, ceiling, running, *, first=None, lowest=None
     (start(ceiling) when None), `lowest` the floor (floor(ceiling) when None), `reserved` the slots kept out of "full"
     (a raise needs at least limit - reserved running, never under 1), `bands` verdict's CPU bands, `names` the ceiling
     and floor clamps' sources, and `from_running` (this Mac): a lower goes to max(lowest, min(limit, running) - 1),
-    holds with nothing running, and also blocks that step's top level. The input is never changed, and a state nothing changed comes back equal to it
-    (same "at"), so the caller writes only on a change. At most one move per call.
+    holds with nothing running, and also blocks that step's top level. The input is never changed, and a state
+    nothing changed comes back equal to it (same "at"), so the caller writes only on a change. At most one move per
+    call.
     State: "limit", "since" (when it took that value), "why" (that move's text), "at" (last change of any field),
     "raised_at", "lowered_at", "peak" (highest limit), "blocked" ({"<n>": until}: no raise to n before then),
     "healthy_since" (the "at" of the first reading of the unbroken run with room; gone once one has none) and
