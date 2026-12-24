@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
 os.environ["SCRUM_MUTE"] = "1"
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
 os.environ["SCRUM_PULSE"] = os.path.join(tempfile.mkdtemp(), "pulse.log")
+import limit_reset  # noqa: E402
 import serve  # noqa: E402
 
 REAL_LARGEST = serve.largest_process
@@ -577,7 +578,7 @@ class SigninAlertTest(AlertBase):
 
 
 class FreeResetAlertTest(AlertBase):
-    """Trevor 2026-12-07: text once when an account with a free weekly reset waiting reaches 99% for the week."""
+    """Job 3115: an account with a free weekly reset waiting has it used for it (limit_reset) once it is due, and Trevor gets the outcome."""
     NOW = 1_800_000_000.0  # 2027-01-15 08:00 UTC
 
     def setUp(self):
@@ -596,43 +597,208 @@ class FreeResetAlertTest(AlertBase):
         w = {"seven_day": {"used_percentage": pct, "resets_at": self.NOW + 900000 if at is None else at}}
         (self.tmp / "home" / folder / "usage.json").write_text(json.dumps({"rate_limits": w, "written_at": self.NOW}))
 
+    END = NOW + 14 * 3600  # the stored expiry, 2027-01-15 22:00 UTC
+
     def tick(self):
         return serve.free_reset_alert_tick(self.NOW, send=self.send)
 
-    def test_text_once_at_99(self):
-        self.usage(98)
-        self.assertIsNone(self.tick())
-        self.usage(99)
-        text = self.tick()
-        self.assertIn("Claude main is at 99% for the week", text)
-        self.assertIn("Click Reset for free now", text)
-        self.assertIn("https://claude.ai/settings/usage", text)
-        self.assertIn("type /limit-reset in a chat on that account", text)
-        self.assertIsNone(self.tick())
-        self.assertEqual(self.sent, [text])
+    def drive(self, held=None, used=None, refresh_pct=None, held_after=0):
+        """Patch the live read, the pty driver and the usage refresh; refresh_pct is the weekly % the refresh writes."""
+        reads = [self.END if held is None else held, held_after]
+        self.held = mock.patch.object(serve.board, "held_free_reset", side_effect=lambda *a, **k: reads.pop(0) if reads else held_after)
+        self.use = mock.patch.object(limit_reset, "use_free_reset", return_value=used)
+        self.refresh = mock.patch.object(serve.board, "refresh_usage", side_effect=lambda acc: (
+            self.usage(refresh_pct) if refresh_pct is not None else None) or True)
+        for m in (self.held, self.use, self.refresh):
+            self.addCleanup(m.stop)
+        self.held, self.use, self.refresh = self.held.start(), self.use.start(), self.refresh.start()
 
-    def test_no_entry_no_text(self):
-        self.usage(99.5, ".claude-owa")  # owa has no free reset waiting
-        self.assertIsNone(self.tick())
+    def go(self):
+        first = self.tick()
+        t = serve.FREE_RESET_THREAD
+        if t is not None:
+            t.join(30)
+        return first or self.tick()  # the second tick sends the outcome text
+
+    def stored(self):
+        return json.loads((self.tmp / "free-resets.json").read_text())
+
+    def test_free_reset_due_at_99_9_not_99(self):
+        self.usage(99)
+        self.assertFalse(serve.free_reset_due("main", self.NOW))
+        self.usage(99.9)
+        self.assertTrue(serve.free_reset_due("main", self.NOW))
+        self.assertFalse(serve.free_reset_due("owa", self.NOW))  # no entry
+        for at in (self.END, self.END - 60):  # an expiry at or after the week's end ends nothing early
+            self.usage(99.9, at=at)
+            self.assertFalse(serve.free_reset_due("main", self.NOW))
+        self.usage(99, at=self.NOW + 900000)
+        self.drive()
+        self.assertIsNone(self.go())
+        self.use.assert_not_called()
         self.assertEqual(self.sent, [])
 
-    def test_failed_send_retried(self):
+    def test_free_reset_held_while_another_accounts_room_expires_first(self):
         self.usage(100)
-        self.ok = False
-        self.assertIsNone(self.tick())
-        self.ok = True
-        self.assertIsNotNone(self.tick())
-        self.assertIsNone(self.tick())
-        self.assertEqual(len(self.sent), 2)
+        self.usage(0, ".claude-owa", at=self.NOW + 3600)  # owa has room that expires first
+        self.assertFalse(serve.free_reset_due("main", self.NOW))
+        self.usage(94.9, ".claude-owa", at=self.NOW + 3600)
+        self.assertFalse(serve.free_reset_due("main", self.NOW))
+        self.usage(95, ".claude-owa", at=self.NOW + 3600)  # 95% is no room
+        self.assertTrue(serve.free_reset_due("main", self.NOW))
+        self.usage(0, ".claude-owa", at=self.NOW + 900001)  # its week ends after main's
+        self.assertTrue(serve.free_reset_due("main", self.NOW))
+        self.usage(0, ".claude-owa", at=self.NOW - 60)  # its window passed
+        self.assertTrue(serve.free_reset_due("main", self.NOW))
 
-    def test_no_text_for_a_passed_window_or_an_expiry_after_the_week(self):
-        self.usage(99.4, at=self.NOW - 60)  # last week's window, its reset already past
-        self.assertIsNone(self.tick())
-        self.usage(99.4, at=self.NOW + 3600)  # the week ends before the 14 h expiry: the reset ends nothing early
-        self.assertIsNone(self.tick())
-        self.usage(99.4)  # the burn week at 99%: its text is still owed
-        self.assertIn("Claude main is at 99% for the week", self.tick())
+    def test_free_reset_due_within_6h_of_expiry(self):
+        (self.tmp / "free-resets.json").write_text(json.dumps({"main": {"expires_at": "2027-01-15T14:00:00Z"}}))
+        self.usage(40)
+        self.usage(0, ".claude-owa", at=self.NOW + 3600)  # the other account holds nothing back inside 6 h
+        self.assertTrue(serve.free_reset_due("main", self.NOW))
+        self.usage(0)
+        self.assertFalse(serve.free_reset_due("main", self.NOW))
+        w = {"seven_day": {"resets_at": self.NOW + 900000}}  # unknown figure
+        (self.tmp / "home" / ".claude" / "usage.json").write_text(json.dumps({"rate_limits": w, "written_at": self.NOW}))
+        self.assertFalse(serve.free_reset_due("main", self.NOW))
+        self.usage(40)
+        self.assertTrue(serve.free_reset_due("main", self.NOW))
+        (self.tmp / "free-resets.json").write_text(json.dumps({"main": {"expires_at": "2027-01-15T14:00:01Z"}}))
+        self.assertFalse(serve.free_reset_due("main", self.NOW))  # 6 h and 1 s away
+
+    def test_free_reset_main_waits_for_owa_week(self):
+        (self.tmp / "free-resets.json").write_text(json.dumps({"main": {"expires_at": "2027-01-16T14:00:00Z"}}))  # 30 h away
+        self.usage(100, at=self.NOW + 3 * 86400)
+        self.usage(0, ".claude-owa", at=self.NOW + 3 * 3600)
+        self.assertFalse(serve.free_reset_due("main", self.NOW))
+        self.usage(0, ".claude-owa", at=self.NOW - 60)
+        self.assertTrue(serve.free_reset_due("main", self.NOW))
+        self.usage(0, ".claude-owa", at=self.NOW + 4 * 86400)
+        self.assertTrue(serve.free_reset_due("main", self.NOW))
+
+    def test_free_reset_already_used_is_cleared_quietly(self):
+        self.usage(100)
+        self.drive(held=0)
+        self.assertIsNone(self.go())
+        self.use.assert_not_called()
+        self.assertEqual(self.sent, [])
+        self.assertNotIn("main", self.stored())
+        self.assertFalse((self.tmp / "pulse" / "free-reset-use.json").exists())
+
+    def test_free_reset_unknown_grant_not_driven(self):
+        self.usage(100)
+        self.drive(held=None)
+        self.held.side_effect = None
+        self.held.return_value = None
+        self.assertIsNone(self.go())
+        self.assertIsNone(self.go())
+        self.use.assert_not_called()
+        self.assertEqual(self.sent, [])
+        self.assertIn("main", self.stored())
+        self.assertFalse((self.tmp / "pulse" / "free-reset-use.json").exists())
+        (self.tmp / "free-resets.json").write_text(json.dumps({"main": {"expires_at": "2027-01-15T10:00:00Z"}}))  # 2 h left
+        self.assertIsNotNone(self.go())
+        self.assertIsNone(self.go())
+        self.use.assert_not_called()
         self.assertEqual(len(self.sent), 1)
+        self.assertIn("Click Reset", self.sent[0])
+        self.assertIn("Claude main", self.sent[0])
+
+    def test_free_reset_used_verified_and_texted(self):
+        self.usage(100)
+        self.drive(used=None, refresh_pct=3)
+        self.go()
+        self.assertEqual(self.sent[0], "Used the free weekly reset on Claude main. It was at 100% for the week, now 3%.")
+        self.assertNotIn("main", self.stored())
+        self.use.assert_called_once()
+        self.assertEqual(self.use.call_args.args[0].name, "main")
+        self.assertIsNone(self.tick())
+        self.assertEqual(len(self.sent), 1)
+
+    def test_free_reset_failed_check_texts_click_reset(self):
+        self.usage(100)
+        self.drive(used="claude closed before the reset was used")
+        self.go()
+        self.assertEqual(self.sent, ["Could not use the free weekly reset on Claude main: claude closed before the reset was used."
+                                     " Click Reset in the usage window before Fri 10:00 PM: https://claude.ai/settings/usage"
+                                     .replace("Fri 10:00 PM", datetime.fromtimestamp(self.END).strftime("%a %-I:%M %p"))])
+        self.assertIn("main", self.stored())
+        # the driver says done but the reset is still held: failed too
+        self.sent.clear()
+        (self.tmp / "free-resets.json").write_text(json.dumps({"main": {"expires_at": "2027-01-15T23:00:00Z"}}))
+        self.usage(100)
+        self.drive(used=None, held_after=self.END + 3600, refresh_pct=1)  # entry now 23:00: the held answer equals it
+        self.go()
+        self.assertIn("Could not use the free weekly reset on Claude main", self.sent[0])
+        self.assertIn("main", self.stored())
+        # the driver says done, the grant is gone, but the weekly % did not fall
+        self.sent.clear()
+        (self.tmp / "free-resets.json").write_text(json.dumps({"main": {"expires_at": "2027-01-15T23:30:00Z"}}))
+        self.usage(100)
+        self.drive(used=None, held=self.NOW + 16.5 * 3600, refresh_pct=100)
+        self.go()
+        self.assertIn("Could not use the free weekly reset on Claude main", self.sent[0])
+        self.assertIn("main", self.stored())
+
+    def test_free_reset_never_driven_twice(self):
+        self.usage(100)
+        self.drive(used="no weekly reset option on the screen", held_after=self.END)  # still held on every later ask
+        self.go()
+        self.go()
+        self.go()
+        self.use.assert_called_once()
+        rec = json.loads((self.tmp / "pulse" / "free-reset-use.json").read_text())
+        self.assertEqual(list(rec), [f"main {int(self.END)}"])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_free_reset_attempt_without_outcome_texts_failure(self):
+        self.usage(100)
+        (self.tmp / "pulse").mkdir()
+        (self.tmp / "pulse" / "free-reset-use.json").write_text(json.dumps({f"main {int(self.END)}": {"at": self.NOW - 5, "pct": 100}}))
+        self.drive()
+        self.go()
+        self.use.assert_not_called()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("Could not use the free weekly reset on Claude main", self.sent[0])
+
+    def test_free_reset_failed_send_retried(self):
+        self.usage(100)
+        self.drive(used="timed out waiting for the picker screen", held_after=self.END)
+        self.ok = False
+        self.go()
+        self.assertEqual(len(self.sent), 1)
+        self.ok = True
+        self.assertIsNotNone(self.go())
+        self.assertIsNone(self.go())
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.sent[0], self.sent[1])
+        self.use.assert_called_once()
+
+    def test_free_reset_failed_send_retried_after_the_entry_cleared(self):
+        self.usage(100)
+        self.drive(used=None, refresh_pct=2)
+        self.ok = False
+        self.go()
+        self.assertNotIn("main", self.stored())
+        self.ok = True
+        self.assertIn("Used the free weekly reset on Claude main", self.go())
+        self.use.assert_called_once()
+
+    def test_free_reset_old_alert_key_does_not_block(self):
+        self.usage(100)
+        (self.tmp / "pulse").mkdir()
+        (self.tmp / "pulse" / "free-reset-alert.json").write_text(json.dumps({f"main {int(self.END)}": self.NOW - 100}))
+        self.drive(used=None, refresh_pct=4)
+        self.go()
+        self.use.assert_called_once()
+        self.assertIn("Used the free weekly reset", self.sent[0])
+
+    def test_no_entry_no_text(self):
+        self.usage(99.95, ".claude-owa")  # owa has no free reset waiting
+        self.drive()
+        self.assertIsNone(self.go())
+        self.use.assert_not_called()
+        self.assertEqual(self.sent, [])
 
 
 if __name__ == "__main__":
