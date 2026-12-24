@@ -308,15 +308,15 @@ DOC_SUFFIXES = (".md", ".mdx", ".txt")  # a fast job whose Likely files all end 
 def cpu_exempt(root, job):
     """A fast or debug job (board.job_lane) whose Likely files (board.child_files) are all tests or exactly one file,
     or a fast job whose Likely files all end in DOC_SUFFIXES (job 1866), while board.live_sessions() is under
-    MAX_SESSIONS: small enough that spawn's CPU launch gate and cpu_queue wait let it through (idle_claim's
-    machine_ok gate does not). The RAM gate still holds it."""
+    board.session_limit() (job 3138: this Mac's adaptive limit): small enough that spawn's CPU launch gate and
+    cpu_queue wait let it through (idle_claim's machine_ok gate does not). The RAM gate still holds it."""
     lane = board.job_lane(root, job)
     if lane not in ("fast", "debug"):
         return False
     files = board.child_files(Path(root) / "jobs", job["id"])
     docs = lane == "fast" and all(f.lower().endswith(DOC_SUFFIXES) for f in files)
     return bool(files) and (len(files) == 1 or docs or all(map(board.is_test_path, files))) \
-        and board.live_sessions() < board.MAX_SESSIONS
+        and board.live_sessions() < board.session_limit()
 
 
 def note_ram_hold(root, job_id):
@@ -1770,8 +1770,8 @@ def log_slowest(step, calls, started):
 def idle_claim(project, root, jobs) -> bool:
     """Start one held job once the project has had held work (held_work) and a free slot for IDLE_CLAIM_SECS
     (IDLE_SINCE). A free slot: fewer than
-    MAX_SESSIONS sessions and machine_ok(claim=True) passes. Either failing, or any launch of the project meanwhile
-    (a RUNS start), restarts the timer. The claim takes one session of the tick's budget (take_room) and starts the
+    board.session_limit() sessions (job 3138) and machine_ok(claim=True) passes. Either failing, or any launch of
+    the project meanwhile (a RUNS start), restarts the timer. The claim takes one session of the tick's budget (take_room) and starts the
     held job with the fewest Likely files (child_files; ties: lowest id) whose files share none with a running job (a
     live_ids run, a WATCHED leaf job whose session is alive, or a stage-cloud leaf job: a claude.ai or shop Mac
     session); a running job with unreadable files blocks all, and
@@ -1810,7 +1810,7 @@ def idle_claim(project, root, jobs) -> bool:
         held = timed("shop_may_send", lambda: [j for j in held if not shop_may_send(project, j)])
         if any(not j.get("queued_launch") for j in held) and timed("finish_first", board.finish_first, root):
             held = [j for j in held if j.get("queued_launch")]  # a queued launch is work in flight, a waiting child is new
-        if not held or timed("live_sessions", board.live_sessions) >= board.MAX_SESSIONS \
+        if not held or timed("live_sessions", board.live_sessions) >= board.session_limit() \
                 or timed("machine_ok", board.machine_ok, root, claim=True):
             IDLE_SINCE.pop(project, None)
             return False
@@ -9027,7 +9027,8 @@ def watchdog_tick():
     5. Weekly digest: weekly_tick, late in the 7d window while Fable has room.
     6. Pulse: pulse_loop runs pulse_tick on its own 60 s timer thread (job 1429, so a slow step here never delays its
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
-    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then cooldown_eta_tick (the cached cool-down ETA), then restart_when_safe_tick (job 2018), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
+    Every tick first records one CPU sample (board.record_cpu_sample) for the machine guard, then mac_limit_tick (this
+    Mac's session and heavy job limits; job 3138), then shop_stats (starts the background shop read; job 1575), then cooldown_boot_end (ends a cool-down flag older than its Mac's last boot; job 1994), then cooldown_eta_tick (the cached cool-down ETA), then restart_when_safe_tick (job 2018), then runs e2e_lock_reap and render_reap_tick (stops orphaned render Chromes),
     then write_shop_room (shop-room.json, which cmd_ready reads), written again by shop_tick_bg's thread after a shop_tick that dispatched (job 1794: shop_tick runs off the watchdog thread),
     then shop_tunnel_tick (each `- Shop database: tunnel <port>` project's ssh -R tunnel and its marker; job 2275),
     then agent_links_tick (re-runs install.sh when a scrum agent link is bad, in its own guard), then notes_backup_tick
@@ -9045,6 +9046,10 @@ def watchdog_tick():
         board.record_cpu_sample()  # cpu_busy_pct's reading; first, so this tick's machine_ok sees it
     except (Exception, SystemExit) as e:
         print(f"watchdog: cpu sample: {e}", file=sys.stderr, flush=True)
+    try:  # job 3138: this Mac's session and heavy job limits, before this tick's gates read them
+        mac_limit_tick()
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: mac limit: {e}", file=sys.stderr, flush=True)
     try:
         shop_stats()  # job 1575: starts the TTL-gated background SHOP_STATS read, so the shop disk gate needs no open dashboard
     except Exception as e:
@@ -12038,6 +12043,43 @@ def shop_limit_tick(value):
     SHOP_LIMIT_VIEW = shop_limit_view(states, workers, on)
     for alias, old, new, why in moves:
         print(f"shop limit: {alias} {'-' if old is None else old} -> {new}: {why}", flush=True)
+
+
+MAC_LIMIT_AT = None  # job 3138: the time of mac_limit_tick's last step in this process (None: none since serve.py started)
+
+
+def mac_limit_reading(now=None) -> dict:
+    """This Mac's reading for shoplimit.update_mac (job 3138), on the values its own guards read: free RAM, CPU load
+    (board.cpu_load_pct, machine_ok's), swap with "swap_pressing" (board.swap_pressing past MAX_SWAP_PCT, as machine_ok)
+    and the kernel vm pressure level, read as 1 (normal) when board.vm_pressure_reason(new=0) exempts it. "at" is now."""
+    with board.machine_readings():
+        ram, swap, level = board.free_ram_pct(), board.swap_used_pct(), board.vm_pressure_level()
+        if level is not None and level >= 2 and board.vm_pressure_reason(new=0) is None:
+            level = 1
+        return {"free_ram_pct": ram, "cpu_load_pct": board.cpu_load_pct(), "swap_pct": swap, "vm_pressure": level,
+                "swap_pressing": board.swap_pressing(ram, swap, board.MAX_SWAP_PCT),
+                "at": time.time() if now is None else now}
+
+
+def mac_limit_tick():
+    """Job 3138: one shoplimit.update_mac step for this Mac's two limits from mac_limit_reading, the live sessions
+    (board.live_sessions) and the heavy jobs (board.heavy_counted over every registered board). The first step after
+    serve.py starts, or after a gap over shoplimit.STALE_S (the Mac slept), restarts the room and tight runs. Writes
+    board.mac_limit_path() only on a change and prints one `mac limit: <name> <old or -> -> <new>: <why>` line per
+    start or move. A lower only refuses new starts (board.session_limit, board.heavy_limit): nothing running is
+    stopped. Under unittest it runs only with SCRUM_MAC_LIMIT set, so no test writes a file a later gate reads."""
+    global MAC_LIMIT_AT
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_MAC_LIMIT"):
+        return
+    now = time.time()
+    restart = MAC_LIMIT_AT is None or now - MAC_LIMIT_AT > shoplimit.STALE_S
+    roots = list(board.projects().values())
+    heavy = board.heavy_counted(roots[0] / "scrum")[1] if roots else 0
+    _, moves = shoplimit.update_mac(board.mac_limit_path(), mac_limit_reading(now), now,
+                                    {"sessions": board.live_sessions(), "heavy": heavy}, restart=restart)
+    MAC_LIMIT_AT = now
+    for name, old, new, why in moves:
+        print(f"mac limit: {name} {'-' if old is None else old} -> {new}: {why}", flush=True)
 
 
 def shop_over_limit(alias: str, text: str) -> None:

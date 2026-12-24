@@ -4,7 +4,9 @@ held near the edge, under its workers.txt max (the ceiling; shop.AUTO_CEILING wi
 next_limit decides, and only load() and save() touch a file. serve.py's shop_limit_tick runs it after each shop
 stats refresh; shop_worker, shop_full and shop_tick read the limit back. Job 3137: report (over_limit) also lowers a
 limit by one on a failure serve.py sees (a shop session that ended unfinished, a dispatch step that timed out while
-other jobs ran there), under the same LOCK as update. See lanes/shop.md **Limit**."""
+other jobs ran there), under the same LOCK as update. Job 3138: update_mac steps this Mac's own two limits (sessions,
+heavy jobs) with the same rules and this Mac's machine_ok thresholds; a lower there steps down from what runs. See
+lanes/shop.md **Limit**."""
 import json
 import sys
 import threading
@@ -32,6 +34,11 @@ OLD_SWAP_FREE_RAM_PCT = 50  # swap counts for neither band with this much RAM fr
 SWAP_GROW_PCT = 3  # growth: more than this many points over the baseline, the lowest swap seen in the last SETTLE_S or so
 LOCK = threading.Lock()  # job 3137: update and report each hold it across load, decide and save, so neither overwrites the other
 KEYS = ("free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure")  # one reading's values, beside its "at"
+SHOP_BANDS = (RAISE_CPU_LOAD_PCT, LOWER_CPU_LOAD_PCT)  # verdict's CPU load (raise at most, lower over) for a shop worker
+# Job 3138: this Mac raises at most at this CPU load and lowers only over board.MAX_CPU_LOAD_PCT, its own claim gate:
+# its pulse.log read over 100% in 47% of a week and over 300% in 16%, so the shop's bands would pin it low
+MAC_RAISE_CPU_LOAD_PCT = 100
+MAC_NAMES = ("sessions", "heavy")  # update_mac's two limits, the keys of mac-limit.json
 
 
 def start(ceiling) -> int:
@@ -81,10 +88,12 @@ def _num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
-def verdict(reading, now, growing=False):
+def verdict(reading, now, growing=False, bands=SHOP_BANDS):
     """(kind, text) for one reading at `now`: "unread" when it has no "at" or was read over STALE_S ago, "bad" when a
     known value is past a lower limit (text names each), "unread" when a value is missing, "room" when all four sit in
-    the raise band (text gives them), else "mid" (between the bands: the limit holds)."""
+    the raise band (text gives them), else "mid" (between the bands: the limit holds). `bands` is (raise at most, lower
+    over) for CPU load. A reading with a "swap_pressing" key (this Mac's, from board.swap_pressing; job 3138) counts
+    swap as over the lower limit exactly while it is true and in the raise band exactly while it is false."""
     r = reading if isinstance(reading, dict) else {}
     at = _num(r.get("at"))
     if at is None or now - at > STALE_S:
@@ -92,12 +101,14 @@ def verdict(reading, now, growing=False):
     ram, cpu, swap, vm = (_num(r.get(k)) for k in KEYS)
     cpu = cpu if _num(r.get("load5_pct")) is None else r["load5_pct"]
     old_swap = ram is not None and ram >= OLD_SWAP_FREE_RAM_PCT and not growing
+    pressing = bool(r["swap_pressing"]) if "swap_pressing" in r else None
+    raise_cpu, lower_cpu = bands
     bad = []
     if ram is not None and ram < board.MIN_FREE_RAM_PCT:
         bad.append(f"free RAM {ram:.0f}% (under {board.MIN_FREE_RAM_PCT}%)")
-    if cpu is not None and cpu > LOWER_CPU_LOAD_PCT:
-        bad.append(f"CPU load {cpu:.0f}% (over {LOWER_CPU_LOAD_PCT}%)")
-    if swap is not None and swap > board.MAX_SWAP_PCT and not old_swap:
+    if cpu is not None and cpu > lower_cpu:
+        bad.append(f"CPU load {cpu:.0f}% (over {lower_cpu}%)")
+    if swap is not None and (pressing if pressing is not None else swap > board.MAX_SWAP_PCT and not old_swap):
         bad.append(f"swap {swap:.0f}% (over {board.MAX_SWAP_PCT}%)")
     if vm is not None and vm >= LOWER_VM_PRESSURE:
         bad.append(f"vm pressure {vm}")
@@ -105,7 +116,8 @@ def verdict(reading, now, growing=False):
         return "bad", ", ".join(bad)
     if None in (ram, cpu, swap, vm):
         return "unread", "a value is missing"
-    if ram >= RAISE_FREE_RAM_PCT and cpu <= RAISE_CPU_LOAD_PCT and (swap <= RAISE_SWAP_PCT or old_swap) and vm <= RAISE_VM_PRESSURE:
+    swap_ok = not pressing if pressing is not None else swap <= RAISE_SWAP_PCT or old_swap
+    if ram >= RAISE_FREE_RAM_PCT and cpu <= raise_cpu and swap_ok and vm <= RAISE_VM_PRESSURE:
         return "room", f"RAM {ram:.0f}% free, CPU {cpu:.0f}%, swap {swap:.0f}%"
     return "mid", ""
 
@@ -118,12 +130,18 @@ def _put(state, key, value):
         state[key] = value
 
 
-def next_limit(state, reading, now, ceiling, running):
+def next_limit(state, reading, now, ceiling, running, *, first=None, lowest=None, from_running=False, reserved=1,
+               bands=SHOP_BANDS, names=("workers.txt", "quick job slot")):
     """One worker's next state from its last `state` (None or malformed: a fresh start at start(ceiling)), one
     `reading` ({"free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure", "at"}), the clock `now`, its workers.txt
     `ceiling` and the shop jobs `running` on it. Returns (new state, why): why is the text of a limit move (start,
-    clamp, floor, raise, lower), else None. The input is never changed, and a state nothing changed comes back equal to it
-    (same "at"), so the caller writes only on a change. At most one move per call.
+    clamp, floor, raise, lower), else None. Job 3138's keywords, each defaulting to the shop's rule: `first` the start
+    (start(ceiling) when None), `lowest` the floor (floor(ceiling) when None), `reserved` the slots kept out of "full"
+    (a raise needs at least limit - reserved running, never under 1), `bands` verdict's CPU bands, `names` the ceiling
+    and floor clamps' sources, and `from_running` (this Mac): a lower goes to max(lowest, min(limit, running) - 1),
+    holds with nothing running, and also blocks that step's top level. The input is never changed, and a state
+    nothing changed comes back equal to it (same "at"), so the caller writes only on a change. At most one move per
+    call.
     State: "limit", "since" (when it took that value), "why" (that move's text), "at" (last change of any field),
     "raised_at", "lowered_at", "peak" (highest limit), "blocked" ({"<n>": until}: no raise to n before then),
     "healthy_since" (the "at" of the first reading of the unbroken run with room; gone once one has none) and
@@ -132,16 +150,17 @@ def next_limit(state, reading, now, ceiling, running):
     over it "at" (when the rise began, restarted when it passes SWAP_GROW_PCT: after SETTLE_S the baseline moves up)
     and "grew" (the last reading was past SWAP_GROW_PCT). Flat swap never changes it."""
     ceiling = max(1, int(ceiling))
+    lo = floor(ceiling) if lowest is None else max(1, min(int(lowest), ceiling))
     if _limit(state) is None:
-        n = start(ceiling)
+        n = start(ceiling) if first is None else max(1, min(int(first), ceiling))
         new = {"limit": n, "since": now, "why": f"started at {n}", "at": now, "raised_at": None, "peak": n, "blocked": {}}
         why = new["why"]
     else:
         new, why = dict(state), None
     swap, ref = _num((reading or {}).get("swap_pct")), new.get("swap_ref")
     base = _num(ref.get("pct")) if isinstance(ref, dict) else None
-    kind, text = verdict(reading, now, growing=None not in (swap, base) and swap - base > SWAP_GROW_PCT)
-    if kind != "unread" and swap is not None:
+    kind, text = verdict(reading, now, growing=None not in (swap, base) and swap - base > SWAP_GROW_PCT, bands=bands)
+    if kind != "unread" and swap is not None and "swap_pressing" not in (reading or {}):  # this Mac's swap needs no baseline
         rose = None if base is None else _num(ref.get("at"))
         grew = base is not None and swap - base > SWAP_GROW_PCT
         if base is None or swap <= base:
@@ -157,23 +176,26 @@ def next_limit(state, reading, now, ceiling, running):
     if kind != "unread":
         _put(new, "bad_since", (bad_since or reading["at"]) if kind == "bad" else None)
     limit, blocked = new["limit"], new.get("blocked") if isinstance(new.get("blocked"), dict) else {}
+    top = min(limit, running) if from_running else limit  # a lower steps down from this
+    target = max(lo, top - 1)
     if why is None and limit > ceiling:
-        why = f"held at the ceiling {ceiling} (workers.txt)"
+        why = f"held at the ceiling {ceiling} ({names[0]})"
         new.update(limit=ceiling, since=now, why=why)
-    elif why is None and limit < floor(ceiling):
-        why = f"held at the floor {floor(ceiling)} (quick job slot)"
-        new.update(limit=floor(ceiling), since=now, why=why)
-    elif why is None and kind == "room" and running >= max(1, limit - 1) and limit < ceiling \
+    elif why is None and limit < lo:
+        why = f"held at the floor {lo} ({names[1]})"
+        new.update(limit=lo, since=now, why=why)
+    elif why is None and kind == "room" and running >= max(1, limit - reserved) and limit < ceiling \
             and now - (_num(new.get("since")) or 0) >= SETTLE_S and now - new["healthy_since"] >= SETTLE_S \
             and not (_num(blocked.get(str(limit + 1))) or 0) > now:
         why = f"raised to {limit + 1}: {SETTLE_S // 60} min with room ({text})"
         new.update(limit=limit + 1, since=now, why=why, raised_at=now, peak=max(_num(new.get("peak")) or 0, limit + 1),
                    blocked={k: v for k, v in blocked.items() if (_num(v) or 0) > now})
-    elif why is None and kind == "bad" and bad_since is not None and reading["at"] > bad_since and limit > floor(ceiling) \
-            and now - (_num(new.get("lowered_at")) or 0) >= LOWER_S:
-        why = f"lowered to {limit - 1}: {text}"
-        new.update(limit=limit - 1, since=now, why=why, lowered_at=now,
-                   blocked={**{k: v for k, v in blocked.items() if (_num(v) or 0) > now}, str(limit): now + BLOCK_S})
+    elif why is None and kind == "bad" and bad_since is not None and reading["at"] > bad_since and target < limit \
+            and top >= 1 and now - (_num(new.get("lowered_at")) or 0) >= LOWER_S:
+        why = f"lowered to {target}: {text}" + (f" ({running} running)" if from_running else "")
+        new.update(limit=target, since=now, why=why, lowered_at=now,
+                   blocked={**{k: v for k, v in blocked.items() if (_num(v) or 0) > now}, str(limit): now + BLOCK_S,
+                            str(target + 1): now + BLOCK_S})
     if new != state:
         new["at"] = now
     return new, why
@@ -254,6 +276,50 @@ def update(path, readings, now, ceilings, running):
         return states, moves
 
 
+def mac_specs() -> dict:
+    """{name: next_limit arguments} for this Mac's two limits (job 3138), read from board at call time: sessions from
+    MAX_SESSIONS (start and ceiling) down to WARN_SESSIONS, heavy jobs from HEAVY_PER_MAC up to HEAVY_PER_MAC_MAX and
+    down to 1. Each keeps no reserved slot, uses this Mac's CPU bands and lowers from what runs."""
+    common = {"from_running": True, "reserved": 0, "bands": (MAC_RAISE_CPU_LOAD_PCT, board.MAX_CPU_LOAD_PCT)}
+    return {"sessions": {**common, "ceiling": board.MAX_SESSIONS, "first": board.MAX_SESSIONS,
+                         "lowest": board.WARN_SESSIONS, "names": ("MAX_SESSIONS", "WARN_SESSIONS")},
+            "heavy": {**common, "ceiling": board.HEAVY_PER_MAC_MAX, "first": board.HEAVY_PER_MAC, "lowest": 1,
+                      "names": ("HEAVY_PER_MAC_MAX", "one heavy job")}}
+
+
+def update_mac(path, reading, now, running, restart=False):
+    """One controller step for this Mac's two limits (job 3138) from one `reading` (serve.py mac_limit_reading) and
+    `running` ({"sessions": live sessions, "heavy": heavy jobs}), against the states in path (mac-limit.json), under
+    LOCK. restart (serve.py: a fresh process, or a gap over STALE_S since the last step) drops each state's room and
+    tight runs (healthy_since, bad_since), so no move rests on readings before the gap; the limits stay. Saves only
+    when a state changed. Returns (states, moves): moves lists (name, old limit or None, new limit, why)."""
+    with LOCK:
+        old = load(path)
+        states, moves = dict(old), []
+        for name, kw in mac_specs().items():
+            prev = old.get(name)
+            if restart and isinstance(prev, dict):
+                prev = {k: v for k, v in prev.items() if k not in ("healthy_since", "bad_since")}
+            state, why = next_limit(prev, reading or {}, now, kw.pop("ceiling"), (running or {}).get(name, 0), **kw)
+            states[name] = state
+            if why is not None:
+                moves.append((name, _limit(old.get(name)), state["limit"], why))
+        if states != old:
+            save(path, states)
+        return states, moves
+
+
+def check_mac(path) -> int:
+    """The job 3138 live check: 0 once either of this Mac's limits in path moved (a raised_at or lowered_at), else 75
+    (EX_TEMPFAIL: not yet, or no file). Reads path only."""
+    states = load(path)
+    moved = [n for n in MAC_NAMES if _num(states.get(n, {}).get("raised_at")) or _num(states.get(n, {}).get("lowered_at"))]
+    for n in MAC_NAMES:
+        s = states.get(n)
+        print(f"{n}: " + ("no record" if s is None else f"limit {s.get('limit')}, why {s.get('why')!r}") + f" ({path})")
+    return 0 if moved else 75
+
+
 def check(path) -> int:
     """The live check: 0 once shop.ALIAS's peak passed START (the controller raised it at least once), else 75
     (EX_TEMPFAIL: not yet). Reads path only."""
@@ -268,8 +334,10 @@ def check(path) -> int:
 
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if args == ["check-mac"]:
+        return check_mac(board.mac_limit_path())
     if args != ["check"]:
-        print("usage: shoplimit.py check", file=sys.stderr)
+        print("usage: shoplimit.py check | check-mac", file=sys.stderr)
         return 2
     return check(board.shop_limit_path())
 

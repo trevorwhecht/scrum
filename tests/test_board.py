@@ -18536,7 +18536,7 @@ class ProcessHealthTest(unittest.TestCase):
             appr("101-a"), blocked("101-a"),          # first skipped, later counted
             appr("102-b"),                            # no header
             blocked("103-c"), appr("103-c"),          # approve ask is not first
-            appr("104-d", f"rework 104-d"),           # third option
+            appr("104-d", "rework 104-d"),            # third option
             appr("105-e"),                            # header below heading
             appr("107-g"),                            # no feature.md
             {**appr("106-f"), "auto": True}, appr("106-f")])  # auto line is first ask, second counts
@@ -22213,6 +22213,68 @@ class HeavyCapReadyTest(HeavyCapBase):
         with mock.patch.object(board, "machine_ok", return_value=None), mock.patch.object(board, "ram_room", return_value=5), \
                 mock.patch.object(board, "pick_account", return_value=(None, None)):
             self.assertEqual(board.cmd_ready(self.root, "010-p")["ready"], ["011-h", "012-h"])
+
+
+class MacLimitsTest(HeavyCapBase):
+    """Job 3138: this Mac's adaptive session and heavy job limits (mac-limit.json, written by serve.py mac_limit_tick)."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = Path(self.tmp.name) / "mac-limit.json"
+        env = mock.patch.dict(os.environ, SCRUM_MAC_LIMIT=str(self.path))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def store(self, sessions, heavy):
+        self.path.write_text(json.dumps({"sessions": {"limit": sessions}, "heavy": {"limit": heavy}}))
+
+    def test_mac_limits_default_and_clamp(self):
+        with mock.patch.dict(os.environ, SCRUM_REGISTRY=str(Path(self.tmp.name) / "projects.json")):
+            os.environ.pop("SCRUM_MAC_LIMIT")
+            self.assertEqual(board.mac_limit_path(), Path(self.tmp.name) / "mac-limit.json", "beside projects.json")
+        self.assertEqual((board.session_limit(), board.heavy_limit()), (14, 2), "no file: today's numbers")
+        for text in ("{not json", "[1, 2]", '{"sessions": "five", "heavy": 3}', '{"sessions": {"limit": true}}',
+                     '{"sessions": {"limit": 0}, "heavy": {"limit": "3"}}'):
+            with self.subTest(text=text):
+                self.path.write_text(text)
+                self.assertEqual((board.session_limit(), board.heavy_limit()), (14, 2))
+        for stored, want in (((6, 3), (6, 3)), ((1, 9), (3, 4)), ((99, 1), (14, 1)), ((3, 4), (3, 4))):
+            with self.subTest(stored=stored):
+                self.store(*stored)
+                self.assertEqual((board.session_limit(), board.heavy_limit()), want)
+        self.path.unlink()
+        with mock.patch.object(board, "HEAVY_PER_MAC", 99):
+            self.assertEqual(board.heavy_limit(), 99)
+        self.store(5, 1)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SCRUM_MAC_LIMIT")
+            os.environ.pop("SCRUM_REGISTRY", None)
+            with mock.patch.object(board, "mac_limit_path", return_value=self.path):
+                self.assertEqual((board.mac_limits(), board.session_limit(), board.heavy_limit()), ({}, 14, 2),
+                                 "under unittest with no SCRUM_REGISTRY no file is read")
+
+    def test_gates_use_adaptive_limits(self):
+        self.store(5, 3)
+        self.live.return_value = 5
+        self.assertEqual(board.machine_ok(self.root), "5 sessions running (ceiling 5)")
+        self.live.return_value = 4
+        self.assertIsNone(board.machine_ok(self.root))
+        with mock.patch.object(board, "session_ages", return_value=[10 ** 6] * 4), \
+                mock.patch.object(board, "MAX_YOUNG_SESSIONS", 28):
+            self.assertEqual(board.ram_room(floor=0), 1, "one under the session limit of 5")
+            self.assertEqual(board.ram_room(floor=0, light=True), 1)
+            self.assertTrue(board.ram_room_reason().endswith(",sessions=4/5)"), board.ram_room_reason())
+        jobs = [{"id": f"00{i}-a", "stage": "build", "lane": "standard"} for i in (1, 2, 3)]
+        self.jobs(*jobs[:2])
+        self.assertIsNone(board.heavy_cap_reason(self.root), "2 heavy jobs under a heavy limit of 3")
+        self.jobs(*jobs)
+        self.assertEqual(board.heavy_cap_reason(self.root), "heavy_cap(3/3): 3 heavy jobs on this Mac (001-a, 002-a, 003-a)")
+        HeavyCapReadyTest.runall(self, {"id": "011-h"})
+        self.assertEqual(board.cmd_ready(self.root, "010-p")["ready"], ["011-h"], "cmd_ready claims a third heavy child")
+        self.store(14, 1)
+        self.assertTrue(board.heavy_cap_reason(self.root).startswith("heavy_cap(3/1):"))
+        self.live.return_value = 20
+        self.assertEqual(board.machine_ok(self.root), "20 sessions running (ceiling 14)")
 
 
 class ProjectNoteTest(unittest.TestCase):

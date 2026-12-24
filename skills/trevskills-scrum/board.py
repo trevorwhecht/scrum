@@ -2864,7 +2864,7 @@ PROCESSES = (
     ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cloud_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "shop_tunnel_tick", "project_notes_tick", "shop_limit_tick"), ()),
     ("Usage windows", ("window_tick", "window_tick_bg", "usage_refresh_tick", "free_reset_scan_tick", "hard_stop_tick"), ("windows",)),
-    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
+    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "mac_limit_tick", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),
     ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "free_reset_alert_tick", "shop_unready_tick", "notes_backup_tick"), ()),
@@ -7599,6 +7599,12 @@ def shop_limit_path() -> Path:
     return registry_path().parent / "shop-limit.json"
 
 
+def mac_limit_path() -> Path:
+    """mac-limit.json beside projects.json (SCRUM_MAC_LIMIT overrides it): this Mac's session and heavy job limits
+    (job 3138), kept by serve.py's mac_limit_tick through shoplimit.update_mac; session_limit and heavy_limit read it."""
+    return Path(os.environ.get("SCRUM_MAC_LIMIT") or registry_path().parent / "mac-limit.json")
+
+
 NO_GIT_RE = re.compile(r"^- Git: *none\s*$", re.M | re.I)
 RUNS_ON_MAIN_RE = re.compile(r"^- Runs on: *main\s*$", re.M | re.I)
 EDIT_KINDS = "edit-reel|edit-animation|edit-vector|edit-photo|edit-embroidery"
@@ -10371,7 +10377,7 @@ def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
     pressure level (vm_pressure_reason: 4 and 3 refuse, 2 past its limits), then swap, then free
     disk, then CPU busy, then CPU load (the 5-minute load average over the cores; both CPU checks also skipped for
     manual clicks; CPU load also skipped with own_load, a resume whose own idle session is already in it: resume_gate),
-    then the session ceiling.
+    then the session ceiling (session_limit(): this Mac's adaptive limit, MAX_SESSIONS at most; job 3138).
     Gates new claims, resumes and auto-continue starts only; a running job's heavy steps wait on heavy_hold instead.
     An unknown reading passes."""
     if claim and not manual and cool and cooling_down():
@@ -10395,9 +10401,9 @@ def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
     load = None if manual or own_load else cpu_load_pct()
     if load is not None and load > MAX_CPU_LOAD_PCT:
         return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
-    live = live_sessions()
-    if live >= MAX_SESSIONS:
-        return f"{live} sessions running (ceiling {MAX_SESSIONS})"
+    live, ceiling = live_sessions(), session_limit()
+    if live >= ceiling:
+        return f"{live} sessions running (ceiling {ceiling})"
     return None
 
 
@@ -10491,8 +10497,43 @@ def light_job(root, job: dict, project_light=None) -> bool:
         or _ask_only_ops_data(root, job)
 
 
-HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac
+HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac.
+#                   Job 3138: the start and no-file value of heavy_limit, which serve.py's mac_limit_tick moves
+HEAVY_PER_MAC_MAX = 4  # job 3138: the highest heavy_limit climbs to (the shop's most, shop.AUTO_CEILING // 2)
 SHOP_HEAVY_PER_WORKER = 1  # the fewest heavy jobs one shop worker runs at once: shoplimit.heavy_slots' floor (job 3098)
+
+
+def mac_limits() -> dict:
+    """{"sessions": state, "heavy": state} from mac_limit_path() (shoplimit.next_limit states; job 3138); {} when the
+    file is missing, unreadable or not a JSON object, and a record that is not an object is left out. Under unittest
+    it reads only with SCRUM_REGISTRY or SCRUM_MAC_LIMIT set, so no test reads the real file (as serve.shop_limits)."""
+    if "unittest" in sys.modules and not (os.environ.get("SCRUM_REGISTRY") or os.environ.get("SCRUM_MAC_LIMIT")):
+        return {}
+    try:
+        data = json.loads(mac_limit_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def _mac_limit(name):
+    """The stored limit of mac_limits()[name], or None when missing or not a positive int."""
+    v = mac_limits().get(name, {}).get("limit")
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 1 else None
+
+
+def session_limit() -> int:
+    """How many headless sessions this Mac runs at once (job 3138): the stored session limit clamped to WARN_SESSIONS
+    .. MAX_SESSIONS, or MAX_SESSIONS with none. A limit under the live count refuses new starts only."""
+    v = _mac_limit("sessions")
+    return MAX_SESSIONS if v is None else max(WARN_SESSIONS, min(v, MAX_SESSIONS))
+
+
+def heavy_limit() -> int:
+    """How many heavy jobs this Mac runs at once (job 3138): the stored heavy limit clamped to 1 .. HEAVY_PER_MAC_MAX,
+    or HEAVY_PER_MAC with none."""
+    v = _mac_limit("heavy")
+    return HEAVY_PER_MAC if v is None else max(1, min(v, HEAVY_PER_MAC_MAX))
 
 
 def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
@@ -10578,12 +10619,13 @@ def heavy_count(root, skip=None) -> int:
 
 def heavy_cap_reason(root, job=None) -> str | None:
     """None, or why this Mac takes no more heavy work (job 1314): heavy_count(root), leaving out `job` itself, is
-    HEAVY_PER_MAC or more; the text names the first N counted job ids (job 1381). With `job` (a board job or a backlog
+    heavy_limit() (job 3138: this Mac's adaptive heavy limit) or more; the text names the first N counted job ids (job 1381). With `job` (a board job or a backlog
     item) that is not heavy, None."""
     if job is not None and not heavy_job(root, job):
         return None
     ids, n = heavy_counted(root, skip=(job or {}).get("id") if job is not None and "stage" in job else None)
-    return f"heavy_cap({n}/{HEAVY_PER_MAC}): {n} heavy jobs on this Mac ({', '.join(ids[:n])})" if n >= HEAVY_PER_MAC else None
+    cap = heavy_limit()
+    return f"heavy_cap({n}/{cap}): {n} heavy jobs on this Mac ({', '.join(ids[:n])})" if n >= cap else None
 
 
 def shop_heavy_by_worker():
@@ -10617,18 +10659,18 @@ def outside_repo_files(files, repo):
 
 def ram_room_reason(light=False):
     """The queue-gates.txt token for a RAM hold, no whitespace: ram_room(free=<x>%,est=<share>%,min=<MIN_FREE_RAM_PCT>%,
-    young=<n>/<MAX_YOUNG_SESSIONS>,sessions=<n>/<MAX_SESSIONS>); free=unknown when free_ram_pct is None."""
+    young=<n>/<MAX_YOUNG_SESSIONS>,sessions=<n>/<session_limit()>); free=unknown when free_ram_pct is None."""
     free, ages = free_ram_pct(), session_ages()
     young = sum(a < SESSION_RAMP_SECS for a in ages)
     return (f"ram_room(free={'unknown' if free is None else f'{free:.0f}%'},est={round(ram_share(light), 1):g}%,"
-            f"min={MIN_FREE_RAM_PCT}%,young={young}/{MAX_YOUNG_SESSIONS},sessions={len(ages)}/{MAX_SESSIONS})")
+            f"min={MIN_FREE_RAM_PCT}%,young={young}/{MAX_YOUNG_SESSIONS},sessions={len(ages)}/{session_limit()})")
 
 
 def ram_room(floor=1, light=False):
     """How many new sessions one claim batch may start once machine_ok passed: the free RAM above MIN_FREE_RAM_PCT
     split into shares of the measured session_rss_pct (SESSION_RAM_PCT when unknown, never below MIN_SESSION_RAM_PCT),
     minus one share per session younger than SESSION_RAMP_SECS (its RAM is spoken
-    for but not used yet), never past MAX_SESSIONS in all nor MAX_YOUNG_SESSIONS young ones, at least `floor`. An unknown reading allows 1, so a batch never
+    for but not used yet), never past session_limit() (job 3138) in all nor MAX_YOUNG_SESSIONS young ones, at least `floor`. An unknown reading allows 1, so a batch never
     bursts blind, and so does swap past MAX_SWAP_PCT / 2 while free RAM is low or swap is growing (swap_pressing); stale swap at healthy free RAM uses the RAM math.
     A kernel memory pressure level (vm_pressure_level) of 2 or more also allows 1.
     floor=0 (serve.py's launch gate) returns the raw room, 0 or less when full, and in the swap, pressure or unknown case 1 only
@@ -10646,7 +10688,7 @@ def ram_room(floor=1, light=False):
     else:
         fit = int((ram - MIN_FREE_RAM_PCT) // share) - young
     young_room = MAX_YOUNG_SESSIONS - young if light else (MAX_YOUNG_SESSIONS - young) // 2  # a heavy start counts as 2 young
-    room = min(fit, MAX_SESSIONS - len(ages), young_room)
+    room = min(fit, session_limit() - len(ages), young_room)
     return max(floor, room) if floor else room
 
 
@@ -11110,7 +11152,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         light_room = None  # read once a light kid meets a spent standard room: spawn's size for it (job 955)
         ready = []
         backlog_items = None  # read_backlog(root)[1], read once at the first child that needs it
-        heavy_n = None  # heavy_count read once the first heavy waiting child is met (job 1314)
+        heavy_n = heavy_cap = None  # heavy_count and heavy_limit read once the first heavy waiting child is met (job 1314)
         left = []  # children left in waiting for a shop Mac: the parent keeps running
         heavy_left = []  # children held at this Mac's heavy cap (job 1623: noted heavy_cap, never runs_on_shop)
         critical = lambda j: str(j.get("title") or "").startswith("Critical")
@@ -11141,8 +11183,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             heavy = not shop and not manual and timed("cmd_ready.heavy_job", heavy_job, root, k, parent_lane=parent.get("lane"), items=backlog_items)
             if heavy:  # job 1314: counted once per call, then each heavy claim adds one
                 if heavy_n is None:
-                    heavy_n = heavy_count(root)
-                if heavy_n >= HEAVY_PER_MAC and not undone:  # job 2401: a kid still waiting on depends_on is never noted heavy_cap; it falls through to its depends_on gate
+                    heavy_n, heavy_cap = heavy_count(root), heavy_limit()
+                if heavy_n >= heavy_cap and not undone:  # job 2401: a kid still waiting on depends_on is never noted heavy_cap; it falls through to its depends_on gate
                     heavy_left.append(k["id"])  # at this Mac's heavy cap: waits for the shop Mac
                     continue
             file_lane = spec_lane(jobs_dir, k["id"])  # read once: the light and fast checks below both use it
