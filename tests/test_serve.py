@@ -4286,6 +4286,36 @@ class ServeTest(unittest.TestCase):
                              (200, {"cooldown": False, "worker": "shopmac"}))
             self.assertFalse(shopmac.exists())
 
+    def test_watchdog_steps_mac_limits(self):
+        """Job 3138: each watchdog tick steps this Mac's two limits once (no dashboard open), writes mac-limit.json only
+        on a change, prints one `mac limit:` line per move, and a failing step prints and the tick carries on."""
+        s = self.serve
+        path = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "mac-limit.json"
+        self.calm_machine()
+        with mock.patch.object(s, "MAC_LIMIT_AT", None), mock.patch.object(s.board, "projects", return_value={}), \
+                mock.patch.dict(os.environ, SCRUM_MAC_LIMIT=str(path), SCRUM_SWAP_LOG=str(path.with_name("swap.json"))), \
+                mock.patch.object(s, "hard_stop_tick") as later, \
+                mock.patch.object(s.board, "HEAVY_PER_MAC", 2):  # setUp's 99 would start the heavy limit at its highest
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                s.watchdog_tick()
+                for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
+            lines = [l for l in out.getvalue().splitlines() if l.startswith("mac limit:")]
+            self.assertEqual(lines, ["mac limit: sessions - -> 14: started at 14", "mac limit: heavy - -> 2: started at 2"])
+            self.assertEqual({k: v["limit"] for k, v in json.loads(path.read_text()).items()}, {"sessions": 14, "heavy": 2})
+            os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                s.watchdog_tick()
+                for t in list(s.WINDOW_TICK_THREADS): t.join(30)
+            self.assertNotIn("mac limit:", out.getvalue())
+            self.assertEqual(path.stat().st_mtime_ns, 1_000_000_000, "no change: no write")
+            later.reset_mock()
+            with mock.patch.object(s.shoplimit, "update_mac", side_effect=OSError("disk full")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                s.watchdog_tick()
+                for t in list(s.WINDOW_TICK_THREADS): t.join(30)
+            self.assertIn("watchdog: mac limit: disk full\n", err.getvalue())
+            self.assertEqual(later.call_count, 1, "the tick carries on past a failed step")
+
     def test_cooldown_chimes_once_at_zero(self):
         s, b = self.serve, self.serve.board
         ps = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "ps.txt"
@@ -16191,6 +16221,24 @@ class IdleClaimTest(unittest.TestCase):
 
     def started(self, spawn):
         return [(c.args[2], c.args[3], c.kwargs.get("idle")) for c in spawn.call_args_list]
+
+    def test_cpu_exempt_and_idle_claim_use_session_limit(self):
+        """Job 3138: with a session limit of 5 in mac-limit.json, cpu_exempt and idle_claim's own slot check stop at 5
+        live sessions (MAX_SESSIONS is 14); 4 live still exempts and claims."""
+        s, b = self.serve, self.board
+        (self.repo / "mac-limit.json").write_text(json.dumps({"sessions": {"limit": 5}}))
+        env = mock.patch.dict(os.environ, SCRUM_MAC_LIMIT=str(self.repo / "mac-limit.json"))
+        env.start(); self.addCleanup(env.stop)
+        self.write(kids={"003-small": ["c.py"]})
+        fast = {"id": "003-small", "lane": "fast"}
+        for live, want in ((4, True), (5, False)):
+            with self.subTest(live=live), mock.patch.object(b, "live_sessions", return_value=live), \
+                    mock.patch.object(b, "machine_ok", return_value=None):
+                self.assertIs(s.cpu_exempt(self.root, fast), want)
+                got, spawn = self.claim()
+                self.assertEqual((got, len(spawn.call_args_list)), (want, int(want)))
+                s.IDLE_SINCE.clear()
+                self.write(kids={"003-small": ["c.py"]})
 
     def test_claims_on_first_tick(self):
         s = self.serve
@@ -29568,3 +29616,83 @@ class WatchdogReadsTest(unittest.TestCase):
         self.assertEqual(calls.count(str(cwd)), 2, "once per call, never once per job")
         for w in wts:
             self.assertEqual(calls.count(str(w)), 1, "each stored worktree path resolved once across both calls")
+
+class MacLimitTickTest(unittest.TestCase):
+    """Job 3138: serve.py's reading and step for this Mac's own session and heavy job limits."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = self.tmp / "mac-limit.json"
+        env = mock.patch.dict(os.environ, SCRUM_MAC_LIMIT=str(self.path), SCRUM_PS=os.devnull)
+        env.start(); self.addCleanup(env.stop)
+        at = mock.patch.object(serve, "MAC_LIMIT_AT", None)
+        at.start(); self.addCleanup(at.stop)
+
+    def reading(self, ram, cpu, swap, vm):
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM=str(ram), SCRUM_CPU_LOAD_PCT=str(cpu), SCRUM_SWAP_PCT=str(swap),
+                             SCRUM_VM_PRESSURE=str(vm), SCRUM_SWAP_LOG=str(self.tmp / f"swap-{ram}-{cpu}-{swap}-{vm}.json")):
+            return self.serve.mac_limit_reading()
+
+    def test_mac_limit_reading_follows_machine_guards(self):
+        """The reading follows this Mac's own guards: CPU load lowers only over MAX_CPU_LOAD_PCT (300%) and raises only
+        at 100% or under; swap counts only while board.swap_pressing; kernel level 2 that vm_pressure_reason(new=0)
+        exempts counts as normal."""
+        sl = self.serve.shoplimit
+        bands = sl.mac_specs()["sessions"]["bands"]
+        def kind(*values):
+            r = self.reading(*values)
+            return sl.verdict(r, r["at"], bands=bands)[0]
+        self.assertEqual(kind(60, 50, 1, 1), "room")
+        self.assertEqual(kind(60, 100, 1, 1), "room", "100% is in the raise band")
+        self.assertEqual(kind(60, 250, 1, 1), "mid", "250% neither lowers nor raises")
+        self.assertEqual(kind(60, 300, 1, 1), "mid", "300% is not over the guard")
+        self.assertNotEqual(kind(60, 50, 40, 1), "bad", "40% swap at 60% free RAM with no growth")
+        self.assertNotEqual(kind(40, 50, 30, 1), "bad", "30% swap at 40% free RAM with no growth: not pressing")
+        self.assertEqual(kind(60, 50, 1, 2), "room", "kernel level 2 that vm_pressure_reason(new=0) exempts")
+        for values, name in (((60, 301, 1, 1), "CPU 301%"), ((19, 50, 1, 1), "free RAM 19%"),
+                             ((30, 50, 26, 1), "swap 26% pressing at 30% free RAM"), ((60, 50, 1, 4), "kernel level 4"),
+                             ((30, 50, 1, 2), "kernel level 2 under SWAP_FREE_RAM_PCT")):
+            with self.subTest(name):
+                self.assertEqual(kind(*values), "bad")
+        r = self.reading(60, 50, 1, 1)
+        self.assertEqual({k: r[k] for k in ("free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure", "swap_pressing")},
+                         {"free_ram_pct": 60.0, "cpu_load_pct": 50.0, "swap_pct": 1.0, "vm_pressure": 1, "swap_pressing": False})
+
+    def tick(self, now, ram=60, live=9):
+        with mock.patch.object(self.serve.time, "time", return_value=now), \
+                mock.patch.object(self.serve.board, "live_sessions", return_value=live), \
+                mock.patch.object(self.serve.board, "projects", return_value={}), \
+                mock.patch.dict(os.environ, SCRUM_FREE_RAM=str(ram), SCRUM_CPU_LOAD_PCT="50", SCRUM_SWAP_PCT="1",
+                                SCRUM_VM_PRESSURE="1", SCRUM_SWAP_LOG=str(self.tmp / "swap.json")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.serve.mac_limit_tick()
+        return [l for l in out.getvalue().splitlines() if l.startswith("mac limit: sessions")], \
+            json.loads(self.path.read_text())["sessions"]
+
+    def test_mac_limit_gap_restarts_windows(self):
+        """After a restart, or a gap over shoplimit.STALE_S between steps, the stored limit stays but the room and
+        tight runs start over: no raise or lower rests on readings from before the gap."""
+        T = 2_000_000.0
+        base = {"limit": 5, "since": T - 5000, "why": "w", "at": T - 5000, "peak": 14, "blocked": {}}
+        self.path.write_text(json.dumps({"sessions": {**base, "healthy_since": T - 590}}))
+        lines, state = self.tick(T)
+        self.assertEqual((lines, state["limit"], state["healthy_since"]), ([], 5, T), "a restart drops the 590 s room run")
+        lines, _ = self.tick(T + 30)
+        self.assertEqual(lines, [], "only 30 s of room since the restart")
+        lines, state = self.tick(T + 300)  # 270 s since the last step: the Mac slept
+        self.assertEqual((lines, state["healthy_since"]), ([], T + 300))
+        now = T + 330
+        while now < T + 900:
+            self.assertEqual(self.tick(now)[0], [], now)
+            now += 30
+        lines, state = self.tick(T + 900)
+        self.assertEqual(lines, ["mac limit: sessions 5 -> 6: raised to 6: 10 min with room (RAM 60% free, CPU 50%, swap 1%)"])
+        self.serve.MAC_LIMIT_AT = None
+        self.path.write_text(json.dumps({"sessions": {**base, "bad_since": T - 30}}))
+        lines, state = self.tick(T, ram=15)
+        self.assertEqual((lines, state["limit"], state["bad_since"]), ([], 5, T), "the tight run starts over")
+        lines, state = self.tick(T + 30, ram=15)
+        self.assertEqual(lines, ["mac limit: sessions 5 -> 4: lowered to 4: free RAM 15% (under 20%) (9 running)"])

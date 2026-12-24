@@ -2864,7 +2864,7 @@ PROCESSES = (
     ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cloud_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "shop_tunnel_tick", "project_notes_tick", "shop_limit_tick"), ()),
     ("Usage windows", ("window_tick", "window_tick_bg", "usage_refresh_tick", "free_reset_scan_tick", "hard_stop_tick"), ("windows",)),
-    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
+    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "mac_limit_tick", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),
     ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "free_reset_alert_tick", "shop_unready_tick", "notes_backup_tick"), ()),
