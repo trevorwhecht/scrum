@@ -389,22 +389,22 @@ def shops(got):
 
 
 def by_id(asked, nothing):
-    """(chat, reply, shop down line) for a session id or the start of one; all None when no Mac knows it."""
-    mine, down = find(asked), None
+    """(chat, reply) for a session id or the start of one; both None when no Mac knows it."""
+    mine = find(asked)
     chats, closed = mine["chats"], mine["closed"]
     if not chats and closed is None:
-        theirs, down, _ = shop_ask("state", {"find": asked})
+        theirs = shop_ask("state", {"find": asked})[0]
         chats, closed = shops(theirs), theirs and theirs.get("closed")
     chats = [c for c in chats if c["id"] == asked] or chats
     if len(chats) > 1:
-        return None, choices(nothing, f"{len(chats)} open chats match {asked}.", chats, None), None
+        return None, choices(nothing, f"{len(chats)} open chats match {asked}.", chats, None)
     if chats:
         if chats[0]["why"]:
             raise ToolError(f"{nothing}: session {asked} {chats[0]['why']}")
-        return chats[0], None, None
+        return chats[0], None
     if closed is not None:
         raise ToolError(f"{nothing}: session {asked} is closed; only a chat open in a terminal can be used")
-    return None, None, down
+    return None, None
 
 
 def resolve(session, nothing):
@@ -414,11 +414,9 @@ def resolve(session, nothing):
     if not asked:
         raise ToolError(f"{nothing}: session is the chat's name or its session id")
     if sessions.SESSION_RE.fullmatch(asked.lower()):
-        one, reply, down = by_id(asked.lower(), nothing)
+        one, reply = by_id(asked.lower(), nothing)
         if one or reply:
             return one, reply, None
-        if down and re.search(r"\d", asked):
-            raise ToolError(f"{nothing}: no session {asked} on the main Mac; {down}, so it was not checked")
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         fut = pool.submit(shop_ask, "state", {})
         mine = find(None)["chats"]
@@ -447,9 +445,7 @@ def called(c, scrub):
 
 def send(session, message):
     """sessions_send's reply: his words written once to the one chat `session` names, and what came of it."""
-    if not isinstance(message, str):
-        raise ToolError(f"{NOT_SENT}: message is his words, as text")
-    if not message.strip():
+    if not (message or "").strip():
         raise ToolError(f"{NOT_SENT}: the message is empty")
     if len(message) > MESSAGE_MAX:
         raise ToolError(f"{NOT_SENT}: the message is {len(message):,} characters and {MESSAGE_MAX:,} is the most")
@@ -521,7 +517,7 @@ def event(w, got):
     if got["state"] != "idle":
         return None
     if w["send_id"]:  # idle since it took the message in, not idle from before
-        done = got["read"] and (got["stamp"] / 1000 > got["at"] if timed and got["at"] else got["replied"])
+        done = got["stamp"] / 1000 > got["at"] if timed and got["at"] else got["replied"]
         return "finished" if done else None
     return "finished" if moved else None
 

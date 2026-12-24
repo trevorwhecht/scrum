@@ -599,7 +599,9 @@ class WatchTest(SendCase):
         self.assertEqual(self.texts, ['Your chat "Yellow" closed.'])
 
     def test_sessions_watch_message_helper_chat_shows_no_customer_words(self):
-        box = self.chat(YELLOW, "Dana Smith refund", cwd=str(self.home / "Developer" / "messageManager"), status="busy")
+        box = self.chat(YELLOW, "Dana Smith refund", cwd=str(self.home / "Developer" / "messageManager"), status="busy",
+                        first="refund for Dana Smith", formerNames=[{"name": "Dana Smith"}])
+        self.assertIn("no open terminal chat matches", self.send("dana smith")[1])  # nor is it found by them
         text = self.call("sessions_watch", session=YELLOW)[1]
         self.said(box, "Dana Smith wants a refund")
         self.status(box, "idle", at=time.time() + 5)
@@ -721,6 +723,7 @@ class WatchTest(SendCase):
         err, text = self.call("sessions_watch", session=YELLOW)
         self.assertTrue(err)
         self.assertIn("Nothing is watched: ", text)
+        self.assertIn("headless", text)
         self.assertIn("Nothing is watched: ", self.call("sessions_watch", session="zebra")[1])
         self.assertEqual(self.saved(), [])
 

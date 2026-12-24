@@ -2424,6 +2424,7 @@ class SessionsTest(unittest.TestCase):
         self.assertIn("part 1 of 1]", text)
         for bad in ("SUMMARY-ZEBRA", "PEER-SESSION-WORDS", "SUBAGENT-WORDS", "AGENT-NOTE", "send id 0a1b", key):
             self.assertNotIn(bad, text)
+        self.assertIsNone(self.sessions.as_shown(self.peer(cwd, "PEER-SESSION-WORDS")))
         # his third newest is cut at 400, and a lone summary is no first ask
         self.session(cwd, "77bb77bb-1", [summary] + recs[1:4])
         text = self.call("sessions_read", {"session": "77bb77bb-1"})[1]
