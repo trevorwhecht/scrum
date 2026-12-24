@@ -502,6 +502,7 @@ class MacLimitTest(unittest.TestCase):
                     self.assertEqual(moves["sessions"][1][2],
                                      f"lowered to {want['sessions']}: free RAM 15% (under 20%) ({live} running)")
                     self.assertEqual(state["blocked"]["14"], T0 + 30 + 1800, "the old level is blocked for BLOCK_S")
+                    self.assertEqual(state["blocked"][str(want["sessions"] + 1)], T0 + 30 + 1800, "and the step's top")
                 else:
                     self.assertEqual(state["blocked"], {}, "nothing running: held, nothing blocked")
         with self.subTest("a lower never goes up: limit 5 with 9 live goes to 4"):
