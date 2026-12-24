@@ -8831,17 +8831,52 @@ CHECKOUT_ALERT_LOCK = threading.Lock()  # job 2973: held while checkout_alert_bg
 CHECKOUT_ALERT_THREADS: list[threading.Thread] = []  # checkout_alert_bg's threads still alive at the last start (tests join them)
 
 
+HEADER_ALERTS: dict[str, dict] = {}  # job 3116: str(repo) -> {"autoOff", "digestAlerts", "replyAlerts"}, each entry replaced whole; board_with_activity only reads it
+
+
+def header_alerts_refresh(project: str, repo: Path) -> None:
+    """Job 3116: store repo's `autoOff` (auto_off), `digestAlerts` (digest_alerts) and `replyAlerts` (reply_alerts) in
+    HEADER_ALERTS[str(repo)], replacing the entry whole. A compute that raises keeps that field's previous value (the
+    empty one, None or [], when there is none), prints `watchdog: <project>: header alerts: <name>: <e>` to stderr, and
+    the other two still refresh."""
+    root = repo / "scrum"
+    old = HEADER_ALERTS.get(str(repo)) or {}
+    new = {"autoOff": old.get("autoOff"), "digestAlerts": old.get("digestAlerts") or [],
+           "replyAlerts": old.get("replyAlerts") or []}
+    for key, fn, args in (("autoOff", auto_off, (project, root)), ("digestAlerts", digest_alerts, (project, root)),
+                          ("replyAlerts", reply_alerts, (root,))):
+        try:
+            new[key] = fn(*args)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {project}: header alerts: {key}: {e}", file=sys.stderr, flush=True)
+    HEADER_ALERTS[str(repo)] = new
+
+
 def checkout_alert_bg(repos) -> bool:
     """Job 2973: run checkout_alert_refresh(repo) for each repo of `repos`, in turn, on one daemon thread called
     `checkout-alert`, so its git calls (up to 60 s each on a slow disk) never hold the watchdog thread. One thread at a
     time (CHECKOUT_ALERT_LOCK, non-blocking): while the last one runs this returns False and starts nothing. A repo's
-    failure prints `watchdog: checkout alert: <e>` and the next repo still runs. True when it started the thread."""
+    failure prints `watchdog: checkout alert: <e>` and the next repo still runs. Job 3116: first, before any git
+    call, it runs header_alerts_refresh for each repo that board.projects() registers (under its own name, a no-git
+    project too; a failing board.projects() prints `watchdog: header alerts: <e>` and skips only this), so board_with_activity
+    reads autoOff, digestAlerts and replyAlerts from HEADER_ALERTS and computes none. True when it started the thread."""
     if not repos or not CHECKOUT_ALERT_LOCK.acquire(blocking=False):
         return False
     refresh = checkout_alert_refresh
 
     def run():
         try:
+            try:
+                names = {str(r): n for n, r in board.projects().items()}
+            except (Exception, SystemExit) as e:
+                names = {}
+                print(f"watchdog: header alerts: {e}", file=sys.stderr, flush=True)
+            for repo in repos:
+                if str(repo) in names:
+                    try:
+                        header_alerts_refresh(names[str(repo)], Path(repo))
+                    except (Exception, SystemExit) as e:
+                        print(f"watchdog: {names[str(repo)]}: header alerts: {e}", file=sys.stderr, flush=True)
             for repo in repos:
                 try:
                     refresh(repo)
@@ -8878,7 +8913,7 @@ def watchdog_tick():
        thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
        on prune_worktrees_bg's one thread after the loop, job 2115; auto_answer_tick on auto_answer_bg's one thread after
        the loop, job 2328), and actions_alert refreshes the ACTIONS_ALERT cache once every ACTIONS_ALERT_EVERY seconds per project.
-       checkout_alert_bg's one thread stores each repo's ahead-of-origin alert in CHECKOUT_ALERT every tick (job 2973), so a board request runs no git and the watchdog thread none.
+       checkout_alert_bg's one thread stores each repo's ahead-of-origin alert in CHECKOUT_ALERT every tick (job 2973), so a board request runs no git and the watchdog thread none; it also refreshes HEADER_ALERTS (autoOff, digestAlerts, replyAlerts; job 3116) first, so a board request computes none of those.
        Before it, prod_errors_tick sweeps an opted-in project's Vercel production errors into its backlog once a day.
     After that loop, in its own guard, shop_tick_bg starts one thread that runs each project's shop_tick (one held job
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
@@ -13581,9 +13616,9 @@ def board_with_activity(root, project):
     A check job with an E2E waiter over E2E_WAIT_RECORD_SECS gets `e2eWait`
     (e2e_wait_info). A job with transcript rows in the last board.JOB_COST_DAYS days gets `costUsd` and `costTokens`
     (job_costs). A needs-human job in lane `edit` with files in its preview.md gets `preview` (edit_preview). The board gets a top-level `checkoutAlert` (checkout_alert: the live checkout
-    cannot go live, or None), `hogAlert` (hog_alert, or None), `memAlert` (mem_alert, or None), `digestAlerts` (digest_alerts: list of lines), `replyAlerts` (reply_alerts: list of lines), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
+    cannot go live, or None), `hogAlert` (hog_alert, or None), `memAlert` (mem_alert, or None), `digestAlerts` (digest_alerts: list of lines), `replyAlerts` (reply_alerts: list of lines; both, and autoOff, read from the HEADER_ALERTS cache that checkout_alert_bg's thread refreshes, never computed here; [] and None before the first refresh), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
     None), `e2eFull` (the full-E2E record's at, head, result, failed, or None), `uiSweep` (the UI sweep record's at,
-    head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off).
+    head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off, from HEADER_ALERTS).
     A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). A stuck job keeps
     its board `stuck` (job 2761: the dashboard's Stuck: Claude clears column). board.json comes from cached_board, and each job is a fresh shallow copy, so
     no live field outlives the poll that computed it. Each named slow-poll suspect is timed into the GET's SLOW_CALLS
@@ -13606,84 +13641,86 @@ def board_with_activity(root, project):
     any_fable = "fable" in model_lines.lower()
     with HELD_BY_LOCK:
         read_at = {i: hit[0] for i, hit in HELD_BY_CACHE.get(str(root), {}).items()}
-    held = {}  # {job id: held_by result}, read oldest entry first (none before any) so the budget reaches every job in turn
-    for job in sorted(data["jobs"], key=lambda j: read_at.get(j.get("id"), 0)):
-        began = time.monotonic()
-        held[job.get("id")] = timed("held_by", held_by_cached, root, job, stage, gate_memo, held_by_secs >= HELD_BY_BUDGET_SECS)
-        held_by_secs += time.monotonic() - began
-    for job in data["jobs"]:
-        if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
-            job["costTokens"], job["costUsd"] = cost
-        if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
-            job["routed"] = timed("routing_log", (root / "jobs" / str(job.get("id")) / "routing.log").is_file)
+    with board.machine_readings():  # job 3116: every machine_ok key of this build's resume_gate calls reads ps, RAM and swap once
+        held = {}  # {job id: held_by result}, read oldest entry first (none before any) so the budget reaches every job in turn
+        for job in sorted(data["jobs"], key=lambda j: read_at.get(j.get("id"), 0)):
             began = time.monotonic()
-            over = activity_secs >= ACTIVITY_BUDGET_SECS
-            if over and not stale_queued and not activity_fresh(root, job):  # one refresh per build, the first stale job in list order
-                activity_bg((str(root), job.get("id")), root, job)
-                stale_queued = True
-            job["activity"] = act = timed("activity", activity, root, job, stale_ok=over)
-            activity_secs += time.monotonic() - began
-            # no worktree (an edit job, a spec): no files or commits to watch, so its session's newest message is the sign of life
-            if act and not job.get("worktree") and not job.get("waiting") and job.get("stage") in board.ACTIVE:
-                act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
-            if any_fable and "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
-                job["fable"] = True  # the card's Fable chip
-            began = time.monotonic()
-            job["runsOn"] = timed("stored_runs_on", cached_runs_on, root, job, runs_on_secs >= RUNS_ON_BUDGET_SECS)  # the card's Runs on chip
-            runs_on_secs += time.monotonic() - began
-            if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
-                                            or (job.get("queued_launch") or {}).get("action") == "start"):
-                job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
-            if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", board.main_only_reason,
-                                                                              root, job.get("id"))):
-                job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
-                if act and act["text"] == PLAY_QUEUED:
-                    job["activity"] = None  # no second line promising "starts next"
-        else:
-            job["runsOn"] = job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None  # no feature.md read
-        if timed("resumable", resumable, job) and not timed("running", running, project, job.get("id")):
-            # manual: as the dashboard's click sends it; a queued Play is gated as play_queue_tick gates it: CPU included,
-            # unless Trevor made the click (play_queued_manual)
-            refusal = resume_refusal(project, root, job,  # no outer timer: its seconds would always top its steps' (job 2601)
-                                     manual=not job.get("play_queued") or bool(job.get("play_queued_manual")), memo=gate_memo, timed=timed)
-            job["resumeRefusal"] = str(refusal) if refusal else None
-            job["waitingOn"] = timed("waiting_on", waiting_on, getattr(refusal, "blocker", None))
-        if board.stalled(job) or limit_held(job):  # when auto_resume tries it next: its own retry, else the limit reset
-            retry = AUTO_RESUME.get(f"{project}/{job.get('id')}")
-            job["nextRetryAt"] = retry[1] if retry and retry[0] < AUTO_RESUME_MAX and retry[1] > time.time() \
-                else job["limitResetAt"] + 120 if limit_held(job) else None
-        if job.get("stage") == "waiting" and (deps := [d for d in job.get("depends_on") or []
-                                                       if stage.get(d) not in ("done", "aborted")]):
-            job["waitingOn"] = {"ids": deps, "why": "not merged yet"}  # parked by board.py wait-on, or a sibling's wait
-        if held.get(job.get("id")) and not job.get("waitingOn"):
-            job["heldBy"] = held[job.get("id")]  # the dashboard's "Held by <gate>" line, in place of the stale waiting on <blocker>
-        hold = job.get("overlap_hold") or {}
-        if job.get("stage") == "waiting" and not job.get("waitingOn") and (
-                ids := [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]):
-            job["waitingOn"] = waiting_on(board.Blocker(hold.get("text") or "", ids))  # cmd_ready held it on an overlap
-        if job.get("stage") == "check" and job.get("worktree") and timed("build_lock_waiting", build_lock_waiting, job["worktree"]):
-            job["buildLockWait"] = True  # the dashboard's "Waiting for the build lock" line
-        if job.get("stage") == "check" and job.get("worktree") and (wait := timed("e2e_wait_info", e2e_wait_info, job, time.time())):
-            job["e2eWait"] = wait  # the dashboard's "Waiting for the E2E queue" line
-        if not job.get("ram_hold") and timed("cpu_held", cpu_held, root, job, gate_memo):  # the dashboard's "Waiting for CPU 2h 10m" line
-            try:
-                job["cpuHeldSecs"] = max(0, int(time.time() - datetime.fromisoformat(job["play_queued"]).timestamp()))
-            except ValueError:
-                pass
-        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and (preview := timed("edit_preview", edit_preview, root, job)):
-            job["preview"] = preview  # the stop box's clip and pictures (job 1398)
-        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and timed("view_target", view_target, root, job)[0]:
-            job["view"] = True  # the stop box's View button (job 1363)
-        if job.get("stage") == "needs-human" and job.get("lane") == "edit" and (pg := timed("view_page", view_target, root, job, True))[1]:
-            job["page"] = quote(os.path.relpath(pg[1], os.path.realpath(Path.home())), safe="/")  # the stop box's "Open the page" link (job 2581)
-        if job.get("waitingOn"):  # the dashboard's "Waiting on <id> <title>" line
-            job["waitingOn"] = {**job["waitingOn"], "titles": [title.get(i, "") for i in job["waitingOn"]["ids"]]}
-        if job.get("liveCheck") and (info := timed("live_check_info", live_check_info, root, job)):
-            job["liveCheckInfo"] = info  # the card's and modal's "Live check: ..." line (job 1496)
+            held[job.get("id")] = timed("held_by", held_by_cached, root, job, stage, gate_memo, held_by_secs >= HELD_BY_BUDGET_SECS)
+            held_by_secs += time.monotonic() - began
+        for job in data["jobs"]:
+            if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
+                job["costTokens"], job["costUsd"] = cost
+            if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
+                job["routed"] = timed("routing_log", (root / "jobs" / str(job.get("id")) / "routing.log").is_file)
+                began = time.monotonic()
+                over = activity_secs >= ACTIVITY_BUDGET_SECS
+                if over and not stale_queued and not activity_fresh(root, job):  # one refresh per build, the first stale job in list order
+                    activity_bg((str(root), job.get("id")), root, job)
+                    stale_queued = True
+                job["activity"] = act = timed("activity", activity, root, job, stale_ok=over)
+                activity_secs += time.monotonic() - began
+                # no worktree (an edit job, a spec): no files or commits to watch, so its session's newest message is the sign of life
+                if act and not job.get("worktree") and not job.get("waiting") and job.get("stage") in board.ACTIVE:
+                    act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
+                if any_fable and "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
+                    job["fable"] = True  # the card's Fable chip
+                began = time.monotonic()
+                job["runsOn"] = timed("stored_runs_on", cached_runs_on, root, job, runs_on_secs >= RUNS_ON_BUDGET_SECS)  # the card's Runs on chip
+                runs_on_secs += time.monotonic() - began
+                if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
+                                                or (job.get("queued_launch") or {}).get("action") == "start"):
+                    job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
+                if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", board.main_only_reason,
+                                                                                  root, job.get("id"))):
+                    job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
+                    if act and act["text"] == PLAY_QUEUED:
+                        job["activity"] = None  # no second line promising "starts next"
+            else:
+                job["runsOn"] = job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None  # no feature.md read
+            if timed("resumable", resumable, job) and not timed("running", running, project, job.get("id")):
+                # manual: as the dashboard's click sends it; a queued Play is gated as play_queue_tick gates it: CPU included,
+                # unless Trevor made the click (play_queued_manual)
+                refusal = resume_refusal(project, root, job,  # no outer timer: its seconds would always top its steps' (job 2601)
+                                         manual=not job.get("play_queued") or bool(job.get("play_queued_manual")), memo=gate_memo, timed=timed)
+                job["resumeRefusal"] = str(refusal) if refusal else None
+                job["waitingOn"] = timed("waiting_on", waiting_on, getattr(refusal, "blocker", None))
+            if board.stalled(job) or limit_held(job):  # when auto_resume tries it next: its own retry, else the limit reset
+                retry = AUTO_RESUME.get(f"{project}/{job.get('id')}")
+                job["nextRetryAt"] = retry[1] if retry and retry[0] < AUTO_RESUME_MAX and retry[1] > time.time() \
+                    else job["limitResetAt"] + 120 if limit_held(job) else None
+            if job.get("stage") == "waiting" and (deps := [d for d in job.get("depends_on") or []
+                                                           if stage.get(d) not in ("done", "aborted")]):
+                job["waitingOn"] = {"ids": deps, "why": "not merged yet"}  # parked by board.py wait-on, or a sibling's wait
+            if held.get(job.get("id")) and not job.get("waitingOn"):
+                job["heldBy"] = held[job.get("id")]  # the dashboard's "Held by <gate>" line, in place of the stale waiting on <blocker>
+            hold = job.get("overlap_hold") or {}
+            if job.get("stage") == "waiting" and not job.get("waitingOn") and (
+                    ids := [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]):
+                job["waitingOn"] = waiting_on(board.Blocker(hold.get("text") or "", ids))  # cmd_ready held it on an overlap
+            if job.get("stage") == "check" and job.get("worktree") and timed("build_lock_waiting", build_lock_waiting, job["worktree"]):
+                job["buildLockWait"] = True  # the dashboard's "Waiting for the build lock" line
+            if job.get("stage") == "check" and job.get("worktree") and (wait := timed("e2e_wait_info", e2e_wait_info, job, time.time())):
+                job["e2eWait"] = wait  # the dashboard's "Waiting for the E2E queue" line
+            if not job.get("ram_hold") and timed("cpu_held", cpu_held, root, job, gate_memo):  # the dashboard's "Waiting for CPU 2h 10m" line
+                try:
+                    job["cpuHeldSecs"] = max(0, int(time.time() - datetime.fromisoformat(job["play_queued"]).timestamp()))
+                except ValueError:
+                    pass
+            if job.get("stage") == "needs-human" and job.get("lane") == "edit" and (preview := timed("edit_preview", edit_preview, root, job)):
+                job["preview"] = preview  # the stop box's clip and pictures (job 1398)
+            if job.get("stage") == "needs-human" and job.get("lane") == "edit" and timed("view_target", view_target, root, job)[0]:
+                job["view"] = True  # the stop box's View button (job 1363)
+            if job.get("stage") == "needs-human" and job.get("lane") == "edit" and (pg := timed("view_page", view_target, root, job, True))[1]:
+                job["page"] = quote(os.path.relpath(pg[1], os.path.realpath(Path.home())), safe="/")  # the stop box's "Open the page" link (job 2581)
+            if job.get("waitingOn"):  # the dashboard's "Waiting on <id> <title>" line
+                job["waitingOn"] = {**job["waitingOn"], "titles": [title.get(i, "") for i in job["waitingOn"]["ids"]]}
+            if job.get("liveCheck") and (info := timed("live_check_info", live_check_info, root, job)):
+                job["liveCheckInfo"] = info  # the card's and modal's "Live check: ..." line (job 1496)
     data["checkoutAlert"] = timed("checkout_alert", checkout_alert, root.parent, data.get("jobs", []))
     data["memAlert"], data["hogAlert"] = machine_alerts(timed)  # machine-wide, so every board carries the same line (kept 15 s); the dashboard shows it once
-    data["digestAlerts"] = timed("digest_alerts", digest_alerts, project, root)  # job 1733: digest_ended's error.md lines, from the files
-    data["replyAlerts"] = timed("reply_alerts", reply_alerts, root)  # job 1922: a vendor replied to a manual check whose backlog line is open
+    header = HEADER_ALERTS.get(str(root.parent)) or {}  # job 3116: the checkout-alert thread's cache; never the files here
+    data["digestAlerts"] = list(header.get("digestAlerts") or [])  # job 1733: digest_ended's error.md lines
+    data["replyAlerts"] = list(header.get("replyAlerts") or [])  # job 1922: a vendor replied to a manual check whose backlog line is open
     data["actionsAlert"] = (ACTIONS_ALERT.get(str(root.parent)) or (0, None))[1]  # the watchdog's cache; never gh here
     rec = timed("e2e_full_record", e2e_full_record, root)  # the dashboard's "E2E main" header line
     data["e2eFull"] = {k: rec.get(k) for k in ("at", "head", "result", "failed")} if rec else None
@@ -13694,7 +13731,7 @@ def board_with_activity(root, project):
     if rec:  # open: the sweep's backlog items still open; 0 once all were retired, so a fail sweep is not red
         data["uiSweep"]["open"] = sum(1 for i in timed("read_backlog", board.read_backlog, root)[1]
                                       if not i["done"] and i["text"].startswith("UI sweep"))
-    data["autoOff"] = timed("auto_off", auto_off, project, root)  # the dashboard's "Auto continue off since" header line
+    data["autoOff"] = header.get("autoOff")  # the dashboard's "Auto continue off since" header line
     data["claimHold"] = timed("claim_hold_text", claim_hold_text, root)  # the dashboard's "New work held:" header line
     return data
 
