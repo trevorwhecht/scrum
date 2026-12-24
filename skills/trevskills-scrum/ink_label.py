@@ -163,9 +163,12 @@ def _dark_counts(bmp):
     if (width, height) not in RENDER_SIZES:
         raise _pdf_refused("size", f"it renders at {width}x{height}, not {PAGE[0]}x{PAGE[1]}")
     scale = RENDER_SIZES[(width, height)]
-    if (bpp, compression) != (32, 3) or header < 56:  # sips writes 32-bit BITFIELDS with an alpha mask
+    if bpp == 32 and compression == 0 and header >= 40:  # plain BGRA (macOS 12 sips): the 4th byte is alpha
+        masks = (0xFF0000, 0xFF00, 0xFF, 0xFF000000)
+    elif (bpp, compression) == (32, 3) and header >= 56:  # sips writes 32-bit BITFIELDS with an alpha mask
+        masks = struct.unpack_from("<IIII", bmp, 54)
+    else:
         raise _pdf_refused("render", f"sips wrote a {bpp}-bit BMP with compression {compression}")
-    masks = struct.unpack_from("<IIII", bmp, 54)
     stride = width * 4
     if len(bmp) < offset + stride * height:
         raise _pdf_refused("render", "sips wrote a short BMP")
@@ -196,7 +199,10 @@ def _dark_in_render(path):
         if proc.returncode or not bmp.exists():
             said = (proc.stderr or proc.stdout).strip().splitlines()
             raise _pdf_refused("render", "sips could not render it" + (f" ({said[-1]})" if said else ""))
-        return _dark_counts(bmp.read_bytes())
+        data = bmp.read_bytes()
+        label, text = _dark_counts(data)
+        scale = RENDER_SIZES[struct.unpack_from("<ii", data, 18)[0], abs(struct.unpack_from("<i", data, 22)[0])]
+        return round(label / scale ** 2), round(text / scale ** 2)  # counts in the 1x page, whatever size sips used
 
 
 def check_pdf(path):
