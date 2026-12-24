@@ -7648,6 +7648,15 @@ def ops_kind(text: str) -> str | None:
     return _kind_match(OPS_KIND_RE, text)
 
 
+LIVE_BOARD_RE = re.compile(r"(?<![\w.-])(?:needs-human|board(?:\.json)?|jobs/?)(?![\w-])")
+
+
+def live_board_job(text: str) -> bool:
+    """Job 3121: True for a `Kind: ops-data|ops-content` text (ops_kind) that names `needs-human`, `board`, `board.json`,
+    `jobs` or `jobs/` as a whole word: it reads or edits this Mac's live board, which a shop clone's throwaway board is not."""
+    return ops_kind(text) is not None and LIVE_BOARD_RE.search(text) is not None
+
+
 OPS_KIND_CUTOFF = 0.7  # jev-gate.py kind: a confident yes
 OTHER_KIND_RE = re.compile(r"^Kind: (?:edit-(?:reel|animation|vector|photo|embroidery)|knowledge)\s*$", re.M)
 RUN_LINE_RE = re.compile(r"^Run: ", re.M)
@@ -7950,7 +7959,7 @@ def cmd_simple_fit(root, job_id: str) -> dict:
     verdict = _simple_verdict(root, job_id)
     folder = Path(root) / "jobs" / job_id
     hand_off = None
-    if verdict["fit"] and not os.environ.get("SCRUM_SPAWN"):  # job 1261: a hand-started job builds headless on the Orchestrator model, not in Trevor's Opus session
+    if verdict["fit"] and not os.environ.get("SCRUM_SPAWN") and not on_worker():  # job 1261: a hand-started job builds headless on the Orchestrator model, not in Trevor's Opus session; job 3121: never on a worker, whose `B spawn` would start an untracked session
         if find(read_board(root), check_id(job_id)).get("started_by") == "hand":
             hand_off = f"B spawn {job_id} start"
             cmd_set(root, job_id, ["lane=simple"])  # spawn() keeps CLAUDE.md only for a simple-lane job

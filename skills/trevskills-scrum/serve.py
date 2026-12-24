@@ -1696,6 +1696,30 @@ def step_timer(calls, project):
     return timed
 
 
+def timed_iter(calls, project, name, fn, *args, **kw):
+    """Job 3121: the items of fn(*args, **kw), with the call and every pull summed into one (project, name, seconds, end)
+    entry of `calls` when the loop ends, breaks or raises, so a lazy generator (shop_worker) costs only the workers
+    actually probed and a break leaves one call, not one per worker."""
+    spent, done = 0.0, object()
+    try:
+        at = time.monotonic()
+        try:
+            it = iter(fn(*args, **kw))
+        finally:
+            spent += time.monotonic() - at
+        while True:
+            at = time.monotonic()
+            try:
+                item = next(it, done)
+            finally:
+                spent += time.monotonic() - at
+            if item is done:
+                return
+            yield item
+    finally:
+        calls.append((project, name, spent, time.monotonic()))
+
+
 def longest_gap(calls, started):
     """(seconds, name of the call it follows or "start") for the longest stretch from `started` or a timed call's end to
     the next timed call's start, over the calls that carry an end time; None when none do (job 2903)."""
@@ -5089,6 +5113,7 @@ def write_shop_room():
 
 
 SHOP_TUNNELS = {}  # jobs 2275, 2278: (port, worker alias) -> subprocess.Popen of shop_tunnel_tick's ssh -R tunnels; memory only
+SHOP_TUNNEL_DOWN = {}  # job 3121: port -> [time.time() the marker was first seen stale with held work, last whole hour printed]; memory only
 SHOP_TUNNEL_BLAME = {}  # job 2990: (port, worker alias) -> the shop_tunnel_blame thread; that tunnel's restart waits for it
 
 
@@ -5166,6 +5191,20 @@ def shop_tunnel_blame(port, alias, last):
         print(f"watchdog: shop tunnel {port} to {alias}: holder lookup failed: {e}", file=sys.stderr, flush=True)
 
 
+def shop_tunnel_down_note(project, root, port):
+    """Job 3121: while `project` holds work (shop_held_pool) and its `- Shop database: tunnel <port>` marker is stale
+    (board.shop_project_excluded with shop=True), print `watchdog: shop tunnel <port> down <N>h` once per whole hour N >= 1
+    since the first tick that saw both (SHOP_TUNNEL_DOWN); a fresh marker or an empty pool drops that state."""
+    if board.shop_project_excluded(root, shop=True) and shop_held_pool(project, root, board.read_board(root)["jobs"]):
+        since = SHOP_TUNNEL_DOWN.setdefault(port, [time.time(), 0])
+        hours = int((time.time() - since[0]) // 3600)
+        if hours > since[1]:
+            since[1] = hours
+            print(f"watchdog: shop tunnel {port} down {hours}h", file=sys.stderr, flush=True)
+    else:
+        SHOP_TUNNEL_DOWN.pop(port, None)
+
+
 def shop_tunnel_tick():
     """Job 2275: keep one `ssh <alias> -N -o ExitOnForwardFailure=yes -R <port>:127.0.0.1:<port>` (with shop.SSH_OPTS)
     open per project whose project.md has `- Shop database: tunnel <port>` (board.shop_tunnel_port) and is otherwise a
@@ -5195,6 +5234,10 @@ def shop_tunnel_tick():
             keep.add(port)
             continue
         ports.add(port)
+        try:
+            shop_tunnel_down_note(project, root, port)
+        except (Exception, SystemExit) as e:  # a bad board.json: no line this tick
+            print(f"watchdog: {project}: shop tunnel: {e}", file=sys.stderr, flush=True)
         want += [(port, a) for a in aliases if shop.PROJECT_RE.fullmatch(a)]  # never an ssh option or user@host
     for key in [k for k in SHOP_TUNNELS if k not in want and k[0] not in keep]:
         shop_tunnel_stop(*key, SHOP_TUNNELS.pop(key))
@@ -5373,12 +5416,25 @@ def shop_tracked_tests(root) -> list[str]:
     return [ln.rstrip() for ln in text.splitlines() if re.match(r"\s*- \[ \]", ln) and "tests/" in ln]
 
 
+def live_board_pool_job(root, job) -> bool:
+    """Job 3121: board.live_board_job over the job's feature.md plus spec.md: an ops job that reads or edits this Mac's live
+    board, which a shop clone's throwaway board is not."""
+    folder = Path(root) / "jobs" / job["id"]
+    try:
+        text = "\n\n".join(f.read_text(encoding="utf-8", errors="replace") for f in (folder / "feature.md", folder / "spec.md") if f.is_file())
+    except OSError:
+        return False
+    return board.live_board_job(text)
+
+
 def shop_held_pool(project, root, jobs) -> list:
     """The held jobs shop_tick may send or gate: held_work's waiting children and queued `start` launches that are not
-    paused, whose setup is not pending and that board.shop_excluded lets through (job 2936: one filter for both branches)."""
+    paused, whose setup is not pending and that board.shop_excluded lets through (job 2936: one filter for both branches),
+    and that are not live-board ops jobs (job 3121: live_board_pool_job; they stay on this Mac)."""
     return [j for j in held_work(project, jobs)
             if ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start")
-            and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)]
+            and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)
+            and not live_board_pool_job(root, j)]
 
 
 def quick_order(job):
@@ -5448,22 +5504,56 @@ def shop_tick(project, repo, root) -> bool:
     dispatched. A dispatching pass over SHOP_SLOW_TICK seconds also prints one stderr line
     `shop: <project>: <id>: steps md_sync=<s> setup=<s> clone=<s> env_copy=<s> profile_copy=<s> start=<s>` (steps reached).
     Once it has a job to send it names it in SHOP_SENDING["job"], which shop_tick_bg's thread moves to SHOP_SENT (job 1794).
+    Job 3121: a pass over SLOW_STEP_S, early returns and a raise too, logs its slowest timed call (board.read_board, heavy,
+    shop_worker, board.cmd_ready, board.tag_runs_on, board.cmd_next, md_sync, setup, clone, env_copy, profile_copy, start)
+    as a Watchdog `slow step` with step=shop_tick (log_slowest), as cloud_tick does. A held ops job naming the live board
+    (board.live_board_job) stays out of the pool and of cmd_next's fits. The stale-marker gate reads
+    `shop_no_tunnel:<port> (<alias>: <last line of its .err file | not wanted | worker down>; ...)`.
     """
-    t0 = time.monotonic()  # the whole pass, for the `steps` line
+    calls: list[tuple[str, str, float]] = []
+    t0 = time.monotonic()  # the whole pass, for the `steps` line and log_slowest
+    try:
+        return shop_pass(project, repo, root, t0, calls)
+    finally:
+        log_slowest("shop_tick", calls, t0)
+
+
+def shop_tunnel_reasons(root, project) -> str:
+    """Job 3121: `<alias>: <reason>` for each shop.workers() alias, joined with `; `: the last non-empty line of that alias's
+    shop_tunnel_path(port, alias) `.err` file, else `not wanted` when shop_tunnel_aliases omits it, else `worker down`."""
+    port = board.shop_tunnel_port(root)
+    try:
+        wanted = shop_tunnel_aliases(root, project)
+    except (Exception, SystemExit):
+        wanted = []
+    out = []
+    for w in shop.workers():
+        try:
+            lines = [l.strip() for l in board.shop_tunnel_path(port, w.alias).with_suffix(".err").read_text(errors="replace").splitlines() if l.strip()]
+        except OSError:
+            lines = []
+        out.append(f"{w.alias}: " + (lines[-1] if lines else "worker down" if w.alias in wanted else "not wanted"))
+    return "; ".join(out)
+
+
+def shop_pass(project, repo, root, t0, calls) -> bool:
+    """shop_tick's pass (job 3121): t0 is time.monotonic() at its start, `calls` the list its timed calls fill for log_slowest."""
+    tm = step_timer(calls, project)
     if board.shop_project_excluded(root, shop=True):
         if not board.shop_project_excluded(root, shop=True, tunnel=True):  # job 2924: only the tunnel marker refuses
-            jobs = board.read_board(root)["jobs"]
+            jobs = tm("board.read_board", board.read_board, root)["jobs"]
             held = shop_held_pool(project, root, jobs)
-            passed_full(root, held, [f"shop_no_tunnel:{board.shop_tunnel_port(root)}"])
+            gate = f"shop_no_tunnel:{board.shop_tunnel_port(root)}"
+            passed_full(root, held, [gate], {gate: f"{gate} ({shop_tunnel_reasons(root, project)})"} if held else None)
         return False
     jobs_dir = Path(root) / "jobs"
     is_child = lambda j: j["stage"] == "waiting" and bool(j.get("parent"))  # held_work's other kind is a launch
-    jobs = board.read_board(root)["jobs"]
+    jobs = tm("board.read_board", board.read_board, root)["jobs"]
     capped = bool(board.heavy_cap_reason(root))  # this Mac is at its heavy cap: heavy held jobs go to the shop first
     by_id = {j["id"]: j for j in jobs}
     pool = shop_held_pool(project, root, jobs)
     # job 2114: heavy only for the pool, with each child's parent_lane from by_id (as board.heavy_ids does), so heavy_job never re-reads board.json per job
-    heavy = {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None) for j in pool}
+    heavy = tm("heavy", lambda: {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None) for j in pool})
     pool.sort(key=lambda j: (0, *quick_order(j)) if board.quick_job(root, j) else  # job 3106: quick jobs before all else
               (1, not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
     # new work, under auto_continue_tick's own rules (opted in, its run-all not running, a claimable line), without finish_first: it holds claims for work starved by this Mac's load,
@@ -5501,7 +5591,8 @@ def shop_tick(project, repo, root) -> bool:
 
     port, w, account, plain = board.shop_tunnel_port(root), None, None, True
     quick = [j for j in pool if board.quick_job(root, j) and board.stored_runs_on(root, j) != "main"]
-    for w, account in shop_worker(quick=bool(quick)):  # the first with room, ready and an account
+    probing = timed_iter(calls, project, "shop_worker", shop_worker, quick=bool(quick))
+    for w, account in probing:  # the first with room, ready and an account
         if port is None or board.shop_tunnel_fresh(port, w.alias):  # job 2278: a tunnel project needs that worker's own tunnel
             plain = not quick or w.alias not in shop_full()  # job 3106: room beside the reserved quick slot
             if plain or shop_unheld(root, quick, w.alias):
@@ -5510,6 +5601,7 @@ def shop_tick(project, repo, root) -> bool:
             SHOP_WHY[w.alias] = f"no shop tunnel {port}"
     else:
         w, account = None, None
+    probing.close()  # at once, so its one `shop_worker` entry is in calls
     why = dict(SHOP_WHY)  # job 1801: only this thread fills SHOP_WHY, so no lock
     if w is None:  # job 1558: each job passed over names every full worker; job 1568: else every unready one
         unready = [f"shop_unready:{x.alias}" for x in shop.workers()]
@@ -5528,11 +5620,11 @@ def shop_tick(project, repo, root) -> bool:
             mains += 1
             heavy_held.append(job)
             continue
-        if board.tag_runs_on(root, job["id"]) == "main":  # Jev, if asked, only now that a worker has room
+        if tm("board.tag_runs_on", board.tag_runs_on, root, job["id"]) == "main":  # Jev, if asked, only now that a worker has room
             mains += 1
             continue
         child = is_child(job)
-        if not child or job["id"] in board.cmd_ready(root, job["parent"], live_ids(project), shop=job["id"])["ready"]:
+        if not child or job["id"] in tm("board.cmd_ready", board.cmd_ready, root, job["parent"], live_ids(project), shop=job["id"])["ready"]:
             break
     else:
         passed_over(root, heavy_held, [f"shop_heavy:{alias}"])  # job 1593: a free worker, its heavy slot taken
@@ -5553,7 +5645,8 @@ def shop_tick(project, repo, root) -> bool:
                                   board.header_value(spec, "Lane", board.LANES)) \
                     or board.DIGEST_PROPOSALS_RE.search(item["text"]) \
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main" \
-                    or board.names_main_only(item["text"] + "\n" + (text or ""), terms):
+                    or board.names_main_only(item["text"] + "\n" + (text or ""), terms) \
+                    or board.live_board_job(board.feature_text(item["text"]) + "\n" + (text or "")):  # job 3121: stays on this Mac
                 return False
             if full and board.heavy_job(root, item):  # job 1314: this worker already runs its heavy job
                 return False
@@ -5562,14 +5655,14 @@ def shop_tick(project, repo, root) -> bool:
             return not busy or clear_of_busy(board.text_files(repo, text, spec=True) if text is not None
                                              else board.text_files(repo, item["text"] + "\n"), busy)
 
-        out = board.cmd_next(root, shop=fits)
+        out = tm("board.cmd_next", board.cmd_next, root, shop=fits)
         if out["id"] is None:
             return False
         feature = jobs_dir / out["id"] / "feature.md"
         feature.write_text(board.feature_text(out["feature"], out.get("points")))  # as Run now writes it
         pin_simple(out["id"])
         job, child = {"id": out["id"], "stage": "spec"}, False
-        if board.tag_runs_on(root, job["id"]) == "main":  # Jev says it needs this Mac: held here, no step, no backoff
+        if tm("board.tag_runs_on", board.tag_runs_on, root, job["id"]) == "main":  # Jev says it needs this Mac: held here, no step, no backoff
             hold_start(root, job["id"])
             return False
     if not new and (not child or by_id.get(job.get("parent"), {}).get("lane") == "runall"):  # job 2366: a Run-all child's home verdict, as new work; job 2695: so is a held queued launch (new work was pinned at its claim)
@@ -5581,7 +5674,7 @@ def shop_tick(project, repo, root) -> bool:
     def timed(step, fn, *args, **kwargs):
         at = time.monotonic()
         try:
-            return fn(*args, **kwargs)
+            return tm(step, fn, *args, **kwargs)
         finally:
             took[step] = took.get(step, 0) + time.monotonic() - at
 
@@ -8672,7 +8765,7 @@ def timed_step(name, fn, *args, clock=None, **kw):
 
 TIMED_STEPS = ("claude_migrate", "respawn_exited", "record_outcomes", "board_busy", "hand_queue_tick", "play_queue_tick", "auto_resume",
                "main_ff_tick", "port_sweep_tick", "terminal_batch_tick", "e2e_full_tick", "ui_sweep_tick", "idle_claim", "sweep_parents",
-               "cloud_tick", "project_notes_tick", "shop_tick", "prune_worktrees", "prod_errors_tick", "auto_answer_tick", "digest_retry_tick",
+               "cloud_tick", "project_notes_tick", "prune_worktrees", "prod_errors_tick", "auto_answer_tick", "digest_retry_tick",
                "actions_alert", "idle_cleanup", "stop_leftovers", "report_hogs", "auto_continue_tick", "window_tick",
                "weekly_tick", "e2e_lock_reap", "render_reap_tick", "hot_stop_tick", "e2e_runaway_tick")  # watchdog_tick steps timed_step names when slow
 
