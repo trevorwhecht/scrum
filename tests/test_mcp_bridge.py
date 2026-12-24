@@ -2343,7 +2343,13 @@ class SessionsTest(unittest.TestCase):
         self.assertTrue(first.startswith("[main | ~/Developer/repos/trevskills-scrum | Allow prompt | waiting on you | "
                                          "last active Mon Dec 21, 9:11 PM | session 1234abcd-5678: part 1 of 3; call "
                                          "sessions_read with part 2 for earlier messages]\n"), first[:300])
-        account, _, latest = first.partition("\n\nLatest messages:\n")
+        lead, account = first.split("]\n", 1)[1].split("\n\nAsked: ", 1)
+        self.assertEqual(lead, "Newest reply [Mon Dec 21, 9:11 PM]: Checking the inbox.\n"
+                               "[customer messages left out]\n"
+                               "His newest messages, newest first:\n"
+                               "[Mon Dec 21, 9:11 PM] Trevor: Now check the shop side too\n"
+                               "[Mon Dec 21, 9:11 PM] Trevor: Fix the allow prompt in the phone chat")
+        account, _, latest = ("Asked: " + account).partition("\n\nLatest messages:\n")
         self.assertIn("Asked: Fix the allow prompt in the phone chat", account)
         self.assertIn("Latest ask: Now check the shop side too", account)
         self.assertIn("Changed: mcp_bridge.py", account)
@@ -2369,6 +2375,70 @@ class SessionsTest(unittest.TestCase):
         self.assertIn("| Message Helper session |", out)
         self.assertNotIn("Dana", out)
         self.assertNotIn("Dana", self.call("sessions_list")[1])
+
+    def queued(self, cwd, prompt, kind="human", **k):
+        r = self.rec("attachment", cwd, "", **k)
+        del r["message"]
+        r["attachment"] = {"type": "queued_command", "prompt": prompt, "commandMode": "prompt", "origin": {"kind": kind}}
+        return r
+
+    def peer(self, cwd, body, name="work-15", **k):
+        """A message from another session, as Claude Code 2.1.357 writes it to the transcript."""
+        r = self.rec("user", cwd, "Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/x.sock\" "
+                     f"from-name=\"{name}\" from-mode=\"prompting\">\n{body}\n</cross-session-message>\n\nThis came from "
+                     "another Claude session, not typed by your user.", **k)
+        return {**r, "isMeta": True, "origin": {"kind": "peer", "name": name, "body": body}}
+
+    def test_sessions_read_newest_first_without_compaction_summary(self):
+        cwd = str(self.home / "Developer" / "home")
+        key = "sk-ant-api03-" + "Q" * 40
+        summary = {**self.user(cwd, "This session is being continued. SUMMARY-ZEBRA"), "isCompactSummary": True}
+        at = SESSIONS_NOW - 3600
+        recs = [summary, self.user(cwd, "first ask of all", ts=at),
+                self.said(cwd, "old reply", ts=at + 60),
+                self.user(cwd, "typed second " + "w" * 500, ts=at + 120),
+                {**summary, "timestamp": "2026-12-22T04:30:00.000Z"},
+                self.queued(cwd, "typed while busy", ts=at + 180),
+                self.queued(cwd, "AGENT-NOTE", kind="task-notification", ts=at + 190),
+                self.queued(cwd, [{"type": "text", "text": f"queued with a photo, key {key}"}, {"type": "image", "source": {}}],
+                            ts=at + 240),
+                self.peer(cwd, "PEER-SESSION-WORDS", ts=at + 300),
+                {**self.user(cwd, "SUBAGENT-WORDS", ts=at + 310), "origin": {"kind": "peer"}},
+                self.peer(cwd, "From Trevor's voice chat, Mon Dec 21, 8:17 PM Pacific (send id 0a1b2c3d4e5f).\nmake it blue\nand big",
+                          name="Trevor's voice chat", ts=at + 360),
+                self.said(cwd, f"newest reply, key {key}\nsecond line " + "r" * 2000, ts=at + 420)]
+        self.session(cwd, "77aa77aa-1", recs)
+        r, text = self.call("sessions_read", {"session": "77aa77aa-1"})
+        self.assertFalse(r["isError"], text)
+        lead = text.split("]\n", 1)[1].split("\n\nAsked: ", 1)[0]
+        reply, his = lead.split("\nHis newest messages, newest first:\n")
+        self.assertTrue(reply.startswith("Newest reply [Mon Dec 21, 8:18 PM]: newest reply, key [redacted"), reply[:90])
+        self.assertIn("]\nsecond line rrr", reply)
+        self.assertEqual(len(reply.split("]: ", 1)[1]), 1500)
+        self.assertTrue(reply.endswith("r…"))
+        self.assertTrue(his.startswith("[Mon Dec 21, 8:17 PM] Trevor (voice chat): make it blue\nand big\n"
+                                       "[Mon Dec 21, 8:15 PM] Trevor: queued with a photo, key [redacted"), his)
+        self.assertTrue(his.endswith("]\n[Mon Dec 21, 8:14 PM] Trevor: typed while busy"), his)
+        self.assertIn("Asked: first ask of all\n", text)
+        self.assertIn("part 1 of 1]", text)
+        for bad in ("SUMMARY-ZEBRA", "PEER-SESSION-WORDS", "SUBAGENT-WORDS", "AGENT-NOTE", "send id 0a1b", key):
+            self.assertNotIn(bad, text)
+        # his third newest is cut at 400, and a lone summary is no first ask
+        self.session(cwd, "77bb77bb-1", [summary] + recs[1:4])
+        text = self.call("sessions_read", {"session": "77bb77bb-1"})[1]
+        shown = text.split("newest first:\n", 1)[1].split("\n", 1)[0]
+        self.assertEqual(len(shown.split("Trevor: ", 1)[1]), 400)
+        self.session(cwd, "77cc77cc-1", [summary])
+        text = self.call("sessions_read", {"session": "77cc77cc-1"})[1]
+        self.assertIn("]\nNewest reply: none yet\nHis newest messages: none\n\nAsked: nothing shown", text)
+        self.assertNotIn("SUMMARY-ZEBRA", text + self.call("sessions_list")[1] +
+                         self.call("sessions_search", {"query": "SUMMARY ZEBRA"})[1])
+
+    def test_sessions_read_later_part_has_no_newest_block(self):
+        self.long_session()
+        text = self.call("sessions_read", {"session": "1234abcd-5678", "part": 2})[1]
+        self.assertNotIn("Newest reply", text)
+        self.assertIn("sessions_read with part 3 for earlier messages]\nAsked: Fix the allow prompt", text)
 
     def test_sessions_read_unknown_session_is_tool_error(self):
         self.long_session()

@@ -12,13 +12,16 @@ run, since headless agent runs (`sdk-cli`, about 1,200 a day) would bury the ter
 Only user and assistant text blocks are ever returned: tool results never are. From the first call to a tool whose
 name holds scrum_messages, gmail, instagram or imessage, the rest of the session is left out and replaced by
 LEFT_OUT, and a Message Helper session (a cwd under messageManager or imessageHelper) shows nothing but LEFT_OUT.
+A message he typed while a chat was busy (a `queued_command` attachment of origin `human`) counts as his; one the voice
+chat sent (session_send.py, its first line starting VOICE_HEAD) is labelled "voice chat"; messages from other sessions,
+subagents and task notices, and compaction summaries (`isCompactSummary`), are left out.
 Every text shown goes through notes.redact, and the connector's own address (connector_url(), the secret, the
 tailnet name) becomes [redacted].
 
 The shop Mac runs this same file over shop.run: `python3 sessions.py --json list|read|search`, the session id or
 query on stdin, printing the raw entries as JSON; the main Mac labels, redacts and formats them. A shop that does not
 answer (any nonzero exit) adds SHOP_DOWN to the reply, never a tool error. Nothing here writes a file, types into,
-answers or stops a session. Stdlib only; errors are mcp_bridge.ToolError.
+answers or stops a session: session_send.py, beside it, does the sending. Stdlib only; errors are mcp_bridge.ToolError.
 """
 import calendar, concurrent.futures, datetime, json, os, re, subprocess, sys, time  # noqa: E401
 from pathlib import Path
@@ -49,6 +52,12 @@ SHOP_DOWN = "shop Mac asleep or unreachable"
 SHOP_CMD = ('f="$HOME/.claude/skills/trevskills-scrum/sessions.py"; '
             '[ -f "$f" ] || { echo "its checkout has no sessions.py" >&2; exit 3; }; python3 "$f" --json ')
 PACIFIC = "America/Los_Angeles"
+VOICE_HEAD = "From Trevor's voice chat, "  # how the first line session_send.py puts on a message starts
+PEER_RE = re.compile(r"<cross-session-message[^>]*>\n(.*)\n</cross-session-message>", re.S)
+WHO = {"user": "Trevor", "voice": "Trevor (voice chat)", "assistant": "Claude"}
+HIS = ("user", "voice")
+REPLY_MAX = 1500  # characters of the newest reply that opens sessions_read
+HIS_NEWEST = 3  # his newest messages shown under it, SAY_MAX characters each
 
 
 def now():
@@ -155,22 +164,52 @@ def mtime(p):
         return None
 
 
+def voice_words(text):
+    """His words in a message the voice chat sent to a session, without its first line; None for any other text."""
+    m = PEER_RE.search(text)
+    if not m or not m[1].startswith(VOICE_HEAD):
+        return None
+    return m[1].partition("\n")[2].replace("<\\/cross-session-message", "</cross-session-message")
+
+
+def as_shown(o):
+    """The record as `records` yields it, or None for one that is neither his nor Claude's: a meta, sidechain or
+    compaction record, or a message from another session, a subagent or a task. A voice chat message comes back as type
+    `voice`, one he typed while the chat was busy as type `user`."""
+    if o.get("isSidechain") or o.get("isCompactSummary"):
+        return None
+    if o.get("type") == "attachment":
+        a = o.get("attachment")
+        if not isinstance(a, dict) or a.get("type") != "queued_command":
+            return None
+        o = {"type": "user", "timestamp": o.get("timestamp"), "message": {"content": a.get("prompt")},
+             "origin": a.get("origin") or {"kind": "unknown"}}
+    if o.get("type") not in ("user", "assistant"):
+        return None
+    origin = o["origin"] if isinstance(o.get("origin"), dict) else {}
+    if o["type"] == "user" and origin.get("kind") == "peer":
+        words = voice_words("\n".join(b["text"] for b in blocks(o) if isinstance(b.get("text"), str)))
+        return None if words is None else {"type": "voice", "timestamp": o.get("timestamp"), "message": {"content": words}}
+    if o.get("isMeta") or (o["type"] == "user" and origin.get("kind") not in (None, "human")):
+        return None
+    return o
+
+
 def records(path):
-    """Each user or assistant record of a transcript, in order, skipping meta and sidechain ones."""
+    """Each record of a transcript that holds his words or Claude's, in order, as `as_shown` gives it."""
     try:
         f = path.open("rb")
     except OSError:
         return
     with f:
         for line in f:
-            if b'"user"' not in line and b'"assistant"' not in line:
+            if b'"user"' not in line and b'"assistant"' not in line and b'"queued_command"' not in line:
                 continue
             try:
                 o = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(o, dict) and o.get("type") in ("user", "assistant") and not o.get("isMeta") \
-                    and not o.get("isSidechain"):
+            if isinstance(o, dict) and (o := as_shown(o)):
                 yield o
 
 
@@ -204,7 +243,7 @@ def blocks(o):
 
 
 def messages(path, cwd, first_ask=False):
-    """(messages, changed files): [{role, text, at}] of user and assistant text only, cut at the first customer-message
+    """(messages, changed files): [{role, text, at}] of his (user, or voice) and Claude's text only, cut at the first customer-message
     tool call (LEFT_OUT stands in for the rest), and the files its Edit or Write calls named before that. With
     `first_ask`, it stops after the first user message."""
     if is_helper(cwd):
@@ -425,9 +464,27 @@ def list_sessions(shop_ok=True):
     return "\n".join(lines)
 
 
+def cut(text, n):
+    """`text` with its line breaks, at most n characters."""
+    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+
+
+def newest(msgs, scrub):
+    """What opens sessions_read: Claude's newest reply, then his newest messages, newest first."""
+    said = next((m for m in reversed(msgs) if m["role"] == "assistant"), None)
+    out = [f"Newest reply [{when(iso_time(said.get('at')))}]: {cut(scrub(said['text']), REPLY_MAX)}" if said
+           else "Newest reply: none yet"]
+    if msgs and msgs[-1]["role"] == "note":
+        out.append(LEFT_OUT)
+    his = [m for m in reversed(msgs) if m["role"] in HIS][:HIS_NEWEST]
+    out.append("His newest messages, newest first:" if his else "His newest messages: none")
+    out += [f"[{when(iso_time(m.get('at')))}] {WHO[m['role']]}: {cut(scrub(m['text']), SAY_MAX)}" for m in his]
+    return "\n".join(out)
+
+
 def account(raw, scrub):
     e, msgs, changed = raw["entry"], raw["messages"], raw["changed"]
-    asks = [i for i, m in enumerate(msgs) if m["role"] == "user"]
+    asks = [i for i, m in enumerate(msgs) if m["role"] in HIS]
     said = [i for i, m in enumerate(msgs) if m["role"] == "assistant"]
     out = []
     if asks:
@@ -450,8 +507,8 @@ def account(raw, scrub):
 
 
 def read_session(session, part=1):
-    """sessions_read's reply: the account, then the latest messages; a long session's messages come in parts of PART
-    characters, part 1 the newest."""
+    """sessions_read's reply: in part 1 the newest reply and his newest messages, then the account and the latest
+    messages; a long session's messages come in parts of PART characters, part 1 the newest."""
     session = check_session(session)
     if isinstance(part, bool) or not isinstance(part, int):
         raise ToolError("part is a whole number from 1")
@@ -466,7 +523,7 @@ def read_session(session, part=1):
         raise ToolError(f"no session {session} on the main Mac" + (f"; {down}, so it was not checked" if down else " or the shop Mac"))
     lines = []
     for m in raw["messages"]:
-        who = {"user": "Trevor", "assistant": "Claude"}.get(m["role"])
+        who = WHO.get(m["role"])
         lines.append(scrub(m["text"]) if not who else f"[{when(iso_time(m.get('at')))}] {who}: {scrub(m['text'])}")
     body = "\n\n".join(lines) or "(no messages yet)"
     chunks = [body[max(0, i - PART):i] for i in range(len(body), 0, -PART)] or [body]
@@ -475,7 +532,8 @@ def read_session(session, part=1):
         raise ToolError(f"part is 1 to {total} for session {session}")
     more = f"; call sessions_read with part {part + 1} for earlier messages" if part < total else ""
     head = f"[{label(raw['entry'], scrub)}: part {part} of {total}{more}]"
-    return f"{head}\n{account(raw, scrub)}\n\nLatest messages:\n{chunks[part - 1]}"
+    lead = newest(raw["messages"], scrub) + "\n\n" if part == 1 else ""
+    return f"{head}\n{lead}{account(raw, scrub)}\n\nLatest messages:\n{chunks[part - 1]}"
 
 
 def search(query):
