@@ -5,34 +5,98 @@ a stopped job's question, approve or rework it, and add or start backlog items.
   python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py               → serve on 127.0.0.1:8766
   python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --print-url   → print the connector URL and exit
   python3 ~/.claude/skills/trevskills-scrum/mcp_bridge.py --launchagent → install a LaunchAgent that keeps it running
-  tailscale funnel --bg --https=8443 http://127.0.0.1:8766              → expose it (only this port, not :8765)
+  tailscale funnel --bg --https=8443 --set-path=/mcp http://127.0.0.1:8766/mcp → expose only /mcp (not :8765)
+  tailscale funnel --https=8443 --set-path=/mcp off                     → turn it off (never `funnel --https=8443 off`:
+                                                                           8443 "/" is OWA Vectorize, vc-trace, 127.0.0.1:8787)
 
 It speaks MCP Streamable HTTP (JSON responses, no SSE) and forwards every tool call to serve.py on localhost:8765
 through the same JSON API the dashboard buttons use, with a localhost Host header and no Origin, so serve.py's own
 checks and refusals still apply. It holds no board logic of its own.
 
-Claude's connectors call in from Anthropic's servers, which cannot reach the tailnet, so this one port is the only
-part of the scrum on the public internet. Every request must carry the secret, either as the last path segment
+Claude's connectors call in from Anthropic's servers, which cannot reach the tailnet, and claude.ai only connects on
+port 443, which on this Mac is the dashboard (tailnet only). So a Vercel project, scrum-phone
+(https://scrum-phone.vercel.app, source ~/Developer/home/claude/scripts/scrum-phone), forwards /mcp/<secret> to this
+Mac's :8443/mcp, and ~/.claude/trevskills-scrum/mcp-public-url (one line, that address) makes --print-url use it;
+without the file --print-url prints the tailnet address. This one path is the only part of the scrum on the public
+internet. Every request must carry the secret, either as the last path segment
 (/mcp/<secret>, the form a claude.ai custom connector URL can hold) or as `Authorization: Bearer <secret>`. The
 secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
-scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
+scrum_map note "phone rules" returns phone-chat-rules.md beside this file, the one rule set a phone or voice chat
+follows; it ends with the whole "Open orders" block of open_order.orders_digest_text, read from a cache file. The
+initialize instructions (opening_text) start with its key lines (KNOW_THIS) and the orders in queue or ready, cut to end
+by OPENING_KEEP characters, then the tool hints and the other open orders. scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
 knows which repo or folder Trevor means before it hands work off. With a note name it instead returns that note of the
 linked map of his whole Claude setup (claude_map.py), built fresh from the files and writing nothing; a chat starts at
 note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read.
 scrum_find searches every project's jobs and backlog for a phrase, and scrum_add refuses an item that looks like open work already queued or running unless
-force is true, so the same work is not done twice.
+force is true, so the same work is not done twice. scrum_add lane=lilguy queues a one-off task (`Lane: task. <text>`,
+urgency now unless one is passed) for the Lilguy lane (lanes/task.md); lane=scrum or no lane is the normal pipeline.
+notes_search and notes_read find and read the local notes (notes.py: the home memory folder, the home repo's Claude
+files, the scrum map, each linked skill, the repos' .claude folders and each project's CLAUDE.md, AGENTS.md, README.md,
+.claude, docs, skills and agents) and, read-only, any text file under ~/Developer, which notes_list lists by folder:
+secrets, keys, logins, dumps, exports, .git, build and package folders, binaries and files over 512 KB are never
+shown, and secret values come back as [redacted]; memory_save adds a short fact to a memory note in the home memory
+folder. The rule for what lives where (structure map note "what lives where"): the local files are the source of
+truth, a short fact or preference is a memory note, repo, skill and shop knowledge goes through a knowledge save job
+(scrum_add), never a hand edit, and no password or key is saved anywhere; claude.ai memory holds only pointers.
+sessions_list, sessions_read and sessions_search (sessions.py, imported on first use) list, read and search the Claude
+Code sessions open in Trevor's terminals, or active in the last 24 hours, on this Mac and the shop Mac (the same file
+over shop.run; an unreachable shop Mac is a line in the reply, never a tool error), so a chat sees an agent already on
+a problem before it files a second job. Only user and assistant text comes back, redacted, with the connector's own
+address as [redacted]; tool results and customer messages never do. They never type into, answer or stop a session.
+sessions_send and sessions_watch (session_send.py, imported on first use) put his words in one open terminal chat's own
+inbox, as a message from another session that can approve nothing, and text him when that chat finishes or stops to
+ask; main() starts the thread that watches (watch_loop). "Delivered" is said only when the chat's transcript shows it.
+message_draft and message_send are how a chat messages anyone but Trevor, with no scrum job: message_draft has
+message_helper (messageManager, uv run) write the draft and returns its exact words, redrafting with every fact given so
+far and retiring the old draft; message_send runs message_helper send with that text, only for words this connector
+showed, or with his "right away" or "just send". The facts and the words shown are kept in message-drafts.json beside
+projects.json. scrum_add's approved_by_trevor is {draft_id, person, channel, message}, a draft he said yes to.
+contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
+~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
+sonos_rooms, sonos_play, sonos_shuffle, sonos_pause, sonos_resume, sonos_next and sonos_volume run Trevor's S1 Sonos
+speakers through SoCo (sonos.py, imported only when one is called; without SoCo they return a tool error saying how to
+install it). spotify_devices, spotify_play (search text, a Spotify URI or link;
+a named Spotify playlist plays with spotify_play, kind playlist, his own playlists first), spotify_shuffle,
+spotify_transfer, spotify_pause, spotify_resume, spotify_next, spotify_previous, spotify_volume, spotify_now_playing and
+spotify_save_current run Trevor's Spotify
+Premium through the Web API (spotify.py, imported only when one is called; without its env file and one-time login they
+return a tool error naming the setup step), on any Spotify Connect device such as the Sonos speakers.
+print_ink_label prints One With Arts' ink label for a saved ink or tub through ink_label.py (imported only when it is
+called): the app's own label code renders it in headless Chromium from prod rows read read-only, and it goes only to
+POLONO_PL60 (upstairs, this Mac) or Knaon_Printer_1 (downstairs, over ssh shopmac), 1 to 5 copies.
+open_order puts a One With Arts order (an order number, or a customer name matched against open orders read
+read-only from prod) on the screen of a Mac in open_order.MACS through open_order.py (imported only when it is
+called): one shell on that Mac (ssh, or this Mac for main) wakes the display, brings an open tab of the order to the
+front or opens the staff dashboard link through open-link, and reads the front tab back before it says opened.
+owa_orders lists One With Arts' live orders under the dashboard's column titles, all five or the one named, through
+open_order.orders_by_column: read from prod read-only, no older than open_order.DIGEST_REFRESH unless another read is
+running, with no price or contact detail.
+botwork_needs lists each botwork Mac's Needs you jobs (project, title, the ask, how long it has waited) through
+botwork_needs.py (imported only when it is called): one read-only ssh call per Mac over its jobs folder; a Mac
+that is asleep is said so and never hides the others. It answers nothing and changes nothing there.
+The Claude app sees only the three fixed tools of FIXED_TOOLS (read, act, decide; each takes action and params), so a
+change to TOOLS never asks Trevor to allow them again; the actions and their inputs come from the read action
+"actions" and the initialize instructions.
+scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the gates holding new work, usage and the
+running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
+scrum/inflight (a JSON-RPC method behind the same secret gate, not a tool) answers {"inflight": n}, the tools/call
+requests running now; bridge_restart.py waits on it before it restarts this LaunchAgent after a merge changes this file.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, hmac, json, os, plistlib, secrets, shutil, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, contextlib, fcntl, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
+sys.modules.setdefault("mcp_bridge", sys.modules[__name__])  # run as a script, notes.py and claude_map.py share its ToolError
 PORT = 8766
 FUNNEL_PORT = 8443
 PROTOCOL = "2025-06-18"
@@ -40,7 +104,7 @@ SUPPORTED = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BODY = 1 << 20
 ALLOWED_ORIGINS = {"claude.ai", "claude.com", "www.claude.ai", "www.claude.com"}
 LABEL = "com.trevskills.scrum-mcp"
-ACTIONS = ("approve", "rework", "resume", "pause")
+ACTIONS = ("approve", "rework", "resume", "pause", "abort")
 
 
 def secret_path() -> Path:
@@ -107,13 +171,52 @@ def project_names():
     return [x["name"] for x in ok_or_raise(*call_dashboard("GET", "/api/projects"))]
 
 
-def jobs_of(project):
+def board_of(project):
     board = ok_or_raise(*call_dashboard("GET", f"/p/{p(project)}/board.json"))
-    return board.get("jobs", []) if isinstance(board, dict) else []
+    return board if isinstance(board, dict) else {}
+
+
+def jobs_of(project):
+    return board_of(project).get("jobs", [])
+
+
+RUNNING_STAGES = ("spec", "build", "check", "review", "approve", "merging", "deploying", "cloud")
+
+
+def mac_of(job):
+    """Where a job runs: its worker alias, else "shop" when shop is set, else its runsOn/runs_on, else "main"."""
+    for v in (job.get("worker"), "shop" if job.get("shop") else None, job.get("runsOn"), job.get("runs_on")):
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return "main"
+
+
+def has_mac(job):
+    return bool(job.get("worker") or job.get("shop") or job.get("runsOn") or job.get("runs_on") or is_running(job))
+
+
+def is_running(job):
+    if job.get("stage") not in RUNNING_STAGES or job.get("paused") or job.get("stalled") or job.get("queued_launch"):
+        return False
+    reset = job.get("limitResetAt")
+    return not (isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > time.time())
+
+
+def pacific(iso):
+    """An ISO time as Pacific local time ('2026-12-21 2:08 pm PST'), or None when it is not a parseable time."""
+    try:
+        t = datetime.fromisoformat(iso).astimezone(ZoneInfo("America/Los_Angeles"))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+    return f"{t:%Y-%m-%d} {t.hour % 12 or 12}:{t:%M} {'am' if t.hour < 12 else 'pm'} {t:%Z}"
 
 
 def brief(job, full=False):
     out = {k: job.get(k) for k in ("id", "title", "stage", "reason", "round", "pr", "updatedAt") if job.get(k) is not None}
+    if (local := pacific(job.get("updatedAt"))):
+        out["updatedAtPacific"] = local
+    if has_mac(job):
+        out["mac"] = mac_of(job)
     if job.get("paused"):
         out["paused"] = True
     if job.get("stage") == "needs-human" or full:
@@ -134,11 +237,11 @@ def t_projects(_a):
 BOARDS_WAIT = 20  # seconds for the whole answer when a tool reads every project at once
 
 
-def each_board(names, fn):
-    """(results of fn(name) for each board that answered within BOARDS_WAIT, a line for each that did not)."""
+def each_board(names, fn, wait=None):
+    """(results of fn(name) for each board that answered within `wait` seconds, a line for each that did not)."""
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(names)))
     futs = {ex.submit(fn, n): n for n in names}
-    done, _ = concurrent.futures.wait(futs, timeout=BOARDS_WAIT)
+    done, _ = concurrent.futures.wait(futs, timeout=BOARDS_WAIT if wait is None else wait)
     ex.shutdown(wait=False, cancel_futures=True)
     got, missed = [], []
     for f, n in futs.items():
@@ -160,10 +263,64 @@ def with_missed(found, missed, empty):
     return {"found": found, "not answered": missed}
 
 
+def waiting_on_you(names, wait=None):
+    """(the needs-human jobs that are not paused, as brief() with their project, across `names`; a line for each board
+    that did not answer). A paused job is one a replace holds (job 3134). scrum_waiting and the opening text share it."""
+    got, missed = each_board(names, lambda n: [{"project": n, **brief(j)} for j in jobs_of(n)
+                                               if j.get("stage") == "needs-human" and not j.get("paused")], wait)
+    return [j for jobs in got for j in jobs], missed
+
+
 def t_waiting(a):
-    names = [a["project"]] if a.get("project") else project_names()
-    got, missed = each_board(names, lambda n: [{"project": n, **brief(j)} for j in jobs_of(n) if j.get("stage") == "needs-human"])
-    return with_missed([j for jobs in got for j in jobs], missed, "Nothing is waiting on Trevor.")
+    jobs, missed = waiting_on_you([a["project"]] if a.get("project") else project_names())
+    return with_missed(jobs, missed, "Nothing is waiting on Trevor.")
+
+
+WAITING_TTL = 60  # seconds the opening text's waiting line is kept
+WAITING_WAIT = 3  # seconds the opening text waits for the boards
+WAITING_MAX = 300  # characters of the line
+WAITING_WHAT = 40  # characters of a job title in it
+WAITING_CACHE = {"at": None, "line": ""}  # job 3134: {monotonic time read, line}
+WAITING_LOCK = threading.Lock()
+
+
+def waiting_line_read():
+    """One read of every board within WAITING_WAIT seconds, as the line, or "" when nothing waits or the dashboard
+    does not answer."""
+    deadline = time.monotonic() + WAITING_WAIT
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        names = ex.submit(project_names).result(timeout=WAITING_WAIT)
+        jobs, missed = waiting_on_you(names, max(0.05, deadline - time.monotonic()))
+    except Exception:  # noqa: BLE001 - a chat still starts without the line (a timeout, a dashboard that is down)
+        return ""
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    if not jobs:
+        return ""
+    entries = []
+    for j in jobs:
+        what = " ".join(str(j.get("title") or j.get("id") or "").split())
+        entries.append(f"{j['project']} {what if len(what) <= WAITING_WHAT else what[:WAITING_WHAT - 1].rstrip() + chr(0x2026)}")
+    tail = "; some boards unread" if missed else ""
+
+    def line(kept):
+        more = [f"+{len(entries) - kept} more"] if kept < len(entries) else []
+        return f"Waiting on you: {len(jobs)} ({', '.join([*entries[:kept], *more])}){tail}"
+    kept = len(entries)
+    while kept and len(line(kept)) > WAITING_MAX:
+        kept -= 1
+    return line(kept)
+
+
+def waiting_line():
+    """The opening text's "Waiting on you" line, cached WAITING_TTL seconds (a failed read too), "" when absent."""
+    with WAITING_LOCK:
+        at = WAITING_CACHE["at"]
+        if at is not None and time.monotonic() - at < WAITING_TTL:
+            return WAITING_CACHE["line"]
+        WAITING_CACHE.update(at=time.monotonic(), line=waiting_line_read())
+        return WAITING_CACHE["line"]
 
 
 def t_board(a):
@@ -196,6 +353,10 @@ def t_action(a):
         if not (a.get("feedback") or "").strip():
             raise ToolError("rework needs feedback for the builder")
         body["feedback"] = a["feedback"]
+    if action == "abort":  # removes the job for good: only a parked (needs-human) or paused job, no requeue, no cascade
+        job = next((j for j in jobs_of(a.get("project")) if str(j.get("id")) == str(a.get("job_id"))), None)
+        if not job or not (job.get("stage") == "needs-human" or job.get("paused")):
+            raise ToolError("abort only works on a needs-human or paused job")
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/jobs/{quote(str(a.get('job_id')), safe='')}/{action}", body))
 
 
@@ -206,22 +367,325 @@ def t_backlog(a):
     return items
 
 
-def t_add(a):
-    urgency = a.get("urgency") or "later"
-    if urgency not in ("now", "next", "later"):
-        raise ToolError("urgency must be now, next or later")
+def t_backlog_edit(a):
+    if not str(a.get("id") or "").strip():
+        raise ToolError("id is required: the item's 4-char id from scrum_backlog")
     if not (a.get("text") or "").strip():
         raise ToolError("text is required")
-    if not a.get("force") and (dupes := open_work(a.get("project"), a["text"])):
+    body = {"op": "edit", "id": a["id"], "text": a["text"]}
+    if a.get("points") is not None:
+        body["points"] = a["points"]
+    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog", body))
+
+
+NOT_STARTED = "queued, not started"  # serve.py's held text for a queued start with no gate noted
+ON_BACKLOG = "On the backlog, not started."
+
+
+def added_summary(reply, urgency):
+    """Reduce the dashboard's add reply (the whole item list for a backlog line) to the one new item, with `say`: the
+    words the chat may use (job 3100: a start serve.py queued is held, never started)."""
+    out = {"added": True, "started": False}
+    item = replaced = None
+    if isinstance(reply, dict) and "items" in reply and "replaced" in reply:  # job 3134: serve.py wraps a list reply
+        reply, replaced = reply["items"], reply["replaced"]
+    elif isinstance(reply, dict) and isinstance(reply.get("replaced"), dict):
+        replaced = reply["replaced"]
+    if isinstance(reply, list) and reply:  # serve.py puts a `next` item first and any other last
+        item = reply[0] if urgency == "next" else reply[-1]
+        item = {"id": item.get("id"), "text": item.get("text")} if isinstance(item, dict) else None
+        out["say"] = ON_BACKLOG
+    elif isinstance(reply, dict) and reply.get("feature") is not None:  # urgency now: a job made, started unless held
+        item = {"id": reply.get("id"), "text": reply.get("feature")}
+        if "held" in reply:
+            out["held"] = held = str(reply["held"])
+            out["say"] = "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
+        else:
+            out["started"], out["say"] = True, "Started."
+        if "note" in reply:  # job 3106: only this Mac can run it
+            out["note"] = reply["note"]
+    elif isinstance(reply, dict) and reply.get("queued"):
+        item, out["say"] = {"id": reply.get("id")}, ON_BACKLOG
+    for key in ("id", "text"):
+        if item and item.get(key) is not None:
+            out[key] = item[key]
+    if isinstance(replaced, dict):  # the old job: named with the new one, and the words to say about it
+        old, new = replaced.get("id"), out.get("id")
+        out["replaced"] = old
+        if replaced.get("aborted"):
+            out["say"] = f"{out.get('say', '')} Old job {old} was already aborted, so nothing else was stopped.".strip()
+        else:
+            how = "on hold" if replaced.get("held") else "paused"
+            out["say"] = f"{out.get('say', '')} Old job {old} is {how} and replaced by {new}.".strip()
+    return {key: out[key] for key in ("added", "id", "text", "started", "held", "replaced", "say", "note")
+            if key in out}
+
+
+NOTE_VERB = re.compile(r"\b(add|append|save|write|update|edit|note|record|put)\b", re.I)
+NOTE_TARGET = re.compile(r"\.md\b|\bCLAUDE\.md|\bREADME|(?-i:\bSKILL\b)|\b(skill file|rules file|docs?)\b", re.I)
+NOTE_HOME = re.compile(r"~/Developer/home|\bhome repo\b|\bmemory\b", re.I)
+
+
+LANE_GLOSSARY = (
+    "Scrum words (job 3084; each is a lane in lanes/*.md): "
+    "little guy (lilguy, board lane task) = one agent does a one-off that is not a code change, no PR. "
+    "simple = a tiny edit, one agent, its own PR. "
+    "fast = Trevor's \"quick scrum task\": one builder and one code review, no approver. "
+    "standard = the full pipeline: spec, builder, reviewers and approver. "
+    "debug = find the cause first, then fix. "
+    "bigboy = split into several jobs. "
+    "roadmap = bigboy and standard jobs chained in ordered phases. "
+    "cloud = a job run in a cloud session or on the shop Mac. "
+    "A scrum task is never a little guy, and only fast is called quick. "
+)
+
+
+def repo_note_edit(text):
+    """Job 3064: true when one sentence of a Lilguy text has an edit verb and a repo doc target (the task lane edits no
+    repo file), unless it names the home repo or memory, which the task lane and memory_save already handle."""
+    if NOTE_HOME.search(text or ""):
+        return False
+    return any(NOTE_VERB.search(s) and NOTE_TARGET.search(s) for s in re.split(r"[.!?]\s|\n", text or ""))
+
+
+PHONE_TAG = " (via phone chat)"
+KNOWLEDGE_SAVE = "Lane: simple — knowledge save."
+
+
+def open_note_item(project):
+    """Job 3084: the project's backlog item that is a note edit and has not started, or None."""
+    status, items = call_dashboard("GET", f"/api/p/{p(project)}/backlog")
+    for i in items if status < 400 and isinstance(items, list) else []:
+        if isinstance(i, dict) and not i.get("done") and i.get("id") and (i.get("text") or "").startswith(KNOWLEDGE_SAVE):
+            return i
+    return None
+
+
+SEND_QUOTED = re.compile(r"\"[^\"]*\"|\u201c[^\u201d]*\u201d|(?<!\w)'[^']*'(?!\w)")
+SEND_LEAD = re.compile(r"^\s*(?:(?:task\s*,|run right away\s*:)\s*)+", re.I)
+SEND_RECIPIENT = r"(?:[A-Z][a-z]+|\+?\d[\d ().-]{6,}\d|[\w.+-]+@[\w-]+\.[\w.-]+|@\w+)"
+SEND_START = re.compile(rf"(?i:(?:text|email|imessage|dm)|send an? (?:text|email|imessage|dm) to)\s+{SEND_RECIPIENT}(?![\w])")
+SEND_CHANGE = re.compile(r"\b(?:fix|add|change|update|build|make|remove|create)\b|\bwhen an\b|\bwhenever\b|\bevery time\b"
+                         r"|\bautomatically\b|\bshould\b", re.I)
+SEND_PATH = re.compile(r"(?:~|\.{1,2})?/[\w.-]+/|\b[\w-]+\.(?:py|md|json|js|jsx|ts|tsx|html|css|sh|ya?ml|toml|txt|swift)\b", re.I)
+MESSAGE_HELPER_PROJECT = "messageManager"
+MESSAGE_HELPER_TASK = "Message Helper task in messageManager"
+
+
+def send_only(text: str) -> bool:
+    """Job 3134: true for a text that only asks for one message to be sent: after the quoted spans and a leading
+    `Task,` or `run right away:` are dropped it starts `text|email|imessage|dm <recipient>` or `send a|an text|email|
+    imessage|dm to <recipient>`, names no repo file or path, and asks for no change or behaviour. The caller still
+    asks board.chat_only_reason."""
+    bare = SEND_LEAD.sub("", SEND_QUOTED.sub(" ", text or "")).strip()
+    return bool(SEND_START.match(bare)) and not SEND_PATH.search(bare) and not SEND_CHANGE.search(bare)
+
+
+def replaced_id(project, ref):
+    """The full id of the job `ref` names on `project` (its id, or its leading number when only one job has it), else
+    None. serve.py repeats the lookup and does the refusing."""
+    ref = str(ref).strip()
+    ids = [str(j.get("id")) for j in jobs_of(project)]
+    if ref in ids:
+        return ref
+    near = [i for i in ids if ref.isdigit() and i.split("-", 1)[0].isdigit() and int(i.split("-", 1)[0]) == int(ref)]
+    return near[0] if len(near) == 1 else None
+
+
+NOTE_LOCK = threading.Lock()  # job 3126: one note merge at a time in this bridge (ThreadingHTTPServer)
+MERGED = "into the open note job, not started yet"
+
+
+def backlog_position(project, item_id):
+    """(index of the open item with this id, index of the first open item) on a fresh backlog read, or None for either."""
+    items = ok_or_raise(*call_dashboard("GET", f"/api/p/{p(project)}/backlog"))
+    items = items if isinstance(items, list) else []
+    mine = next((n for n, i in enumerate(items) if isinstance(i, dict) and not i.get("done") and i.get("id") == item_id), None)
+    first = next((n for n, i in enumerate(items) if isinstance(i, dict) and not i.get("done")), None)
+    return mine, first
+
+
+def merge_note(a, urgency, approval):
+    """Job 3084/3126: add a note edit to the project's open note item, or None when there is none. Urgency still counts:
+    later only edits it, next also moves it to the top, now starts a job from the merged text and removes the old line
+    (the add runs first, so a refused start (cooldown) leaves the old item and its text as they were)."""
+    if not (open_note := open_note_item(a.get("project"))):
+        return None
+    path = f"/api/p/{p(a.get('project'))}/backlog"
+    merged = f"{open_note['text']} Also: {a['text']}"
+    out = {"added": True, "id": open_note["id"], "merged": MERGED, "routed": "docs-only scrum job"}
+    if urgency == "now":
+        reply = ok_or_raise(*call_dashboard("POST", path, {"op": "add", "text": merged, "urgency": "now",
+                                                          **({"approved_by_trevor": approval} if approval is not None else {})}))
+        out = {**added_summary(reply, "now"), "routed": "docs-only scrum job"}
+        out["merged"] = ("into the open note job, started now" if out.get("started")
+                         else "into the open note job, queued, not started yet")
+        try:  # the old line is now a job: drop it (an add "now" makes no backlog line, so a fresh read finds its index)
+            idx, _ = backlog_position(a.get("project"), open_note["id"])
+            if idx is not None:
+                ok_or_raise(*call_dashboard("POST", path, {"op": "delete", "index": idx}))
+        except ToolError:
+            out["note"] = "the older queued note line is still on the backlog; delete it"
+        return out
+    ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": open_note["id"], "text": merged}))
+    if urgency == "next":
+        idx, first = backlog_position(a.get("project"), open_note["id"])
+        if idx is not None and idx != first:
+            ok_or_raise(*call_dashboard("POST", path, {"op": "move", "index": idx, "to": first}))
+        out["merged"] = "into the open note job, moved to the top of the backlog, not started yet"
+    return out
+
+
+def t_add(a):
+    lane = a.get("lane")
+    if lane is not None and lane not in ("lilguy", "scrum"):
+        raise ToolError("lane must be lilguy or scrum")
+    if a.get("for_later") and lane != "lilguy":  # job 2987: only a Lilguy task has a prep-now, finish-on-approval flow
+        raise ToolError("for_later needs lane=lilguy")
+    if not (a.get("text") or "").strip():
+        raise ToolError("text is required")
+    project, replaces = a.get("project"), a.get("replaces")
+    if replaces is not None and (isinstance(replaces, bool) or not isinstance(replaces, (str, int)) or not str(replaces).strip()):
+        raise ToolError("replaces must be a job id")
+    send = False  # job 3134: a send-only text with no lane is a Message Helper task, not a scrum job with nothing to build
+    if lane is None and not a.get("for_later") and send_only(a["text"]) and (replaces is None or project == MESSAGE_HELPER_PROJECT):
+        import board  # beside this file
+        send = board.chat_only_reason(f"Lane: task. {a['text']}") is None and MESSAGE_HELPER_PROJECT in project_names()
+    if send:
+        project, lane = MESSAGE_HELPER_PROJECT, "lilguy"
+    urgency = a.get("urgency") or ("now" if lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
+    if urgency not in ("now", "next", "later"):
+        raise ToolError("urgency must be now, next or later")
+    approval = a.get("approved_by_trevor")  # job 2983: serve.py keeps it in jobs/<id>/approval.json for the send step
+    if approval is not None:
+        import board  # beside this file
+        try:
+            record = board.approval_record(approval)
+        except SystemExit as e:
+            raise ToolError(str(e))
+        approval = {k: record[k] for k in ("draft_id", "person", "channel", "message")}
+        if urgency != "now":
+            raise ToolError("approved_by_trevor needs urgency now: only a job started now keeps the approval")
+    old = replaced_id(project, replaces) if replaces is not None else None  # left out of the duplicate check
+    if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
         return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
                                           "force=true only if he says it is different", "matches": dupes}
-    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog",
-                                       {"op": "add", "text": a["text"], "urgency": urgency}))
+    marker = "{for-later} " if a.get("for_later") else ""
+    routed = lane == "lilguy" and not send and not a.get("for_later") and repo_note_edit(a["text"])  # job 3064: the task lane refuses repo edits
+    if routed:
+        import board  # beside this file; a Messages or Gmail read stays `Lane: task`, which serve.py refuses (job 3014)
+        routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
+    if routed:
+        text = f"{KNOWLEDGE_SAVE} {a['text']}"
+    else:
+        text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else f"{a['text']}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
+    with NOTE_LOCK if routed else contextlib.nullcontext():  # job 3126: find, merge and first add are one step, so two phone adds cannot both edit the same old text or both make the first note
+        if routed and replaces is None and (merged := merge_note(a, urgency, approval)):  # job 3084: one note job per project until it starts; a replace is its own item
+            return merged
+        reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(project)}/backlog",
+                                            {"op": "add", "text": text, "urgency": urgency,
+                                             **({"approved_by_trevor": approval} if approval is not None else {}),
+                                             **({"replaces": old or str(replaces).strip()} if replaces is not None else {})}))
+    out = added_summary(reply, urgency)
+    if routed and isinstance(out, dict):
+        return {**out, "routed": "docs-only scrum job"}
+    return {**out, "routed": MESSAGE_HELPER_TASK} if send and isinstance(out, dict) else out
 
 
+PHONE_RULES = Path(__file__).resolve().parent / "phone-chat-rules.md"  # served as scrum_map note "phone rules"
+PHONE_RULES_NOTES = {"phone rules", "phone chat rules", "phone-chat-rules"}
 MAP_MAX = 100_000  # characters of the scrum map returned (the file was 71,000 and a cut at 60,000 lost its tail); claude_map.py splits a longer note into parts this size
 NOTE_NAME_MAX = 200  # a structure-map note name is at most 120 characters plus a " part N" suffix
 STOP_WORDS = {"a", "an", "the", "and", "or", "to", "of", "for", "in", "on", "with", "on", "it", "is", "add", "fix", "make"}
+
+
+ORDERS_UNLOADED = "Open orders: could not be loaded ({}). Say so; never guess at an order."
+
+
+def orders_block():
+    """The "Open orders" block (open_order.orders_digest_text): read from its cache file, never from prod."""
+    try:
+        import open_order  # beside this file, so on sys.path when the connector runs as a script
+        return open_order.orders_digest_text()
+    except Exception as e:  # noqa: BLE001 - a chat still starts without it
+        return ORDERS_UNLOADED.format(e.__class__.__name__)
+
+
+def orders_parts():
+    """open_order.orders_digest_parts with the other orders led by their label line, or one head line saying the
+    block could not be loaded."""
+    try:
+        import open_order  # beside this file, so on sys.path when the connector runs as a script
+        head, printing, others = open_order.orders_digest_parts()
+        return head, printing, [open_order.OTHERS_HEAD, *others] if others else []
+    except Exception as e:  # noqa: BLE001 - a chat still starts without it
+        return ORDERS_UNLOADED.format(e.__class__.__name__), [], []
+
+
+# What every new chat must know before its first word (8r5g): the app may cut the opening text, so this comes first.
+# It ends with job 3084's lane glossary, so the lane words sit before the cut and live in one place.
+KNOW_THIS = ("Know this already. Trevor talks to this chat while he prints, hands busy and away from the screen, and "
+             "every answer is read aloud: keep it to a few sentences and ask at most one question. You are his line to "
+             "Scrum: file what he asks in his words, and never build or fix it yourself. Every message to anyone but "
+             "Trevor goes through Message Helper, which also writes the wording, even an email you could send "
+             "yourself. Say queued, blocked or done, held, started or sent only as the connector's reply says it, "
+             "never before; scrum_add's reply gives the words to say. \"print notes\" means hold his notes in his "
+             "words and file them in one save when he is done; never name an employee in them. A print run is timed "
+             "in three parts (lining up, printing, finishing, cleanup included), with start, stop and pause only on "
+             "his words. Music is this connector's sonos actions (act tool): sonos_play, sonos_pause, sonos_resume, "
+             "sonos_next (skip the song) and sonos_volume, and sonos_rooms lists the rooms; room OWA is the shop "
+             "group; never the separate Sonos app. Read scrum_map note \"phone rules\" at the start of every chat and "
+             "follow it; his corrections go into that file through Scrum. " + LANE_GLOSSARY.rstrip())
+TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum_status, notes_read ...), act (action "
+              "scrum_add, sonos_play, send_me_text ...) and decide (action scrum_answer or scrum_job_action); every name "
+              "in these instructions is an action of one of them, passed as action. Wait until he stops talking, then "
+              "file once. Work out names and windows yourself. Sends, buys and merges need his spoken yes. A repo note "
+              "edit is a docs-only scrum job, never lane=lilguy. Trevor's scrum pipeline. scrum_waiting shows what "
+              "needs him. scrum_status shows why work is held and which Mac runs what. Read scrum_map to find the right "
+              "project or folder, and scrum_find before adding work, so nothing runs twice. Before starting a job or "
+              "explaining a problem, check sessions_search for an agent already on it in his terminals (sessions_list "
+              "and sessions_read show them), and say so instead of filing it again. To find where a Claude "
+              'instruction, rule, skill, agent, hook or memory lives, call scrum_map with note "index" and follow its '
+              "links. Read a job's question and options to him and confirm before scrum_answer, approve or run. Play a "
+              "song, album or artist with spotify_play, optionally on a Connect device; a named Spotify playlist plays "
+              "with spotify_play, kind playlist, device the room. sonos_play and spotify_play take shuffle true or "
+              "false, and sonos_shuffle or spotify_shuffle turns it on or off for what is playing. Print an ink label with "
+              "print_ink_label (an ink or a tub id, upstairs or downstairs) and tell him its answer: printed, waiting "
+              "or the choices. Put an order on a Mac's screen with open_order (an order number or a customer name, on "
+              "the main or shop Mac) and read him its answer as it is. For his live orders in a dashboard column "
+              "(Print Ready and the rest), with due dates, pieces, garments and prints, call owa_orders. botwork_needs says what waits in Chang's, "
+              "Weslee's or Korbin's Needs you lane. Search the local notes with notes_search before answering about "
+              "Trevor's work, and read one with notes_read; notes_list lists a folder under ~/Developer, and "
+              "notes_read reads any text file there. When he teaches a fact, save it with memory_save, or as a "
+              "knowledge save job through scrum_add, never in claude.ai memory. Never save a password or key. The "
+              'local files win over chat memory; the full rule is scrum_map note "what lives where".')
+# Characters: the know-this part and the in queue and ready orders end by here. The app cut the old opening text
+# inside order #522, at character 4,078 of it (8r5g).
+OPENING_KEEP = 3500
+MORE_ORDERS = "more orders: read scrum_map note phone rules"
+
+
+def opening_text():
+    """The initialize instructions: KNOW_THIS, the in queue and ready orders cut to end by OPENING_KEEP (Garments and
+    Prints lines go first, latest due first, then the last orders, named by MORE_ORDERS), then TOOL_HINTS and the
+    other open orders. The phone rules note ends with the whole block, uncut."""
+    head, printing, others = orders_parts()
+    printing = list(printing)
+    waiting = waiting_line()  # its own paragraph after KNOW_THIS, counted in OPENING_KEEP (job 3134)
+    lead = len(KNOW_THIS) + 2 + (len(waiting) + 2 if waiting else 0)
+
+    def fits(lines):
+        return lead + len("\n".join([head, *lines])) <= OPENING_KEEP
+    for i in reversed(range(len(printing))):
+        if fits(printing):
+            break
+        printing[i] = printing[i].split("\n", 1)[0]
+    if not fits(printing):
+        while printing and not fits([*printing, MORE_ORDERS]):
+            printing.pop()
+        printing.append(MORE_ORDERS)
+    return "\n\n".join([KNOW_THIS, *([waiting] if waiting else []), "\n".join([head, *printing]), TOOL_HINTS, action_index(),
+                        *(["\n".join(others)] if others else [])])
 
 
 def map_note(note):
@@ -229,6 +693,11 @@ def map_note(note):
     if not isinstance(note, str) or len(note) > NOTE_NAME_MAX or any(c in note for c in "/\\\x00"):
         raise ToolError('note takes a note name from the Claude structure map, not a path: start at note "index" and '
                         "follow its [[links]] by name")
+    if " ".join(note.lower().split()) in PHONE_RULES_NOTES:  # the phone chat's rule file, one home beside this file
+        try:
+            return PHONE_RULES.read_text(errors="replace") + "\n\n" + orders_block()
+        except OSError as e:
+            raise ToolError(f"could not read the phone chat rules at {PHONE_RULES} ({e.__class__.__name__})")
     try:
         import claude_map  # beside this file, so on sys.path when the connector runs as a script
         notes = claude_map.build()
@@ -255,7 +724,8 @@ def t_map(a):
 
 
 def words(s):
-    return {w for w in "".join(c.lower() if c.isalnum() else " " for c in s or "").split() if w not in STOP_WORDS and len(w) > 1}
+    text = str(s or "")  # a query can arrive as a number, such as order 603
+    return {w for w in "".join(c.lower() if c.isalnum() else " " for c in text).split() if w not in STOP_WORDS and len(w) > 1}
 
 
 def matches(query, text):
@@ -264,10 +734,11 @@ def matches(query, text):
     return bool(q) and len(q & t) >= (len(q) if len(q) <= 2 else len(q) - 1)
 
 
-def open_work(project, query):
+def open_work(project, query, skip=None):
+    """The open jobs and backlog items of `project` that look like `query`, leaving out job id `skip` (a job being replaced)."""
     out = []
     for j in jobs_of(project):
-        if j.get("stage") not in ("done", "aborted") and matches(query, j.get("title", "")):
+        if j.get("stage") not in ("done", "aborted") and j.get("id") != skip and matches(query, j.get("title", "")):
             out.append({"project": project, "kind": "job", **brief(j)})
     status, items = call_dashboard("GET", f"/api/p/{p(project)}/backlog")
     for i in items if status < 400 and isinstance(items, list) else []:
@@ -286,6 +757,58 @@ def t_find(a):
 
 def t_run_next(a):
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog/run", {}))
+
+
+def notes_mod():
+    import notes  # beside this file, imported on first use (it imports this module)
+    return notes
+
+
+def t_notes_search(a):
+    return notes_mod().search(a.get("query")) or "No note matches."
+
+
+def t_notes_read(a):
+    return notes_mod().read(a.get("path"), 1 if a.get("part") is None else a["part"])
+
+
+def t_notes_list(a):
+    return notes_mod().list_dir(a.get("path"), 1 if a.get("part") is None else a["part"])
+
+
+def sessions_mod():
+    import sessions  # beside this file, imported on first use (it imports this module)
+    return sessions
+
+
+def t_sessions_list(_a):
+    return sessions_mod().list_sessions()
+
+
+def t_sessions_read(a):
+    return sessions_mod().read_session(a.get("session"), 1 if a.get("part") is None else a["part"])
+
+
+def t_sessions_search(a):
+    return sessions_mod().search(a.get("query"))
+
+
+def session_send_mod():
+    import session_send  # beside this file, imported on first use (it imports this module)
+    return session_send
+
+
+def t_sessions_send(a):
+    return session_send_mod().send(a.get("session"), a.get("message"))
+
+
+def t_sessions_watch(a):
+    return session_send_mod().watch(a.get("session"))
+
+
+def t_memory_save(a):
+    return notes_mod().save(a.get("name"), a.get("fact"), a.get("title") or "", a.get("description") or "",
+                            a.get("type") or "", a.get("replace") or "", bool(a.get("force")))
 
 
 TEXT_MAX = 1500
@@ -320,30 +843,481 @@ def t_text(a):
     return "Sent."
 
 
+def _spotify(fn, *a):
+    import spotify  # beside this file, so on sys.path when the connector runs as a script
+    return getattr(spotify, fn)(*a)
+
+
+def t_spotify_devices(_a):
+    return _spotify("devices")
+
+
+def t_spotify_play(a):
+    return _spotify("play", a.get("query"), a.get("kind"), a.get("device"), a.get("shuffle"))
+
+
+def t_spotify_shuffle(a):
+    return _spotify("shuffle", a.get("on"), a.get("device"))
+
+
+def t_spotify_transfer(a):
+    return _spotify("transfer", a.get("device"))
+
+
+def t_spotify_pause(a):
+    return _spotify("transport", "pause", a.get("device"))
+
+
+def t_spotify_resume(a):
+    return _spotify("transport", "resume", a.get("device"))
+
+
+def t_spotify_next(a):
+    return _spotify("transport", "next", a.get("device"))
+
+
+def t_spotify_previous(a):
+    return _spotify("transport", "previous", a.get("device"))
+
+
+def t_spotify_volume(a):
+    return _spotify("set_volume", a.get("level"), a.get("device"))
+
+
+def t_spotify_now_playing(_a):
+    return _spotify("now_playing")
+
+
+def t_spotify_save_current(_a):
+    return _spotify("save_current")
+
+
+def _sonos(fn, *a):
+    import sonos  # beside this file, so on sys.path when the connector runs as a script
+    return getattr(sonos, fn)(*a)
+
+
+def t_print_ink_label(a):
+    import ink_label  # beside this file, so on sys.path when the connector runs as a script
+    try:
+        result = ink_label.print_ink_label(ink=a.get("ink"), tub=a.get("tub"), copies=a.get("copies", 1),
+                                           printer=a.get("printer", "upstairs"), order_name=a.get("order_name"))
+    except ink_label.LabelError as e:
+        raise ToolError(str(e)) from None
+    return ink_label.answer_text(result)
+
+
+def t_open_order(a):
+    import open_order  # beside this file, so on sys.path when the connector runs as a script
+    try:
+        return open_order.open_order(a.get("order"), a.get("mac"))
+    except open_order.OrderError as e:
+        raise ToolError(str(e)) from None
+
+
+def t_owa_orders(a):
+    import open_order  # beside this file, so on sys.path when the connector runs as a script
+    try:
+        return open_order.orders_by_column(a.get("column"))
+    except open_order.OrderError as e:
+        raise ToolError(str(e)) from None
+
+
+def t_botwork_needs(a):
+    import botwork_needs  # beside this file, so on sys.path when the connector runs as a script
+    try:
+        return botwork_needs.needs(a.get("person"))
+    except botwork_needs.BotworkError as e:
+        raise ToolError(str(e)) from None
+
+
+def t_sonos_rooms(_a):
+    return _sonos("rooms")
+
+
+def t_sonos_play(a):
+    return _sonos("play", a.get("room"), a.get("kind"), a.get("name"), a.get("shuffle"))
+
+
+def t_sonos_shuffle(a):
+    return _sonos("shuffle", a.get("room"), a.get("on"))
+
+
+def t_sonos_pause(a):
+    return _sonos("transport", a.get("room"), "pause")
+
+
+def t_sonos_resume(a):
+    return _sonos("transport", a.get("room"), "resume")
+
+
+def t_sonos_next(a):
+    return _sonos("transport", a.get("room"), "next")
+
+
+def t_sonos_volume(a):
+    return _sonos("set_volume", a.get("room"), a.get("level"))
+
+
 PROJECT = {"type": "string", "description": "Project name, as scrum_projects lists it"}
 JOB = {"type": "string", "description": "Job id, e.g. 2581"}
+DEVICE = {"type": "string", "description": "Spotify Connect device name, as spotify_devices lists it (optional)"}
+ROOM = {"type": "string", "description": "Sonos room name, as sonos_rooms lists it"}
+SHUFFLE = {"type": "boolean", "description": "true turns shuffle on, false off; leave out to keep it as is"}
+ON = {"type": "boolean", "description": "true turns shuffle on, false turns it off"}
+CONTACTS_DIR = Path.home() / "Developer" / "repos" / "python" / "messageManager"
+CONTACTS_QUERY_MAX = 200
+MESSAGES_DAYS_MAX = 30
+MESSAGE_CHANNELS = ("text", "instagram", "gmail")
+MESSAGE_FIND_LIMIT_MAX = 50
+MESSAGES_READ_DAYS_MAX = 365
+UV_EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]  # the LaunchAgent's PATH has none of these
+
+
+def _find_uv():
+    uv = shutil.which("uv", path=os.pathsep.join([os.environ.get("PATH", ""), *UV_EXTRA_DIRS]))
+    if not uv:
+        raise ToolError("could not run contacts_search: uv was not found on PATH or in " + ", ".join(UV_EXTRA_DIRS))
+    return uv
+
+
+def t_contacts_search(a):
+    q = (a.get("query") or "").strip()
+    if not q:
+        raise ToolError("query is required")
+    if len(q) > CONTACTS_QUERY_MAX:
+        raise ToolError(f"query is over {CONTACTS_QUERY_MAX} characters; shorten it")
+    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.contacts_search", "--", q]  # --: a query starting with - is not an option
+    try:
+        r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ToolError(f"could not run contacts_search: uv or {CONTACTS_DIR} was not found")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run contacts_search ({e.__class__.__name__}); this tool only works on the Mac")
+    out = (r.stdout or "").strip()
+    if r.returncode != 0:
+        raise ToolError("contacts search failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+    return out or "[]"
+
+
+def t_scrum_messages(a):
+    days = a.get("days", 7)
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MESSAGES_DAYS_MAX:
+        raise ToolError(f"days must be a whole number from 1 to {MESSAGES_DAYS_MAX}")
+    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.recent_activity", "--days", str(days)]
+    try:
+        r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ToolError(f"could not run scrum_messages: uv or {CONTACTS_DIR} was not found")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run scrum_messages ({e.__class__.__name__}); this tool only works on the Mac")
+    out = (r.stdout or "").strip()
+    if r.returncode != 0:
+        raise ToolError("message digest failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+    return out or "{}"
+
+
+def _message_helper(name, args, after=""):
+    """message_helper's JSON as a string. after ends the error of a run that may have done its work before failing."""
+    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.message_helper", *args]
+    try:
+        r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ToolError(f"could not run {name}: uv or {CONTACTS_DIR} was not found")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run {name} ({e.__class__.__name__}); {after or 'this tool only works on the Mac'}")
+    out = (r.stdout or "").strip()
+    if r.returncode != 0:
+        said = (out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"
+        raise ToolError(f"{name} failed: {said}" + (f"; {after}" if after else ""))
+    return out or "{}"
+
+
+def _message_query(a):
+    q = (a.get("query") or "").strip()
+    if not q:
+        raise ToolError("query is required")
+    if len(q) > CONTACTS_QUERY_MAX:
+        raise ToolError(f"query is over {CONTACTS_QUERY_MAX} characters; shorten it")
+    return q
+
+
+def _whole(a, key, default, hi):
+    v = a.get(key, default)
+    if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= hi:
+        raise ToolError(f"{key} must be a whole number from 1 to {hi}")
+    return v
+
+
+def t_message_find(a):
+    q, limit = _message_query(a), _whole(a, "limit", 10, MESSAGE_FIND_LIMIT_MAX)
+    return _message_helper("scrum_message_find", ["find", "--limit", str(limit), "--", q])
+
+
+def t_message_read(a):
+    q, days = _message_query(a), _whole(a, "days", 30, MESSAGES_READ_DAYS_MAX)
+    return _message_helper("scrum_message_read", ["read", "--days", str(days), "--", q])
+
+
+MAYBE_SENT = "it may have gone out: check the thread before trying again"
+SEND_AT_ONCE = ("right away", "just send")
+
+
+def _helper_json(name, args, after=""):
+    try:
+        out = json.loads(_message_helper(name, args, after))
+    except ValueError:
+        out = None
+    if not isinstance(out, dict):
+        raise ToolError(f"{name} gave no result" + (f"; {after}" if after else ""))
+    return out
+
+
+def _draft_state(change=None):
+    """Each draft id's query, channel, about list and the words last shown, kept beside projects.json under one lock."""
+    folder = state_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "message-drafts.json"
+    with open(folder / "message-drafts.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            state = {}
+        except (OSError, ValueError):
+            state = None
+        if not isinstance(state, dict):
+            print(f"{path.name} is unreadable; the facts and words shown before are lost", file=sys.stderr, flush=True)
+            state = {}
+        if change is not None:
+            change(state)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(tmp, path)
+    return state
+
+
+def _shown(draft_id, record, note="", **entry):
+    """The reply holding a draft's exact words, recorded as the words read."""
+    read = {k: record[k] for k in ("person", "channel", "text")}
+    _draft_state(lambda state: state.setdefault(draft_id, {}).update(entry, read=read))
+    out = {"draft_id": draft_id, "person": read["person"], "channel": read["channel"], "message": read["text"]}
+    return json.dumps({**out, "note": note} if note else out, ensure_ascii=False)
+
+
+def _new_draft(query, channel, about):
+    """(Message Helper's new draft record, its connector state entry)."""
+    text = "\n".join(about)
+    out = _helper_json("message_draft", ["draft", f"--channel={channel}", f"--about={text}", "--", query])
+    if out.get("status") != "drafted":
+        names = out.get("matches") or out.get("closest")
+        raise ToolError(f"no draft: {out.get('reason') or out.get('status')}" + (f" {names}" if names else ""))
+    return out, {"query": query, "channel": channel, "about": about}
+
+
+def _retire(old_id, new_id):
+    """Marks the old draft replaced under message_helper's own file lock, so it can be neither sent nor approved."""
+    import board  # beside this file
+    with open(board.drafts_dir() / f"{old_id}.json", "r+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        record = json.load(f)
+        if record.get("superseded"):
+            raise ToolError(f"that draft was already replaced by {record['superseded']}")
+        if record.get("sent") is not None:
+            raise ToolError("the old draft was sent while the new one was being written; check the thread")
+        record.update(sent=time.time(), superseded=new_id)
+        f.seek(0)
+        f.truncate()
+        json.dump(record, f, ensure_ascii=False)
+
+
+def t_message_draft(a):
+    import board  # beside this file
+    draft_id, about, channel = (str(a.get(k) or "").strip() for k in ("draft_id", "about", "channel"))
+    if not draft_id:
+        if channel not in MESSAGE_CHANNELS or not about:
+            raise ToolError("a new draft needs query, channel (text, instagram or gmail) and about")
+        out, entry = _new_draft(_message_query(a), channel, [about])
+        return _shown(out["id"], out, **entry)
+    if a.get("query") or channel:
+        raise ToolError("pass draft_id alone, or with about to redraft it; query and channel start a new draft")
+    record, why = board.read_draft(draft_id)
+    if record is None:
+        raise ToolError(why)
+    replaced = record.get("superseded")
+    if not about:
+        note = (f"replaced by draft {replaced}" if replaced else "already sent" if record.get("sent") is not None
+                else "expired: redraft it with about" if time.time() - record["created"] >= board.DRAFT_TTL_S else "")
+        return _shown(draft_id, record, note)
+    if replaced:
+        raise ToolError(f"that draft was already replaced by {replaced}")
+    if record.get("sent") is not None:
+        raise ToolError("that draft was sent, so it is not redrafted; a follow-up is a new draft")
+    was = _draft_state().get(draft_id, {})
+    if not was.get("about"):
+        raise ToolError("the connector does not know the facts behind that draft; draft it again with all the facts "
+                        "(message_draft with query, channel and about)")
+    out, entry = _new_draft(was["query"], was["channel"], [*was["about"], about])
+    _retire(draft_id, out["id"])
+    return _shown(out["id"], out, **entry)
+
+
+def t_message_send(a):
+    import board  # beside this file
+    draft_id, person, channel, message = (str(a.get(k) or "") for k in ("draft_id", "person", "channel", "message"))
+    record, why = board.draft_check(draft_id, person, channel, message)
+    if record is None:
+        raise ToolError(f"not sent: {why}. message_draft with that draft_id shows its words")
+    words = str(a.get("send_right_away") or "")
+    if any(p in words.lower() for p in SEND_AT_ONCE):
+        print(f"message_send {draft_id} with no read back, he said: {words!r}", file=sys.stderr, flush=True)
+    elif _draft_state().get(draft_id, {}).get("read") != {k: record[k] for k in ("person", "channel", "text")}:
+        raise ToolError("not sent: these words were not shown here. Run message_draft with this draft_id, read them "
+                        "to him and get his yes")
+    out = _helper_json("message_send", ["send", draft_id, f"--person={record['person']}",
+                                        f"--channel={record['channel']}", f"--text={record['text']}", "--yes"], MAYBE_SENT)
+    if out.get("status") != "sent":
+        raise ToolError(f"not sent: {out.get('reason') or out.get('status')}")
+    return json.dumps({"status": "sent", "draft_id": draft_id, "person": record["person"], "channel": record["channel"],
+                       "message": record["text"], "note": out.get("reason") or ""}, ensure_ascii=False)
+
+
 RO = {"readOnlyHint": True, "openWorldHint": False}
 RW = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+def state_dir() -> Path:
+    return Path(os.environ.get("SCRUM_REGISTRY") or Path.home() / ".claude" / "trevskills-scrum" / "projects.json").parent
+
+
+def read_pulse_tail():
+    """The parsed JSON lines in the last 64 KB of pulse.log, oldest first; [] when missing or unreadable."""
+    path = Path(os.environ.get("SCRUM_PULSE") or state_dir() / "pulse.log")
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 65536))
+            raw = fh.read().decode(errors="replace")
+    except OSError:
+        return []
+    lines = raw.splitlines()
+    out = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            out.append(d)
+    return out
+
+
+def read_shop_room():
+    """The workers shop-room.json lists when it is at most 180 s old, else []."""
+    try:
+        d = json.loads((state_dir() / "shop-room.json").read_text())
+        if isinstance(d, dict) and isinstance(d.get("at"), (int, float)) and 0 <= time.time() - d["at"] <= 180 \
+                and isinstance(d.get("workers"), list):
+            return d["workers"]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def pulse_gates(lines):
+    """[{gate, held_for_min}] for the newest line's gates: whole minutes the token is in every consecutive line back."""
+    lines = [l for l in lines if num(l.get("t")) is not None]
+    if not lines:
+        return []
+    last = lines[-1]
+    out = []
+    for g in last.get("gates") if isinstance(last.get("gates"), list) else []:
+        oldest = last["t"]
+        for l in reversed(lines):
+            if not (isinstance(l.get("gates"), list) and g in l["gates"]):
+                break
+            oldest = l["t"]
+        out.append({"gate": g, "held_for_min": int((last["t"] - oldest) // 60)})
+    return out
+
+
+def t_status(_a):
+    machine = ok_or_raise(*call_dashboard("GET", "/api/machine"))
+    machine = machine if isinstance(machine, dict) else {}
+    got, missed = each_board(project_names(), lambda n: (n, board_of(n)))
+    running = [{"project": n, "id": j.get("id"), "title": j.get("title"), "stage": j.get("stage"), "mac": mac_of(j)}
+               for n, b in got for j in b.get("jobs", []) if isinstance(j, dict) and is_running(j)]
+    holds = [{"gate": "claim_hold", "project": n, "text": b["claimHold"]} for n, b in got
+             if isinstance(b.get("claimHold"), str) and b["claimHold"].strip()]
+    main = {"name": "main", **{k: num(machine.get(k)) for k in ("cpu_load_pct", "free_ram_pct", "swap_pct", "cpu_busy_pct",
+                                                              "max_cpu_busy_pct", "max_cpu_load_pct")},
+            "sessions": machine.get("sessions"), "cooldown": bool(machine.get("cooldown")),
+            "cooldown_eta_at": machine.get("eta_at"), "verdict": machine.get("verdict") or None}
+    macs = [main]
+    for sh in machine.get("shop") if isinstance(machine.get("shop"), list) else []:
+        if isinstance(sh, dict) and sh.get("name"):
+            macs.append({"name": sh["name"], **{k: num(sh.get(k)) for k in ("cpu_load_pct", "free_ram_pct", "swap_pct")},
+                         "sessions": sum(1 for r in running if r["mac"] == sh["name"]),
+                         "cooldown": bool(sh.get("cooldown")), "cooldown_eta_at": sh.get("eta_at")})
+    lines = read_pulse_tail()
+    last = lines[-1] if lines else {}
+    gates = pulse_gates(lines)
+    if isinstance(last.get("guard"), str) and last["guard"]:
+        gates = [{**g, "guard": last["guard"]} for g in gates] if gates else [{"gate": "guard", "held_for_min": 0, "guard": last["guard"]}]
+    usage = {"u5h": num(last.get("u5h")), "u7d": num(last.get("u7d"))}
+    mu = machine.get("usage")
+    if isinstance(mu, dict):
+        usage["accounts"] = [{k: a.get(k) for k in ("name", "seven_day_pct", "resets_at", "stale", "pace_pct", "hours_left")}
+                             for a in mu.get("accounts") or [] if isinstance(a, dict)]
+        for k in ("allowance", "hold_until"):
+            if mu.get(k) is not None:
+                usage[k] = mu[k]
+    elif isinstance(mu, str):
+        usage["machine"] = mu
+    out = {"macs": macs, "gates": gates + holds, "usage": usage, "running": running,
+           "shop_workers_with_room": read_shop_room()}
+    if missed:
+        out["not answered"] = missed
+    return out
+
+
 TOOLS = {
+    "actions": (lambda a: t_actions(a), "Every action of this connector with its tool, inputs and allowed values. Read "
+                "it before using an action whose inputs you don't know; name picks one.",
+                {"name": {"type": "string", "description": "One action's name; omit for all"}}, [], RO),
+    "scrum_status": (t_status, "What the dashboard's top bar shows: each Mac's load and cool-down, the gates holding new "
+                     "work and for how long, 5h/7d usage, the running jobs with the Mac each is on, and the shop "
+                     "workers with room.", {}, [], RO),
     "scrum_projects": (t_projects, "List the scrum's projects.", {}, [], RO),
     "scrum_waiting": (t_waiting, "Jobs stopped at needs-human, waiting on Trevor, with each one's question and "
-                      "options. Omit project for every project.", {"project": PROJECT}, [], RO),
+                      "options. Omit project for every project."
+                      " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT}, [], RO),
     "scrum_board": (t_board, "A project's jobs (id, title, stage, reason, PR). Done and aborted jobs are left out "
-                    "unless include_done.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
-    "scrum_job": (t_job, "One job in full, including its question and options when it is stopped.",
+                    "unless include_done."
+                    " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
+    "scrum_job": (t_job, "One job in full, including its question and options when it is stopped."
+                  " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.",
                   {"project": PROJECT, "job_id": JOB}, ["project", "job_id"], RO),
     "scrum_answer": (t_answer, "Answer a stopped job's question by picking one of its option keys (a, b or c), exactly "
                      "like clicking it on the dashboard. note replaces a rework option's preset text. Confirm the pick "
                      "with Trevor first.", {"project": PROJECT, "job_id": JOB, "key": {"type": "string", "enum": ["a", "b", "c"]},
                                             "note": {"type": "string"}}, ["project", "job_id", "key"], RW),
     "scrum_job_action": (t_action, "Run a dashboard button on a job: approve (merge a needs-human job), rework (send "
-                         "it back to the builder with feedback), resume (Play a stalled or paused job) or pause. "
-                         "Approve merges a PR: confirm with Trevor first.",
+                         "it back to the builder with feedback), resume (Play a stalled or paused job), pause, or abort "
+                         "(only a needs-human or paused job). Approve merges a PR: confirm with Trevor first. "
+                         "Abort removes the job for good: confirm with Trevor first.",
                          {"project": PROJECT, "job_id": JOB, "action": {"type": "string", "enum": list(ACTIONS)},
                           "feedback": {"type": "string", "description": "Required for rework"}},
                          ["project", "job_id", "action"], RW),
     "scrum_backlog": (t_backlog, "A project's open backlog items in queue order, with points.",
                       {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
+    "scrum_backlog_edit": (t_backlog_edit, "Replace the text (and optionally points) of one open backlog item, found by "
+                           "the 4-char id scrum_backlog lists. Use it to correct an item instead of filing another.",
+                           {"project": PROJECT, "id": {"type": "string"}, "text": {"type": "string"},
+                            "points": {"type": "integer"}}, ["project", "id", "text"], RW),
     "scrum_map": (t_map, "Trevor's scrum map: his projects, repos, folders and how the pipeline runs. Read it before "
                   "handing work off, so the right project and folder are named. With note set, it returns one note of "
                   "the linked map of his whole Claude setup instead (instructions, rules, skills, agents, hooks, "
@@ -355,31 +1329,351 @@ TOOLS = {
                    {"query": {"type": "string"}, "project": PROJECT}, ["query"], RO),
     "scrum_add": (t_add, "Add a backlog item. urgency later (default) puts it at the bottom, next at the top, now "
                   "starts a job for it at once. It refuses work that looks already queued or running and returns the "
-                  "matches; force=true adds it anyway, only once Trevor says it is different.",
+                  "matches; force=true adds it anyway, only once Trevor says it is different. lane=lilguy queues a "
+                  "one-off task that is not a code change (send a text or email, run a skill, check something) for "
+                  "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". A lilguy note edit to a "
+                  "repo doc or skill file is routed for him to a docs-only scrum job (the reply has routed). Reading his Messages "
+                  "or Gmail goes to a Claude chat, never lane=lilguy (it is refused). Leave lane "
+                  "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. A message to someone "
+                  "else is message_draft then message_send, not a job. Fill approved_by_trevor with "
+                  "only the id of a Message Helper draft (message_draft) Trevor heard and said yes to, with its person, "
+                  "channel and exact words, and urgency now; the job's send step sends only that, else it asks him. "
+                  "A text that only says to send one message (text Nick ..., email Dana ...) with no lane is filed as a "
+                  "Message Helper task in messageManager.",
                   {"project": PROJECT, "text": {"type": "string"},
-                   "urgency": {"type": "string", "enum": ["later", "next", "now"]}, "force": {"type": "boolean"}},
+                   "urgency": {"type": "string", "enum": ["later", "next", "now"],
+                               "description": "Default later; now with lane=lilguy"},
+                   "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"},
+                   "for_later": {"type": "boolean", "description": "Only with lane=lilguy: the task preps now (drafts, "
+                                 "research), sends nothing, and waits for Trevor's approval on the dashboard"},
+                   "replaces": {"type": "string", "description": "A job id on this project (or its leading number) "
+                                "this item replaces: the old job is paused (a needs-human one is put on hold) before "
+                                "the new one is made. Refused for a job merging, deploying, done or that already sent "
+                                "a message. Say the old one is paused and replaced only as the reply says"},
+                   "approved_by_trevor": {"type": "object", "description": "Optional; needs urgency now. A Message "
+                                          "Helper draft Trevor heard: its draft_id, person, channel and exact words",
+                                          "properties": {k: {"type": "string"} for k in ("draft_id", "person", "channel", "message")},
+                                          "required": ["draft_id", "person", "channel", "message"],
+                                          "additionalProperties": False}},
                   ["project", "text"], RW),
+    "notes_search": (t_notes_search, "Search Trevor's local notes on his Mac (memory notes, CLAUDE.md and rules files, "
+                     "skills, the scrum map, each project's docs) and the text files under ~/Developer for words "
+                     "(not the scrum folders' jobs: use scrum_find). Returns at most 20, .md files first, each with its "
+                     "~/... path and up to 3 matching lines. Search before answering about his work, shop or setup.",
+                     {"query": {"type": "string"}}, ["query"], RO),
+    "notes_read": (t_notes_read, "Read one note by the ~/... path notes_search returned, or any text file under "
+                   "~/Developer (a path notes_list shows). Secrets, keys, logins, dumps, exports, .git, build folders, "
+                   "binaries and files over 512 KB are refused, and secret values come back as [redacted]. A long "
+                   "note comes in parts: the reply says how many, and part picks one.",
+                   {"path": {"type": "string"}, "part": {"type": "integer", "minimum": 1, "description": "From 1"}},
+                   ["path"], RO),
+    "notes_list": (t_notes_list, "List one folder under ~/Developer on Trevor's Mac (path like ~/Developer/mechanical): "
+                   "each entry's name and whether it is a file or folder, read-only. Secrets, keys, logins, dumps, "
+                   "exports, .git and build or package folders are never listed. A big folder comes in parts of 500.",
+                   {"path": {"type": "string"}, "part": {"type": "integer", "minimum": 1, "description": "From 1"}},
+                   ["path"], RO),
+    "sessions_list": (t_sessions_list, "List the Claude Code sessions open in Trevor's terminals now, or active in the "
+                      "last 24 hours, on the main and shop Macs, newest first: Mac, project folder, title, state "
+                      "(working, waiting on you or idle), last activity (Pacific), `scrum job <id>` for a job's agent, "
+                      "and the session id. Read-only; it never types into, answers or stops one.", {}, [], RO),
+    "sessions_read": (t_sessions_read, "Read one Claude Code session by the id sessions_list or sessions_search showed "
+                      "(or its first 8 characters): its newest reply and his newest messages, a short account (what he "
+                      "asked, what it found, what it changed, where it stands), then the latest messages. Only his and Claude's words, never tool output; "
+                      "customer messages are left out and secrets come back as [redacted]. A long session comes in "
+                      "parts: the reply says how many, part 1 is the newest and part picks one.",
+                      {"session": {"type": "string", "description": "Session id"},
+                       "part": {"type": "integer", "minimum": 1, "description": "From 1, the newest"}},
+                      ["session"], RO),
+    "sessions_search": (t_sessions_search, "Search the last 24 hours of Claude Code sessions on the main and shop Macs "
+                        "for words, before starting a job or explaining a problem, to find an agent already on it. "
+                        "Returns at most 10, newest first, each with its Mac, project, title and a matching line.",
+                        {"query": {"type": "string"}}, ["query"], RO),
+    "sessions_send": (t_sessions_send, "Send Trevor's words to one Claude Code chat open in a terminal on the main or "
+                      "shop Mac, only when he asks for that send aloud. session is the chat's plain name (\"the "
+                      "Sourpuss chat\") or its session id; when no one chat matches, nothing is sent and the reply lists "
+                      "the choices. message is his words, unchanged. Say delivered only when the reply says it. It is "
+                      "never an approval and cannot answer a permission prompt: he does that in the window. He gets one "
+                      "text when that chat finishes or stops to ask.",
+                      {"session": {"type": "string", "description": "Chat name, or session id"},
+                       "message": {"type": "string", "description": "His words, at most 4,000 characters"}},
+                      ["session", "message"], RW),
+    "sessions_watch": (t_sessions_watch, "Text Trevor once when an open terminal chat next finishes or stops to ask, for "
+                       "a chat he did not send to with sessions_send (that one is watched already). session is the "
+                       "chat's plain name or its session id. A watch ends after 24 hours.",
+                       {"session": {"type": "string", "description": "Chat name, or session id"}}, ["session"], RW),
+    "contacts_search": (t_contacts_search, "Fuzzy-search Trevor's Contacts by name, nickname or company, read-only (no "
+                        "edits). Returns a JSON list of name, company, nickname, phones, emails and last_text_date "
+                        "(his newest 1:1 text with them, null when none). Use it to confirm who a name means.",
+                        {"query": {"type": "string", "description": f"A name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"}},
+                        ["query"], RO),
+    "scrum_messages": (t_scrum_messages, "Read-only digest of Trevor's recent texts, WhatsApp, OWA Instagram DMs and calls, "
+                       "per person, as JSON (sources the Mac cannot read are named in \"unavailable\"). Sends and "
+                       "marks nothing. Use it to run the urgent message check with your own Gmail connector.",
+                       {"days": {"type": "integer", "minimum": 1, "maximum": MESSAGES_DAYS_MAX,
+                                 "description": "How many days back, default 7"}},
+                       [], RO),
+    "scrum_message_find": (t_message_find, "Find who Trevor means across his texts, WhatsApp, OWA Instagram DMs and Gmail "
+                           "(the message_helper find command, run on his Mac), read-only, as JSON. Sends nothing.",
+                           {"query": {"type": "string", "description": f"A name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": MESSAGE_FIND_LIMIT_MAX,
+                                      "description": "Most matches to return, default 10"}},
+                           ["query"], RO),
+    "scrum_message_read": (t_message_read, "Read one person's recent conversation across his channels (the "
+                           "message_helper read command, run on his Mac), read-only, as JSON. Sends and marks nothing.",
+                           {"query": {"type": "string", "description": f"A name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"},
+                            "days": {"type": "integer", "minimum": 1, "maximum": MESSAGES_READ_DAYS_MAX,
+                                     "description": "How many days back, default 30"}},
+                           ["query"], RO),
+    "message_draft": (t_message_draft, "Message Helper writes the message (message_helper draft); you never write its "
+                      "words. query, channel and about make a draft; draft_id with about redrafts it with the new facts "
+                      "added and retires the old one; draft_id alone shows its stored words. Read the returned words "
+                      "aloud to him.",
+                      {"query": {"type": "string", "description": f"Who: a name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"},
+                       "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
+                       "about": {"type": "string", "description": "The facts and how he wants them to feel, not the wording"},
+                       "draft_id": {"type": "string"}},
+                      [], RW),
+    "message_send": (t_message_send, "Send a Message Helper draft to its person, only after he said yes to the words "
+                     "message_draft showed. Pass its draft_id, person, channel and exact words. send_right_away is his "
+                     "own words, only when he said to send that one right away; then tell him what went out.",
+                     {"draft_id": {"type": "string"}, "person": {"type": "string"},
+                      "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
+                      "message": {"type": "string", "description": "The draft's exact words"},
+                      "send_right_away": {"type": "string", "description": "His words, e.g. just send it"}},
+                     ["draft_id", "person", "channel", "message"], RW),
+    "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
+                    "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
+                    "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
+                    "It refuses a new note on a topic a note already covers and returns those notes; add to one, or "
+                    "pass force=true only when Trevor says it is a different topic. Shop, pricing, business or code "
+                    "knowledge goes to its repo instead, as a knowledge save job with scrum_add.",
+                    {"name": {"type": "string", "description": "File name without .md: a-z, 0-9, _ and -, at most 80"},
+                     "fact": {"type": "string", "description": "1 to 4000 characters"},
+                     "title": {"type": "string"}, "description": {"type": "string"},
+                     "type": {"type": "string", "enum": ["user", "feedback", "project", "reference"]},
+                     "replace": {"type": "string", "description": "Text in the note the fact replaces"},
+                     "force": {"type": "boolean"}}, ["name", "fact"], RW),
     "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
                      "to be texted something, such as a handoff to open on his Mac.",
                      {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),
+    "sonos_rooms": (t_sonos_rooms, "List Trevor's Sonos rooms with play state, volume and group.", {}, [], RO),
+    "sonos_play": (t_sonos_play, "Play a Sonos favorite, Sonos playlist or radio station by name in a room. Names "
+                   "match case-insensitively; a wrong or ambiguous name returns the choices. Shuffle applies only to "
+                   "a Sonos playlist. A Spotify playlist plays with spotify_play, kind playlist.",
+                   {"room": ROOM, "kind": {"type": "string", "enum": ["favorite", "playlist", "station"]},
+                    "name": {"type": "string"}, "shuffle": SHUFFLE}, ["room", "kind", "name"], RW),
+    "sonos_shuffle": (t_sonos_shuffle, "Turn shuffle on or off for what a room's group is playing, keeping repeat. "
+                      "While Spotify drives the speaker, use spotify_shuffle.", {"room": ROOM, "on": ON}, ["room", "on"], RW),
+    "sonos_pause": (t_sonos_pause, "Pause the music in a room's group.", {"room": ROOM}, ["room"], RW),
+    "sonos_resume": (t_sonos_resume, "Resume the music in a room's group.", {"room": ROOM}, ["room"], RW),
+    "sonos_next": (t_sonos_next, "Skip to the next track in a room's group.", {"room": ROOM}, ["room"], RW),
+    "sonos_volume": (t_sonos_volume, "Set one room's own volume, 0 to 100. Start low, such as 10.",
+                     {"room": ROOM, "level": {"type": "integer", "minimum": 0, "maximum": 100}}, ["room", "level"], RW),
+    "spotify_devices": (t_spotify_devices, "List Spotify Connect devices (such as Sonos speakers) with type, active flag "
+                        "and volume.", {}, [], RO),
+    "spotify_play": (t_spotify_play, "Play a song, album, playlist or artist on Spotify. query is search text (top hit "
+                     "plays), a spotify: URI or an open.spotify.com link. With kind playlist a name plays Trevor's own "
+                     "or followed playlist first, else the top public hit. device names a Connect device; a wrong or "
+                     "ambiguous name returns the choices.",
+                     {"query": {"type": "string"}, "kind": {"type": "string", "enum": ["track", "album", "playlist", "artist"],
+                                                           "description": "What to search for; default track"},
+                      "device": DEVICE, "shuffle": SHUFFLE}, ["query"], RW),
+    "spotify_shuffle": (t_spotify_shuffle, "Turn Spotify shuffle on or off for what is playing.",
+                        {"on": ON, "device": DEVICE}, ["on"], RW),
+    "spotify_transfer": (t_spotify_transfer, "Move Spotify playback to a Connect device and keep playing.",
+                         {"device": DEVICE}, ["device"], RW),
+    "spotify_pause": (t_spotify_pause, "Pause Spotify.", {"device": DEVICE}, [], RW),
+    "spotify_resume": (t_spotify_resume, "Resume Spotify.", {"device": DEVICE}, [], RW),
+    "spotify_next": (t_spotify_next, "Skip to the next Spotify track.", {"device": DEVICE}, [], RW),
+    "spotify_previous": (t_spotify_previous, "Go back to the previous Spotify track.", {"device": DEVICE}, [], RW),
+    "spotify_volume": (t_spotify_volume, "Set Spotify volume on a device, 0 to 100. Start low, such as 10.",
+                       {"level": {"type": "integer", "minimum": 0, "maximum": 100}, "device": DEVICE}, ["level"], RW),
+    "spotify_now_playing": (t_spotify_now_playing, "What Spotify is playing: track, artists, album, device and progress.",
+                            {}, [], RO),
+    "spotify_save_current": (t_spotify_save_current, "Save the song Spotify is playing to Trevor's library.", {}, [], RW),
+    "print_ink_label": (t_print_ink_label, "Print One With Arts' ink label (the app's Print label) for a saved ink or "
+                        "one tub, on the named shop printer. Give exactly one of ink or tub. A wrong name is an error; "
+                        "an ambiguous name, or an ink with 2+ tubs, returns the choices and prints nothing. The answer "
+                        "says if the queue finished the job or it is still waiting.",
+                        {"ink": {"type": "string", "description": "Ink name, Pantone code or ink id"},
+                         "tub": {"type": "integer", "description": "Tub id, e.g. 121"},
+                         "copies": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1},
+                         "printer": {"type": "string", "enum": ["upstairs", "downstairs"], "default": "upstairs",
+                                     "description": "upstairs is POLONO_PL60 on this Mac; downstairs is Knaon_Printer_1 "
+                                                    "on the shop Mac"},
+                         "order_name": {"type": "string", "description": "Order name on the label; default the tub's note"}},
+                        [], RW),
+    "open_order": (t_open_order, "Put a One With Arts order on a Mac's screen: its staff dashboard page in Chrome, "
+                   "or its open tab brought to the front. A customer name matches open orders only, misspellings "
+                   "included; 2+ matches return the choices and open nothing. The answer says opened only after "
+                   "the Mac's front tab shows the order; a locked, asleep or signed-out Mac is said as such.",
+                   {"order": {"type": "string", "description": "Order number (e.g. 560) or a customer name"},
+                    "mac": {"type": "string", "enum": ["main", "shop"],  # open_order.MACS, not imported until called
+                            "description": "main is this Mac; shop is the shop Mac"}},
+                   ["order", "mac"], RW),
+    "owa_orders": (t_owa_orders, "List One With Arts' open orders under the dashboard's column titles: Needs Review, "
+                   "Awaiting Payment, Print Ready, Pick Up Ready, Payment Needed. The answer for live orders by column "
+                   "(due date, pieces, garments, prints), so use it over the Open orders block, which can be hours old. "
+                   "Read from prod read-only; the answer says when it was read. No prices or contact details.",
+                   {"column": {"type": "string", "description": "One column title, e.g. Print Ready; omit for all five"}},
+                   [], RO),
+    "botwork_needs": (t_botwork_needs, "List the jobs waiting on each botwork person (Chang, Weslee, Korbin): their "
+                      "Needs you lane, with project, job title, what is asked and how long it has waited. Read-only; "
+                      "a Mac that is asleep is said so. Say the names as given.",
+                      {"person": {"type": "string", "description": "One name (e.g. chang); omit for everyone"}}, [], RO),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
 }
 
 
+DECIDE_ACTIONS = ("scrum_answer", "scrum_job_action")
+TOOL_GROUPS = ("read", "act", "decide")
+# FIXED FOR GOOD (job 3144): the Claude app asks Trevor to "always allow" a tool again whenever its name,
+# description or inputs change, so tools/list is this literal and tests/mcp_tools_list.json holds it byte for byte.
+# A new ability is a new TOOLS entry (an action), never a change here. Nothing here is built from TOOLS.
+_HOW = '\nPass action, and its inputs in params. The read action "actions" says what each action takes.'
+_INPUT = {"type": "object",
+          "properties": {"action": {"type": "string", "description": "Which action to run"},
+                         "params": {"type": "object", "description": "The action's inputs", "additionalProperties": True}},
+          "required": ["action"], "additionalProperties": True}
+
+
+def _fixed(name, rule, annotations):
+    return {"name": name, "description": rule + _HOW, "annotations": annotations, "inputSchema": _INPUT}
+
+
+FIXED_TOOLS = (
+    _fixed("read", "Look here before asking Trevor anything: notes, contacts, messages, scrum jobs and the phone rules "
+                   "(they end with the open orders) often hold the answer.", {"readOnlyHint": True, "openWorldHint": False}),
+    _fixed("act", "Every message to anyone but Trevor goes through Message Helper, which writes it too; say queued, "
+                  "held, started or sent only as this tool's reply says it.",
+           {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}),
+    _fixed("decide", "Read the question and its options to Trevor and take his spoken yes first; never answer for him.",
+           {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}),
+)
+
+
+def group_of(action):
+    """The public tool an action lives in: read (annotation RO), decide (answer/job action), else act."""
+    if action in DECIDE_ACTIONS:
+        return "decide"
+    return "read" if TOOLS[action][4] is RO else "act"
+
+
+def _actions_of(group):
+    return [a for a in TOOLS if group_of(a) == group]
+
+
+def t_actions(a):
+    """Every action with its tool and inputs, built from TOOLS on each call."""
+    name = a.get("name")
+    if name and name not in TOOLS:
+        raise ToolError(f"no action {name!r}; omit name for every action")
+    return json.dumps([{"action": n, "tool": group_of(n), "description": TOOLS[n][1],
+                        "params": {_pub(k): v for k, v in TOOLS[n][2].items()},
+                        "required": [_pub(k) for k in TOOLS[n][3]]}
+                       for n in ([name] if name else TOOLS)])
+
+
+def action_index():
+    """One line per tool for the opening text: each action with its inputs, ? marking an optional one."""
+    def sig(n):
+        return f"{n}({', '.join(_pub(k) + ('' if k in TOOLS[n][3] else '?') for k in TOOLS[n][2])})"
+    return ('Actions by tool, inputs in params (read action "actions" gives details):\n'
+            + "\n".join(f"{g}: {', '.join(map(sig, _actions_of(g)))}" for g in TOOL_GROUPS))
+
+
+def _pub(k):
+    """A handler param named action is public as job_action, since the grouped tools use action to pick the handler."""
+    return "job_action" if k == "action" else k
+
+
 def tool_list():
-    return [{"name": n, "description": d, "annotations": ann,
-             "inputSchema": {"type": "object", "properties": props, "required": req, "additionalProperties": False}}
-            for n, (_, d, props, req, ann) in TOOLS.items()]
+    """The three fixed tools (read, act, decide); see FIXED_TOOLS."""
+    return list(FIXED_TOOLS)
+
+
+def _as_type(name, v, spec):
+    """v as the type its TOOLS spec declares, or a ToolError: 560 for a text input is "560", "10" for a whole number
+    is 10, and a "false" string never reads as true."""
+    kind = spec.get("type")
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    number = isinstance(v, (int, float)) and not isinstance(v, bool)
+    if kind == "string" and not isinstance(v, str):
+        if not number:
+            raise ToolError(f"{name} must be text")
+        return str(v)
+    if kind == "integer" and (not number or isinstance(v, float)):
+        if not (isinstance(v, str) and re.fullmatch(r"-?[0-9]{1,18}", v.strip())):
+            raise ToolError(f"{name} must be a whole number")
+        return int(v)
+    if kind == "boolean" and not isinstance(v, bool):
+        if str(v).lower() not in ("true", "false"):
+            raise ToolError(f"{name} must be true or false")
+        return str(v).lower() == "true"
+    if kind == "object" and isinstance(v, dict):
+        return {**v, **{k: _as_type(f"{name}.{k}", v[k], sub) for k, sub in spec.get("properties", {}).items()
+                        if v.get(k) is not None}}
+    return v
+
+
+def _typed(action, args):
+    """The open params object carries no types for the client, so the server holds each input to its type in TOOLS."""
+    for k, spec in TOOLS[action][2].items():
+        if args.get(k) is not None:
+            args[k] = _as_type(_pub(k), args[k], spec)
+
+
+_INFLIGHT = 0
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def inflight_count() -> int:
+    """tools/call requests running right now."""
+    with _INFLIGHT_LOCK:
+        return _INFLIGHT
 
 
 def call_tool(name, args):
+    global _INFLIGHT
+    if name in TOOL_GROUPS:
+        args = dict(args) if isinstance(args, dict) else {}
+        action = args.pop("action", None)
+        params = args.pop("params", None)
+        if isinstance(params, str):
+            try:
+                params = json.loads(params or "{}")
+            except ValueError:
+                pass
+        if params is not None and not isinstance(params, dict):
+            return {"content": [{"type": "text", "text": "params must be an object"}], "isError": True}
+        args.update(params or {})  # flat inputs still work beside params, for chats opened before job 3144
+        if not isinstance(action, str) or action not in TOOLS:
+            return {"content": [{"type": "text", "text": f"action must be one of {', '.join(_actions_of(name))}"}],
+                    "isError": True}
+        if group_of(action) != name:
+            return {"content": [{"type": "text", "text": f"{action} is an action of the {group_of(action)} tool, not {name}"}],
+                    "isError": True}
+        if "job_action" in args:
+            args["action"] = args.pop("job_action")
+        missing = [_pub(k) for k in TOOLS[action][3] if args.get(k) in (None, "")]
+        if missing:
+            return {"content": [{"type": "text", "text": f"{action} needs {', '.join(missing)}"}], "isError": True}
+        name = action
     if name not in TOOLS:
         return {"content": [{"type": "text", "text": f"unknown tool {name}"}], "isError": True}
+    with _INFLIGHT_LOCK:
+        _INFLIGHT += 1
     try:
-        result = TOOLS[name][0](args if isinstance(args, dict) else {})
+        args = dict(args) if isinstance(args, dict) else {}
+        _typed(name, args)
+        result = TOOLS[name][0](args)
     except ToolError as e:
         return {"content": [{"type": "text", "text": str(e)}], "isError": True}
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT -= 1
     text = result if isinstance(result, str) else json.dumps(result, indent=1)
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
@@ -396,15 +1690,13 @@ def rpc(msg):
         asked = params.get("protocolVersion")
         result = {"protocolVersion": asked if asked in SUPPORTED else PROTOCOL, "capabilities": {"tools": {}},
                   "serverInfo": {"name": "trevskills-scrum", "version": "1.0"},
-                  "instructions": "Trevor's scrum pipeline. scrum_waiting shows what needs him. Read scrum_map to find "
-                                  "the right project or folder, and scrum_find before adding work, so nothing runs "
-                                  "twice. To find where a Claude instruction, rule, skill, agent, hook or memory "
-                                  'lives, call scrum_map with note "index" and follow its links. Read a job\'s '
-                                  "question and options to him and confirm before scrum_answer, approve or run."}
+                  "instructions": opening_text()}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
         result = {"tools": tool_list()}
+    elif method == "scrum/inflight":
+        result = {"inflight": inflight_count()}
     elif method == "tools/call":
         result = call_tool(params.get("name"), params.get("arguments"))
     else:
@@ -490,7 +1782,15 @@ def tailnet_name():
         return None
 
 
+def public_url_path() -> Path:
+    return Path(os.environ.get("SCRUM_MCP_PUBLIC_URL_FILE") or Path.home() / ".claude" / "trevskills-scrum" / "mcp-public-url")
+
+
 def connector_url():
+    p = public_url_path()
+    base = p.read_text().strip().rstrip("/") if p.exists() else ""
+    if base:
+        return f"{base}/mcp/{load_secret()}"
     host = tailnet_name() or "<your-mac>.<tailnet>.ts.net"
     return f"https://{host}:{FUNNEL_PORT}/mcp/{load_secret()}"
 
@@ -502,7 +1802,9 @@ def install_launchagent(port):
     plist.parent.mkdir(parents=True, exist_ok=True)
     plist.write_bytes(plistlib.dumps({
         "Label": LABEL, "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--port", str(port)],
-        "RunAtLoad": True, "KeepAlive": True,
+        # Interactive: launchd does not throttle the bridge's CPU and I/O while the Mac is busy (print_ink_label waits
+        # on a render there).
+        "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Interactive",
         "StandardOutPath": str(logs / "mcp-bridge.log"), "StandardErrorPath": str(logs / "mcp-bridge.log")}))
     subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
     subprocess.run(["launchctl", "load", str(plist)], check=True)
@@ -527,6 +1829,7 @@ def main(argv=None):
         return install_launchagent(a.port)
     srv = make_server(a.port, secret)
     print(f"trevskills-scrum MCP on 127.0.0.1:{a.port} → {dashboard()}  (--print-url for the connector URL)", flush=True)
+    threading.Thread(target=session_send_mod().watch_loop, name="sessions-watch", daemon=True).start()
     srv.serve_forever()
 
 

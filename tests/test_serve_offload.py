@@ -244,7 +244,7 @@ class OffloadClaimTest(OffloadBase):
         self.assertEqual(job["title"], "Fix the widget")
         self.assertIn("- [ ] Runs on: main. Fix the printer\n- [ ] Apply digests/012/proposals.json p1\n", self.backlog())
 
-    def lilguy_items(self, *items, name="mm", likely="src/f.py"):
+    def simple_items(self, *items, name="mm", likely="src/f.py"):
         """project() with each item's spec written under its text without the `[n] ` points marker."""
         root = self.project(name, items=items)
         for text in items:
@@ -256,7 +256,7 @@ class OffloadClaimTest(OffloadBase):
         """Each (item, likely file, offloaded?) in its own project: offloaded items are claimed, the rest stay open."""
         for n, (item, likely, offloaded) in enumerate(cases):
             with self.subTest(item=item, likely=likely):
-                self.lilguy_items(item, name=f"h{n}", likely=likely)
+                self.simple_items(item, name=f"h{n}", likely=likely)
                 self.tick(f"h{n}")
                 if offloaded:
                     self.assert_offloaded(f"h{n}")
@@ -265,25 +265,25 @@ class OffloadClaimTest(OffloadBase):
                     self.assertIn(f"- [ ] {item}\n", self.backlog(f"h{n}"))
                 del self.projects[f"h{n}"]  # off the registry, so its cloud job leaves the cap
 
-    def test_skip_takes_items_naming_claude_path(self):  # job 1971: _lilguy_verdict refuses a repo .claude/ path
+    def test_skip_takes_items_naming_claude_path(self):  # job 1971: _simple_verdict refuses a repo .claude/ path
         self.assert_home((("[1] Fix .claude/skills/x/SKILL.md", "src/f.py", True),
                           ("[2] Fix the doohickey", ".claude/agents/a.md", True),
                           ("[1] Fix ~/.claude/scrum-map.md wording", "src/f.py", False),
                           ("[1] Fix $HOME/.claude/scrum-map.md wording", "src/f.py", False),
-                          ("[1] Fix .claude/agents/a.md. Lane: lilguy.", "src/f.py", True)))
+                          ("[1] Fix .claude/agents/a.md. Lane: simple.", "src/f.py", True)))
 
     def test_skip_honours_lane_pin(self):  # job 1971: a feature.md Lane: pin decides before points and estimate
         self.assert_home((("[1] Fix the gadget. Lane: fast.", "src/f.py", True),
                           ("[2] Fix the sprocket. Lane: bigboy.", "src/f.py", False),  # job 2486: cloud-claim leaves it home
-                          ("[3] Fix the widget. Lane: lilguy.", "src/f.py", False),
-                          ("Fix the gizmo. Lane: lilguy.", "src/f.py", False),
+                          ("[3] Fix the widget. Lane: simple.", "src/f.py", False),
+                          ("Fix the gizmo. Lane: simple.", "src/f.py", False),
                           ("[1] Fix the gadget, quoting `Lane: fast`", "src/f.py", False),
-                          ("[1] Fix the gadget. Lane: lilguy or fast", "src/f.py", False)))
+                          ("[1] Fix the gadget. Lane: simple or fast", "src/f.py", False)))
 
-    def test_skip_takes_five_point_items_naming_a_file(self):  # job 2225: board._lilguy_verdict refuses 5 points
+    def test_skip_takes_five_point_items_naming_a_file(self):  # job 2225: board._simple_verdict refuses 5 points
         for name, item, home in (("v", "[5] Fix src/g.py wording", False), ("w", "[3] Fix src/g.py wording", True)):
             with self.subTest(item=item):
-                root = self.lilguy_items(item, name=name)
+                root = self.simple_items(item, name=name)
                 (root.parent / "src").mkdir()
                 (root.parent / "src" / "g.py").write_text("x\n")
                 self.tick(name)
@@ -292,13 +292,13 @@ class OffloadClaimTest(OffloadBase):
                 else:
                     self.assert_offloaded(name)
 
-    def test_skip_leaves_lilguy_items_home(self):
-        self.lilguy_items("[1] Fix the gadget", "[2] Fix the gizmo", "[3] Fix the widget")
+    def test_skip_leaves_simple_items_home(self):
+        self.simple_items("[1] Fix the gadget", "[2] Fix the gizmo", "[3] Fix the widget")
         self.tick()
         job = self.assert_offloaded()
         self.assertEqual(job["title"], "Fix the widget")
         self.assertIn("- [ ] [1] Fix the gadget\n- [ ] [2] Fix the gizmo\n", self.backlog())
-        root = self.lilguy_items("Fix src/g.py wording", name="u")  # job 1986: unpointed, names an existing file
+        root = self.simple_items("Fix src/g.py wording", name="u")  # job 1986: unpointed, names an existing file
         (root.parent / "src").mkdir()
         (root.parent / "src" / "g.py").write_text("x\n")
         self.tick("u")
@@ -308,28 +308,46 @@ class OffloadClaimTest(OffloadBase):
     def expires_in(self, days):
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + days * 86400))
 
-    def test_owa_behind_pace_sends_lilguy_items_to_the_cloud(self):
+    def test_owa_behind_pace_sends_simple_items_to_the_cloud(self):
         self.api_credit(150, expires=self.expires_in(3))  # 90% of the window gone, 25% spent
-        self.lilguy_items("[1] Fix the gadget. Lane: lilguy.")
+        self.simple_items("[1] Fix the gadget. Lane: simple.")
         self.tick()
         job = self.assert_offloaded()
-        self.assertEqual(job["title"], "Fix the gadget. Lane: lilguy.")
-        self.assertEqual(job["apiCap"], 4)  # the lilguy cap, not $20
+        self.assertEqual(job["title"], "Fix the gadget. Lane: simple.")
+        self.assertEqual(job["apiCap"], 4)  # the simple cap, not $20
 
-    def test_owa_on_pace_keeps_lilguy_items_home(self):
+    def test_task_lane_stays_home(self):
+        """Job 2976: a `Lane: task.` (Lilguy lane) item never goes to the cloud runner, even while owa is behind pace."""
+        self.api_credit(150, expires=self.expires_in(3))
+        self.simple_items("[1] Lane: task. text Nick that the order is ready", "[3] Fix the widget")
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["title"], "Fix the widget")
+        self.assertIn("- [ ] [1] Lane: task. text Nick that the order is ready\n", self.backlog())
+
+    def test_task_lane_in_spec_only_stays_home(self):
+        """Job 2976 round 1: an item whose pre-written spec alone pins `Lane: task` never goes to the cloud runner."""
+        self.api_credit(150, expires=self.expires_in(3))
+        root = self.simple_items("[1] Text Nick that the order is ready", "[3] Fix the widget")
+        spec = self.board.spec_path(root, "Text Nick that the order is ready")
+        spec.write_text("# Spec\nLane: task\n\n## Likely files\n- `src/f.py`\n")
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["title"], "Fix the widget")
+        self.assertIn("- [ ] [1] Text Nick that the order is ready\n", self.backlog())
+
+    def test_owa_on_pace_keeps_simple_items_home(self):
         self.api_credit(15, expires=self.expires_in(3))  # 90% of the window gone, 92.5% spent
-        self.lilguy_items("[1] Fix the gadget. Lane: lilguy.")
+        self.simple_items("[1] Fix the gadget. Lane: simple.")
         self.tick()
         self.assert_nothing()
 
     def test_skip_takes_pointed_items_with_hard_stop_word(self):
-        self.lilguy_items("[1] Fix the checkout total")
+        self.simple_items("[1] Fix the checkout total")
         self.tick()
         self.assertEqual(self.assert_offloaded()["title"], "Fix the checkout total")
 
-    def test_skip_takes_items_over_lilguy_estimate(self):
+    def test_skip_takes_items_over_simple_estimate(self):
         names = " ".join(f"src/m{i}.py" for i in range(11))
-        root = self.lilguy_items(f"[2] Fix {names}")
+        root = self.simple_items(f"[2] Fix {names}")
         for i in range(11):
             (root.parent / "src").mkdir(exist_ok=True)
             (root.parent / "src" / f"m{i}.py").write_text("x\n")
@@ -1126,6 +1144,16 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.assertEqual(self.stages()["1-a"], "spec")
         self.assertIn("queued_launch", [j for j in self.jobs() if j["id"] == "1-a"][0])
 
+    def test_skip_reason_names_each_held_job_left_and_why(self):  # job 3086
+        root = self.setup_project([("1-a", "swap", {}), ("2-run", "swap", {"stage": "cloud", "queued_launch": None}),
+                                   ("3-b", "vm_pressure", {})], items=())
+        (root / "jobs" / "2-run" / "spec.md").write_text("# Spec\n\n## Likely files\n- `src/held.py`\n")
+        (root / "jobs" / "3-b" / "spec.md").write_text("# Spec\n\nNothing named.\n")
+        (root / "jobs" / "3-b" / "feature.md").write_text("Fix the thing\n")
+        self.tick()
+        line, = [l for l in self.logs() if l["result"] == "offload skipped"]
+        self.assertEqual(line["reason"], "nothing claimable; held jobs left: 1-a: busy files, 3-b: names no file")
+
     def test_runs_on_main_and_credit_and_cap_checks_keep_it_held(self):
         root = self.setup_project([("1-a", "swap", {})])
         (root / "jobs" / "1-a" / "feature.md").write_text("Held thing\nRuns on: main\n")
@@ -1147,16 +1175,16 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.tick()
         self.assertEqual(self.stages(), {"1-a": "cloud", "2-b": "spec"})  # 2-b names no path: it stays home
 
-    def test_lilguy_launch_goes_only_once_held_long_enough(self):  # job 1989
+    def test_simple_launch_goes_only_once_held_long_enough(self):  # job 1989
         root = self.setup_project([("1-a", "swap", {})])
         d = root / "jobs" / "1-a"
         (d / "spec.md").unlink()
-        (d / "feature.md").write_text("Lane: lilguy\nFix the thing in `src/held.py`\n")
+        (d / "feature.md").write_text("Lane: simple\nFix the thing in `src/held.py`\n")
         self.tick()
         self.assertEqual((self.stages()["1-a"], self.client.prompts), ("spec", []))
         (d / "queue-gates.txt").write_text("swap\n")
         (d / "current-gates.json").write_text(json.dumps(
-            {"swap": {"at": time.time(), "text": "swap", "held": self.board.SHOP_LILGUY_MEM_HELD_SECS + 60}}))
+            {"swap": {"at": time.time(), "text": "swap", "held": self.board.SHOP_SIMPLE_MEM_HELD_SECS + 60}}))
         self.tick()
         self.assertEqual(self.stages()["1-a"], "cloud")
 

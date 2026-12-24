@@ -51,6 +51,19 @@ class LaunchCpuGate(ServeBase):
         self.assertEqual(job["queued_launch"], {"action": "approve", "stage": "needs-human",
                                                 "prompt": f"/trevskills-scrum approve {job_id}"})
 
+    def test_second_queued_rework_keeps_the_latest_note(self):
+        """Job 3107: a queued rework start runs the latest pick's note; any other queued action keeps its first launch."""
+        job_id = self.needs_human("Cpu hot rework", reason="approve: ready to merge")
+        for action, notes in (("rework", ("template", "full note")), ("approve", ("first", "second"))):
+            for note in notes:
+                self.launch(600, job_id, lambda: self.serve.spawn("repo", self.root, job_id, action, f"/trevskills-scrum {action} {job_id} {note}"))
+            want = notes[-1] if action == "rework" else notes[0]
+            self.assertEqual(self.stage_of(job_id)["queued_launch"]["prompt"], f"/trevskills-scrum {action} {job_id} {want}")
+            with self.serve.board.locked_board(self.root) as b:
+                for j in b["jobs"]:
+                    j.pop("queued_launch", None)
+                    j.pop("play_queued", None)
+
     def test_launch_starts_at_400_cpu(self):
         job_id = self.needs_human("Cpu warm", reason="approve: ready to merge")
         out, spawn = self.launch(400, job_id, lambda: self.approve(job_id))
@@ -138,7 +151,7 @@ class LaunchCpuGate(ServeBase):
                               ("2-manual", "fast", "2026-11-16T00:00:00+00:00", "cpu", {"play_queued_manual": True}),
                               ("3-std", "standard", "2026-11-15T00:00:00+00:00", "cpu", {})),
                  }
-        repos["b"] = project("b", ("4-old", "lilguy", "2026-11-16T03:00:00+00:00", "cpu", {}),
+        repos["b"] = project("b", ("4-old", "simple", "2026-11-16T03:00:00+00:00", "cpu", {}),
                              ("5-ram", "fast", "2026-11-16T01:00:00+00:00", "ram", {}))
         repos = {"b": repos["b"], "a": repos["a"]}  # job 2662: b ranks first, so its light job leads
         with mock.patch.object(b, "projects", return_value=repos), mock.patch.object(b, "ram_room", return_value=1):

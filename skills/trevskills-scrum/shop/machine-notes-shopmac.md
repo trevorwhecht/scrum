@@ -22,12 +22,13 @@ Only the main Mac has these, so the main Mac's scrum never sends a job that need
 - Chrome profile, logged-in Chrome
 - .env.prod, prod data, /trevskills-migrate, /trevskills-datafix, Datafix:, on the main Mac
 - printer, film printing
+- shortcuts-playground, validate-shortcut, sign-shortcut
 - iMessage, Messages, Contacts
 - instagram.com, youtu.be, youtube.com, tiktok.com
 - Keychain, Homebrew, brew, PR merge, Playwright WebKit, webkit run, webkit spec
-- scrum/briefs, scroll-lab, agent draft API, AGENT_API_TOKEN
+- scrum/briefs, e2e-perf.jsonl, scroll-lab, agent draft API, AGENT_API_TOKEN
 - Blender, saas-animation, vid-img-editing, Video folder
 - yt-dlp, Whisper, video transcript, Instagram reel, YouTube link
 - Kind: edit-reel, Kind: edit-animation, Kind: edit-vector, Kind: edit-photo, Kind: edit-embroidery
 - Kind: ops-data, Kind: ops-content
-- ~/Developer/claude, md-trim
+- ~/Developer/claude, md-trim, a file under ~/Developer outside the job's own repo

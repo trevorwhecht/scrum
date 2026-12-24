@@ -450,20 +450,61 @@ class WriteTokensTest(unittest.TestCase):
             {"id": "2-b", "stage": "done", "lane": "fast", "shop": True},
             {"id": "3-c", "stage": "done", "lane": "fast", "worker": "shopmac"},
             {"id": "4-d", "stage": "done", "lane": "fast", "cloud": {"session": "x"}},
-            {"id": "5-e", "stage": "done", "lane": "lilguy", "shop": True},
-            {"id": "7-g", "stage": "done", "lane": "lilguy", "worker": "shopmac"},
-            {"id": "8-h", "stage": "done", "lane": "lilguy", "shop": True}]}))
+            {"id": "5-e", "stage": "done", "lane": "simple", "shop": True},
+            {"id": "7-g", "stage": "done", "lane": "simple", "worker": "shopmac"},
+            {"id": "8-h", "stage": "done", "lane": "simple", "shop": True}]}))
         self.jobs_txt("1-a", "6-f", "2-b", "3-c", "4-d", "5-e", "7-g", "8-h")
         for sid, job, usd in (("s1", "1-a", 0.90), ("s6", "6-f", 0.40), ("s2", "2-b", 0.10), ("s3", "3-c", 0.10),
-                              ("s4", "4-d", 0.10), ("s5", "5-e", 0.10), ("s7", "7-g", 0.90), ("s8", "8-h", 0.10)):
+                              ("s4", "4-d", 0.10), ("s5", "5-e", 0.10), ("s7", "7-g", 0.10), ("s8", "8-h", 0.10)):
             self.main(sid, job, self.replies([usd]))
         text = self.tokens()
         jobs = text[text.index("## Jobs\n"):text.index("## Flagged\n")]
         for job in ("2-b", "3-c", "4-d", "5-e", "7-g", "8-h"):  # left out of the median, still listed
             self.assertIn(f"- {job} · lane ", jobs)
-        # fast median is $0.65 from 1-a and 6-f only (with the shop runs it was $0.10, flagging 1-a at 9.0x);
-        # lilguy has no local job, so 7-g gets no median reason (with the shop runs: 9.0x of $0.10)
+        # fast has 2 local jobs (1-a, 6-f): no median, no reason (with the shop runs it was $0.10, flagging 1-a at 9.0x);
+        # simple has no local job: its 3 remote jobs share the remote median $0.10, so none is flagged
         self.assertEqual(text[text.index("## Flagged\n"):], "## Flagged\nNone\n")
+
+    def test_remote_jobs_get_their_own_lane_median(self):
+        """Digest 020: shop simple runs at $0.28-$0.42 read 2.9x-5.4x a $0.07 median of two local jobs."""
+        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "simple", "shop": True} for i in range(1, 5)] \
+            + [{"id": f"{i}-l", "stage": "done", "lane": "simple"} for i in range(5, 7)]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.jobs_txt(*(j["id"] for j in jobs))
+        for i, (job, usd) in enumerate(zip((j["id"] for j in jobs), (0.28, 0.30, 0.35, 0.42, 0.02, 0.12))):
+            self.main(f"s{i}", job, self.replies([usd]))
+        text = self.tokens()
+        self.assertNotIn("lane median", text[text.index("## Flagged\n"):])  # 2 local jobs: no local median, shop median $0.325
+
+    def test_remote_job_over_its_own_remote_median_is_flagged(self):
+        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "simple", "shop": True} for i in range(1, 5)]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.jobs_txt(*(j["id"] for j in jobs))
+        for i, usd in enumerate((0.30, 0.30, 0.30, 0.90)):
+            self.main(f"s{i}", f"{i + 1}-s", self.replies([usd]))
+        self.assertIn("3.0x lane median ($0.30)", self.tokens())
+
+    def test_remote_only_lane_scales_by_its_own_file_median(self):
+        """A lane of only shop jobs gets a file median from them; local jobs' file counts do not enter it."""
+        jobs = [{"id": f"{i}-s", "stage": "done", "lane": "simple", "shop": True} for i in range(1, 5)] \
+            + [{"id": f"{i}-l", "stage": "done", "lane": "simple"} for i in range(5, 8)]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        self.jobs_txt(*(j["id"] for j in jobs))
+        self.added = {j["id"]: 10 for j in jobs}
+        self.files = {"1-s": 2, "2-s": 2, "3-s": 2, "4-s": 8, "5-l": 20, "6-l": 20, "7-l": 20}
+        for i, (job, usd) in enumerate(zip((j["id"] for j in jobs), (0.30, 0.30, 0.30, 0.80, 0.10, 0.10, 0.10))):
+            self.main(f"s{i}", job, self.replies([usd]))
+        text = self.tokens()
+        flagged = text[text.index("## Flagged\n"):]
+        self.assertNotIn("4-s", flagged)  # $0.80 is 2.7x $0.30, but 8 files is 4.0x the shop median of 2 files
+
+    def test_lane_median_needs_three_jobs(self):
+        self.board_jobs(("1-a", "fast"), ("2-b", "fast"))
+        self.jobs_txt("1-a", "2-b")
+        for sid, job, usd in (("s1", "1-a", 0.10), ("s2", "2-b", 0.90)):
+            self.main(sid, job, self.replies([usd]))
+        text = self.tokens()
+        self.assertNotIn("lane median", text[text.index("## Flagged\n"):])
 
     def test_median_scales_with_changed_files(self):
         """Job 2113: a 14-file job at 2.7x the lane median read as waste; its median scales by files over median files."""

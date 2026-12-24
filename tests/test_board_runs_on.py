@@ -56,7 +56,7 @@ class RunsOnTest(unittest.TestCase):
             if spec := j.pop("spec", None):
                 (d / "spec.md").write_text(spec)
             if j.pop("fit", None):
-                (d / "lilguy-fit.json").write_text('{"fit": true, "why": "tiny"}')
+                (d / "simple-fit.json").write_text('{"fit": true, "why": "tiny"}')
             out.append({"updatedAt": board.now(), "reason": None, **j})
         (self.root / "board.json").write_text(json.dumps({"jobs": out}))
 
@@ -166,6 +166,34 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(board.tag_runs_on(self.root, "012-c"), "any")
             self.assertEqual(self.job("012-c")["runs_on"], "any")
 
+    def test_guess_is_re_asked_once_when_spec_appears(self):
+        self.jobs({"id": "010-a", "stage": "spec", "feature": "Fix the widget\n"})
+        ask = self.jev(None)
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "any")
+        self.assertIs(self.job("010-a")["runs_on_guess"], True)
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "any")
+        self.assertEqual(ask.call_count, 1, "no spec.md yet: nothing new to ask over")
+        (self.root / "jobs" / "010-a" / "spec.md").write_text("# Spec\nOpen it in PhotoCraft\n")
+        ask = self.jev(True)
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "main")
+        self.assertEqual(ask.call_count, 1)
+        self.assertIn("# Spec\nOpen it in PhotoCraft", ask.call_args.args[0])
+        self.assertEqual(self.job("010-a")["runs_on"], "main")
+        self.assertNotIn("runs_on_guess", self.job("010-a"))
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "main")
+        self.assertEqual(ask.call_count, 1, "the third call asks nothing")
+
+    def test_guess_re_ask_unsure_uses_terms_and_drops_flag(self):
+        self.jobs({"id": "010-a", "stage": "spec", "feature": "Fix the widget\n"})
+        self.jev(None)
+        board.tag_runs_on(self.root, "010-a")
+        (self.root / "jobs" / "010-a" / "spec.md").write_text("Use PhotoCraft\n")
+        ask = self.jev(None)
+        self.assertEqual(board.tag_runs_on(self.root, "010-a"), "main")
+        self.assertNotIn("runs_on_guess", self.job("010-a"))
+        board.tag_runs_on(self.root, "010-a")
+        self.assertEqual(ask.call_count, 1)
+
     def test_empty_list_asks_nothing(self):
         self.jobs({"id": "010-a", "stage": "spec", "feature": "Redraw the logo in VectorCraft\n"})
         ask = self.jev(AssertionError("no Jev call with no list"))
@@ -232,9 +260,9 @@ class RunsOnTest(unittest.TestCase):
             del os.environ["SCRUM_REGISTRY"]  # a test that forgot to move the registry never reads the real file
             self.assertFalse(board.shop_room(self.root))
 
-    def test_shop_room_false_for_docker_and_base_branch(self):
+    def test_shop_room_false_for_docker_and_runs_on_main(self):
         self.room()
-        for profile in ("# Project\n- Base branch: dev\n", "# Project\n- Runs on: main\n", "# Project\n- E2E: DOCKER compose up\n",
+        for profile in ("# Project\n- Runs on: main\n", "# Project\n- E2E: DOCKER compose up\n",
                         "# Project\n- Notes: runs in a docker container\n"):
             with self.subTest(profile):
                 (self.root / "project.md").write_text(profile)
@@ -250,8 +278,7 @@ class RunsOnTest(unittest.TestCase):
         self.assertTrue(board.shop_room(self.root), "shop_room ignores docker with the line")
         self.assertFalse(board.shop_project_excluded(self.root, shop=True))
         self.assertTrue(board.shop_project_excluded(self.root), "the cloud offload still skips docker")
-        for profile in ("# Project\n- Notes: docker\n- Shop database: ready\n- Base branch: dev\n",
-                        "# Project\n- Notes: docker\n- Shop database: ready\n- Runs on: main\n",
+        for profile in ("# Project\n- Notes: docker\n- Shop database: ready\n- Runs on: main\n",
                         "# Project\n- Notes: docker\n- Shop database: ready\n- Git: none\n"):
             with self.subTest(profile):
                 (self.root / "project.md").write_text(profile)
@@ -336,6 +363,72 @@ class RunsOnTest(unittest.TestCase):
     def ago(self, seconds):
         return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
+    def test_ready_reads_backlog_once_for_lane_less_children(self):
+        """Job 2945: heavy_job's _job_points parsed backlog.md once per lane-less waiting child (27-51 s on billmeez)."""
+        (self.root.parent / "src").mkdir()
+        self.runall(*(self.kid(f"01{n}-k", f"k{n}") for n in range(3)))
+        (self.root / "backlog.md").write_text("- [ ] an item {#abcd}\n")
+        with mock.patch.object(board, "read_backlog", wraps=board.read_backlog) as rb, \
+                mock.patch.object(board, "_job_points", wraps=board._job_points) as jp:
+            board.cmd_ready(self.root, PAR)
+        self.assertEqual(jp.call_count, 3, "each lane-less child asks for its points")
+        self.assertLessEqual(rb.call_count, 1, "backlog.md is read once per call")
+
+    def test_ready_claims_when_backlog_is_unreadable_job_2945(self):
+        (self.root.parent / "src").mkdir()
+        self.runall(self.kid("010-a", "a"))
+        with mock.patch.object(board, "read_backlog", side_effect=OSError("unreadable")):
+            out = board.cmd_ready(self.root, PAR)
+        self.assertEqual(out["ready"], ["010-a"])
+
+    def test_ready_machine_hold_reads_no_spec_job_2948(self):
+        """A machine_ok refusal claims nothing, so cmd_ready maps no child's files or functions (the watchdog's slow step)."""
+        (self.root.parent / "src").mkdir()
+        self.runall(*(self.kid(f"01{n}-k", f"k{n}") for n in range(3)))
+        with mock.patch.object(board, "machine_ok", return_value="free RAM 5%"), \
+                mock.patch.object(board, "child_files", wraps=board.child_files) as cf, \
+                mock.patch.object(board, "spec_funcs", wraps=board.spec_funcs) as sf:
+            out = board.cmd_ready(self.root, PAR)
+        self.assertEqual(out["ready"], [])
+        self.assertEqual(out["held"], "free RAM 5%")
+        self.assertEqual((cf.call_count, sf.call_count), (0, 0))
+
+    def test_ready_lists_git_files_once_for_feature_only_children(self):
+        """Jobs 2945, 2948: child_files ran `git ls-files` once per feature.md-only child (n=231 took 16 s on billmeez)."""
+        import subprocess
+        repo = self.root.parent
+        (repo / "src").mkdir()
+        (repo / "src" / "a.py").write_text("x\n")
+        for cmd in (["init", "-q"], ["add", "src/a.py"]):
+            subprocess.run(["git", "-C", str(repo), *cmd], check=True, capture_output=True)
+        self.runall(*({"id": f"01{n}-k", "parallel": True, "feature": "Fix the widget\n"} for n in range(3)))
+        real = subprocess.run
+        calls = []
+
+        def spy(args, *a, **kw):
+            if "ls-files" in args:
+                calls.append(args)
+            return real(args, *a, **kw)
+        with mock.patch.object(board.subprocess, "run", side_effect=spy):
+            board.cmd_ready(self.root, PAR, only=PAR)
+        self.assertEqual(len(calls), 1, calls)
+
+    def test_ready_times_child_files_and_spec_funcs(self):
+        (self.root.parent / "src").mkdir()
+        self.runall(self.kid("010-a", "a"))
+        names = []
+        board.cmd_ready(self.root, PAR, timed=lambda name, fn, *a, **kw: (names.append(name), fn(*a, **kw))[1])
+        for part in ("child_files", "spec_funcs"):
+            self.assertIn(f"cmd_ready.{part}", names)
+
+    def test_ready_times_its_parts(self):
+        (self.root.parent / "src").mkdir()
+        self.runall(self.kid("010-a", "a"))
+        names = []
+        board.cmd_ready(self.root, PAR, timed=lambda name, fn, *a, **kw: (names.append(name), fn(*a, **kw))[1])
+        for part in ("lock", "machine_ok", "heavy_job", "slot_conflict"):
+            self.assertIn(f"cmd_ready.{part}", names)
+
     def test_ready_leaves_any_child_to_shop_and_claims_main(self):
         (self.root.parent / "src").mkdir()
         self.runall(self.kid("010-a", "a"), self.kid("011-b", "b", feature="Separate the art in PhotoCraft\n"))
@@ -358,6 +451,28 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(self.ready(), [])
             self.assertEqual((self.job(PAR)["stage"], self.job(PAR)["reason"]), ("running", None))
 
+    def test_ready_tagging_never_rereads_the_board_per_child(self):
+        (self.root.parent / "src").mkdir()
+        self.runall(*(self.kid(f"01{i}-k", f"k{i}", runs_on="any") for i in range(4)))
+        self.room()
+        self.jev(AssertionError("already tagged: no Jev"))
+        inside, reads, real_tag, real_read = [], [], board.tag_runs_on, board.read_board
+
+        def tag(*a, **kw):
+            inside.append(1)
+            try:
+                return real_tag(*a, **kw)
+            finally:
+                inside.pop()
+
+        def read(*a, **kw):
+            if inside:
+                reads.append(1)
+            return real_read(*a, **kw)
+        with mock.patch.object(board, "tag_runs_on", tag), mock.patch.object(board, "read_board", read):
+            self.ready()
+        self.assertEqual(reads, [], "tag_runs_on takes the caller's job dict, never its own read_board")
+
     def test_ready_claims_any_child_when_no_room(self):
         (self.root.parent / "src").mkdir()
         self.runall(self.kid("010-a", "a"), self.kid("011-b", "b"))
@@ -375,10 +490,10 @@ class RunsOnTest(unittest.TestCase):
                 self.room(workers, age)
                 self.assertEqual(self.ready(), ["010-a"])
 
-    def test_ready_claims_lilguy_and_digest_children_despite_room(self):
+    def test_ready_claims_simple_and_digest_children_despite_room(self):
         (self.root.parent / "src").mkdir()
-        self.runall(self.kid("010-a", "a", lane="lilguy"),
-                    self.kid("011-b", "b", feature="Fix the widget\n\n## Notes\nLane: lilguy\n"),
+        self.runall(self.kid("010-a", "a", lane="simple"),
+                    self.kid("011-b", "b", feature="Fix the widget\nLane: simple\n\n## Notes\nbody\n"),
                     self.kid("012-c", "c", fit=True, lane="fast"),  # light: job 1314's heavy cap (2) never holds it
                     self.kid("013-d", "d", feature="Expand digests/042/proposals.json\n", lane="fast"),
                     self.kid("014-e", "e"))
@@ -389,8 +504,8 @@ class RunsOnTest(unittest.TestCase):
         jobs = [{"id": "020-p", "lane": "bigboy"}, {"id": "021-k", "parent": "020-p"}, {"id": "022-n"}]
         for job in jobs[1:]:
             (self.root / "jobs" / job["id"]).mkdir()
-            (self.root / "jobs" / job["id"] / "lilguy-fit.json").write_text('{"fit": true}')
-        self.assertFalse(board.shop_excluded(self.root, jobs[1], jobs), "a fit BigBoy child is not lilguy's")
+            (self.root / "jobs" / job["id"] / "simple-fit.json").write_text('{"fit": true}')
+        self.assertFalse(board.shop_excluded(self.root, jobs[1], jobs), "a fit BigBoy child is not simple's")
         self.assertTrue(board.shop_excluded(self.root, jobs[2], jobs), "a fit parentless job is")
 
     def held_job(self, job_id, gates="vm_pressure\ncpu_load(804%)\n", feature="Fix the widget\n", fit=False, held=None,
@@ -404,7 +519,7 @@ class RunsOnTest(unittest.TestCase):
         if gates is not None:
             (d / "queue-gates.txt").write_text(gates)
         if fit:
-            (d / "lilguy-fit.json").write_text('{"fit": true}')
+            (d / "simple-fit.json").write_text('{"fit": true}')
         if isinstance(held, dict):
             held = json.dumps({g: s if isinstance(s, dict) else {"at": time.time(), "text": g, "held": s}
                                for g, s in held.items()})
@@ -412,115 +527,115 @@ class RunsOnTest(unittest.TestCase):
             (d / "current-gates.json").write_text(held)
         return {"id": job_id, **job}
 
-    def test_shop_excluded_lilguy_held_over_15min(self):
-        """Jobs 1246, 2246: a lilguy job this Mac's gates held over 15 min may go to the shop; job 1518: a swap or
+    def test_shop_excluded_simple_held_over_15min(self):
+        """Jobs 1246, 2246: a simple job this Mac's gates held over 15 min may go to the shop; job 1518: a swap or
         vm_pressure hold also counts wall time; from current-gates.json held seconds, never play_queued or updatedAt."""
         three_h, now = self.ago(3 * 3600), self.ago(0)
         t = time.time()
         rec = lambda held, spans: {"at": t, "text": "x", "held": held, "spans": spans}  # job 1926: wall-clock spans
         released = {
-            "board lane, vm_pressure 31 min": self.held_job("010-a", lane="lilguy", held={"vm_pressure": 1860}),
-            "Lane: lilguy in feature.md": self.held_job("011-b", feature="Fix it\n\n## Notes\nLane: lilguy\n",
+            "board lane, vm_pressure 31 min": self.held_job("010-a", lane="simple", held={"vm_pressure": 1860}),
+            "Lane: simple in feature.md": self.held_job("011-b", feature="Fix it\n\n## Notes\nLane: simple\n",
                                                         held={"vm_pressure": 1860}),
             "fit, no parent": self.held_job("012-c", fit=True, held={"vm_pressure": 1860}),
-            "swap 31 min": self.held_job("013-d", gates="swap\n", lane="lilguy", held={"swap": 1860}),
-            "one gate, 16 min": self.held_job("014-e", gates="ram_room:1257-other\n", lane="lilguy",
+            "swap 31 min": self.held_job("013-d", gates="swap\n", lane="simple", held={"swap": 1860}),
+            "one gate, 16 min": self.held_job("014-e", gates="ram_room:1257-other\n", lane="simple",
                                                  held={"ram_room:1257-other": 960}),
-            "cpu_load 16 min": self.held_job("015-f", gates="cpu_load(804%)\n", lane="lilguy",
+            "cpu_load 16 min": self.held_job("015-f", gates="cpu_load(804%)\n", lane="simple",
                                                 held={"cpu_load": 960}),
             "fit, Run-all parent": self.held_job("016-g", fit=True, parent=PAR, held={"vm_pressure": 1860}),
-            "play_queued just now, held 31 min": self.held_job("017-h", lane="lilguy", play_queued=now,
+            "play_queued just now, held 31 min": self.held_job("017-h", lane="simple", play_queued=now,
                                                                updatedAt=now, held={"vm_pressure": 1860}),
-            "memory gate named, cpu_load 15 min": self.held_job("018-i", lane="lilguy",
+            "memory gate named, cpu_load 15 min": self.held_job("018-i", lane="simple",
                                                                    held={"vm_pressure": 60, "cpu_load": 900}),
             "job 1858: 29 heads, 33 s each, 16 min": self.held_job(
-                "019-j", gates="cpu_load(804%)\n", lane="lilguy", held={f"ram_room:{i}-x": 33 for i in range(29)}),
+                "019-j", gates="cpu_load(804%)\n", lane="simple", held={f"ram_room:{i}-x": 33 for i in range(29)}),
             "split: swap 8 min + vm_pressure 8 min": self.held_job(
-                "019-k", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 480, "vm_pressure": 480}),
+                "019-k", gates="swap\nvm_pressure\n", lane="simple", held={"swap": 480, "vm_pressure": 480}),
             "memory hold split by a gap over 600 s": self.held_job(
-                "019-l", lane="lilguy", held={"vm_pressure": rec(1033, [[t - 5400, t - 5000], [t - 2000, t - 1900]])}),
+                "019-l", lane="simple", held={"vm_pressure": rec(1033, [[t - 5400, t - 5000], [t - 2000, t - 1900]])}),
             "swap hold split by a gap over 600 s": self.held_job(
-                "019-m", gates="swap\n", lane="lilguy", held={"swap": rec(1033, [[t - 5400, t - 5000], [t - 2000, t - 1900]])}),
+                "019-m", gates="swap\n", lane="simple", held={"swap": rec(1033, [[t - 5400, t - 5000], [t - 2000, t - 1900]])}),
             "earliest start across heads: swap 40 min ago, vm_pressure 10 min ago": self.held_job(
-                "019-n", gates="swap\nvm_pressure\n", lane="lilguy",
+                "019-n", gates="swap\nvm_pressure\n", lane="simple",
                 held={"swap": rec(100, [[t - 2400, t - 2300]]), "vm_pressure": rec(100, [[t - 600, t - 500]])}),
             "malformed spans, held 31 min": self.held_job(
-                "019-o", lane="lilguy", held={"vm_pressure": rec(1860, "[[1, 2]]")}),
+                "019-o", lane="simple", held={"vm_pressure": rec(1860, "[[1, 2]]")}),
         }
         parent = {"id": PAR, "lane": "runall"}
         for why, job in released.items():
             with self.subTest(why):
                 self.assertFalse(board.shop_excluded(self.root, job, [parent, job]))
         kept = {
-            "vm_pressure 14 min": self.held_job("020-a", lane="lilguy", held={"vm_pressure": 840}),
-            "swap 14 min 50 s": self.held_job("026-g", gates="swap\n", lane="lilguy", held={"swap": 890}),
-            "Lane: lilguy, vm_pressure 14 min": self.held_job("021-b", feature="Lane: lilguy\n\nFix it\n",
+            "vm_pressure 14 min": self.held_job("020-a", lane="simple", held={"vm_pressure": 840}),
+            "swap 14 min 50 s": self.held_job("026-g", gates="swap\n", lane="simple", held={"swap": 890}),
+            "Lane: simple, vm_pressure 14 min": self.held_job("021-b", feature="Lane: simple\n\nFix it\n",
                                                               held={"vm_pressure": 840}),
             "fit, vm_pressure 14 min": self.held_job("022-c", fit=True, held={"vm_pressure": 840}),
-            "cpu_load 14 min": self.held_job("027-h", gates="cpu_load(804%)\n", lane="lilguy",
+            "cpu_load 14 min": self.held_job("027-h", gates="cpu_load(804%)\n", lane="simple",
                                                  held={"cpu_load": 840}),
-            "memory gate named, cpu_load 13 min": self.held_job("028-i", lane="lilguy",
+            "memory gate named, cpu_load 13 min": self.held_job("028-i", lane="simple",
                                                              held={"vm_pressure": 60, "cpu_load": 780}),
             "vm_pressure 14 min, queue-gates.txt names only cpu_load": self.held_job(
-                "029-j", gates="cpu_load(804%)\n", lane="lilguy", held={"vm_pressure": 840}),
-            "no queue-gates.txt": self.held_job("023-d", gates=None, lane="lilguy", held={"vm_pressure": 7260}),
-            "empty queue-gates.txt": self.held_job("024-e", gates="", lane="lilguy", held={"vm_pressure": 7260}),
-            "blank queue-gates.txt": self.held_job("025-f", gates="\n \n", lane="lilguy", held={"vm_pressure": 7260}),
-            "digest proposals, lilguy lane": self.held_job("030-a", feature="Expand digests/042/proposals.json\n",
-                                                           lane="lilguy", held={"vm_pressure": 7260}),
-            "digest proposals, Lane: lilguy": self.held_job(
-                "031-b", feature="Lane: lilguy\n\nApply scrum/digests/133/proposals.json\n",
+                "029-j", gates="cpu_load(804%)\n", lane="simple", held={"vm_pressure": 840}),
+            "no queue-gates.txt": self.held_job("023-d", gates=None, lane="simple", held={"vm_pressure": 7260}),
+            "empty queue-gates.txt": self.held_job("024-e", gates="", lane="simple", held={"vm_pressure": 7260}),
+            "blank queue-gates.txt": self.held_job("025-f", gates="\n \n", lane="simple", held={"vm_pressure": 7260}),
+            "digest proposals, simple lane": self.held_job("030-a", feature="Expand digests/042/proposals.json\n",
+                                                           lane="simple", held={"vm_pressure": 7260}),
+            "digest proposals, Lane: simple": self.held_job(
+                "031-b", feature="Lane: simple\n\nApply scrum/digests/133/proposals.json\n",
                 held={"vm_pressure": 7260}),
             "digest proposals, fit": self.held_job("032-c", feature="Expand digests/042/proposals.json\n", fit=True,
                                                    held={"vm_pressure": 7260}),
             "digest proposals, no lane": self.held_job("033-d", feature="Expand digests/042/proposals.json\n",
                                                        held={"vm_pressure": 7260}),
-            "no current-gates.json, play_queued 3 h old": self.held_job("040-a", lane="lilguy", play_queued=three_h),
-            "no current-gates.json, updatedAt 3 h old": self.held_job("041-b", lane="lilguy", updatedAt=three_h),
-            "malformed current-gates.json": self.held_job("042-c", lane="lilguy", held="{", play_queued=three_h),
-            "current-gates.json a list": self.held_job("043-d", lane="lilguy", held="[7260]"),
-            "old shape, a bare epoch": self.held_job("044-e", lane="lilguy", held=json.dumps({"vm_pressure": 1.0})),
-            "held a string": self.held_job("045-f", lane="lilguy",
+            "no current-gates.json, play_queued 3 h old": self.held_job("040-a", lane="simple", play_queued=three_h),
+            "no current-gates.json, updatedAt 3 h old": self.held_job("041-b", lane="simple", updatedAt=three_h),
+            "malformed current-gates.json": self.held_job("042-c", lane="simple", held="{", play_queued=three_h),
+            "current-gates.json a list": self.held_job("043-d", lane="simple", held="[7260]"),
+            "old shape, a bare epoch": self.held_job("044-e", lane="simple", held=json.dumps({"vm_pressure": 1.0})),
+            "held a string": self.held_job("045-f", lane="simple",
                                            held=json.dumps({"vm_pressure": {"at": 1.0, "held": "7260"}})),
-            "held true": self.held_job("046-g", lane="lilguy",
+            "held true": self.held_job("046-g", lane="simple",
                                        held=json.dumps({"vm_pressure": {"at": 1.0, "held": True}})),
-            "held negative": self.held_job("047-h", lane="lilguy", held={"vm_pressure": -7260}),
-            "no held": self.held_job("048-i", lane="lilguy", held=json.dumps({"vm_pressure": {"at": 1.0}})),
+            "held negative": self.held_job("047-h", lane="simple", held={"vm_pressure": -7260}),
+            "no held": self.held_job("048-i", lane="simple", held=json.dumps({"vm_pressure": {"at": 1.0}})),
             "fit, no current-gates.json": self.held_job("049-j", fit=True),
             "split: 29 heads, 30 s each, 14 min 30 s": self.held_job(
-                "060-a", gates="cpu_load(804%)\n", lane="lilguy", held={f"ram_room:{i}-x": 30 for i in range(29)}),
+                "060-a", gates="cpu_load(804%)\n", lane="simple", held={f"ram_room:{i}-x": 30 for i in range(29)}),
             "split: swap 7 min + vm_pressure 7 min": self.held_job(
-                "061-b", gates="swap\nvm_pressure\n", lane="lilguy", held={"swap": 420, "vm_pressure": 420}),
+                "061-b", gates="swap\nvm_pressure\n", lane="simple", held={"swap": 420, "vm_pressure": 420}),
             "split: memory heads 9 min of 14, not named in queue-gates.txt": self.held_job(
-                "062-c", gates="cpu_load(804%)\n", lane="lilguy", held={"swap": 280, "vm_pressure": 280, "cpu_load": 280}),
+                "062-c", gates="cpu_load(804%)\n", lane="simple", held={"swap": 280, "vm_pressure": 280, "cpu_load": 280}),
             "memory hold 10 min wall time, split": self.held_job(
-                "063-d", lane="lilguy", held={"vm_pressure": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
+                "063-d", lane="simple", held={"vm_pressure": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
             "swap hold 10 min wall time, split": self.held_job(
-                "064-e", gates="swap\n", lane="lilguy", held={"swap": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
+                "064-e", gates="swap\n", lane="simple", held={"swap": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
             "vm_pressure span 1 h 30 min old, queue-gates.txt names only cpu_load": self.held_job(
-                "065-f", gates="cpu_load(804%)\n", lane="lilguy", held={"vm_pressure": rec(300, [[t - 5400, t - 5000]])}),
+                "065-f", gates="cpu_load(804%)\n", lane="simple", held={"vm_pressure": rec(300, [[t - 5400, t - 5000]])}),
             "malformed spans, held 300": self.held_job(
-                "066-g", lane="lilguy", held={"vm_pressure": rec(300, "[[0, 1]]")}),
+                "066-g", lane="simple", held={"vm_pressure": rec(300, "[[0, 1]]")}),
             "malformed spans: pairs of strings, held 300": self.held_job(
-                "067-h", lane="lilguy", held={"vm_pressure": rec(300, [[str(t - 5400), str(t - 5000)]])}),
+                "067-h", lane="simple", held={"vm_pressure": rec(300, [[str(t - 5400), str(t - 5000)]])}),
             "malformed spans: a three-item pair, held 300": self.held_job(
-                "068-i", lane="lilguy", held={"vm_pressure": rec(300, [[t - 5400, t - 5000, t]])}),
+                "068-i", lane="simple", held={"vm_pressure": rec(300, [[t - 5400, t - 5000, t]])}),
             "malformed spans: zero start, held 300": self.held_job(
-                "069-j", lane="lilguy", held={"vm_pressure": rec(300, [[0, t - 5000]])}),
+                "069-j", lane="simple", held={"vm_pressure": rec(300, [[0, t - 5000]])}),
             "malformed spans: bool start, held 300": self.held_job(
-                "070-k", lane="lilguy", held={"vm_pressure": rec(300, [[True, t - 5000]])}),
+                "070-k", lane="simple", held={"vm_pressure": rec(300, [[True, t - 5000]])}),
         }
         for why, job in kept.items():
             with self.subTest(why):
                 self.assertTrue(board.shop_excluded(self.root, job, [parent, job]))
         bigboy = self.held_job("050-a", fit=True, parent="049-p", held={"vm_pressure": 60})
         self.assertFalse(board.shop_excluded(self.root, bigboy, [{"id": "049-p", "lane": "bigboy"}, bigboy]),
-                         "a fit BigBoy child is not lilguy's, held or not")
-        with self.subTest("with room, cmd_ready leaves a lilguy child held 16 min by vm_pressure to the shop and claims"
+                         "a fit BigBoy child is not simple's, held or not")
+        with self.subTest("with room, cmd_ready leaves a simple child held 16 min by vm_pressure to the shop and claims"
                           " one held 5 min"):
             (self.root.parent / "src").mkdir()
-            self.runall(self.kid("060-a", "a", lane="lilguy", play_queued=now),
-                        self.kid("061-b", "b", lane="lilguy", play_queued=three_h))
+            self.runall(self.kid("060-a", "a", lane="simple", play_queued=now),
+                        self.kid("061-b", "b", lane="simple", play_queued=three_h))
             for job_id, secs in (("060-a", 960), ("061-b", 300)):
                 (self.root / "jobs" / job_id / "queue-gates.txt").write_text("vm_pressure\n")
                 (self.root / "jobs" / job_id / "current-gates.json").write_text(
@@ -530,8 +645,8 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(self.ready(), ["061-b"])
             self.assertEqual(self.job("060-a")["stage"], "waiting")
             self.assertIn("shop_first_since", self.job("060-a"))
-        self.assertEqual(board.SHOP_LILGUY_HELD_SECS, 900)
-        self.assertEqual(board.SHOP_LILGUY_MEM_HELD_SECS, 900)
+        self.assertEqual(board.SHOP_SIMPLE_HELD_SECS, 900)
+        self.assertEqual(board.SHOP_SIMPLE_MEM_HELD_SECS, 900)
 
     def test_ready_claims_after_shop_first_max(self):
         (self.root.parent / "src").mkdir()
@@ -593,13 +708,13 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(self.ready(), ["010-a"])
             self.runall(self.kid("010-a", "a"))
             self.room()
-            (self.root / "project.md").write_text("# Project\n- Base branch: dev\n")  # never a shop project
+            (self.root / "project.md").write_text("# Project\n- Runs on: main\n")  # never a shop project
             self.assertEqual(self.ready(), ["010-a"])
         tag.assert_not_called()
 
     def test_ready_tags_before_the_lock(self):
         (self.root.parent / "src").mkdir()
-        self.runall(self.kid("010-a", "a"), self.kid("011-b", "b"), self.kid("012-c", "c", lane="lilguy"))
+        self.runall(self.kid("010-a", "a"), self.kid("011-b", "b"), self.kid("012-c", "c", lane="simple"))
         self.room()
         depth, real = [0], board.locked_board
 
@@ -616,12 +731,12 @@ class RunsOnTest(unittest.TestCase):
         self.jev(lambda text, terms, log: asked.append((log.parent.name, depth[0])) or False)
         with mock.patch.object(board, "locked_board", watched):
             self.assertEqual(self.ready(), ["012-c"])
-        self.assertEqual(asked, [("010-a", 0), ("011-b", 0)], "asked outside the lock; a lilguy child is not asked")
+        self.assertEqual(asked, [("010-a", 0), ("011-b", 0)], "asked outside the lock; a simple child is not asked")
         with self.subTest("under the lock an untagged child counts as any"):
             self.runall(self.kid("010-a", "a"))
             with mock.patch.object(board, "tag_runs_on") as tag:
                 self.assertEqual(self.ready(), [])
-            tag.assert_called_once_with(self.root, "010-a")
+            tag.assert_called_once_with(self.root, "010-a", mock.ANY)
             self.assertNotIn("runs_on", self.job("010-a"))
             self.assertIn("shop_first_since", self.job("010-a"))
 

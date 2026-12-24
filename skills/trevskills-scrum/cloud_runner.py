@@ -34,7 +34,7 @@ API_MIN_CAP_USD = 2.5  # ... and starts a session only when at least this is lef
 # sessions cost under $3.11, so the last dollars of an expiring grant still run a job; one that hits its cap goes back home)
 API_LAST_USD = 1  # an account with nothing held runs one last session while at least this is left, even under the minimum
 API_MAX_HOURS = 2  # settle interrupts an API session not ended this long after it started (the longest of 100 ran 0.98 h)
-LANE_CAP_USD = {"fast": 8, "standard": 20, "lilguy": 4}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
+LANE_CAP_USD = {"fast": 8, "standard": 20, "simple": 4}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
 PROVE_CAP_CENTS = 100  # prove's session budget
 MAX_THREADS = 25  # a Managed Agents session's child thread cap, idle threads included
 CLOUD_FLOOR_USD = 25  # the cloud lane's Credit check: usd > CLOUD_FLOOR_USD + CLOUD_PER_JOB_USD * dispatched
@@ -57,7 +57,8 @@ MODEL = "claude-opus-5-5"  # the coordinator, and its `self` copies that run the
 WORKER_MODEL = "claude-sonnet-5-5"  # the roster worker that runs the `model: sonnet` roles
 ALLOWED_HOSTS = ("github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com",
                  "raw.githubusercontent.com", "api.typesafe.ai",
-                 "binaries.prisma.sh")  # api.typesafe.ai: the container's Jev questions (job 1946); binaries.prisma.sh: prisma generate (job 2314)
+                 "binaries.prisma.sh",
+                 "nodejs.org")  # api.typesafe.ai: the container's Jev questions (job 1946); binaries.prisma.sh: prisma generate (job 2314); nodejs.org: corepack pnpm downloads Node 26 for devEngines (job 2959)
 JEV_SECRET = "TYPESAFE_API_KEY"  # a cloud-runner.env name (optional) and the vault credential's env var in the container
 TOOLS = [{"type": "agent_toolset_20260401", "default_config": {"enabled": True, "permission_policy": {"type": "auto"}},
           "configs": [{"name": "web_fetch", "enabled": False}, {"name": "web_search", "enabled": False}]}]
@@ -244,14 +245,14 @@ def held_by_account(boards) -> dict:
 def lane_cap(spec_text: str) -> int:
     """LANE_CAP_USD for the spec's first `Lane:` line (its first word), 20 for any other or missing lane."""
     m = re.search(r"^Lane:[ \t]*([A-Za-z]+)", spec_text or "", re.M)
-    return LANE_CAP_USD.get(m[1].lower() if m else "", LANE_CAP_USD["standard"])
+    return LANE_CAP_USD.get(board.legacy_lane(m[1].lower()) if m else "", LANE_CAP_USD["standard"])  # legacy lilguy = simple
 
 
-def session_cap(spec_text: str, left_usd: float, held: float, lilguy: bool = False) -> float:
+def session_cap(spec_text: str, left_usd: float, held: float, simple: bool = False) -> float:
     """A session's spend cap in dollars, whole cents rounded down: min(lane_cap, left - held - API_FLOOR_USD); a
-    lilguy sized item (lilguy true: serve.offload_tick's lilguy_home verdict) is also held to LANE_CAP_USD["lilguy"], so
+    simple sized item (simple true: serve.offload_tick's simple_home verdict) is also held to LANE_CAP_USD["simple"], so
     its hold leaves room for other offloads."""
-    lane = min(lane_cap(spec_text), LANE_CAP_USD["lilguy"]) if lilguy else lane_cap(spec_text)
+    lane = min(lane_cap(spec_text), LANE_CAP_USD["simple"]) if simple else lane_cap(spec_text)
     cap = min(lane, left_usd - held - API_FLOOR_USD)
     if not held and left_usd - API_FLOOR_USD < API_MIN_CAP_USD:
         cap = min(lane, left_usd)  # the last session: no floor, it spends the remainder

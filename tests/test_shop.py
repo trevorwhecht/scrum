@@ -1,4 +1,4 @@
-import ast, contextlib, datetime, hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, types
+import ast, contextlib, datetime, hashlib, io, json, os, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, types
 import unittest
 import zipfile
 from pathlib import Path
@@ -73,7 +73,7 @@ class RunTest(ShopCase):
         opts = " ".join(shop.SSH_OPTS)
         self.assertIn("ServerAliveInterval=15", opts)
         self.assertIn("ServerAliveCountMax=4", opts)
-        self.assertEqual(shop.CLONE.count("-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60"), 2)
+        self.assertEqual(shop.CLONE.count("-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60"), 3)
         self.assertIn('git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch', shop.CLONE)
         self.assertIn("git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone", shop.CLONE)
 
@@ -113,6 +113,24 @@ class RunTest(ShopCase):
         r = shop.run("sleep 9", 3)
         self.assertEqual((r.returncode, r.stdout), (124, ""))
         self.assertIn("timed out after 3 s", r.stderr)
+
+    def test_timeout_is_recorded_per_alias(self):
+        """Job 3137: a timed-out call stamps shop.TIMED_OUT[alias]; exit 255, 127 and a plain failure stamp nothing."""
+        shop.TIMED_OUT.clear()
+        self.addCleanup(shop.TIMED_OUT.clear)
+        self.answer(255, stderr=b"ssh: no route")
+        shop.run("true", 5, alias="mac2")
+        self.answer(1)
+        shop.run("true", 5, alias="mac2")
+        self.sp.side_effect = FileNotFoundError(2, "no ssh", "ssh")
+        shop.run("true", 5, alias="mac2")
+        self.assertEqual(shop.TIMED_OUT, {})
+        shop._cache.clear()
+        self.sp.side_effect = subprocess.TimeoutExpired(cmd=["ssh"], timeout=3)
+        before = time.monotonic()
+        shop.run("sleep 9", 3, alias="mac3")
+        self.assertEqual(list(shop.TIMED_OUT), ["mac3"])
+        self.assertTrue(before <= shop.TIMED_OUT["mac3"] <= time.monotonic())
 
     def test_missing_ssh_returns_127(self):
         self.sp.side_effect = FileNotFoundError(2, "No such file or directory", "ssh")
@@ -218,9 +236,12 @@ class WorkersTest(unittest.TestCase):
             return shop.workers()
 
     def test_missing_file_is_shopmac_default(self):
+        """Job 3098: no workers.txt means no number was set by hand, so shopmac's max is the ceiling
+        shop.AUTO_CEILING (8); shoplimit.py's own limit starts at 2 under it."""
+        self.assertEqual(shop.AUTO_CEILING, 8)
         got = self.workers()
-        self.assertEqual(got, [("shopmac", 2, ("owa", "main"))])
-        self.assertEqual((got[0].alias, got[0].max, got[0].accounts), ("shopmac", 2, ("owa", "main")))
+        self.assertEqual(got, [("shopmac", 8, ("owa", "main"))])
+        self.assertEqual((got[0].alias, got[0].max, got[0].accounts), ("shopmac", 8, ("owa", "main")))
 
     def test_lines_parsed_and_bad_lines_skipped(self):
         text = ("# alias max accounts\n"
@@ -1130,7 +1151,11 @@ class PermissionsMergeTest(unittest.TestCase):
                       f"Edit(/{h}/.claude-owa/**/*.md)"],
             "deny": ["Bash(git reset:*)", "Bash(git rebase:*)", "Bash(git push --force:*)",
                      "Bash(git push --force-with-lease:*)", "Bash(git push -f:*)", "Bash(prisma migrate reset:*)",
-                     "Bash(npx prisma migrate reset:*)", f"Edit(/{h}/.claude/CLAUDE.md)", f"Edit(/{h}/.claude/rules/**)",
+                     "Bash(npx prisma migrate reset:*)",
+                     "Bash(prisma migrate deploy:*)", "Bash(npx prisma migrate deploy:*)",
+                     "Bash(prisma migrate dev:*)", "Bash(npx prisma migrate dev:*)",
+                     "Bash(prisma migrate resolve:*)", "Bash(npx prisma migrate resolve:*)",
+                     f"Edit(/{h}/.claude/CLAUDE.md)", f"Edit(/{h}/.claude/rules/**)",
                      f"Edit(/{h}/.claude/projects/*/memory/**)", f"Edit(/{h}/.claude-owa/CLAUDE.md)",
                      f"Edit(/{h}/.claude-owa/rules/**)", f"Edit(/{h}/.claude-owa/projects/*/memory/**)"],
             "ask": ["Bash(prisma db push:*)", "Bash(npx prisma db push:*)"],
@@ -2359,11 +2384,12 @@ START = ('cd ~/scrum-work/onewitharts && (umask 077 && mkdir -p .git/scrum-shop 
          'nohup claude -p "$(cat '
          '.git/scrum-shop/964-shop-x.prompt)" --permission-mode acceptEdits --model \'claude-opus-4-5[1m]\' < /dev/null > '
          '.git/scrum-shop/964-shop-x.log 2>&1 & echo $!')
-CLONE = ('d="$HOME/scrum-work/onewitharts"; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" '
+CLONE = ('d="$HOME/scrum-work/onewitharts"; b=\'\'; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" '
          '= https://github.com/trevorwhecht/onewitharts.git ] || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout '
-         '-q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")" && git -C "$d" merge '
-         '--ff-only refs/remotes/origin/HEAD; else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- '
-         'https://github.com/trevorwhecht/onewitharts.git "$d"; fi && ' + shop.HOOK + " && " + shop.TRUST)
+         '-q "${b:-$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")}" && git -C "$d" merge '
+         '--ff-only "refs/remotes/origin/${b:-HEAD}"; else mkdir -p "$HOME/scrum-work" && if [ -n "$b" ]; then git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone --branch "$b" -- '
+         'https://github.com/trevorwhecht/onewitharts.git "$d"; else git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- '
+         'https://github.com/trevorwhecht/onewitharts.git "$d"; fi; fi && ' + shop.HOOK + " && " + shop.TRUST)
 ENDED = shop.ENDED.format(pid=4242, p="onewitharts", d=shop.SHOP_LOGS, j="964-shop-x")
 
 
@@ -2717,12 +2743,49 @@ class DispatchTest(SetupCase):
         self.assertEqual((self.head(dest), self.head(dest, "refs/remotes/origin/main")), (mine, self.head(work)))
         self.assertEqual(self.calls, [(CLONE, 600, None)] * 3)
 
+    def test_clone_checks_out_and_fast_forwards_the_base_branch(self):
+        """Job 2949: a Base branch project's clone is on that branch, never origin's default branch."""
+        work, bare = self.origin()
+        self.git("checkout", "-q", "-b", "dev", cwd=work)
+        self.commit_branch(work, bare, "dev one", "dev")
+        dest = Path(self.home) / "scrum-work" / "onewitharts"
+        self.shop(("scrum-work", LOCAL, ""))
+        self.assertTrue(shop.clone("onewitharts", URL, branch="dev")[0])
+        self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("dev", self.head(work)))
+        self.git("checkout", "-q", "main", cwd=dest)  # a simple job left it elsewhere: back on the base branch
+        self.commit_branch(work, bare, "dev two", "dev")
+        self.assertTrue(shop.clone("onewitharts", URL, branch="dev")[0])
+        self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("dev", self.head(work)))
+        self.assertFalse(shop.clone("onewitharts", URL, branch="bad;id")[0])
+
+    def test_first_clone_of_a_base_branch_under_zsh(self):
+        """Job 2949: the shop's login shell is zsh, which never splits an unquoted ${b:+--branch "$b"} into two words."""
+        zsh = "/bin/zsh"
+        if not os.path.exists(zsh):
+            self.skipTest("no zsh here")
+        work, bare = self.origin()
+        self.git("checkout", "-q", "-b", "dev", cwd=work)
+        self.commit_branch(work, bare, "dev one", "dev")
+        env = {"HOME": self.home, "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+        cmd = shop.CLONE[:-len(" && " + shop.HOOK + " && " + shop.TRUST)]  # the clone itself; the hook and trust steps are not under test
+        for b, want in (("dev", "dev"), ("", "main")):
+            dest = Path(self.home) / "scrum-work" / "onewitharts"
+            shutil.rmtree(dest, ignore_errors=True)
+            c = cmd.format(p="onewitharts", u=shlex.quote(URL), b=shlex.quote(b))
+            r = REAL_RUN([zsh, "-c", c], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.git("symbolic-ref", "--short", "HEAD", cwd=dest), want)
+
+    def commit_branch(self, work, bare, message, branch):
+        self.git("commit", "-q", "--allow-empty", "-m", message, cwd=work)
+        self.git("push", "-q", str(bare), branch, cwd=work)
+
     def test_clone_returns_to_default_branch(self):
         work, bare = self.origin()
         dest = Path(self.home) / "scrum-work" / "onewitharts"
         self.shop(("scrum-work", LOCAL, ""))
         self.assertTrue(shop.clone("onewitharts", URL)[0])
-        self.git("checkout", "-q", "-b", "scrum/081-x", cwd=dest)  # a lilguy job's branch, squash-merged so not an ancestor
+        self.git("checkout", "-q", "-b", "scrum/081-x", cwd=dest)  # a simple job's branch, squash-merged so not an ancestor
         self.git("commit", "-q", "--allow-empty", "-m", "branch work", cwd=dest)
         self.commit(work, bare, "two")
         self.assertTrue(shop.clone("onewitharts", URL)[0])

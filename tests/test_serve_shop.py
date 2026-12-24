@@ -2,6 +2,7 @@
 cloud_tick requeues a shop session that ended without a PR. Every shop.py function is a mock: no test reaches ssh."""
 import collections, contextlib, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,7 +10,7 @@ sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
 os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))  # pulse.log, weekly/ never in the real home
 os.environ.setdefault("SCRUM_PULSE", os.path.join(tempfile.mkdtemp(), "pulse.log"))  # never the real pulse.log (job 903)
 os.environ["SCRUM_MUTE"] = "1"
-os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B lilguy-fit (job 1400)
+os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B simple-fit (job 1400)
 os.environ["SCRUM_IDLE_CLEANUP"] = "0"  # a watchdog tick never signals a real dev server or quits Docker
 os.environ["SCRUM_PS"] = os.devnull
 os.environ["SCRUM_FREE_RAM"] = "100"  # machine_ok passes unless a test says so; no test runs memory_pressure
@@ -55,6 +56,8 @@ class ShopTickTest(unittest.TestCase):
         self.addCleanup(serve.SHOP_JOB_HOLD.clear)
         serve.SHOP_NOTES.clear()
         self.addCleanup(serve.SHOP_NOTES.clear)
+        serve.SHOP_LIMIT_VIEW = {}  # job 3098: a refresh's shop_limit_tick replaces it whole; no later test meets it
+        self.addCleanup(setattr, serve, "SHOP_LIMIT_VIEW", {})
         serve.SHOP_SETUP_AT.clear()  # as after a restart: the first dispatch runs setup
         self.addCleanup(serve.SHOP_SETUP_AT.clear)
         for s in (serve.CLOUD_LAST, serve.SHOP_PROBE_LAST, serve.RUNS, serve.IDLE_SINCE):
@@ -114,7 +117,7 @@ class ShopTickTest(unittest.TestCase):
             if likely := j.pop("likely", None):
                 (d / "spec.md").write_text("# Spec\n## Likely files\n" + "".join(f"- `{p}`\n" for p in likely))
             if j.pop("fit", None):
-                (d / "lilguy-fit.json").write_text('{"fit": true, "why": "tiny"}')
+                (d / "simple-fit.json").write_text('{"fit": true, "why": "tiny"}')
             board.append({"updatedAt": self.board.now(), "reason": None, **j})
         (root / "board.json").write_text(json.dumps({"jobs": board}))
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -458,7 +461,8 @@ class ShopTickTest(unittest.TestCase):
         outs = {"shopmac": "{ 6.00 5.00 4.00 }\n4\n{ sec = 1794958309, usec = 184855 } Tue Nov 17 15:31:49 2026\n" + ram + df,
                 "mac2": "{ 6.00 5.00 4.00 }\n4\nkern.boottime: garbled\n" + ram + df}
         self.sh.run.side_effect = lambda cmd, timeout, alias: subprocess.CompletedProcess([], 0, outs[alias], "")
-        s.refresh_shop_stats()
+        with contextlib.redirect_stdout(io.StringIO()):  # job 3098: shop_limit_tick's `shop limit:` start lines
+            s.refresh_shop_stats()
         cmd = self.sh.run.call_args_list[0].args[0]
         self.assertEqual(cmd.split(";")[0].split()[:2], ["sysctl", "-n"], cmd)
         self.assertIn("kern.boottime", cmd.split(";")[0].split(), "the first sysctl call reads kern.boottime")
@@ -469,6 +473,112 @@ class ShopTickTest(unittest.TestCase):
         for name in ("shopmac", "mac2"):
             self.assertEqual([got[name][k] for k in ("free_disk_gb", "cpu_load_pct", "cpu_cores", "free_ram_pct")],
                              [12.5, 150.0, 4, 41.0], name)
+
+    DF = ("Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on\n"
+          "/dev/disk1s5   488245288 470000000  12207031    98%  500000 4882452720    0%   /System/Volumes/Data\n")
+    LOAD = "{ 2.00 2.00 2.00 }\n8\n{ sec = 1794958309, usec = 184855 } Tue Nov 17 15:31:49 2026\n"  # 25% of 8 cores
+
+    def stats_state(self):
+        s = self.serve
+        saved = dict(s.SHOP_STATS)
+        self.addCleanup(lambda: (s.SHOP_STATS.clear(), s.SHOP_STATS.update(saved)))
+        s.SHOP_STATS.update(at=None, busy=False, value=[])
+
+    def refresh(self, outs):
+        """refresh_shop_stats with each worker's shop.run stdout from outs ({alias: (code, stdout)}); (stdout, stderr)."""
+        self.sh.run.side_effect = lambda cmd, timeout, alias: subprocess.CompletedProcess([], *outs[alias], "")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.serve.refresh_shop_stats()
+        return out.getvalue(), err.getvalue()
+
+    def test_stats_parse_swap_and_pressure(self):
+        """Job 3098: SHOP_STATS_CMD's second sysctl call reads vm.swapusage, hw.memsize and
+        kern.memorystatus_vm_pressure_level, so each entry carries swap_pct (swap used as a % of RAM, 1 place, as
+        board.swap_used_pct) and vm_pressure (1 normal, 2 warn, 4 critical); a missing line is null, and the other
+        readings parse as before. The refresh then runs shop_limit_tick: shop-limit.json gets each worker's start."""
+        s = self.serve
+        self.workers("shopmac 4 owa,main\nmac2 1 main\nmac3 2 main\nmac4 1 main\n")
+        self.stats_state()
+        ram = "System-wide memory free percentage: 41%\n"
+        outs = {"shopmac": (0, self.LOAD + "total = 2048.00M  used = 555.56M  free = 1492.44M  (encrypted)\n17179869184\n2\n"
+                            + ram + self.DF),
+                "mac2": (0, self.LOAD + "total = 2048.00M  used = 1638.40M  free = 409.60M  (encrypted)\n8589934592\n"
+                         + ram + self.DF),  # no pressure line
+                "mac3": (0, self.LOAD + ram + self.DF),  # no swap lines
+                "mac4": (0, self.LOAD + "total = 0.00M  used = 0.00M  free = 0.00M\n0\n1\n" + ram + self.DF)}  # a 0 RAM size
+        out, err = self.refresh(outs)
+        cmd = self.sh.run.call_args_list[0].args[0]
+        self.assertEqual([p.strip() for p in cmd.split(";")],
+                         ["sysctl -n vm.loadavg hw.ncpu kern.boottime",
+                          "sysctl -n vm.swapusage hw.memsize kern.memorystatus_vm_pressure_level",
+                          "memory_pressure -Q", 'df -k "$HOME"'])
+        got = {e["name"]: e for e in s.SHOP_STATS["value"]}
+        self.assertIsNotNone(got["shopmac"]["load5_pct"])  # job 3131: the limit judges the 5 min load
+        self.assertEqual({n: (e["swap_pct"], e["vm_pressure"]) for n, e in got.items()},
+                         {"shopmac": (3.4, 2), "mac2": (20.0, None), "mac3": (None, None), "mac4": (None, 1)})
+        for name in got:
+            self.assertEqual([got[name][k] for k in ("free_ram_pct", "cpu_load_pct", "cpu_cores", "free_disk_gb")],
+                             [41.0, 25.0, 8, 12.5], name)
+            self.assertAlmostEqual(got[name]["boot_at"], 1794958309.184855, places=5)
+        self.assertEqual(err, "")
+        self.assertEqual(out.splitlines(), ["shop limit: shopmac - -> 2: started at 2", "shop limit: mac2 - -> 1: started at 1",
+                                            "shop limit: mac3 - -> 2: started at 2", "shop limit: mac4 - -> 1: started at 1"])
+        self.assertEqual({a: r["limit"] for a, r in json.loads((self.base / "shop-limit.json").read_text()).items()},
+                         {"shopmac": 2, "mac2": 1, "mac3": 2, "mac4": 1})
+
+    def test_unreachable_shop_holds_limit(self):
+        """Job 3098: a shop that answers nothing (every reading null) is unreachable and its limit holds, its record
+        untouched, also while shop.DOWN_TTL reuses that entry; a reachable worker beside it with two tight readings
+        drops one step. A failing limit step never stops the refresh, and under unittest with no SCRUM_REGISTRY it
+        never touches the real file."""
+        s = self.serve
+        self.workers("shopmac 8 owa,main\nmac2 4 main\n")
+        self.stats_state()
+        self.limit(limit=4, why="raised to 4: 10 min with room", since=time.time() - 3600, at=time.time() - 3600)
+        self.limit("mac2", limit=3, why="raised to 3: 10 min with room", since=time.time() - 3600, at=time.time() - 3600)
+        path = self.base / "shop-limit.json"
+        before = json.loads(path.read_text())["shopmac"]
+        tight = (0, self.LOAD + "total = 2048.00M  used = 0.00M  free = 2048.00M  (encrypted)\n17179869184\n1\n"
+                 "System-wide memory free percentage: 10%\n" + self.DF)
+        outs = {"shopmac": (255, ""), "mac2": tight}
+        t0 = time.time()
+        with mock.patch.object(s.time, "time", return_value=t0):
+            self.assertEqual(self.refresh(outs), ("", ""))
+        down = s.SHOP_STATS["value"][0]
+        self.assertEqual([down[k] for k in ("free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure")], [None] * 4)
+        with mock.patch.object(s.time, "time", return_value=t0 + 30):
+            self.assertEqual(self.refresh(outs), ("shop limit: mac2 3 -> 2: lowered to 2: free RAM 10% (under 20%)\n", ""))
+        self.assertEqual([c.kwargs["alias"] for c in self.sh.run.call_args_list], ["shopmac", "mac2", "mac2"],
+                         "the down shop is reused, not re-read, inside DOWN_TTL")
+        stored = json.loads(path.read_text())
+        self.assertEqual(stored["shopmac"], before)
+        self.assertEqual(stored["mac2"]["limit"], 2)
+        with self.subTest("a failing limit step: the readings still land and the next refresh is not blocked"):
+            with mock.patch.object(s.shoplimit, "update", side_effect=OSError("disk full")), \
+                    mock.patch.object(s.time, "time", return_value=t0 + 400):
+                self.assertEqual(self.refresh(outs), ("", "watchdog: shop limit: disk full\n"))
+            self.assertEqual([e["at"] for e in s.SHOP_STATS["value"]], [t0 + 400, t0 + 400])
+            self.assertFalse(s.SHOP_STATS["busy"])
+        with self.subTest("a reachable worker in use with room for SETTLE_S, past its block, goes up one; the down shop holds"):
+            outs["mac2"] = (0, self.LOAD + "total = 2048.00M  used = 0.00M  free = 2048.00M  (encrypted)\n17179869184\n1\n"
+                            "System-wide memory free percentage: 78%\n" + self.DF)
+            on_mac2 = lambda n: [{"id": f"01{i}-x", "stage": "cloud", "shop": f"1{i}", "account": "main", "lane": "fast",
+                                  "worker": "mac2"} for i in range(n)]
+            self.project("aa", on_mac2(0))
+            for now in (t0 + 1300, t0 + 1900):  # the block on 3 ends at t0 + 1830
+                with mock.patch.object(s.time, "time", return_value=now):
+                    self.assertEqual(self.refresh(outs), ("", ""), "0 running under a limit of 2: not in use, no raise")
+            self.project("aa", on_mac2(1))  # job 3106: the quick slot empty still counts as in use
+            with mock.patch.object(s.time, "time", return_value=t0 + 1930):
+                self.assertEqual(self.refresh(outs), (
+                    "shop limit: mac2 2 -> 3: raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)\n", ""))
+            self.assertEqual(json.loads(path.read_text())["shopmac"], before)
+        with self.subTest("under unittest with no SCRUM_REGISTRY the real shop-limit.json is never touched"), \
+                mock.patch.dict(os.environ), \
+                mock.patch.object(s.shoplimit, "update", side_effect=AssertionError("touched the real file")):
+            os.environ.pop("SCRUM_REGISTRY")
+            self.assertIsNone(s.shop_limit_tick(s.SHOP_STATS["value"]))
 
     PARK = "parked for cool down; resumes when cool down ends"  # board.COOLDOWN_PARK, written out
 
@@ -689,7 +799,9 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(hj.mock_calls[0].kwargs["parent_lane"], "runall")
 
     def test_two_job_cap_across_boards(self):
-        self.assertEqual(self.serve.shop.workers(), [("shopmac", 2, ("owa", "main"))])
+        # job 3098: no workers.txt gives a ceiling of shop.AUTO_CEILING (8), and no shop-limit.json starts the limit at 2
+        self.assertEqual(self.serve.shop.workers(), [("shopmac", 8, ("owa", "main"))])
+        self.assertFalse((self.base / "shop-limit.json").exists())
         root = self.project("mm", self.runall({"id": "043-a"}))
         self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast"}])
         self.project("bb", [{"id": "020-y", "stage": "cloud", "shop": "12", "account": "owa", "lane": "fast"}])  # fast: job 1314's heavy limit never applies
@@ -698,8 +810,370 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.calls(), [], "two shop jobs run: not even ready() is asked")
         self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
         self.project("bb", [{"id": "020-y", "stage": "done"}])
+        self.assertEqual(self.tick(), (False, "", ""), "job 3106: the free slot is kept for a quick job")
+        self.project("aa", [{"id": "010-x", "stage": "done"}])
         self.assertIs(self.tick()[0], True)
         self.assertEqual(self.job(root, "043-a")["shop"], "4242")
+
+    def limit(self, alias="shopmac", **state):
+        """This test's shop-limit.json record for alias (job 3098), beside setUp's SCRUM_REGISTRY."""
+        path = self.base / "shop-limit.json"
+        data = json.loads(path.read_text()) if path.exists() else {}
+        data[alias] = {"since": time.time() - 60, "at": time.time() - 60, "peak": state.get("limit"), "blocked": {}, **state}
+        path.write_text(json.dumps(data))
+
+    def busy(self, n, name="aa"):
+        """n fast (never heavy) shop jobs running on shopmac in repo `name`; its root."""
+        return self.project(name, [{"id": f"01{i}-x", "stage": "cloud", "shop": f"1{i}", "account": "main", "lane": "fast"}
+                                   for i in range(n)])
+
+    def test_worker_uses_adaptive_limit(self):
+        """Job 3098: shop_worker and shop_full cap shopmac at its shop-limit.json limit under the ceiling (no
+        workers.txt: shop.AUTO_CEILING, 8). With limit 3, 1 running leaves room for a second build (job 3106: the third
+        slot is a quick job's); 3 running is `at limit 3 of 8 (<why>)`, a shop_full gate and no probe."""
+        why = "raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)"
+        self.limit(limit=3, why=why)
+        root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
+        self.busy(1)
+        self.assertEqual(self.serve.shop_full(), [])
+        got, out, err = self.tick()
+        self.assertEqual((got, out, err), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
+        self.sh.reset_mock()
+        self.busy(2)
+        self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [], "at its limit: never probed")
+        self.assertEqual(self.serve.SHOP_WHY["shopmac"], f"at limit 3 of 8 ({why})")
+        self.assertIn("shop_full:shopmac", (root / "jobs" / "044-b" / "queue-gates.txt").read_text().split())
+        self.assertEqual(self.job(root, "044-b")["stage"], "waiting")
+        with self.subTest("a workers.txt max under the stored limit caps it"):
+            self.workers("shopmac 2 owa,main\n")
+            self.busy(2)
+            self.project("mm", self.runall({"id": "044-b"}))
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(self.serve.SHOP_WHY["shopmac"], "at limit 2 of 2 (held at the ceiling 2 (workers.txt))")
+            self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        with self.subTest("no record yet: the start limit, 2"):
+            (self.base / "workers.txt").unlink()
+            (self.base / "shop-limit.json").unlink()
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(self.serve.SHOP_WHY["shopmac"], "at limit 2 of 8 (started at 2)")
+        with self.subTest("under unittest with no SCRUM_REGISTRY the real shop-limit.json is never read"), \
+                mock.patch.dict(os.environ), \
+                mock.patch.object(self.serve.shoplimit, "load", side_effect=AssertionError("read the real file")):
+            os.environ.pop("SCRUM_REGISTRY")
+            self.assertEqual(self.serve.shop_limits(), {})
+
+    def test_lowered_limit_stops_starts_only(self):
+        """Job 3098: a limit lowered to the floor, 2, under 3 running shop jobs only stops new starts: no job starts, nothing on
+        the shop is stopped or killed, and the 3 stay in stage cloud on the shop."""
+        why = "lowered to 1: free RAM 15% (under 20%)"
+        self.limit(limit=1, why=why, blocked={"2": time.time() + 1800})
+        root = self.project("mm", self.runall({"id": "043-a"}))
+        aa = self.busy(3)
+        with mock.patch("os.kill") as kill, mock.patch("os.killpg") as killpg:
+            self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [], "no shop.stop, no probe")
+        self.assertEqual((kill.call_args_list, killpg.call_args_list), ([], []))
+        self.assertEqual([(self.job(aa, f"01{i}-x")["stage"], self.job(aa, f"01{i}-x")["shop"]) for i in range(3)],
+                         [("cloud", "10"), ("cloud", "11"), ("cloud", "12")])
+        self.assertEqual(self.serve.SHOP_WHY["shopmac"], "at limit 2 of 8 (held at the floor 2 (quick job slot))")
+        self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
+
+    # --- job 3106: one slot of each worker's limit is reserved for a quick job ---
+    def fast(self, job_id, urgent=False, **extra):
+        """A queued fast launch with its own Likely file; urgent=True makes it a quick job."""
+        return self.queued(job_id, lane="fast", likely=[f"src/{job_id}.py"], **({"urgent": True} if urgent else {}), **extra)
+
+    def running_builds(self, n, name="aa", **extra):
+        """n running shop builds (light, not quick) in repo `name`, each with its own Likely file."""
+        return self.project(name, [{"id": f"01{i}-{name}", "stage": "cloud", "shop": f"1{i}", "account": "main",
+                                    "lane": "fast", "likely": [f"src/{name}{i}.py"], **extra} for i in range(n)])
+
+    def started(self, job_id, alias="shopmac"):
+        return (True, f"shop: mm: {job_id}: started on {alias} (pid 4242, account owa)\n", "")
+
+    def test_long_builds_never_take_the_quick_slot(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")
+        self.running_builds(2)
+        root = self.project("mm", [self.fast("050-b")])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.job(root, "050-b")["stage"], "spec")
+        self.assertEqual(self.serve.gate_entries(root, {"id": "050-b"})["shop_full:shopmac"],
+                         "shop_full:shopmac (its free slot is reserved for a quick job)")
+        self.assertIn("reserved for a quick job", self.serve.SHOP_WHY["shopmac"])
+        root = self.project("mm", [self.fast("050-b"), self.fast("060-q", urgent=True)])
+        self.assertEqual(self.tick(), self.started("060-q"))
+        self.assertEqual(self.job(root, "050-b")["stage"], "spec")
+
+    def test_quick_slot_holds_new_backlog_work(self):
+        self.running_builds(1)  # limit 2: the free slot is the quick one
+        root = self.project("mm", [], profile=AUTO)
+        (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.board.read_board(root)["jobs"], [])
+        with self.subTest("a quick job that turns out main-only never hands its slot to new work"):
+            root = self.project("mm", [self.fast("060-q", urgent=True)], profile=AUTO)
+            (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+            with mock.patch.object(self.board, "tag_runs_on", return_value="main"):
+                self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual([j["id"] for j in self.board.read_board(root)["jobs"]], ["060-q"])
+        with self.subTest("with the other slot free, the backlog item goes"):
+            self.project("aa", [])
+            root = self.project("mm", [], profile=AUTO)
+            (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+            self.assertEqual(self.tick(), self.started("001-reword-the-widget-label"))
+
+    def test_let_through_task_job_takes_the_quick_slot(self):
+        """No second rule for a task job: once shop_excluded lets it through, the reserve treats it as quick."""
+        self.running_builds(1)
+        root = self.project("mm", [self.queued("060-t", lane="task", urgent=True, likely=["src/t.py"])])
+        self.assertEqual(self.tick(), (False, "", ""), "a task job stays home today")
+        with mock.patch.object(self.board, "shop_excluded", return_value=False):
+            self.assertEqual(self.tick(), self.started("060-t"))
+        self.assertEqual(self.job(root, "060-t")["stage"], "cloud")
+
+    def test_each_worker_keeps_its_own_reserve(self):
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("050-b")])
+        self.assertEqual(self.serve.shop_full(), ["shopmac"])
+        self.assertEqual(self.tick(), self.started("050-b", "mac2"))
+        root = self.project("mm", [{"id": "050-b", "stage": "cloud", "shop": "4242", "worker": "mac2", "lane": "fast",
+                                    "likely": ["src/b.py"]}, self.fast("051-c")])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.serve.shop_full(), ["shopmac", "mac2"])
+        self.assertEqual(self.serve.shop_full(quick=True), [])
+        self.assertEqual(self.job(root, "051-c")["stage"], "spec")
+
+    def test_running_quick_job_leaves_a_build_slot(self):
+        """A quick job already running counts against the limit but not against the builds' share."""
+        self.running_builds(1, urgent=True)
+        self.project("mm", [self.fast("050-b")])
+        self.assertEqual(self.tick(), self.started("050-b"))
+
+    def test_quick_job_held_on_the_reserved_worker_leaves_builds_the_other(self):
+        """A quick job a failed step holds off shopmac never stops a build that only mac2 has room for."""
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        self.running_builds(1)
+        self.serve.SHOP_JOB_HOLD[("shopmac", "060-q")] = (time.time() + 600, "start")
+        self.serve.SHOP_JOB_HOLD[("mac2", "060-q")] = (time.time() + 600, "start")
+        self.project("mm", [self.fast("050-b"), self.fast("060-q", urgent=True)])
+        self.assertEqual(self.tick(), self.started("050-b", "mac2"))
+
+    def test_ceiling_one_has_no_reserve(self):
+        self.workers("shopmac 1 owa,main\n")
+        self.project("mm", [self.fast("050-b")])
+        self.assertEqual(self.tick(), self.started("050-b"))
+
+    def test_shop_room_file_omits_reserved_only_worker(self):
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        self.running_builds(1)
+        self.serve.write_shop_room()
+        self.assertEqual(self.room_file()["workers"], ["mac2"])
+
+    def since(self, secs):
+        """The play_queued stamp board.now() would have written `secs` ago."""
+        return datetime.fromtimestamp(time.time() - secs, timezone.utc).isoformat(timespec="seconds")
+
+    def test_quick_jobs_go_oldest_first_across_projects(self):
+        self.running_builds(1)  # one free slot
+        build = self.fast("040-b", play_queued=self.since(900))
+        newer = self.fast("060-q", urgent=True, play_queued=self.since(60))
+        older = self.fast("070-q", urgent=True, play_queued=self.since(600))
+        root = self.project("mm", [build, newer, older])
+        self.assertEqual(self.tick(), self.started("070-q"), "the older quick job, before an older build")
+        self.assertEqual([self.job(root, j)["stage"] for j in ("040-b", "060-q")], ["spec", "spec"])
+        with self.subTest("the same stamp: the lowest numeric id"):
+            at = self.since(300)
+            self.project("mm", [self.fast("1000-q", urgent=True, play_queued=at), self.fast("999-q", urgent=True, play_queued=at)])
+            self.assertEqual(self.tick(), self.started("999-q"))
+        with self.subTest("across projects: the oldest quick job's project has its pass first"):
+            self.sh.reset_mock()
+            self.project("mm", [self.fast("060-q", urgent=True, play_queued=self.since(60))])
+            self.project("nn", [self.fast("080-b", play_queued=self.since(900))])
+            self.project("oo", [self.fast("090-q", urgent=True, play_queued=self.since(600))])
+            shops = [(n, self.projects[n], self.projects[n] / "scrum") for n in ("nn", "mm", "oo")]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertTrue(self.serve.shop_tick_bg(shops))
+                self.join_shop_ticks()
+            self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["090-q"])
+
+    def test_main_tagged_quick_job_never_opens_the_reserved_slot(self):
+        """A held quick job marked Runs on: main never makes shopmac's reserved slot the pick: the build goes to mac2."""
+        self.workers("shopmac 2 owa,main\nmac2 2 owa,main\n")
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("050-b"),
+                                   self.fast("060-q", urgent=True, feature="Runs on: main\n\nFix the label typo\n")])
+        self.assertEqual(self.tick(), self.started("050-b", "mac2"))
+        self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+
+    def test_main_tagged_quick_job_never_orders_projects(self):
+        """An older quick job marked Runs on: main never puts its project ahead of one whose quick job the shop takes."""
+        self.project("mm", [self.fast("060-q", urgent=True, feature="Runs on: main\n\nFix the label typo\n",
+                                      play_queued=self.since(900)), self.fast("050-b")])
+        self.project("nn", [self.fast("070-q", urgent=True, play_queued=self.since(60))])
+        shops = [(n, self.projects[n], self.projects[n] / "scrum") for n in ("mm", "nn")]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(self.serve.shop_tick_bg(shops))
+            self.join_shop_ticks()
+        self.assertEqual(self.sh.start.call_args_list[0].args[1], "070-q")
+
+    def test_build_behind_a_main_only_quick_job_names_the_reserve(self):
+        """The one free slot is reserved and its quick job turns out main-only: the build still held says why."""
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("050-b"), self.fast("060-q", urgent=True)])
+        with mock.patch.object(self.board, "tag_runs_on", return_value="main"):
+            self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.serve.gate_entries(root, {"id": "050-b"}).get("shop_full:shopmac"),
+                         "shop_full:shopmac (its free slot is reserved for a quick job)")
+
+    def test_quick_job_respects_pause_and_worker_holds(self):
+        self.running_builds(1)
+        root = self.project("mm", [self.fast("060-q", urgent=True, paused=True)])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+        root = self.project("mm", [self.fast("060-q", urgent=True)])
+        holds = (("backoff", mock.patch.dict(self.serve.SHOP_RETRY_AT, {"shopmac": time.time() + 600})),
+                 ("cooled down", mock.patch.object(self.board, "cooling_down", side_effect=lambda alias=None: alias == "shopmac")),
+                 ("low disk", mock.patch.dict(self.serve.SHOP_STATS, {"value": [{"name": "shopmac", "free_disk_gb": 1}]})))
+        for why, hold in holds:
+            with self.subTest(why), hold:
+                self.assertEqual(self.tick(), (False, "", ""))
+                self.assertIn(why, self.serve.SHOP_WHY["shopmac"])
+                self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+        self.assertEqual(self.tick(), self.started("060-q"))
+
+    def test_full_worker_takes_no_quick_job(self):
+        """Job 3106: the reserved slot is inside the limit, so a worker running its limit takes no quick job either."""
+        self.running_builds(3)  # over the limit of 2: nothing is stopped, nothing more starts
+        root = self.project("mm", [self.fast("060-q", urgent=True)])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+        self.assertEqual((root / "jobs" / "060-q" / "queue-gates.txt").read_text(), "shop_full:shopmac\n")
+
+    def add_now(self, root, text):
+        """A dashboard or phone add with urgency Now on project mm, with this Mac out of RAM (setUp), joined to its pass."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code, reply = self.serve.Handler.route(None, "mm", root, "/backlog",
+                                                   {"op": "add", "text": text, "urgency": "now", "cooldown_bypass": True})
+            self.join_shop_ticks()
+        return code, reply, out.getvalue()
+
+    def test_urgent_add_sends_quick_job_on_full_of_builds_shop(self):
+        self.running_builds(1)  # limit 2: every slot a build may take is filled
+        root = self.project("mm", [self.fast("040-b")])
+        for lane in ("standard", None):
+            with self.subTest("an add that is not quick runs no pass", lane=lane):
+                self.add_now(root, "Rebuild the whole label page" + (f"\nLane: {lane}" if lane else ""))
+                self.assertEqual(self.calls(), [])
+        code, reply, out = self.add_now(root, "Fix the label typo\nLane: fast")
+        self.assertEqual(code, 202)
+        self.assertIn("held", reply)
+        self.assertEqual(out, f"shop: mm: {reply['id']}: started on shopmac (pid 4242, account owa)\n")
+        self.assertEqual(self.job(root, reply["id"])["stage"], "cloud")
+        self.assertEqual(self.job(root, "040-b")["stage"], "spec")
+
+    def test_urgent_add_lets_an_older_quick_job_go_first(self):
+        """The add's pass covers every project, so another project's older quick job takes the one free slot."""
+        self.running_builds(1, name="bb")  # limit 2: one slot free, the quick one
+        aa = self.project("aa", [self.fast("060-q", urgent=True, play_queued=self.since(600))])
+        mm = self.project("mm", [])
+        code, reply, out = self.add_now(mm, "Fix the label typo\nLane: fast")
+        self.assertEqual(code, 202)
+        self.assertEqual(out, "shop: aa: 060-q: started on shopmac (pid 4242, account owa)\n")
+        self.assertEqual(self.job(aa, "060-q")["stage"], "cloud")
+        self.assertEqual(self.job(mm, reply["id"])["stage"], "spec")
+
+    def test_urgent_add_naming_a_main_only_term_stays_home(self):
+        """The reply's Main Mac only note holds: the job is tagged main before any pass, so Jev is never asked and
+        the shop never takes it."""
+        root = self.project("mm", [])
+        with mock.patch.object(self.board, "main_only_terms", return_value=["Messages"]), \
+                mock.patch.object(self.board, "jev_main_only", return_value=False) as jev:
+            code, reply, out = self.add_now(root, "Fix the error messages on the signup form\nLane: fast")
+            self.assertEqual(self.tick()[0], False)
+        self.assertEqual((code, out), (202, ""))
+        self.assertEqual(reply["note"], "Main Mac only: it needs Messages, which the shop Mac cannot run. "
+                                        "It starts when this Mac has room.")
+        self.assertNotIn("the shop Mac takes it", reply["held"])
+        self.assertEqual((self.job(root, reply["id"])["stage"], self.job(root, reply["id"])["runs_on"]), ("spec", "main"))
+        jev.assert_not_called()
+
+    def test_quick_job_skips_simple_hold_and_unknown_files(self):
+        unknown = {"id": "010-u", "stage": "cloud", "shop": "11", "account": "main", "lane": "fast"}  # names no file
+        self.project("aa", [unknown])
+        root = self.project("mm", [self.queued("050-b", lane="fast")])
+        self.assertEqual(self.tick(), (False, "", ""), "a build with unknown files waits on a running job")
+        root = self.project("mm", [self.queued("060-q", lane="simple", urgent=True)])  # no gate held 900 s, no spec.md
+        self.assertEqual(self.tick(), self.started("060-q"))
+        with self.subTest("its files known, the running job's unknown"):
+            root = self.project("mm", [self.queued("061-q", lane="fast", urgent=True, likely=["src/a.py"])])
+            self.assertEqual(self.tick(), self.started("061-q"))
+        with self.subTest("its files unknown, the running job's known"):
+            self.project("aa", [{**unknown, "likely": ["src/a.py"]}])
+            self.project("mm", [{"id": "010-h", "stage": "cloud", "likely": ["src/a.py"]},
+                                self.queued("062-q", lane="fast", urgent=True)])
+            self.assertEqual(self.tick(), self.started("062-q"))
+        with self.subTest("a shared path still holds it"):
+            self.project("aa", [])
+            root = self.project("mm", [{"id": "010-h", "stage": "cloud", "likely": ["src/a.py"]},
+                                       self.queued("063-q", lane="fast", urgent=True, likely=["src/a.py"])])
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual((root / "jobs" / "063-q" / "queue-gates.txt").read_text(), "shop_busy_files:010-h\n")
+
+    def test_machine_status_shop_limit(self):
+        """Job 3098: each refresh's shop_limit_tick leaves its view, and each machine_status shop entry whose worker is
+        in it carries "limit": {"limit", "ceiling", "running", "why", "since"} (the dashboard's jobs <running>/<limit>):
+        shoplimit.current's limit and why under the workers.txt max, that worker's running shop jobs and when the limit
+        last moved (None when unreadable). The 2 s poll itself reads no file and no board (one read of every board.json
+        took 330 ms here). Before the first tick, and for an entry whose name left workers.txt, there is no "limit"."""
+        s = self.serve
+        self.workers("shopmac 8 owa,main\nmac2 2 main\nmac3 4 main\nmac4 1 main\n")  # mac4: no record; gone: not a worker
+        self.stats_state()
+        why = "raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)"
+        self.limit(limit=3, why=why, since=1000.0)
+        self.limit("mac2", limit=4, why="raised to 4: 10 min with room (RAM 70% free, CPU 20%, swap 0%)", since=2000.0)
+        self.limit("mac3", limit=1, why="lowered to 1: free RAM 15% (under 20%)", since="x")
+        self.limit("gone", limit=2, why="started at 2")
+        self.busy(2)
+        bb = [{"id": "020-y", "stage": "cloud", "shop": "20", "account": "main", "worker": "mac2"},
+              {"id": "021-y", "stage": "done", "shop": "21", "account": "main"}]
+        self.project("bb", bb)
+        entry = lambda name: {"name": name, "free_ram_pct": 40.0, "cpu_load_pct": 10.0, "cpu_cores": 4, "at": 1000.0}
+        stats = [entry(n) for n in ("shopmac", "mac2", "mac3", "mac4", "gone")]
+
+        def status():
+            with mock.patch.object(s, "shop_stats", return_value=stats), \
+                    mock.patch.object(s, "machine_history", return_value={}), \
+                    mock.patch.object(s.board, "shop_jobs_by_worker", side_effect=AssertionError("read the boards")), \
+                    mock.patch.object(s.shoplimit, "load", side_effect=AssertionError("read shop-limit.json")):
+                return [(e["name"], e.get("limit"), "limit" in e) for e in s.machine_status()["shop"]]
+
+        self.assertEqual(status(), [(n, None, False) for n in ("shopmac", "mac2", "mac3", "mac4", "gone")],
+                         "before the first tick")
+        t0 = time.time()
+        down = {a: (255, "") for a in ("shopmac", "mac2", "mac3", "mac4")}  # unreachable: every limit holds
+        with mock.patch.object(s.time, "time", return_value=t0):
+            self.assertEqual(self.refresh(down), ("shop limit: mac2 4 -> 2: held at the ceiling 2 (workers.txt)\n"
+                                                  "shop limit: mac3 1 -> 2: held at the floor 2 (quick job slot)\n"
+                                                  "shop limit: mac4 - -> 1: started at 1\n", ""))
+        self.assertEqual(status(), [
+            ("shopmac", {"limit": 3, "ceiling": 8, "running": 2, "why": why, "since": 1000.0}, True),
+            ("mac2", {"limit": 2, "ceiling": 2, "running": 1, "why": "held at the ceiling 2 (workers.txt)", "since": t0}, True),
+            ("mac3", {"limit": 2, "ceiling": 4, "running": 0, "why": "held at the floor 2 (quick job slot)", "since": t0},
+             True),
+            ("mac4", {"limit": 1, "ceiling": 1, "running": 0, "why": "started at 1", "since": t0}, True),
+            ("gone", None, False)])
+        self.assertEqual(stats, [entry(n) for n in ("shopmac", "mac2", "mac3", "mac4", "gone")], "the cached list is never edited")
+        with self.subTest("the next tick's running counts land"):
+            self.project("bb", bb + [{"id": "022-y", "stage": "cloud", "shop": "22", "account": "main", "worker": "mac3"}])
+            with mock.patch.object(s.time, "time", return_value=t0 + 30):
+                self.assertEqual(self.refresh(down), ("", ""))
+            self.assertEqual([(n, lim and lim["running"]) for n, lim, _ in status()],
+                             [("shopmac", 2), ("mac2", 1), ("mac3", 1), ("mac4", 0), ("gone", None)])
 
     def test_second_worker_when_first_full(self):
         self.workers("shopmac 2 owa,main\nnewmac 1 main\n")
@@ -1026,6 +1500,176 @@ class ShopTickTest(unittest.TestCase):
                 self.assertIs(self.tick()[0], True)
                 self.assertEqual(self.job(root, "043-a")["worker"], "shopmac", "the first shop_worker() worker, as before")
 
+    def test_tunnel_marker_missing_notes_shop_full_gate(self):
+        """Job 2924: a tunnel project with no fresh marker is refused by shop_project_excluded, yet its held job still
+        gets `shop_full:<alias>` for each full worker (else `shop_no_tunnel:<port>`) and nothing is sent."""
+        self.workers("shopmac 1 owa,main\n")
+        profile = "# Project\n- Test: x\n- Notes: docker compose for Postgres\n- Shop database: tunnel 5434\n"
+        root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b", "runs_on": "main"}), profile=profile)
+        self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "worker": "shopmac"}])
+        gates = lambda j: (root / "jobs" / j / "queue-gates.txt").read_text() if (root / "jobs" / j / "queue-gates.txt").exists() else None
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(gates("043-a"), "shop_full:shopmac\n")
+        self.assertIsNone(gates("044-b"), "Runs on main: no shop wait")
+        self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
+        with self.subTest("no full worker: shop_no_tunnel:<port>"):
+            self.project("aa", [])
+            root = self.project("mm", self.runall({"id": "043-a"}), profile=profile)
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual(gates("043-a"), "shop_no_tunnel:5434\n")
+            self.assertEqual(self.calls(), [])
+
+    def test_live_board_ops_job_stays_home(self):
+        """Job 3121: a held ops job naming the live board (needs-human, board.json, jobs/) is out of shop_held_pool, never
+        sent, and fits() refuses a backlog item with that text, so cmd_next(shop=) skips it."""
+        terms = mock.patch.object(self.board, "main_only_terms", return_value=[])  # the real notes list `Kind: ops-data` as main-only
+        terms.start()
+        self.addCleanup(terms.stop)
+        root = self.project("mm", self.runall(
+            {"id": "043-a", "feature": "Kind: ops-data\nClear the needs-human list\n"},
+            {"id": "044-b", "feature": "Kind: ops-data\nEdit board.json by hand\n"},
+            {"id": "045-c", "feature": "Kind: ops-content\nAudit the jobs/ folder\n"},
+            {"id": "046-d", "feature": "Kind: ops-data\nTidy the vendor sheet\n", "likely": ["src/a.py"]},
+            {"id": "047-e", "feature": "Fix the board layout\n"}))
+        (root / "jobs" / "046-d" / "spec.md").write_text("# Spec\nRead jobs/ for the counts.\n")
+        self.assertEqual([j["id"] for j in self.serve.shop_held_pool("mm", root, self.board.read_board(root)["jobs"])], ["047-e"])
+        self.assertEqual(self.tick(), self.started("047-e"))
+        self.assertEqual({i: self.job(root, i)["stage"] for i in ("043-a", "044-b", "045-c", "046-d")}, {i: "waiting" for i in ("043-a", "044-b", "045-c", "046-d")})
+        root = self.project("mm", [], profile=AUTO)
+        (root / "backlog.md").write_text("# Backlog\n- [ ] Kind: ops-data Clear the needs-human list\n")
+        seen = []
+        with mock.patch.object(self.board, "cmd_next", side_effect=lambda r, shop=None, **kw: seen.append(shop) or {"id": None}):
+            self.assertEqual(self.tick(), (False, "", ""))
+        fits = seen[0]
+        self.assertFalse(fits({"text": "Kind: ops-data Clear the needs-human list"}))
+        self.assertTrue(fits({"text": "Kind: ops-data Tidy the vendor sheet"}))
+        self.assertTrue(fits({"text": "Fix the board layout"}))
+
+    def test_ops_job_not_naming_board_still_goes_to_shop(self):
+        """Job 3121: an ops job that names none of the live-board words, and a code job naming `board`, are still sent."""
+        terms = mock.patch.object(self.board, "main_only_terms", return_value=[])  # the real notes list `Kind: ops-data` as main-only
+        terms.start()
+        self.addCleanup(terms.stop)
+        root = self.project("mm", self.runall({"id": "043-a", "feature": "Kind: ops-data\nTidy the vendor sheet\n"}))
+        self.assertEqual(self.tick(), self.started("043-a"))
+        root = self.project("mm", self.runall({"id": "044-b", "feature": "Fix the board layout\n"}))
+        self.assertEqual(self.tick(), self.started("044-b"))
+
+    def test_stale_tunnel_gate_names_reason(self):
+        """Job 3121: a stale tunnel marker sends nothing; each held job's gate text names each worker's reason."""
+        self.workers("shopmac 2 owa,main\nmini2 2 owa,main\nmini3 2 owa,main\n")
+        profile = "# Project\n- Test: x\n- Notes: docker compose for Postgres\n- Shop database: tunnel 5434\n"
+        root = self.project("mm", self.runall({"id": "043-a"}), profile=profile)
+        (self.base / "shop-tunnel-5434-shopmac.err").write_text("first\nssh: connect refused\n\n")
+        (self.base / "shop-tunnel-5434-mini2.err").write_text("")
+        with mock.patch.object(self.serve, "shop_tunnel_aliases", return_value=["shopmac", "mini2"]):
+            self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [])
+        cur = json.loads((root / "jobs" / "043-a" / "current-gates.json").read_text())
+        self.assertEqual(cur["shop_no_tunnel:5434"]["text"], "shop_no_tunnel:5434 (shopmac: ssh: connect refused; "
+                         "mini2: worker down; mini3: not wanted)")
+        self.assertEqual((root / "jobs" / "043-a" / "queue-gates.txt").read_text(), "shop_no_tunnel:5434\n")
+
+    def slow_tick(self, root_jobs, secs, **patches):
+        """shop_tick over a pool, with shop_worker stubbed to cost `secs` of a fake clock; (result, Watchdog log calls)."""
+        self.project("mm", root_jobs)
+        clock = [1000.0]
+
+        def slow_worker(quick=False):
+            clock[0] += secs
+            return iter([])
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve, "shop_worker", side_effect=slow_worker), \
+                mock.patch.object(self.board, "log_process") as log:
+            got = self.tick()
+        return got, log.call_args_list
+
+    def test_slow_shop_worker_named_in_slow_step_log(self):
+        got, logged = self.slow_tick(self.runall({"id": "043-a"}), 40)
+        self.assertEqual(got[0], False)
+        self.assertEqual(logged, [mock.call("Watchdog", "slow step", step="shop_tick", call="shop_worker", project="mm",
+                                            secs=40, n=1, total=40)])
+        self.assertNotIn("shop_tick", self.serve.TIMED_STEPS)
+
+    def test_fast_pass_logs_no_slow_step(self):
+        got, logged = self.slow_tick(self.runall({"id": "043-a"}), 1)
+        self.assertEqual(logged, [])
+        with self.subTest("early returns end through log_slowest too"):
+            with mock.patch.object(self.serve, "log_slowest") as ls:
+                self.project("mm", [])
+                self.tick()
+                self.project("mm", self.runall({"id": "043-a"}), profile="# Project\n- Test: x\n- Git: none\n")
+                self.tick()
+            self.assertEqual(ls.call_count, 2)
+
+    def test_failed_step_still_logs_slowest_call(self):
+        """Job 3121: an exception in a step still logs the slowest call; a failed dispatch step has its seconds in calls."""
+        self.project("mm", self.runall({"id": "043-a"}))
+        clock = [1000.0]
+
+        def slow_md_sync(alias=None):
+            clock[0] += 40
+            return False
+        self.sh.md_sync.side_effect = slow_md_sync
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.board, "log_process") as log:
+            self.assertEqual(self.tick()[0], False)
+        self.assertEqual(log.call_args_list, [mock.call("Watchdog", "slow step", step="shop_tick", call="md_sync",
+                                                        project="mm", secs=40, n=1, total=40)])
+        self.sh.md_sync.side_effect = None
+        clock[0] = 1000.0
+        self.serve.SHOP_RETRY_AT.clear()
+        self.serve.SHOP_JOB_HOLD.clear()
+        self.project("mm", self.runall({"id": "043-a"}))
+
+        def boom(quick=False):
+            clock[0] += 40
+            raise RuntimeError("boom")
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve, "shop_worker", side_effect=boom), \
+                mock.patch.object(self.board, "log_process") as log:
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.assertEqual(log.call_args_list, [mock.call("Watchdog", "slow step", step="shop_tick", call="shop_worker",
+                                                        project="mm", secs=40, n=1, total=40)])
+
+    def test_tunnel_aliases_cover_every_worker_while_the_project_has_held_work(self):
+        """Job 2941: a held job and a full shopmac keep shopmac (and every shop.workers() alias) in shop_tunnel_aliases, so
+        the marker stays fresh before room appears; with no held work the list is today's (held shop jobs, then room)."""
+        self.workers("shopmac 1 owa,main\nmini2 2 owa,main\n")
+        profile = "# Project\n- Test: x\n- Notes: docker compose for Postgres\n- Shop database: tunnel 5434\n"
+        root = self.project("mm", self.runall({"id": "043-a"}), profile=profile)
+        self.project("aa", [{"id": "010-x", "stage": "cloud", "shop": "11", "account": "main", "worker": "shopmac"}])
+        with mock.patch.object(self.serve.board, "shop_room_workers", return_value=["mini2"]):
+            self.assertEqual(self.serve.shop_tunnel_aliases(root, "mm"), ["mini2", "shopmac"])
+            self.assertEqual(self.serve.shop_tunnel_aliases(root), ["mini2"], "no project name: today's list")
+            root = self.project("mm", [], profile=profile)
+            self.assertEqual(self.serve.shop_tunnel_aliases(root, "mm"), ["mini2"], "no held work: today's list")
+
+    def test_shop_tick_docstring_names_tunnel_branch(self):
+        """Job 2936: shop_tick's docstring names the tunnel-marker branch and both gates it gives the held jobs."""
+        doc = self.serve.shop_tick.__doc__
+        self.assertIn("shop_no_tunnel", doc)
+        self.assertIn("shop_full", doc)
+        self.assertIn("stale or missing", doc)
+
+    def test_shop_pool_filter_shared(self):
+        """Job 2936: the tunnel-marker branch and the main pool both call shop_held_pool; neither repeats the filter."""
+        import inspect
+        src = inspect.getsource(self.serve.shop_pass)
+        self.assertEqual(src.count("shop_held_pool("), 2)
+        self.assertNotIn("board.shop_excluded(", src)
+
+    def test_shop_held_pool_skips_paused_setup_excluded(self):
+        """Job 2936: shop_held_pool keeps a waiting child and drops a paused, a setup-pending and a simple job."""
+        root = self.project("mm", self.runall(
+            {"id": "043-a"}, {"id": "044-b", "paused": True}, {"id": "045-c", "setup": "pending"},
+            {"id": "046-d", "feature": "Lane: simple\nFix the widget\n"}))
+        jobs = self.board.read_board(root)["jobs"]
+        got = [j["id"] for j in self.serve.shop_held_pool("mm", root, jobs)]
+        self.assertEqual(got, ["043-a"])
+
     def test_worker_account_list_limits_pick(self):
         (self.owa / "limit_until").write_text(f"{int(time.time()) + 3600}\n")  # pick_account names only main
         self.workers("solo 1 owa\nnewmac 2 main,owa\n")
@@ -1076,20 +1720,25 @@ class ShopTickTest(unittest.TestCase):
     def test_clone_failure_holds_the_job_not_the_worker(self):
         """Job 2195: job A's clone fails on shopmac every pass; A waits there with a shop_step_failed gate, B goes to
         the worker the next tick, and A is tried again once SHOP_RETRY_EVERY has passed."""
-        # a loaded run can take over SHOP_SLOW_TICK for a pass, and the slow pass's extra `steps` stderr line breaks the exact stderr checks
+        # a loaded run can take over SHOP_SLOW_TICK for a pass, and the slow pass's extra `steps` line is a shop: mm: line too
         slow = mock.patch.object(self.serve, "SHOP_SLOW_TICK", float("inf"))
         slow.start()
         self.addCleanup(slow.stop)
         root = self.project("mm", self.runall({"id": "043-a"}, {"id": "044-b"}))
         self.sh.clone.side_effect = lambda project, url, alias: (False, "not a fast-forward")
+
+        def tick():  # redirected streams are process-wide: another thread's output can land in them, so compare only shop: mm: lines
+            got, *streams = self.tick()
+            return (got, *("".join(l for l in s.splitlines(True) if l.startswith("shop: mm:")) for s in streams))
+
         t0 = time.time()
-        self.assertEqual(self.tick(), (False, "", "shop: mm: 043-a: clone failed on shopmac: not a fast-forward\n"))
+        self.assertEqual(tick(), (False, "", "shop: mm: 043-a: clone failed on shopmac: not a fast-forward\n"))
         self.assertEqual(self.serve.SHOP_RETRY_AT, {}, "the worker is not backed off")
         self.backed_off(t0, job="043-a")
         self.sh.reset_mock()
         self.sh.clone.side_effect = None
         self.sh.clone.return_value = (True, "")
-        self.assertEqual(self.tick(), (True, "shop: mm: 044-b: started on shopmac (pid 4242, account owa)\n", ""))
+        self.assertEqual(tick(), (True, "shop: mm: 044-b: started on shopmac (pid 4242, account owa)\n", ""))
         self.assertEqual(self.job(root, "044-b")["worker"], "shopmac")
         self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
         gates = (root / "jobs" / "043-a" / "queue-gates.txt").read_text()
@@ -1102,7 +1751,7 @@ class ShopTickTest(unittest.TestCase):
             board = json.loads((root / "board.json").read_text())
             next(j for j in board["jobs"] if j["id"] == "044-b")["stage"] = "done"  # B finished: no overlap holds A
             (root / "board.json").write_text(json.dumps(board))
-            self.assertEqual(self.tick(), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
+            self.assertEqual(tick(), (True, "shop: mm: 043-a: started on shopmac (pid 4242, account owa)\n", ""))
             self.assertEqual(self.serve.SHOP_JOB_HOLD, {})
 
     def test_setup_failure_still_backs_off_the_worker(self):
@@ -1261,6 +1910,7 @@ class ShopTickTest(unittest.TestCase):
         the shop Mac's start is the only one."""
         os.environ["SCRUM_FREE_RAM"] = "100"  # this Mac has room (setUp's env patch restores it)
         self.addCleanup(self.serve.ORPHAN_RESPAWN.pop, "nn/043-a", None)
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         release, blocked = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
@@ -1322,14 +1972,13 @@ class ShopTickTest(unittest.TestCase):
         plain = "# Project\n- Test: x\n"
         cases = {
             "paused child": (plain, self.runall({"id": "043-a", "paused": True})),
-            "lilguy child": (plain, self.runall({"id": "043-a", "feature": "Lane: lilguy\n\nFix the widget\n"})),
+            "simple child": (plain, self.runall({"id": "043-a", "feature": "Lane: simple\n\nFix the widget\n"})),
             "inline lane, fit, run-all parent": (plain, self.runall({"id": "043-a", "fit": True,
-                                                 "feature": "Fix it. Lane: lilguy (tiny)\n"})),
+                                                 "feature": "Fix it. Lane: simple (tiny)\n"})),
             "fit true under run-all": (plain, self.runall({"id": "043-a", "fit": True})),
             "setup pending launch": (plain, [self.queued(setup="pending")]),
             "digest proposals": (plain, self.runall({"id": "043-a", "feature": "Apply scrum/digests/012/proposals.json\n"})),
             "queued approve": (plain, [self.queued(action="approve")]),
-            "base branch": ("# Project\n- Base branch: dev\n- Test: x\n", self.runall({"id": "043-a"})),
             "docker": ("# Project\n- Dev command: DOCKER compose up\n", self.runall({"id": "043-a"})),
         }
         for why, (profile, jobs) in cases.items():
@@ -1343,6 +1992,16 @@ class ShopTickTest(unittest.TestCase):
         with self.subTest("control: a plain child goes"):
             root = self.project("mm", self.runall({"id": "043-a"}))
             self.assertIs(self.tick()[0], True)
+
+    def test_base_branch_project_dispatches_and_clones_its_base_branch(self):
+        """Job 2949: a Base branch line no longer keeps a job home; its clone is asked for that branch, a plain project's for none."""
+        self.project("mm", self.runall({"id": "043-a"}), "# Project\n- Base branch: dev\n- Test: x\n")
+        self.assertIs(self.tick()[0], True)
+        self.assertEqual([c.kwargs.get("branch") for c in self.sh.mock_calls if c[0] == "clone"], ["dev"])
+        self.sh.reset_mock()
+        self.project("mm", self.runall({"id": "043-a"}))
+        self.assertIs(self.tick()[0], True)
+        self.assertEqual([c.kwargs.get("branch") for c in self.sh.mock_calls if c[0] == "clone"], [None])
 
     def test_lowest_id_first(self):
         root = self.project("mm", [self.queued("1000-late")] + self.runall({"id": "999-b"}, {"id": "998-a"}))
@@ -1406,6 +2065,7 @@ class ShopTickTest(unittest.TestCase):
 
     # --- criterion 4: the steps and the mark ---
     def test_dispatch_marks_job_cloud_with_pid_and_account(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         with self.subTest("waiting child"):
             root = self.project("mm", self.runall({"id": "043-a", "likely": ["src/a.py"]}, {"id": "044-b"}))
             got, out, err = self.tick()
@@ -1443,24 +2103,24 @@ class ShopTickTest(unittest.TestCase):
                 self.assertNotIn(gone, job)
 
     def test_new_work_claim_writes_points_header(self):
-        """job 1586: the shop's throwaway board has no backlog item for lilguy-fit, so feature.md carries Points:."""
+        """job 1586: the shop's throwaway board has no backlog item for simple-fit, so feature.md carries Points:."""
         root = self.project("mm", [], profile=AUTO)
         (root / "backlog.md").write_text("# Backlog\n- [ ] [2] Reword the widget label\n- [ ] Unsized other thing\n")
         got, out, err = self.tick()
         self.assertEqual((got, err), (True, ""))
         job_id = self.board.read_board(root)["jobs"][0]["id"]
         self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
-                         "Reword the widget label\nLane: lilguy\nPoints: 2\n")  # job 2200: 2 points, fits lilguy
+                         "Reword the widget label\nLane: simple\nPoints: 2\n")  # job 2200: 2 points, fits simple
 
-    def test_new_work_claim_pins_lilguy_on_home_fit(self):
-        """job 2200: a fit-true claim with no Lane: line gets `Lane: lilguy` after feature.md's first line."""
+    def test_new_work_claim_pins_simple_on_home_fit(self):
+        """job 2200: a fit-true claim with no Lane: line gets `Lane: simple` after feature.md's first line."""
         root = self.project("mm", [], profile=AUTO)
         (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
         got, out, err = self.tick()
         self.assertEqual((got, err), (True, ""))
         job_id = self.board.read_board(root)["jobs"][0]["id"]
         self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
-                         "Reword the widget label\nLane: lilguy\nPoints: 1\n")
+                         "Reword the widget label\nLane: simple\nPoints: 1\n")
         self.assertEqual(self.sh.start.call_args.args[1], job_id, "dispatch still runs")
 
     def test_new_work_claim_leaves_feature_on_home_not_fit(self):
@@ -1472,20 +2132,22 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
                          "Reword the billing widget label\nPoints: 1\n")
 
-    def test_runall_child_claim_pins_lilguy_only_when_fit(self):
-        """job 2366: a Run-all child dispatched with no Lane: line gets Lane: lilguy when its home verdict is fit."""
-        for name, fit, want in (("mm", True, "Reword src/a.py label\nLane: lilguy\n"), ("nn", False, "Reword src/a.py label\n")):
+    def test_runall_child_claim_pins_simple_only_when_fit(self):
+        """job 2366: a Run-all child dispatched with no Lane: line gets Lane: simple when its home verdict is fit."""
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
+        for name, fit, want in (("mm", True, "Reword src/a.py label\nLane: simple\n"), ("nn", False, "Reword src/a.py label\n")):
             with self.subTest(fit=fit):
                 root = self.project(name, self.runall({"id": "043-a", "feature": "Reword src/a.py label\n", "likely": ["src/a.py"]}))
-                with mock.patch.object(self.board, "cmd_lilguy_fit", return_value={"fit": fit, "why": "x"}):
+                with mock.patch.object(self.board, "cmd_simple_fit", return_value={"fit": fit, "why": "x"}):
                     got, out, err = self.tick(name)
                 self.assertEqual((got, err), (True, ""))
                 self.assertEqual((root / "jobs" / "043-a" / "feature.md").read_text(), want)
 
-    def test_queued_launch_pins_lilguy_only_when_fit_and_unlaned(self):
-        """job 2695: a held queued `start` launch (not a child) gets Lane: lilguy when fit and it has no Lane line;
+    def test_queued_launch_pins_simple_only_when_fit_and_unlaned(self):
+        """job 2695: a held queued `start` launch (not a child) gets Lane: simple when fit and it has no Lane line;
         a Lane line already there (heavy, so its own test: one heavy job per worker) stays."""
-        cases = (("mm", True, "Reword src/a.py label\n", "Reword src/a.py label\nLane: lilguy\n"),
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
+        cases = (("mm", True, "Reword src/a.py label\n", "Reword src/a.py label\nLane: simple\n"),
                  ("nn", False, "Reword src/a.py label\n", "Reword src/a.py label\n"))
         self.queued_launch_feature(cases)
 
@@ -1497,20 +2159,20 @@ class ShopTickTest(unittest.TestCase):
         for name, fit, feature, want in cases:
             with self.subTest(name=name, fit=fit):
                 root = self.project(name, [self.queued("050-q", feature=feature)])
-                with mock.patch.object(self.board, "cmd_lilguy_fit", return_value={"fit": fit, "why": "x"}):
+                with mock.patch.object(self.board, "cmd_simple_fit", return_value={"fit": fit, "why": "x"}):
                     got, out, err = self.tick(name)
                 self.assertEqual((got, err), (True, ""))
                 self.assertEqual((root / "jobs" / "050-q" / "feature.md").read_text(), want)
 
     def test_new_work_claim_fit_error_never_stops_dispatch(self):
         for exc in (RuntimeError("boom"), SystemExit("no such job")):
-            with self.subTest(type(exc).__name__), mock.patch.object(self.board, "cmd_lilguy_fit", side_effect=exc):
+            with self.subTest(type(exc).__name__), mock.patch.object(self.board, "cmd_simple_fit", side_effect=exc):
                 root = self.project("mm", [], profile=AUTO)
                 (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
                 self.sh.reset_mock()
                 got, out, err = self.tick()
                 self.assertIs(got, True)
-                self.assertIn("lilguy-fit failed", err)
+                self.assertIn("simple-fit failed", err)
                 job_id = self.sh.start.call_args.args[1]
                 self.assertEqual((root / "jobs" / job_id / "feature.md").read_text(),
                                  "Reword the widget label\nPoints: 1\n")
@@ -1629,6 +2291,7 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.serve.SHOP_RETRY_AT, {}, "a retry that worked is no failure: no backoff")
 
     def test_dirty_clone_not_stashed_while_clone_busy(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         for busy in ({"worker": "shopmac"}, {}):  # no worker field: shopmac
             with self.subTest(busy=busy):
                 self.clear_holds()
@@ -1668,6 +2331,7 @@ class ShopTickTest(unittest.TestCase):
 
     def test_dirty_clone_stashed_while_another_project_runs_there(self):
         """Job 2252: a session in another project's clone never keeps this clone dirty."""
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         for busy in ({"worker": "shopmac"}, {}):  # no worker field: shopmac
             with self.subTest(busy=busy):
                 self.clear_holds()
@@ -2293,6 +2957,180 @@ class ShopTickTest(unittest.TestCase):
                 job = self.job(root, "050-x")
                 self.assertEqual((job["stage"], job["reason"]), ("aborted", "requeue: shop session ended without a PR"))
 
+    # --- job 3137: a failed shop session or a timed-out dispatch step lowers the worker's limit ---
+    def seed_limit(self, alias="shopmac", limit=3):
+        """shop-limit.json (beside SCRUM_REGISTRY) holding `alias` at `limit`, last lowered long ago."""
+        path = self.board.shop_limit_path()
+        path.write_text(json.dumps({alias: {"limit": limit, "since": 1.0, "why": "seed", "at": 1.0, "peak": limit,
+                                            "blocked": {}}}))
+        return path
+
+    def stored(self, alias="shopmac"):
+        return json.loads(self.board.shop_limit_path().read_text()).get(alias, {})
+
+    def cloud_out(self, **kw):
+        """cloud(): (stderr, stdout)."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            err = self.cloud(**kw)
+        return err, out.getvalue()
+
+    def test_unfinished_shop_session_lowers_the_limit(self):
+        self.workers("shopmac 4 owa,main\nmac2 4 main\n")
+        for why in ("abort", "brought home"):
+            with self.subTest(why):
+                self.serve.CLOUD_LAST.clear()
+                path = self.seed_limit("mac2", 3)
+                root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa",
+                                           "worker": "mac2"}])
+                self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+                prs = [self.pr("050-x", 11)] if why == "brought home" else []
+                with mock.patch.object(self.board, "gh_api", side_effect=lambda repo, ep, *f: {} if f else prs), \
+                        mock.patch.object(self.board, "cloud_worktree", return_value="/wt"), \
+                        mock.patch.object(self.board, "artifacts_pushed", return_value=True):
+                    err, out = self.cloud_out(project="mmproj")
+                self.assertEqual(err, "")
+                if why == "abort":
+                    self.assertEqual(self.job(root, "050-x")["stage"], "aborted")
+                else:
+                    self.assertEqual(self.job(root, "050-x")["stage"], "spec")
+                self.assertRegex(out, r"^shop limit: mac2 3 -> 2: lowered to 2: mmproj job 050-x ended unfinished\n$")
+                state = self.stored("mac2")
+                self.assertEqual((state["limit"], state["why"]), (2, "lowered to 2: mmproj job 050-x ended unfinished"))
+                self.assertEqual(list(state["blocked"]), ["3"])
+                with mock.patch.object(self.board, "gh_api", return_value=[]):
+                    err, out = self.cloud_out(now=time.time() + 400)  # a later tick: the job is not stage cloud
+                self.assertEqual((err, out, self.stored("mac2")["limit"]), ("", "", 2))
+
+    def test_unfinished_job_without_a_worker_counts_against_the_default_alias(self):
+        self.seed_limit("shopmac", 3)
+        self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"}])
+        self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+        with mock.patch.object(self.board, "gh_api", return_value=[]):
+            err, out = self.cloud_out()
+        self.assertEqual(out, "shop limit: shopmac 3 -> 2: lowered to 2: mm job 050-x ended unfinished\n")
+
+    def test_deliberate_and_account_ends_keep_the_limit(self):
+        cases = [
+            ("merged PR", "Done\n", [], {"sync": "done"}),
+            ("needs-human PR", "Done\n", [], {"sync": "needs-human"}),
+            ("usage limit", "Working\nYou've hit your limit\n", [], {}),
+            ("subscription refusal", "Working\nClaude Code can't use your Claude subscription, usually because x\n", [], {}),
+            ("brought home on a usage limit", "Working\nYou've hit your limit\n", [], {"sync": "spec"}),
+            ("closed on purpose", "obsolete: nothing left to do\n", [], {}),
+            ("requeue line", "Stopping\nrequeue: needs the main Mac\n\n", [], {}),
+            ("still running", None, [], {}),
+            ("parked", "Session over\n", [], {"reason": "parked for cool down; resumes when cool down ends"}),
+        ]
+        for why, tail, prs, extra in cases:
+            with self.subTest(why):
+                self.serve.CLOUD_LAST.clear()
+                self.seed_limit("shopmac", 3)
+                extra = dict(extra)
+                stage = extra.pop("sync", None)
+                self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa", **extra}])
+                self.sh.ended.side_effect = lambda *a, **kw: tail
+
+                def sync(r, ended=(), stage=stage):  # the sync moved it: a merged or needs-human PR
+                    with self.board.locked_board(r) as b:
+                        self.board.find(b, "050-x").update(stage=stage, pr="https://github.com/trevorwhecht/mm/pull/7",
+                                                           **({"reason": "stalled: shop session ended leaving PR x open"}
+                                                              if stage == "spec" else {}))
+                    return {"moved": [], "arrived": [], "error": None}
+                with mock.patch.object(self.board, "gh_api", side_effect=lambda repo, ep, *f: {} if f else prs), \
+                        mock.patch.object(self.board, "cmd_cloud_sync", side_effect=sync if stage else self.board.cmd_cloud_sync):
+                    err, out = self.cloud_out()
+                self.assertNotIn("shop limit", out)
+                self.assertEqual(self.stored()["limit"], 3)
+        with self.subTest("abort raised SystemExit"):
+            self.serve.CLOUD_LAST.clear()
+            self.seed_limit("shopmac", 3)
+            self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"}])
+            self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+            with mock.patch.object(self.board, "gh_api", return_value=[]), \
+                    mock.patch.object(self.board, "_cloud_abort", side_effect=SystemExit("moved meanwhile")):
+                err, out = self.cloud_out()
+            self.assertIn("moved meanwhile", err)
+            self.assertEqual((out, self.stored()["limit"]), ("", 3))
+
+    def test_timed_out_dispatch_step_lowers_the_limit(self):
+        self.workers("shopmac 4 owa,main\n")
+        running = {"id": "049-r", "stage": "cloud", "shop": "1", "account": "owa", "worker": "shopmac",
+                   "lane": "fast", "likely": ["src/a.py"]}
+        shop = self.serve.shop
+        old = dict(shop.TIMED_OUT)
+        self.addCleanup(lambda: (shop.TIMED_OUT.clear(), shop.TIMED_OUT.update(old)))
+        cases = [  # name, jobs, md_sync result, timeout stamped during the pass (None: none, "old": before it)
+            ("timeout, job running", [running], "timeout", True),
+            ("timeout, nothing running", [], "timeout", False),
+            ("no timeout (refused)", [running], "plain", False),
+            ("old timeout only", [running], "old", False),
+        ]
+        for why, jobs, how, lowered in cases:
+            with self.subTest(why):
+                self.clear_holds()
+                self.seed_limit("shopmac", 3)
+                root = self.project("mm", [*jobs, self.queued(likely=["src/b.py"])])
+                shop.TIMED_OUT.clear()
+                if how == "old":
+                    shop.TIMED_OUT["shopmac"] = time.monotonic() - 50
+
+                def md_sync(alias=None):
+                    if how == "timeout":
+                        shop.TIMED_OUT[alias] = time.monotonic()
+                    return False
+                self.sh.md_sync.side_effect = md_sync
+                t0 = time.time()
+                got, out, err = self.tick()
+                self.assertFalse(got)
+                self.assertEqual(err, "shop: mm: 050-q: md-sync failed on shopmac\n")
+                self.backed_off(t0)  # the worker backoff is as before
+                if lowered:
+                    self.assertEqual(out, "shop limit: shopmac 3 -> 2: lowered to 2: mm job 050-q: md-sync timed out\n")
+                    self.assertEqual(self.stored()["limit"], 2)
+                else:
+                    self.assertEqual((out, self.stored()["limit"]), ("", 3))
+                self.assertEqual(self.job(root, "050-q")["stage"], "spec")
+        self.sh.md_sync.side_effect = None
+
+    def test_shop_over_limit_never_breaks_the_tick(self):
+        self.workers("shopmac 4 owa,main\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.serve.shop_over_limit("ghost", "t")  # not in workers.txt
+        self.assertIn("ghost", err.getvalue())
+        self.assertFalse(self.board.shop_limit_path().exists())
+        with mock.patch.dict(os.environ):  # unittest without SCRUM_REGISTRY: nothing written
+            os.environ.pop("SCRUM_REGISTRY")
+            with mock.patch.object(self.serve.shoplimit, "report") as rep:
+                self.serve.shop_over_limit("shopmac", "t")
+            rep.assert_not_called()
+        # a failing write: cloud_tick still aborts and the pass goes on
+        self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"},
+                            {"id": "051-y", "stage": "cloud", "shop": "4243", "account": "owa"}])
+        self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+        with mock.patch.object(self.board, "gh_api", return_value=[]), \
+                mock.patch.object(self.serve.shoplimit, "report", side_effect=OSError("disk full")) as rep:
+            cerr, out = self.cloud_out()
+        self.assertEqual(rep.call_count, 2, "the second job is still handled")
+        self.assertEqual(cerr.count("disk full"), 2)
+        self.assertEqual(out, "")
+        root = self.projects["mm"] / "scrum"
+        self.assertEqual([self.job(root, i)["stage"] for i in ("050-x", "051-y")], ["aborted", "aborted"])
+        # the same for a dispatch step
+        self.clear_holds()
+        self.project("mm", [{"id": "049-r", "stage": "cloud", "shop": "1", "account": "owa", "worker": "shopmac",
+                             "lane": "fast", "likely": ["src/a.py"]}, self.queued(likely=["src/b.py"])])
+        self.seed_limit("shopmac", 3)
+        self.sh.md_sync.side_effect = lambda alias=None: (self.serve.shop.TIMED_OUT.__setitem__(alias, time.monotonic()), False)[1]
+        self.addCleanup(self.serve.shop.TIMED_OUT.clear)
+        with mock.patch.object(self.serve.shoplimit, "report", side_effect=OSError("disk full")):
+            got, out, terr = self.tick()
+        self.assertFalse(got)
+        self.assertIn("md-sync failed on shopmac", terr)
+        self.assertIn("disk full", terr)
+        self.sh.md_sync.side_effect = None
+
     def test_no_close_when_abort_refused(self):
         root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa"}])
         self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
@@ -2454,6 +3292,7 @@ class ShopTickTest(unittest.TestCase):
             self.assertFalse(list((root / "jobs").glob("*/queue-gates.txt")))
         with self.subTest("heavy skip"):
             self.two_live()
+            self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
             running = {"id": "010-c", "stage": "cloud", "shop": "11", "worker": "shopmac", "account": "main",
                        "likely": ["src/z.py"]}
             root = self.project("mm", [*self.STARTED, running, self.queued("060-h", likely=["src/a.py"])])
@@ -2481,6 +3320,7 @@ class ShopTickTest(unittest.TestCase):
             path.write_text(spec)
 
     def test_new_work_claimed_when_nothing_held(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         flag = self.base / "cooldown"
         for why, env in (("this Mac's guard holds", {}), ("cool down", {"SCRUM_COOLDOWN": str(flag)})):
             with self.subTest(why):
@@ -2509,7 +3349,7 @@ class ShopTickTest(unittest.TestCase):
             self.backlog(root, "Sand the lid")
             self.sh.reset_mock()
             self.assertEqual(self.tick(), (False, "", ""))
-            self.assertEqual(self.calls(), [], "two shop jobs run: not even ready() is asked")
+            self.assertEqual(self.calls(), [], "two shop jobs run beside the quick slot: not even ready() is asked")
             self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n- [ ] Sand the lid\n")
 
     def test_held_work_goes_before_new_work(self):
@@ -2575,10 +3415,10 @@ class ShopTickTest(unittest.TestCase):
 
     def test_new_work_skips_items_the_shop_never_takes(self):
         root = self.project("mm", [], AUTO)
-        skipped = ["Lane: lilguy, fix the typo {p:5}", "Apply scrum/digests/012/proposals.json {p:5}",
+        skipped = ["Lane: simple, fix the typo {p:5}", "Apply scrum/digests/012/proposals.json {p:5}",
                    "Tiny spec fix {p:5}", "Fix the mac thing. Runs on: main. {p:5}"]
         self.backlog(root, *skipped, "Fix the gadget {p:3}",
-                     specs={"Tiny spec fix": "# Spec\nLane: lilguy\n\n## Likely files\n- `src/z.py`\n"})
+                     specs={"Tiny spec fix": "# Spec\nLane: simple\n\n## Likely files\n- `src/z.py`\n"})
         self.assertEqual(self.tick(), (True, "shop: mm: 001-fix-the-gadget: started on shopmac (pid 4242, account owa)\n", ""))
         self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n" + "".join(f"- [ ] {s}\n" for s in skipped)
                          + "- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n")
@@ -2596,8 +3436,8 @@ class ShopTickTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_new_work_lilguy_item_waits_for_this_macs_hold(self):
-        """Job 2691: a `Lane: lilguy` item is the shop's only once this Mac's guard has held its claim over SHOP_LILGUY_HELD_SECS."""
+    def test_new_work_simple_item_waits_for_this_macs_hold(self):
+        """Job 2691: a `Lane: simple` item is the shop's only once this Mac's guard has held its claim over SHOP_SIMPLE_HELD_SECS."""
         for name, ago, n, guard, taken in (("under", 300, 6, "CPU busy", False), ("over", 1200, 21, "CPU busy", True),
                                           ("cleared", 1200, 21, None, False)):
             with self.subTest(name):
@@ -2606,14 +3446,42 @@ class ShopTickTest(unittest.TestCase):
                 self.sh.configure_mock(**{"clone.return_value": (True, ""), "start.return_value": 4242})
                 self.pulse(["CPU busy"] * (n - 1) + [guard], ago)
                 root = self.project("mm", [], AUTO)
-                self.backlog(root, "Lane: lilguy, fix the typo {p:5}", "Fix the gadget {p:3}")
+                self.backlog(root, "Lane: simple, fix the typo {p:5}", "Fix the gadget {p:3}")
                 got = self.tick()
                 self.assertEqual(got[0], True)
-                want = "- [x] Lane: lilguy, fix the typo {p:5} → 001-lane-lilguy-fix-the-typo\n- [ ] Fix the gadget {p:3}\n" if taken \
-                    else "- [ ] Lane: lilguy, fix the typo {p:5}\n- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n"
+                want = "- [x] Lane: simple, fix the typo {p:5} → 001-lane-simple-fix-the-typo\n- [ ] Fix the gadget {p:3}\n" if taken \
+                    else "- [ ] Lane: simple, fix the typo {p:5}\n- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n"
                 self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n" + want)
 
-    def test_new_work_non_lilguy_item_unchanged_by_long_hold(self):
+    def test_new_work_legacy_lilguy_item_waits_like_simple(self):
+        """Job 2976: a `Lane: lilguy` item written before the rename waits on this Mac's hold as a `Lane: simple` one does."""
+        self.pulse(["CPU busy"] * 5 + ["CPU busy"], 300)
+        root = self.project("mm", [], AUTO)
+        self.backlog(root, "Lane: lilguy, fix the typo {p:5}", "Fix the gadget {p:3}")
+        self.assertEqual(self.tick()[0], True)
+        self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n- [ ] Lane: lilguy, fix the typo {p:5}\n"
+                         "- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n")
+
+    def test_task_lane_stays_home(self):
+        """Job 2976: a `Lane: task.` (Lilguy lane) item never goes to the shop, even once this Mac's hold lets simple items go."""
+        self.pulse(["CPU busy"] * 21, 1200)
+        root = self.project("mm", [], AUTO)
+        self.backlog(root, "Lane: task. text Nick that the order is ready {p:5}", "Fix the gadget {p:3}")
+        self.assertEqual(self.tick()[0], True)
+        self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n- [ ] Lane: task. text Nick that the order is ready {p:5}\n"
+                         "- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n")
+
+    def test_task_lane_in_spec_only_stays_home(self):
+        """Job 2976 round 1: an item whose pre-written spec alone pins `Lane: task` stays home too."""
+        self.pulse(["CPU busy"] * 21, 1200)
+        root = self.project("mm", [], AUTO)
+        self.backlog(root, "Text Nick that the order is ready {p:5}", "Fix the gadget {p:3}",
+                     specs={"Text Nick that the order is ready": "# Text Nick\nLane: task\n\n## Likely files\n- none\n"})
+        self.assertEqual(self.tick()[0], True)
+        self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n- [ ] Text Nick that the order is ready {p:5}\n"
+                         "- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n")
+
+    def test_new_work_non_simple_item_unchanged_by_long_hold(self):
         self.pulse(["CPU busy"] * 21, 1200)
         root = self.project("mm", [], AUTO)
         self.backlog(root, "Fix the gadget {p:3}")
@@ -2669,10 +3537,10 @@ class ShopTickTest(unittest.TestCase):
         t0 = time.time()
         self.serve.write_shop_room()
         room = self.room_file()
-        self.assertEqual(room["workers"], ["shopmac", "newmac"])
+        self.assertEqual(room["workers"], ["newmac"], "job 3106: shopmac's one free slot is a quick job's")
         self.assertTrue(t0 <= room["at"] <= time.time())
-        self.assertEqual(self.sh.ready.call_args_list, [mock.call(alias=a) for a in ("shopmac", "newmac", "third")])
-        self.assertEqual(self.calls(), ["ready"] * 3, "no ssh beyond shop.ready's cached answer")
+        self.assertEqual(self.sh.ready.call_args_list, [mock.call(alias=a) for a in ("newmac", "third")])
+        self.assertEqual(self.calls(), ["ready"] * 2, "no ssh beyond shop.ready's cached answer")
         self.assertEqual(sorted(p.name for p in self.base.iterdir() if p.name.startswith("shop-room")), ["shop-room.json"])
         self.assertTrue(self.board.shop_room(self.project("mm", self.runall({"id": "043-a"}))))
 
@@ -2877,6 +3745,7 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual((self.job(root, "050-q")["stage"], self.job(root, "050-q")["runs_on"]), ("cloud", "shop"))
 
     def test_main_job_never_dispatched(self):
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
         root = self.project("mm", self.runall({"id": "043-a", "feature": "Runs on: main\n\nFix the widget\n"},
                                               {"id": "044-b", "feature": "Separate the art in PhotoCraft\n"},
                                               {"id": "045-c"})
@@ -2968,10 +3837,10 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual((got, out, err), (True, f"shop: mm: {want}: started on shopmac (pid 4242, account owa)\n", ""))
                 self.assertEqual(self.job(root, want)["stage"], "cloud")
 
-    def test_held_lilguy_job_goes_before_older_fast_job(self):
-        """A lilguy job shop_excluded let through (board lane lilguy, as a stand-in) is sent before an older fast one."""
+    def test_held_simple_job_goes_before_older_fast_job(self):
+        """A simple job shop_excluded let through (board lane simple, as a stand-in) is sent before an older fast one."""
         root = self.project("mm", [self.queued("050-f", lane="fast", likely=["src/b.py"]),
-                                   self.queued("060-l", lane="lilguy", likely=["src/a.py"])])
+                                   self.queued("060-l", lane="simple", likely=["src/a.py"])])
         with mock.patch.object(self.board, "shop_excluded", return_value=False):
             got, out, err = self.tick()
         self.assertEqual((got, out, err), (True, "shop: mm: 060-l: started on shopmac (pid 4242, account owa)\n", ""))
@@ -2982,6 +3851,7 @@ class ShopTickTest(unittest.TestCase):
         self.two_live()
         running = {"id": "010-c", "stage": "cloud", "shop": "11", "worker": "shopmac", "account": "main",
                    "likely": ["src/z.py"]}  # files known: a cloud job with none would hold every launch
+        self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the free slot is a quick job's
         root = self.project("mm", [*self.STARTED, running, self.queued("060-h", likely=["src/a.py"]),
                                    self.queued("070-f", lane="fast", likely=["src/b.py"])])
         got, out, err = self.tick()
@@ -2993,6 +3863,32 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.tick(), (False, "", ""))
             self.assertEqual(self.job(root, "060-h")["stage"], "spec")
             self.assertNotIn("start", self.calls())
+
+    def test_heavy_slots_follow_limit(self):
+        """Job 3098: a worker runs max(1, limit // 2) heavy jobs (shoplimit.heavy_slots of its shop limit): limit 1 or 2
+        keeps today's one, limit 4 allows two, and with two heavy jobs on it a third heavy one is held with
+        `shop_heavy:<alias>` though the worker has room."""
+        self.assertEqual([self.serve.shoplimit.heavy_slots(n) for n in (1, 2, 3, 4, 5, 8)], [1, 1, 1, 2, 2, 4])
+        heavy_on = lambda n: [{"id": f"01{i}-c", "stage": "cloud", "shop": f"1{i}", "worker": "shopmac", "account": "main",
+                               "likely": [f"src/z{i}.py"]} for i in range(n)]  # files known: a cloud job with none holds every launch
+        gates = lambda root: (root / "jobs" / "060-h" / "queue-gates.txt").read_text().split()
+        for limit, running, sent in ((4, 1, True), (4, 2, False), (2, 1, False), (None, 1, False), (8, 3, True)):
+            with self.subTest(limit=limit, heavy_running=running):
+                self.sh.reset_mock()
+                (self.base / "shop-limit.json").unlink(missing_ok=True)
+                if limit is not None:
+                    self.limit(limit=limit, why=f"raised to {limit}: 10 min with room")
+                root = self.project("mm", [*heavy_on(running), self.queued("060-h", likely=["src/a.py"])])
+                self.assertEqual(self.board.shop_heavy_by_worker()["shopmac"], running)
+                got, out, err = self.tick()
+                if sent:
+                    self.assertEqual((got, out, err), (True, "shop: mm: 060-h: started on shopmac (pid 4242, account owa)\n", ""))
+                    self.assertEqual(self.job(root, "060-h")["stage"], "cloud")
+                else:
+                    self.assertEqual((got, out, err), (False, "", ""))
+                    self.assertEqual(self.job(root, "060-h")["stage"], "spec")
+                    self.assertIn("shop_heavy:shopmac" if (limit or 2) > 2 else "shop_full:shopmac", gates(root))
+                    self.assertNotIn("start", self.calls())
 
     def test_heavy_cap_serve_launches_hold_heavy_and_start_light(self):
         self.two_live()
@@ -3030,6 +3926,199 @@ class ShopTickTest(unittest.TestCase):
                         mock.patch.object(board, "pick_account", return_value=(None, None)):
                     serve.auto_continue_tick({"mm": False})
                 self.assertEqual(spawn.call_count, 1 if started else 0)
+
+
+class ShopTunnelStderrTest(unittest.TestCase):
+    """Job 2990: a tunnel that exits 255 has its last stderr line printed; a stale sshd holder of the port is killed."""
+    FAIL = "Error: remote port forwarding failed for listen port 5434"
+
+    class Proc:
+        def __init__(self, pid, text, code):
+            self.pid, self.text, self.code = pid, text, code
+
+        def poll(self):
+            return self.code
+
+        def terminate(self):
+            self.code = -15 if self.code is None else self.code
+
+        kill = terminate
+
+        def wait(self, timeout=None):
+            return self.code
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "billmeez" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "project.md").write_text("# Project\n- Test: x\n- Shop database: tunnel 5434\n")
+        (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+        (self.base / "shop-room.json").write_text(json.dumps({"at": time.time(), "workers": ["shopmac"]}))
+        self.stderr_text, self.codes, self.kwargs, self.runs, self.lsof = [self.FAIL + "\n"], [255], [], [], ""
+        self.lsof_error = None
+
+        def popen(argv, **kw):
+            n = len(self.kwargs)
+            self.kwargs.append(kw)
+            text = self.stderr_text[min(n, len(self.stderr_text) - 1)]
+            if text is not None:
+                kw["stderr"].write(text)
+                kw["stderr"].flush()
+            return self.Proc(1000 + n, text, self.codes[min(n, len(self.codes) - 1)])
+
+        def run(argv, **kw):
+            self.runs.append(argv)
+            if "lsof" in argv:
+                if self.lsof_error:
+                    raise self.lsof_error
+                return subprocess.CompletedProcess(argv, 0, stdout=self.lsof, stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.base / "projects.json")),
+                  mock.patch.object(serve.board, "projects", return_value={"billmeez": self.root.parent}),
+                  mock.patch.dict(serve.SHOP_TUNNELS, clear=True),
+                  mock.patch.dict(serve.SHOP_TUNNEL_BLAME, clear=True),
+                  mock.patch.object(serve.subprocess, "Popen", side_effect=popen),
+                  mock.patch.object(serve.subprocess, "run", side_effect=run)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tick(self, join=True):
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.serve.shop_tunnel_tick()
+            for t in list(self.serve.SHOP_TUNNEL_BLAME.values()) if join else []:
+                t.join(30)
+                self.assertFalse(t.is_alive())
+        return err.getvalue()
+
+    def lsof_runs(self):
+        return [a for a in self.runs if "lsof" in a]
+
+    def kills(self):
+        return [a for a in self.runs if "kill" in a]
+
+    def test_tunnel_down_prints_hourly_while_work_waits(self):
+        """Job 3121: one `watchdog: shop tunnel <port> down <N>h` line per elapsed hour while the marker is stale and the
+        project holds work; none with no held work, none twice in an hour; the count restarts after a fresh marker."""
+        (self.root / "project.md").write_text("# Project\n- Test: x\n- Notes: docker compose\n- Shop database: tunnel 5434\n")
+        held = {"id": "050-q", "stage": "spec", "play_queued": True, "updatedAt": "2026-01-01T00:00:00Z", "reason": None,
+                "queued_launch": {"action": "start", "prompt": "/trevskills-scrum start 050-q", "stage": "spec"}}
+        (self.root / "jobs" / "050-q").mkdir()
+        (self.root / "jobs" / "050-q" / "feature.md").write_text("Fix the widget\n")
+        board_file = self.root / "board.json"
+        now = [1000000.0]
+        down = lambda: [l for l in self.tick().splitlines() if " down " in l]
+        with mock.patch.object(self.serve.time, "time", side_effect=lambda: now[0]), \
+                mock.patch.dict(self.serve.SHOP_TUNNEL_DOWN, clear=True):
+            self.assertEqual(down(), [], "no held work")
+            board_file.write_text(json.dumps({"jobs": [held]}))
+            self.assertEqual(down(), [], "just went stale: no whole hour yet")
+            now[0] += 3600
+            self.assertEqual(down(), ["watchdog: shop tunnel 5434 down 1h"])
+            now[0] += 600
+            self.assertEqual(down(), [], "not twice in the same hour")
+            now[0] += 3000
+            self.assertEqual(down(), ["watchdog: shop tunnel 5434 down 2h"])
+            now[0] += 3600
+            (self.base / "shop-tunnel-5434-shopmac.json").write_text(json.dumps({"at": now[0]}))
+            self.assertEqual(down(), [], "fresh marker: nothing, state reset")
+            (self.base / "shop-tunnel-5434-shopmac.json").unlink(missing_ok=True)
+            self.assertEqual(down(), [], "stale again: the count starts over")
+            now[0] += 3600
+            self.assertEqual(down(), ["watchdog: shop tunnel 5434 down 1h"])
+            board_file.write_text(json.dumps({"jobs": []}))
+            now[0] += 3600
+            self.assertEqual(down(), [], "pool emptied")
+
+    def test_exit_print_has_last_stderr_line(self):
+        self.tick()
+        out = self.tick()
+        self.assertIn(f"exited 255: {self.FAIL}; restarting", out)
+
+    def test_stale_sshd_holder_is_killed_and_next_tunnel_stays_up(self):
+        self.lsof = "COMMAND   PID USER FD TYPE\nsshd    4321 me 9u IPv4 0t0 TCP 127.0.0.1:5434 (LISTEN)\n"
+        self.codes, self.stderr_text = [255, None], [self.FAIL + "\n", None]
+        self.tick()
+        out = self.tick()
+        self.assertIn("pid 4321 (sshd)", out)
+        self.assertEqual(self.kills(), [["ssh", "shopmac", *self.serve.shop.SSH_OPTS, "kill", "4321"]])
+        self.assertEqual(len(self.kwargs), 1, "the next tunnel starts only after the kill")
+        self.tick()
+        self.assertEqual(len(self.kwargs), 2)
+        self.tick()
+        self.assertEqual(len(self.kwargs), 2, "the second tunnel stays up")
+        marker = json.loads((self.base / "shop-tunnel-5434-shopmac.json").read_text())
+        self.assertEqual(marker["pid"], 1001)
+        self.assertLess(abs(time.time() - marker["at"]), 60)
+
+    def test_postgres_holder_is_printed_and_left_alone(self):
+        self.lsof = "COMMAND PID USER\npostgres 777 me 5u IPv4 TCP *:5434 (LISTEN)\n"
+        self.tick()
+        out = self.tick()
+        self.assertIn("pid 777 (postgres)", out)
+        self.assertEqual(self.kills(), [])
+        self.tick()
+        self.assertEqual(len(self.kwargs), 2, "still restarts")
+
+    def test_other_stderr_runs_no_lsof(self):
+        for text in ("Permission denied (publickey).\n", "", None):
+            with self.subTest(text=text):
+                self.runs.clear()
+                self.kwargs.clear()
+                self.serve.SHOP_TUNNELS.clear()
+                self.stderr_text = [text]
+                self.tick()
+                self.tick()
+                self.assertEqual(self.lsof_runs() + self.kills(), [])
+                self.assertEqual(len(self.kwargs), 2)
+
+    def test_lsof_failure_still_restarts(self):
+        for err in (subprocess.TimeoutExpired("ssh", 30), OSError("no ssh")):
+            with self.subTest(err=err):
+                self.kwargs.clear()
+                self.serve.SHOP_TUNNELS.clear()
+                self.lsof_error = err
+                self.tick()
+                out = self.tick()
+                self.assertIn("holder lookup failed", out)
+                self.tick()
+                self.assertEqual(len(self.kwargs), 2)
+
+    def test_hung_lookup_never_holds_the_tick(self):
+        release, started, lookups = threading.Event(), threading.Event(), []
+        plain = self.serve.subprocess.run.side_effect
+
+        def hung(argv, **kw):
+            if "lsof" in argv:
+                lookups.append(argv)
+                started.set()
+                release.wait(60)
+            return plain(argv, **kw)
+        self.addCleanup(release.set)
+        self.serve.subprocess.run.side_effect = hung
+        self.tick()
+        t0 = time.monotonic()
+        self.tick(join=False)
+        self.assertTrue(started.wait(30))
+        self.tick(join=False)
+        self.assertLess(time.monotonic() - t0, 10, "the ticks return while the lookup hangs")
+        self.assertEqual(len(lookups), 1, "a second tick starts no second lookup")
+        self.assertEqual(len(self.kwargs), 1, "the restart waits for the lookup")
+        release.set()
+        self.tick()
+        self.tick()
+        self.assertEqual(len(self.kwargs), 2)
+
+    def test_tunnel_stderr_goes_to_file(self):
+        self.codes = [None]
+        self.tick()
+        err = self.kwargs[0]["stderr"]
+        self.assertNotEqual(err, subprocess.DEVNULL)
+        self.assertEqual(Path(err.name), self.base / "shop-tunnel-5434-shopmac.err")
+        self.assertTrue(err.closed, "the parent closes its copy after Popen")
 
 
 if __name__ == "__main__":

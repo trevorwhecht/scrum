@@ -49,6 +49,59 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(self.text(), before)
         board.backlog_op(self.root, "add", text="y" * board.ITEM_MAX)
 
+    def test_over_cap_add_call_writes_nothing(self):
+        before, long = self.text(), "z" * (board.ITEM_MAX + 1)
+        for items in (["Fine item", long], ["Fine item", "Manual check: " + "q" * board.ITEM_MAX]):
+            with self.assertRaisesRegex(SystemExit, "over the 2000 cap"):
+                board.cmd_backlog_add(self.root, items)
+            with self.assertRaisesRegex(SystemExit, "over the 2000 cap"):
+                board.worker_add(self.root, "042-x", items)
+            with self.assertRaisesRegex(SystemExit, "over the 2000 cap"):
+                board.main(["--dir", str(self.root), "manual-add", *items])
+        self.assertEqual(self.text(), before)
+        self.assertFalse((self.root / "manual-checks.md").exists())
+        self.assertFalse((self.root / "jobs" / "042-x").exists())
+
+    def test_backlog_spec_over_cap_writes_nothing(self):
+        before = self.text()
+        near = "n" * (board.ITEM_MAX - 5)  # fits alone; the ` (from 095-bigboy)` suffix pushes it over
+        self.followup("a.md", "Backlog: new\nItem: Short one\n\nbody\n")
+        self.followup("b.md", f"Backlog: new\nItem: {near}\n\nbody\n")
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_backlog_spec(self.root, self.JOB)
+        for part in ("b.md", f"{board.ITEM_MAX + 13} characters", "2000 cap"):
+            self.assertIn(part, str(e.exception))
+        self.assertEqual(self.text(), before)
+        self.assertFalse((self.root / "backlog-specs").exists())
+        self.followup("b.md", "Backlog: new\nItem: Shortened\n\nbody\n")
+        out = board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual(out["added"], ["Short one (from 095-bigboy)", "Shortened (from 095-bigboy)"])
+
+    def test_job_notes_refuse_over_cap(self):
+        job = board.cmd_new(self.root, "noted")
+        long = "n" * (board.ITEM_MAX + 1)
+        for action in ("rework", "discuss"):
+            with self.assertRaisesRegex(SystemExit, "2001 characters, over the 2000 cap"):
+                board.log_note(self.root, job, action, long)
+        self.assertFalse((self.root / "questions.log").exists())
+        board.log_note(self.root, job, "rework", "n" * board.ITEM_MAX)
+        self.assertTrue((self.root / "questions.log").exists())
+
+    def test_reopen_and_roadmap_insert_refuse_over_cap(self):
+        old = board.cmd_new(self.root, "old")
+        board.cmd_abort(self.root, old, False)
+        before, long = self.text(), "r" * (board.ITEM_MAX + 1)
+        rm = self.root / "roadmap.md"
+        rm.write_text("# Roadmap\n\n## P1 Phase\n- [ ] S1 standard: First\n")
+        rm_before = rm.read_text()
+        with self.assertRaisesRegex(SystemExit, "2001 characters, over the 2000 cap"):
+            board.cmd_reopen(self.root, old, long)
+        with self.assertRaisesRegex(SystemExit, "2001 characters, over the 2000 cap"):
+            board.cmd_roadmap_insert(self.root, 1, 0, "standard", long)
+        self.assertEqual([j["id"] for j in board.read_board(self.root)["jobs"]], [old])
+        self.assertFalse(board.find(board.read_board(self.root), old).get("reopened_to"))
+        self.assertEqual((rm.read_text(), self.text()), (rm_before, before))
+
     def plain(self):  # the text without the {#id} every new item gets (job 679)
         return re.sub(r" \{#[a-z0-9]{4}\}", "", self.text())
 
@@ -215,7 +268,7 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(board.feature_text("Plain item"), "Plain item\n")
 
     def test_inline_runs_on_becomes_header_line_and_tags_without_jev(self):
-        item = "Fix the thing. Lane: lilguy. Runs on: main."
+        item = "Fix the thing. Lane: simple. Runs on: main."
         d = self.root / "jobs" / "103-x"
         d.mkdir(parents=True)
         (d / "feature.md").write_text(board.feature_text(item))
@@ -250,13 +303,23 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(board.header_in(out, "Complex", ("yes", "no")), "no")
         self.assertEqual(board.header_in(out, "Runs on", board.RUNS_ON), "main")
 
+    def test_runs_on_pins_only_when_its_word_ends_its_sentence(self):
+        """Job 2944 (job 2887, digest 223): `Runs on: main and a non-shop job` is prose and pins nothing; `.`, `;` or the text end pins."""
+        prose = "Fix the requeue so a shop-ended job requeues with Runs on: main and a non-shop job gets its own gate."
+        self.assertEqual(board.feature_text(prose), prose + "\n")
+        self.assertIsNone(board.header_in(board.feature_text(prose), "Runs on", board.RUNS_ON))
+        for item in ("Fix the widget Runs on: main.", "Fix it. Runs on: main.", "Fix it. Runs on: main", "Fix it. Runs on: main; then more"):
+            out = board.feature_text(item)
+            self.assertEqual(board.header_in(out, "Runs on", board.RUNS_ON), "main", item)
+            self.assertEqual([ln for ln in out.splitlines() if ln.startswith("Runs on")], ["Runs on: main"], item)
+
     def test_lane_dash_qualifier_kept_to_its_sentence_end(self):
-        """Job 2051: `Lane: lilguy — mechanical ...` / `— bug, cause pinned: ...` route the lilguy lane (_lilguy_trigger,
+        """Job 2051: `Lane: simple — mechanical ...` / `— bug, cause pinned: ...` route the simple lane (_simple_trigger,
         ESCAPE_BUG_LANE_RE), so a Lane clause keeps its em-dash qualifier, but only up to the end of its sentence."""
-        out = board.feature_text("Rename x to y. Lane: lilguy — mechanical rename. It touches 40 files (from 1-a)")
-        self.assertEqual(out.splitlines()[1:], ["Lane: lilguy — mechanical rename"])
-        out = board.feature_text("Fix z. Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates. More text")
-        self.assertEqual(out.splitlines()[1:], ["Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates"])
+        out = board.feature_text("Rename x to y. Lane: simple — mechanical rename. It touches 40 files (from 1-a)")
+        self.assertEqual(out.splitlines()[1:], ["Lane: simple — mechanical rename"])
+        out = board.feature_text("Fix z. Lane: simple — bug, cause pinned: queue-gates.txt keeps old gates. More text")
+        self.assertEqual(out.splitlines()[1:], ["Lane: simple — bug, cause pinned: queue-gates.txt keeps old gates"])
         self.assertEqual(board.feature_text("Fix it. Lane: fast — one file").splitlines()[1:], ["Lane: fast — one file"])
 
     def test_quoted_clause_key_pins_nothing(self):
@@ -285,7 +348,7 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(out.splitlines()[1:], ["Lane: fast — x"])
 
     def test_backticked_clause_key_pins_nothing(self):
-        quoted = ("Builder runs on Opus: 1x, job 1570 (fit lilguy; lilguy-fit said `feature.md Lane: fast` against its "
+        quoted = ("Builder runs on Opus: 1x, job 1570 (fit simple; simple-fit said `feature.md Lane: fast` against its "
                   "estimate). It matched the backticked `Lane: fast (feature.md)` and `Complex: no` and `Runs on: main` here.")
         self.assertEqual(board.feature_text(quoted), quoted + "\n")
         self.assertEqual(board.feature_text(quoted + " Lane: fast.").splitlines()[1], "Lane: fast")
@@ -421,6 +484,16 @@ class BacklogTest(unittest.TestCase):
                 self.assertIn("flags go before --", err)
                 self.assertEqual((self.root / "backlog.md").read_bytes(), before)
         self.assertEqual(board.cmd_backlog_add(self.root, ["Fix --priority parsing"]), ["Fix --priority parsing"])
+
+    def test_backlog_add_refuses_art_first_item_without_setup(self):
+        # job 3010: billmeez #g5lj said an edit board photo job makes the art, had no {setup:}, and was claimed into BUILDER_BLOCKED
+        text = "Point each type at stock art (an edit board photo job makes it, matching the Tshirt images)"
+        before = (self.root / "backlog.md").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "add --setup"):
+            board.cmd_backlog_add(self.root, [text])
+        self.assertEqual((self.root / "backlog.md").read_bytes(), before)
+        self.assertEqual(board.cmd_backlog_add(self.root, [text], setup="approve the art"), [text])
+        self.assertEqual(board.cmd_backlog_add(self.root, ["Fix the photo upload job queue"]), ["Fix the photo upload job queue"])
 
     def test_next_skips_open_flag_line(self):
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] --priority 3 {p:5}\n- [ ] Dark mode\n")

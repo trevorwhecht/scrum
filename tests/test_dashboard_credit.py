@@ -226,6 +226,98 @@ class FreeResetLineTest(unittest.TestCase):
         self.assertNotIn("frl", self.lines_for(50, -5), "an entry already past draws nothing")
 
 
+PACE_HINT = ("The first number is the share of this account's week already gone, so the percent it needs to have "
+             "used by now to use the whole week; the second is the time left until its weekly reset.")
+
+
+def pace(text):
+    """One pace line under an account's bar: its hint, then its text."""
+    return f'<span class="pcl" data-agent-hint="{PACE_HINT}"><span class="rd">{text}</span></span>'
+
+
+class PaceLineTest(unittest.TestCase):
+    """Job 3129: the pace line under an account's bar (paceLine), from account.pace_pct and account.hours_left."""
+
+    def html(self, acct, credits=None):
+        """usagePart's HTML for one account, with the clock at NOW in TZ=UTC."""
+        node = shutil.which("node")
+        if not node:
+            raise unittest.SkipTest("node not on PATH")
+        acct = {"name": "owa", "seven_day_pct": 18, "resets_at": None, "max_pct": 97, **acct}
+        text = DASHBOARD.read_text()
+        fns = "".join(fn_body(text, f) + "\n" for f in ("heldUntilText", "resetText", "usagePart", "paceLine", "freeResetDay",
+                                                        "freeResetLine", "creditDay", "creditLine"))
+        esc = text[text.index("const esc = "):text.index("\n", text.index("const esc = "))]
+        ago = text[text.index("const ago = "):text.index("\n};\n", text.index("const ago = ")) + 3]
+        body = f"console.log(JSON.stringify(usagePart({{accounts: [{json.dumps(acct)}], allowance: null}}, {json.dumps(credits)})));"
+        out = subprocess.run([node, "-e", f"Date.now = () => {NOW} * 1000;\n{esc}\n{ago}\n{fns}{body}"], capture_output=True,
+                             text=True, check=True, env={**os.environ, "TZ": "UTC"}).stdout
+        return json.loads(out)
+
+    def test_line_text_hours_and_minutes(self):
+        self.assertIn(pace("needs 94% by now · 9 h left"), self.html({"pace_pct": 94.3452, "hours_left": 9.4}))
+        self.assertIn(pace("needs 95% by now · 10 h left"), self.html({"pace_pct": 94.5, "hours_left": 9.5}), "both numbers round to the nearest")
+        self.assertIn(pace("needs 99% by now · 40 min left"), self.html({"pace_pct": 99.4, "hours_left": 2 / 3}))
+        self.assertIn(pace("needs 48% by now · 87 h left"), self.html({"name": "main", "seven_day_pct": 100, "pace_pct": 48.2, "hours_left": 87}))
+        self.assertIn(pace("needs 0% by now · 168 h left"), self.html({"seven_day_pct": 0, "pace_pct": 0, "hours_left": 168}))
+        self.assertIn(pace("needs 99% by now · 1 h left"), self.html({"pace_pct": 99.4, "hours_left": 1}))
+        self.assertIn(pace("needs 99% by now · 59 min left"), self.html({"pace_pct": 99.4, "hours_left": 0.99}))
+        self.assertIn(pace("needs 99% by now · 1 h left"), self.html({"pace_pct": 99.4, "hours_left": 0.9999}),
+                      "59.99 minutes rounds up to the hour, never 60 min")
+        self.assertIn(pace("needs 100% by now · 1 min left"), self.html({"pace_pct": 99.99, "hours_left": 0.001}),
+                      "under half a minute still reads 1 min, never 0 min")
+
+    def test_line_sits_after_the_credit_line_and_before_the_free_reset_line(self):
+        html = self.html({"pace_pct": 94.3, "hours_left": 9.4, "free_reset_at": NOW + 6 * 86400}, FRESH)
+        self.assertEqual(html.count('class="pcl"'), 1)
+        self.assertRegex(html, r'^<span class="acct ok"><span class="bar" style="--pct:18;--cap:97"></span> <span class="rd">owa 18%</span>'
+                               r'<span class="crl">.*API 32% · \$135\.20 left · expires Dec 13</span></span>'
+                               r'<span class="pcl" [^>]*><span class="rd">needs 94% by now · 9 h left</span></span>'
+                               r'<span class="frl"><span class="rd">Free reset · click by Thu Dec 10 12:00 PM · ')
+
+    def test_line_never_changes_the_bar_percent_or_reset(self):
+        acct = {"resets_at": NOW + 9 * 3600 + 1800}
+        with_line = self.html({**acct, "pace_pct": 94.3, "hours_left": 9.4})
+        line_html = pace("needs 94% by now · 9 h left")
+        self.assertIn(line_html, with_line)
+        self.assertEqual(with_line.replace(line_html, ""), self.html(acct), "the bar, its tick, the percent and the reset text")
+        self.assertIn('<span class="bar" style="--pct:18;--cap:97"></span> <span class="rd">owa 18%</span> <span class="rs">resets ', with_line)
+
+    def test_line_left_out(self):
+        good = {"pace_pct": 94.3, "hours_left": 9.4}
+        self.assertIn('class="pcl"', self.html(good))
+        cases = {"no pace_pct": {"hours_left": 9.4},
+                 "pace_pct null": {**good, "pace_pct": None},
+                 "pace_pct text": {**good, "pace_pct": "94"},
+                 "pace_pct NaN": {**good, "pace_pct": float("nan")},  # json.dumps writes NaN, which node reads as a number
+                 "hours_left NaN": {**good, "hours_left": float("nan")},
+                 "hours_left missing": {"pace_pct": 94.3},
+                 "hours_left null": {**good, "hours_left": None},
+                 "hours_left text": {**good, "hours_left": "9"},
+                 "seven_day_pct null": {**good, "seven_day_pct": None},
+                 "seven_day_pct text": {**good, "seven_day_pct": "18"},
+                 "stale": {**good, "stale": True},
+                 "hours_left 0": {**good, "hours_left": 0},
+                 "hours_left under 0": {**good, "hours_left": -2}}
+        for why, acct in cases.items():
+            with self.subTest(why):
+                html = self.html(acct)
+                self.assertNotIn("pcl", html)
+                self.assertNotIn("by now", html)
+                self.assertNotIn(" left", html)
+                for bad in ("NaN", "null", "undefined", "Infinity"):
+                    self.assertNotIn(bad, html)
+                self.assertEqual(html, self.html({k: v for k, v in acct.items() if k not in ("pace_pct", "hours_left")}),
+                                 "nothing stands in for the line, no dash either")
+
+    def test_layout_css(self):
+        css = DASHBOARD.read_text()
+        self.assertIn("#meters .frl,#meters .pcl{display:block;margin-top:2px}", css, "its own line under the bar, like the free reset line")
+        self.assertIn("#meters .acct>.frl,#meters .acct>.pcl{grid-column:1/-1;width:0;min-width:100%;white-space:normal}", css,
+                      "phone: the line wraps inside its tile and never widens the account's columns")
+        self.assertIn("#meters .pcl .rd{color:var(--muted)}", css, "muted, never the bar's amber or red")
+
+
 class FreeResetInputWidthTest(unittest.TestCase):
     """Job 2130 round 1: the datetime-local field must not inherit the credit input's 12ch width, which clips the
     time off "mm/dd/yyyy, hh:mm AM". Both rules have the same specificity, so the wider one has to come later."""

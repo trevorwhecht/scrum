@@ -99,9 +99,9 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 - Write `{"id": "pN", "kind": "backlog", "why": "...", "backlog": "<one line>"}` with no `target`, `old` or `new`.
 - A finding seen 2 or more times first gets `{"id": "pN", "kind": "check", "why": "...", "backlog": "<one line>"}`: its `backlog` line names the test, lint rule, Check gate grep or hook with its test that fails when the finding recurs; a kind `edit` for it carries `"no_check": "<why no check can catch it>"` and is written only when no check can catch it.
 - The `backlog` line names the cause, its count, its job ids and the pipeline change in board.py, serve.py or the dashboard, with each file it changes and its test file as a backticked repo path (`skills/trevskills-scrum/board.py`, `tests/test_board.py`), never a possessive like board.py's.
-- When the change adds logic plus its tests, likely over 30 added lines, end the line with `Lane: fast.`: a line naming files otherwise starts in the lilguy lane on a 10-lines-per-file estimate and is promoted mid-job.
+- When the change adds logic plus its tests, likely over 30 added lines, end the line with `Lane: fast.`: a line naming files otherwise starts in the simple lane on a 10-lines-per-file estimate and is promoted mid-job.
 - When it is likely 30 to 60 added lines, end it with `Lane: fast. Complex: no.` instead, so a Sonnet builder runs it.
-- A change inside one named function or branch plus its test cases is under 30 added lines: write no `Lane:` clause, so lilguy-fit can take it.
+- A change inside one named function or branch plus its test cases is under 30 added lines: write no `Lane:` clause, so simple-fit can take it.
 - A `[minor]` or `## Out of scope` finding on the same file and problem in 3 or more jobs of one digest becomes one proposal naming those job ids; under 3 jobs, none.
 - Skip the entry when `scrum/backlog.md` already holds an open `- [ ]` item for that cause (read it first).
 - It counts toward the at-most-8 cap.
@@ -110,7 +110,7 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 - Dead code: a function, constant or file with no caller, no test and no doc reference. The `why` quotes the Grep that found zero hits.
 - Duplicate abstractions: two or more helpers doing the same job. The `why` names each path and function.
 - Each `backlog` line names only the files it edits or creates as backticked repo paths, says "delete" or "merge into <one>", and follows the **Backlog fallback**'s `Lane:` sizing rules.
-- It names a merge target it only imports by import path (`@/lib/round2`) and leaves out files it only reads and tests that only have to keep passing, because lilguy-fit counts each named path as 10 added lines (jobs 371 and 413 named 5 and 6 paths, so a 50 and 60 line estimate, ran fast, and changed +7 and +19 lines).
+- It names a merge target it only imports by import path (`@/lib/round2`) and leaves out files it only reads and tests that only have to keep passing, because simple-fit counts each named path as 10 added lines (jobs 371 and 413 named 5 and 6 paths, so a 50 and 60 line estimate, ran fast, and changed +7 and +19 lines).
 - Hygiene proposals come last, after every proposal drawn from `notes.md`, count toward the at-most-8 cap, and are skipped when the cap is full.
 - Skip a candidate when `scrum/backlog.md` already holds an open `- [ ]` item for it, or when `history.md` lists an earlier hygiene proposal for the same path or function (proposed, queued, applied or closed).
 
@@ -159,6 +159,7 @@ How they land, so you can judge the cost: an edit to a file inside a registered 
 - Read step 3 uses each such project's `scrum/project.md`.
 - Propose only kind `edit`, with a `target` inside a registered repo (one listed in `~/.claude/trevskills-scrum/projects.json`): an agent, a `SKILL.md`, a lane, a project's `CLAUDE.md` or `.claude/rules/`; or a global file: `~/.claude/CLAUDE.md`, `/Users/trevorhecht/Developer/home/CLAUDE.md` (the chat rules: routing, lanes, Summary format), `~/.claude/rules/` or `/Users/trevorhecht/Developer/repos/.claude/rules/`. Routing or reply-format text lives in `/Users/trevorhecht/Developer/home/CLAUDE.md`, not in `~/.claude/CLAUDE.md`. Never a memory file, a new skill or a backlog proposal.
 - Each `why` names the projects and job ids the finding came from.
+- When `WEEKLY_DIR/stops.md` exists, read it. For each row whose Candidate is `yes` you may write at most one kind `edit` proposal making the scrum take that recommended option without asking; its `why` starts `Stops:` and names the stop type and its counts. It counts toward the at-most-8 cap, and uses `"pick": "skip"` when the pick would spend money, change a business rule or send words out.
 - Write `WEEKLY_DIR/proposals.json` in the **Output** shape above. The at-most-8 cap and every rule for each proposal still hold. **Default picks**, **Recurring blockers**, **Pipeline fit**, **Usage windows**, **Stops**, **Time sinks**, **Token sinks**, **Process health**, **Pulse**, **Escapes**, **Backlog fallback**, **New skill**, **Processes** and **Waste** read `notes.md`, so they do not apply.
 - How they land differs: each proposal goes to Trevor one by one as a question, and none is applied here. A repo edit asks on its target repo's board, and one he picks runs as a normal job. A global edit asks on the trevskills-scrum board with **Apply it**, which writes it in place after a backup.
 

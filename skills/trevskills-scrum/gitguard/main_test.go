@@ -71,7 +71,7 @@ func assertDenied(t *testing.T, reason, branch, label string) {
 		t.Fatalf("%s: allowed, want denied", label)
 	}
 	for _, phrase := range []string{"trevorhecht-skills", "on " + branch, "unpushed on main blocks every scrum merge",
-		"/trevskills-scrum lilguy <what to save>", "Lane: lilguy — knowledge save",
+		"/trevskills-scrum simple <what to save>", "Lane: simple — knowledge save",
 		"Trevor can still commit by hand from his own terminal"} {
 		if !strings.Contains(reason, phrase) {
 			t.Errorf("%s: reason lacks %q: %s", label, phrase, reason)
@@ -90,7 +90,7 @@ func TestReasonTextMatchesBoardPy(t *testing.T) {
 	f := setup(t)
 	want := "Refused: git commit on main in the trevorhecht-skills main checkout from a chat. A commit left unpushed " +
 		"on main blocks every scrum merge in that repo. Save the change through a scrum job instead: " +
-		"/trevskills-scrum lilguy <what to save> (Lane: lilguy — knowledge save). " +
+		"/trevskills-scrum simple <what to save> (Lane: simple — knowledge save). " +
 		"Trevor can still commit by hand from his own terminal."
 	if got := guardReason(f.commit()); got != want {
 		t.Fatalf("reason\n got %q\nwant %q", got, want)

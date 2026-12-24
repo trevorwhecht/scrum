@@ -115,7 +115,7 @@ class RoadmapCard(unittest.TestCase):
         self.assertEqual(run('console.log(JSON.stringify(roadmapShown()));', both), [["p", "q"]])
         self.assertEqual(run('console.log(JSON.stringify(roadmapShown()));', both, filt="q"), [["q"]])
         self.assertEqual(run('console.log(JSON.stringify(roadmapShown()));', both, lane="roadmap"), [["p", "q"]])
-        for lane in ("fast", "standard", "debug", "bigboy", "runall", "lilguy"):
+        for lane in ("fast", "standard", "debug", "bigboy", "runall", "simple"):
             self.assertEqual(run('console.log(JSON.stringify(roadmapShown()));', both, lane=lane), [[]], lane)
             html, = run('render(); console.log(JSON.stringify(els.board.innerHTML));', both, lane=lane)
             self.assertNotIn("roadmap", cols(html), lane)

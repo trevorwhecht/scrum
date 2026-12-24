@@ -423,6 +423,7 @@ def _load(cdp: CDP, url: str, path: str, width: int, mobile: bool, deadline: flo
     cdp.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": HEIGHT[width],
                                                    "deviceScaleFactor": SCALE[width],
                                                    "mobile": mobile})
+    cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True})  # so MEASURE_JS's focus() applies :focus styles
     cdp.events.clear()
     nav = cdp.call("Page.navigate", {"url": url})
     frame, res = nav.get("frameId"), {"status": "ok", "http_status": None, "final_url": None, "errors": 0}
@@ -490,7 +491,12 @@ MEASURE_JS = r"""(() => {
   const out = [], min = innerWidth - 32;
   for (const e of document.querySelectorAll('button, a[href], input:not([type=hidden]), select')) {
     if (!shown(e) || (e.tagName === 'A' && getComputedStyle(e).display === 'inline')) continue;
-    const r = e.getBoundingClientRect(), w = Math.round(r.width), h = Math.round(r.height);
+    let r = e.getBoundingClientRect(), w = Math.round(r.width), h = Math.round(r.height);
+    if (w <= 1 && h <= 1) {  // a sr-only control (skip link): measure it as a keyboard user sees it, focused
+      e.focus({preventScroll: true});
+      r = e.getBoundingClientRect(); w = Math.round(r.width); h = Math.round(r.height);
+      e.blur();
+    }
     if (w >= 44 && h >= 44) continue;
     const text = (e.innerText || e.value || e.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 30);
     out.push(`${name(e, e.tagName.toLowerCase())}${text ? ' "' + text + '"' : ''} ${w}x${h} (min 44x44)`);

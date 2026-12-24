@@ -34,7 +34,7 @@ Only for a target route (or a new element on it) that no saved spec covers:
 
 1. When the repo has Playwright's generator agent output (from `npx playwright init-agents --loop=claude`, e.g. `.claude/agents/playwright-test-generator.md` or a `specs/` plan folder), use it: follow that generator's instructions for this route.
 2. Otherwise drive the page once yourself with Playwright (start the project's dev server on a free port when the config has no `webServer`) and note the roles, labels and test ids of the new elements. Stop every server you start afterwards: kill only the process listening on its own port (`kill $(lsof -ti tcp:<port> -sTCP:LISTEN)`), never `pkill -f next dev` or any name-based kill, which kills other worktrees' servers, then check that `lsof -ti tcp:<port> -sTCP:LISTEN` prints nothing.
-3. Save one spec file for the route in the E2E/test directory. It uses only `getByRole`, `getByLabel` or `data-testid` (`getByTestId`) locators, never CSS or XPath selectors, and asserts real page content (text, a value, a count, an HTTP status), never only that it loaded. It types into a free-text field with `pressSequentially`, never only `fill`, and asserts the whole text landed: `fill` skips the keys a grid, typeahead or shortcut listens for. It never skips on missing data: it creates the record it needs in its own setup when the project's database notes allow dev writes, else it fails naming the missing record.
+3. Save one spec file for the route in the E2E/test directory. It uses only `getByRole`, `getByLabel` or `data-testid` (`getByTestId`) locators, never CSS or XPath selectors, and asserts real page content (text, a value, a count, an HTTP status), never only that it loaded. It types into a free-text field with `pressSequentially`, never only `fill`, and asserts the whole text landed. It polls what moves or loads, under a longer `test.setTimeout`. It never skips on missing data: it creates the record it needs in its own setup when the project's database notes allow dev writes, else it fails naming the missing record.
 4. Run that spec alone. When it fails because the spec itself is wrong (a locator or expected value that does not match what step 2 observed), fix the spec and run it again. When the spec is correct and still fails, keep it saved and send it through section 5 (retry once, then classify); with no pass on the retry it is a `real bug`, and the never-weaken rule in section 5 applies to it. Record it under `Specs added:`.
 
 Never install Playwright or run `init-agents` for the user; when Playwright is missing, report `Specs added: none (Playwright not installed)` and go on.
@@ -48,7 +48,7 @@ For each failing spec:
 3. Otherwise decide:
    - `real bug`: the app does the wrong thing (the asserted content is wrong or missing because of the code).
    - `stale test`: the app is right, the spec out of date (renamed label, moved route, new copy). Fix the spec and re-run it.
-   - `flake`: environment or timing only: a missing column the branch's migrations add (`does not exist in the current database`) or a browser not installed here.
+   - `flake`: environment or timing only: a column the branch adds (`does not exist in the current database`) or no browser (judge by `--project` runs with one).
 
 An assertion is never weakened or deleted to make a test pass: a `stale test` fix changes what is asserted to the new correct value, never removes the check. When in doubt, the verdict is `real bug`.
 

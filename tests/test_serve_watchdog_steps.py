@@ -1,6 +1,7 @@
 """Job 1429: watchdog_tick times its steps (a slow one is named on stderr), and pulse_tick runs from pulse_loop's own
 60 s timer instead of inside the tick, so a blocked tick step never delays stuck_alert."""
-import contextlib, io, sys, threading, time, unittest
+import contextlib, io, os, sys, tempfile, threading, time, unittest
+from pathlib import Path
 from unittest import mock
 
 import test_serve  # noqa: F401  its import-time env pins (SCRUM_PS, SCRUM_FREE_RAM, ...) apply first
@@ -435,6 +436,60 @@ class LogSlowestTest(unittest.TestCase):
         self.logged([], 90.0).assert_not_called()
 
 
+class SlowestCallGapTest(unittest.TestCase):
+    """Job 2903: step_timer records each call's end time, and slowest_call names the longest stretch between timed calls."""
+
+    def test_step_timer_appends_the_end_time(self):
+        ticks = iter([10.0, 14.0])
+        calls = []
+        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: next(ticks)):
+            serve.step_timer(calls, "app")("pick", lambda: None)
+        self.assertEqual(calls, [("app", "pick", 4.0, 14.0)])
+
+    def test_gap_between_two_calls_names_the_earlier_call(self):
+        calls = [("app", "a", 5.0, 1005.0), ("app", "b", 5.0, 1070.0)]  # a 1000-1005, then 60 s of nothing, b 1065-1070
+        got = serve.slowest_call(calls, 70.0, 1000.0)
+        self.assertEqual((got["gap"], got["gap_after"]), (60, "a"))
+
+    def test_gap_before_the_first_call_is_after_start(self):
+        calls = [("app", "a", 5.0, 1050.0), ("app", "b", 5.0, 1056.0)]
+        got = serve.slowest_call(calls, 56.0, 1000.0)
+        self.assertEqual((got["gap"], got["gap_after"]), (45, "start"))
+
+    def test_no_gap_for_short_gaps_or_calls_without_end_times(self):
+        self.assertNotIn("gap", serve.slowest_call([("app", "a", 5.0, 1005.4), ("app", "b", 5.0, 1010.0)], 10.0, 1000.0))
+        self.assertNotIn("gap", serve.slowest_call([("app", "a", 5.0)], 90.0, 1000.0))
+        self.assertNotIn("gap", serve.slowest_call([("app", "a", 5.0, 1005.0)], 90.0))
+
+    def test_wrapper_call_never_hides_its_slow_part_job_2945(self):
+        """start_ready.cmd_ready (0-40 s) contains cmd_ready.heavy_job (5-38 s): the line names the inner part."""
+        calls = [("app", "cmd_ready.heavy_job", 33.0, 1038.0), ("app", "cmd_ready.lock", 1.0, 1040.0),
+                 ("app", "start_ready.cmd_ready", 40.0, 1040.0)]
+        got = serve.slowest_call(calls, 41.0, 1000.0)
+        self.assertEqual((got["call"], got["total"]), ("cmd_ready.heavy_job", 33))
+        self.assertNotIn("untimed", got)
+
+    def test_start_ready_slow_heavy_job_is_named_job_2945(self):
+        now = [1000.0]
+        def slow_cmd_ready(root, parent, live, manual=False, timed=None):
+            timed("cmd_ready.heavy_job", lambda: now.__setitem__(0, now[0] + 30.0))
+            return {"ready": []}
+        calls = []
+        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(serve, "cpu_hot", return_value=False), \
+                mock.patch.object(serve, "live_ids", return_value=()), \
+                mock.patch.object(serve.board, "cmd_ready", slow_cmd_ready):
+            serve.start_ready("p", "/r", "001-par", timed=serve.step_timer(calls, "p"))
+        self.assertEqual(serve.slowest_call(calls, 30.0, 1000.0)["call"], "cmd_ready.heavy_job")
+
+    def test_log_slowest_logs_the_gap(self):
+        calls = [("app", "a", 5.0, 1005.0), ("app", "b", 5.0, 1070.0)]
+        with mock.patch.object(serve.time, "monotonic", return_value=1070.0), mock.patch.object(serve.board, "log_process") as log:
+            serve.log_slowest("idle_claim", calls, 1000.0)
+        self.assertEqual(log.call_args.kwargs["gap"], 60)
+        self.assertEqual(log.call_args.kwargs["gap_after"], "a")
+
+
 class PlayQueueTickMachineReadingsTest(unittest.TestCase):
     """Job 2309: held launches in one play_queue_tick pass read free RAM once; a start between two re-reads it."""
     def run_pass(self, results):
@@ -707,3 +762,107 @@ class IdleClaimOverlapNoteSlowStepTest(unittest.TestCase):
         log.assert_called_once_with("Watchdog", "slow step", step="idle_claim", call="overlap_note", project="app",
                                     secs=35, n=1, total=35)
         self.assertNotIn("untimed", log.call_args.kwargs)
+
+
+class IdleClaimReadingsOncePerPassTest(unittest.TestCase):
+    """Job 2926: idle_claim runs in board.machine_readings(), and budget_gate runs inside the timed take_room_note call, so
+    several ready jobs refused by take_room read free RAM once per pass, never once per job (slow step up to 110 s)."""
+
+    def run_pass(self, now):
+        jobs = [{"id": str(n), "parent": "1"} for n in (7, 8, 9)]
+        reads = []
+
+        def free_ram(*a, **kw):
+            reads.append(a)
+            now[0] += 35.0
+            return mock.Mock(stdout="System-wide memory free percentage: 60%\n")
+        self.addCleanup(serve.IDLE_SINCE.pop, "app", None)
+        serve.IDLE_SINCE["app"] = 0.0
+        env = {k: v for k, v in os.environ.items() if k != "SCRUM_FREE_RAM"}
+        patches = [mock.patch.dict(os.environ, env, clear=True),
+                   mock.patch.object(serve, "held_work", return_value=jobs),
+                   mock.patch.object(serve, "cached_runs_on", return_value=None),
+                   mock.patch.object(serve.board, "heavy_cap_reason", return_value=None),
+                   mock.patch.object(serve, "shop_may_send", return_value=False),
+                   mock.patch.object(serve.board, "finish_first", return_value=False),
+                   mock.patch.object(serve.board, "live_sessions", return_value=0),
+                   mock.patch.object(serve.board, "machine_ok", return_value=None),
+                   mock.patch.object(serve, "launched_since", return_value=False),
+                   mock.patch.object(serve, "busy_jobs", return_value=[]),
+                   mock.patch.object(serve.board, "child_files", return_value=["a.py"]),
+                   mock.patch.object(serve, "cpu_first_pass", return_value=None),
+                   mock.patch.object(serve, "cpu_hot", return_value=False),
+                   mock.patch.object(serve, "take_room", return_value=False),
+                   mock.patch.object(serve, "solo_only", return_value=False),
+                   mock.patch.object(serve, "SOLO_HOLDER", None), mock.patch.object(serve, "MACHINE_WHY", None),
+                   mock.patch.object(serve.board, "light_job", return_value=False),
+                   mock.patch.object(serve.board, "note_queue_gate"),
+                   mock.patch.object(serve.board, "log_process"),
+                   mock.patch.object(serve.board.subprocess, "run", side_effect=free_ram),
+                   mock.patch.object(serve.time, "time", return_value=10 ** 6),
+                   mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0])]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            self.assertIs(serve.idle_claim("app", "/tmp/scrum-2926", jobs), False)
+        return [r for r in reads if r and r[0] == ["/usr/bin/memory_pressure"]]
+
+    def test_refused_ready_jobs_read_free_ram_once(self):
+        self.assertLessEqual(len(self.run_pass([1000.0])), 1)
+
+class BoardGateMemoTest(unittest.TestCase):
+    """Job 3085: one board.json build reads each job's gate entries once, and times the per-job work that was untimed."""
+
+    def build(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        jobs = [{"id": f"90{i}", "stage": "waiting", "play_queued": "2026-01-01T00:00:00+00:00",
+                 "queued_launch": {"stage": "waiting", "action": "start"}} for i in range(3)]
+        for j in jobs:
+            (root / "jobs" / j["id"]).mkdir(parents=True)
+            (root / "jobs" / j["id"] / "current-gates.json").write_text('{"cpu_load": %d}' % int(time.time()))
+        calls, reads = [], []
+        real = serve._read_current_gates
+        patches = [mock.patch.object(serve, "cached_board", return_value={"jobs": jobs}),
+                   mock.patch.object(serve, "job_costs", return_value={}),
+                   mock.patch.object(serve, "activity", return_value=None),
+                   mock.patch.object(serve, "cached_runs_on", return_value=None),
+                   mock.patch.object(serve, "checkout_alert", return_value=None),
+                   mock.patch.object(serve, "machine_alerts", return_value=(None, None)),
+                   mock.patch.object(serve, "digest_alerts", return_value=[]),
+                   mock.patch.object(serve, "reply_alerts", return_value=[]),
+                   mock.patch.object(serve, "e2e_full_record", return_value=None),
+                   mock.patch.object(serve, "ui_sweep_record", return_value=None),
+                   mock.patch.object(serve, "auto_off", return_value=None),
+                   mock.patch.object(serve, "claim_hold_text", return_value=None),
+                   mock.patch.object(serve, "HELD_BY_CACHE", {}),
+                   mock.patch.object(serve, "request_timer", lambda project: serve.step_timer(calls, project)),
+                   mock.patch.object(serve, "_read_current_gates", side_effect=lambda path: reads.append(str(path)) or real(path))]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            data = serve.board_with_activity(root, "app")
+        return data, calls, reads
+
+    def test_each_job_gate_file_is_read_once_per_build(self):
+        data, _, reads = self.build()
+        self.assertEqual(len(reads), 3, reads)
+        self.assertEqual(len(set(reads)), 3)
+        self.assertEqual([j["heldBy"] for j in data["jobs"]], ["cpu_load"] * 3)
+        self.assertTrue(all("cpuHeldSecs" in j for j in data["jobs"]))
+
+    def test_gate_entries_without_a_memo_reads_every_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "jobs" / "901").mkdir(parents=True)
+            (Path(tmp) / "jobs" / "901" / "current-gates.json").write_text('{"cpu_load": %d}' % int(time.time()))
+            with mock.patch.object(serve, "_read_current_gates", wraps=serve._read_current_gates) as read:
+                serve.gate_entries(Path(tmp), {"id": "901"})
+                serve.gate_entries(Path(tmp), {"id": "901"})
+        self.assertEqual(read.call_count, 2)
+
+    def test_untimed_per_job_work_is_named(self):
+        _, calls, _ = self.build()
+        names = {c[1] for c in calls}
+        self.assertTrue({"routing_log", "resumable", "held_by", "cpu_held"} <= names, names)
+

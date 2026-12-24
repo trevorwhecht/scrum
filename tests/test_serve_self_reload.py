@@ -177,7 +177,7 @@ class SelfReloadTest(unittest.TestCase):
         spawn.assert_not_called()
 
     def test_board_only_change_reloads_server(self):
-        self.bump(i=1)  # only board.py changed, as a Restart: none / Lilguy / Fast merge leaves it
+        self.bump(i=1)  # only board.py changed, as a Restart: none / Simple scrum / Fast merge leaves it
         execv = mock.Mock()
         self.assertTrue(self.call(execv, mock.Mock(side_effect=ok_check)))
         execv.assert_called_once_with(sys.executable, [sys.executable, str(serve.HERE / "serve.py"), "--port", "8799"])

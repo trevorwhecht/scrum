@@ -1,6 +1,6 @@
 ---
 name: trevskills-scrum
-description: Run the scrum team. "/trevskills-scrum <feature>" builds a feature end to end (spec → build → check → reviews → approver → squash-merged PR). Also "/trevskills-scrum now"/"next"/"later <feature>" (start, queue first, or backlog), "/trevskills-scrum approve <id>", "/trevskills-scrum rework <id> <feedback>", "/trevskills-scrum discuss <id> [note]", "/trevskills-scrum resume <id>" (restart a stalled job), "/trevskills-scrum askme [1-3] <feature>" (questions first), "/trevskills-scrum bigboy <feature>" (plan a big request into chained jobs), "/trevskills-scrum digest" (learn from done jobs), "/trevskills-scrum run-all" (triage the backlog, then run every open item in parallel), "/trevskills-scrum run-all askme <1-3>", "/trevskills-scrum lilguy <feature>" (cheap mode: no subagents; builds in the job's own worktree), "/trevskills-scrum cloud [N]" (run N backlog items in the cloud), "/trevskills-scrum cloud-sync", "/trevskills-scrum cloud-home <id>" (bring one synced job home), and bare "/trevskills-scrum" for status.
+description: Run the scrum team. "/trevskills-scrum <feature>" builds a feature end to end (spec → build → check → reviews → approver → squash-merged PR). Also "/trevskills-scrum now"/"next"/"later <feature>" (start, queue first, or backlog), "/trevskills-scrum approve <id>", "/trevskills-scrum rework <id> <feedback>", "/trevskills-scrum discuss <id> [note]", "/trevskills-scrum resume <id>" (restart a stalled job), "/trevskills-scrum askme [1-3] <feature>" (questions first), "/trevskills-scrum bigboy <feature>" (plan a big request into chained jobs), "/trevskills-scrum digest" (learn from done jobs), "/trevskills-scrum run-all" (triage the backlog, then run every open item in parallel), "/trevskills-scrum run-all askme <1-3>", "/trevskills-scrum lilguy <task>" or "task <task>" (do a one-off task now), "/trevskills-scrum simple <feature>" (cheap build mode: no subagents; builds in the job's own worktree), "/trevskills-scrum cloud [N]" (run N backlog items in the cloud), "/trevskills-scrum cloud-sync", "/trevskills-scrum cloud-home <id>" (bring one synced job home), and bare "/trevskills-scrum" for status.
 hooks:
   PermissionRequest:
     - hooks:
@@ -32,14 +32,14 @@ hooks:
 
 # Trevskills Scrum: orchestrator
 
-The session running this skill **is the orchestrator**. It spawns every agent, moves files, and is the only `board.py` caller. Outside the **Lilguy lane** it never edits or commits a repo file in the main checkout, nor edits worktree code: a `fast` job with a pre-written spec.md still runs **New job** steps 4 (Worktree) and 5 (spawn `scrum-builder`), and `fit: false` from `B lilguy-fit` never means build it here. It reads only a diff's or review's first lines. Agents get context from files only.
+The session running this skill **is the orchestrator**. It spawns every agent, moves files, and is the only `board.py` caller. Outside the **Simple scrum lane** it never edits or commits a repo file in the main checkout, nor edits worktree code: a `fast` job with a pre-written spec.md still runs **New job** steps 4 (Worktree) and 5 (spawn `scrum-builder`), and `fit: false` from `B simple-fit` never means build it here. It reads only a diff's or review's first lines. Agents get context from files only.
 
 **Headless sessions block.** In a `claude -p` session, ending the turn exits the process and kills everything it spawned: background agents, SendMessage replies, ScheduleWakeup/cron/loop timers. So the orchestrator never ends its turn while an agent or subprocess it spawned still runs, and never starts a scrum agent in the background: each Agent call passes `run_in_background: false`, and several in ONE message run in parallel. A command past 600 s uses `run_in_background` and Bash timeout 7200000 ending `; echo "exit=$?"`; wait with one foreground `for i in $(seq 1 59); do grep -q "^exit=" <output file> && break; sleep 10; done` (Bash timeout 600000), rerun if no `exit=`, never a turn per sleep. It never relies on a later notification, SendMessage reply or timer. It never ends its turn with a question or an offer to continue ("say continue"): it goes on stage by stage until the job merges or `B ask` stops it.
 
 This skill is a sanctioned exception to the global git rules: it may push its own `scrum/*` branch, `gh pr create`, and `gh pr merge --squash` that PR once checks pass. Nothing else:
 - never `git reset`, `git rebase`, or `--force`, and never `git merge` except the conflict step in **Merge**, the pre-build sync in **New job**, the first-Check sync in **Check gate** and the retry sync in **approve**
 - never `git pull` except the one guarded fast-forward (`--ff-only`) of the main checkout in **Merge** step 7 (Clean up), which runs after every merge; never stash, merge, reset or switch branches in the main checkout
-- never push `main`/`master`, except **Digest** (`serve.py --digest-auto`), which pushes its applied repo edits to origin's default branch under a lilguy board job and fast-forwards the main checkout
+- never push `main`/`master`, except **Digest** (`serve.py --digest-auto`), which pushes its applied repo edits to origin's default branch under a simple board job and fast-forwards the main checkout
 - never `--auto` or `--admin`
 - when `scrum/project.md` sets `Base branch:`, never open a PR into, merge into, or push the remote default branch; every job targets that base branch instead. Promoting it to `main` is Trevor's own merge commit, never squash, and no scrum command does it
 - never `prisma migrate` or `prisma db push` directly. The one way to migrate is invoking `/trevskills-migrate` (Skill tool), and only from the **Migrate** step (run by **Merge**'s schema guard) or the Check gate's dev-only **Dev migrate** (Steps 0-7, never Step 8/prod). Sub-agents never migrate
@@ -70,7 +70,7 @@ If this isn't the main checkout, stop and say so. Run `B register "$REPO"` every
 
 **No git** (the folder has no `.git`): `REPO` is the current folder; skip the main-checkout test, the exclude step and the `git remote` prerequisite, write `- Git: none` to project.md, and never run `git init`.
 
-**Prerequisites (every command that runs a job: new job, `next`, `start`, `run-all`, `approve`, `rework`, `resume`, `lilguy`, `cloud`, `cloud-job`, `cloud-home`; not bare `/trevskills-scrum`).** Before spawning any agent, check:
+**Prerequisites (every command that runs a job: new job, `next`, `start`, `run-all`, `approve`, `rework`, `resume`, `simple`, `cloud`, `cloud-job`, `cloud-home`; not bare `/trevskills-scrum`).** Before spawning any agent, check:
 - `git remote` prints something. If not, stop and tell the user to run `git remote add origin <url>`.
 - `command -v gh && gh auth status` succeeds. If not, stop and tell the user to run `brew install gh && gh auth login`.
 
@@ -78,7 +78,7 @@ If this isn't the main checkout, stop and say so. Run `B register "$REPO"` every
 
 If `$F/project.md` is missing, do the **first-run setup** below. Otherwise go to the command.
 
-**Record your terminal** (New job, `start`, `approve`, `rework`, `discuss`, `resume`, `lilguy`; once you know the job id `$ID`). It is skipped, never an error, when it isn't usable:
+**Record your terminal** (New job, `start`, `approve`, `rework`, `discuss`, `resume`, `simple`; once you know the job id `$ID`). It is skipped, never an error, when it isn't usable:
 
 ```bash
 T=$(ps -o tty= -p $PPID | tr -d ' '); case "$T" in ttys[0-9]*) B set $ID tty=$T ;; esac
@@ -111,7 +111,7 @@ Read `$HOME/.claude/skills/trevskills-scrum/lanes/runall.md` when this lane runs
 
 ## Fast lane
 
-Read `$HOME/.claude/skills/trevskills-scrum/lanes/newjob.md` when this section runs.
+Read `$HOME/.claude/skills/trevskills-scrum/lanes/fast.md` when this section runs.
 
 ## Debug lane
 
@@ -125,12 +125,12 @@ Read `$HOME/.claude/skills/trevskills-scrum/lanes/bigboy.md` when this lane runs
 
 Read `$HOME/.claude/skills/trevskills-scrum/lanes/roadmap.md` when this lane runs.
 
-## Lilguy lane
+## Simple scrum lane
 
-Read `$HOME/.claude/skills/trevskills-scrum/lanes/lilguy.md` when this lane runs.
+Read `$HOME/.claude/skills/trevskills-scrum/lanes/simple.md` when this lane runs.
 
-The parked `Terminal batch: project .claude edits` job's default answer is `Run it in a Terminal window`: serve.py's terminal_batch_tick opens its `lilguy <id>` window itself, so no run waits on that click; Trevor approves each hooks or settings edit there.
-A single job parked on a refused hooks or settings edit takes the same default: ask it with a question starting `blocked: this job changes files in the project .claude folder`, `--title BUILDER_BLOCKED`, `--recommend a` and option a `Run it in a Terminal window=lilguy <id>`, so the watchdog folds it into that batch.
+The parked `Terminal batch: project .claude edits` job's default answer is `Run it in a Terminal window`: serve.py's terminal_batch_tick opens its `simple <id>` window itself, so no run waits on that click; Trevor approves each hooks or settings edit there.
+A single job parked on a refused hooks or settings edit takes the same default: ask it with a question starting `blocked: this job changes files in the project .claude folder`, `--title BUILDER_BLOCKED`, `--recommend a` and option a `Run it in a Terminal window=simple <id>`, so the watchdog folds it into that batch.
 
 ## Cloud lane
 
@@ -151,8 +151,6 @@ Read `$HOME/.claude/skills/trevskills-scrum/lanes/review.md` when this section r
 ## Migrate (Merge's schema guard)
 
 Read `$HOME/.claude/skills/trevskills-scrum/lanes/migrate.md` when this section runs.
-
-When **Prod check** fails on the deploy wait or the smoke check and no `## Prod runs` bullet ran, or a `## Prod runs` bullet exited non-zero or had an error line (never a `prod run refused`, `not allowed` or `changes the schema` failure), it waits 2 minutes and reruns once from its top (the default answer, Try again); only a second failure runs its `B ask`.
 
 ## Merge (APPROVE, or /trevskills-scrum approve)
 
@@ -199,3 +197,9 @@ End with the job id, the final stage, for a BigBoy parent or child the children 
 A job whose feature.md has a `Kind: ops-*` line runs only this lane, for every command.
 
 Read `$HOME/.claude/skills/trevskills-scrum/lanes/ops.md` when this lane runs.
+
+## Lilguy lane
+
+A job whose board lane is `task`, or whose feature.md has a `Lane: task` header line, runs only this lane, for every command.
+
+Read `$HOME/.claude/skills/trevskills-scrum/lanes/task.md` when this lane runs.

@@ -178,6 +178,8 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertIn("`pricing.md`", n["docs logic (acme)"])
         self.assertIn("Prefers short answers.", n["memory (acme)"])
         self.assertIn("scrum_map", n["phone connector"])
+        self.assertIn("read-only, any text file under `~/Developer`", n["phone connector"])
+        self.assertIn("lists a `~/Developer` folder with `notes_list`", n["what lives where"])
         self.assertIn("`~/Developer/lab`", n["other repos"])
         self.assertNotIn("ghost", n["other repos"])  # a repo-map line whose folder does not exist
         self.assertNotIn("`~/Developer/repos/acme`", n["other repos"])  # registered, so it has its own note
@@ -235,6 +237,26 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertEqual(len([k for k in n if k.startswith("memory (acme")]), 2)
         self.assertEqual(sorted(k for k in n if k.startswith("skill dup")),
                          ["skill dup", "skill dup (acme)", "skill dup (acme) 2"])
+
+    def test_memory_note_with_a_secret_name_shows_no_description(self):
+        """Job 3162: a memory note the name filter (notes.blocked) leaves out is listed by name only, by its own name
+        or by the name of the real file a link leads to."""
+        mem = self.home / ".claude" / "projects" / enc((self.dev / "repos" / "acme").resolve()) / "memory"
+        put(mem / "reference_site_logins.md", "---\nname: logins\ndescription: NAMED OUT CANARY\n---\nbody\n")
+        put(self.home / "vault" / "api_token_notes.md", "---\nname: t\ndescription: LINKED OUT CANARY\n---\nbody\n")
+        link(mem / "plain.md", self.home / "vault" / "api_token_notes.md")
+        put(self.home / "vault" / "hint.md", "---\nname: h\ndescription: LINK NAME CANARY\n---\nbody\n")
+        link(mem / "wifi_password.md", self.home / "vault" / "hint.md")
+        n = self.build()
+        note = n["memory (acme)"]
+        self.assertIn("- `wifi_password.md` (", note)
+        self.assertNotIn("LINK NAME CANARY", "\n".join(n.values()))
+        self.assertIn("- `reference_site_logins.md` (", note)
+        self.assertIn("- `plain.md` (", note)
+        self.assertIn("Prefers short answers.", note)
+        every = "\n".join(n.values())
+        self.assertNotIn("NAMED OUT CANARY", every)
+        self.assertNotIn("LINKED OUT CANARY", every)
 
     def test_symlinks_listed_once(self):
         put(self.dev / "home" / "claude" / "CLAUDE.md", f"# Global\n\n{PARA}\n")  # reached by three paths, one file
@@ -623,6 +645,28 @@ class ClaudeMapTest(unittest.TestCase):
                 self.assertIn(f"[[r{i:02d}.md (home repo claude rules)]]", home)
         n = self.build()
         self.assertNotIn("skills part 2", n)
+
+    def test_what_lives_where_note_is_linked_from_index(self):
+        n = self.build()
+        self.assertIn("- [[what lives where]]: ", n["index"])
+        note = n["what lives where"]
+        self.assertEqual(claude_map.mcp_bridge.map_note("what lives where"), note)  # scrum_map with that note
+        mine, botwork = note.split("## botwork", 1)
+        for phrase in ("Short facts and preferences go to a memory note", "`memory_save`",
+                       "Shop, pricing, business and code knowledge goes to the matching repo or skill `.md`",
+                       "`scrum_add` as `Lane: simple — knowledge save`", "never hand edited in a scrum repo",
+                       "Rules go in CLAUDE.md, a rules file or a skill",
+                       "Secrets are never saved in any note or in chat memory",
+                       "claude.ai memory holds only what a chat needs to find things, as pointers to these places",
+                       "On a conflict the local file wins"):
+            self.assertIn(phrase, mine)
+        for phrase in ("`~/ClaudeProjects/knowledge.md`", "each project's `knowledge.md`",
+                       "the botwork template and `deploy.sh`",
+                       "without overwriting their `knowledge.md`, `backlog.md` or `jobs/`",
+                       "- Local: more powerful and portable, but needs a computer awake and Trevor's support.",
+                       "- App only: no setup, but limited memory, no structure from Trevor, no autonomy.",
+                       "The botwork connector is not built yet"):
+            self.assertIn(phrase, botwork)
 
 
 if __name__ == "__main__":

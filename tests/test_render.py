@@ -60,6 +60,10 @@ LAYOUT_PAGES = {k: (LAYOUT_HEAD + v).encode() for k, v in {
                   "<button id=tiny style=&quot;box-sizing:border-box;width:20px;height:20px;padding:0&quot;>X</button>"
                   "</div>')\">Go</button>",
 }.items()}
+SKIP_CSS = ("<style>a.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}"
+            "a.sr-only:focus{position:static;width:auto;height:%dpx;clip:auto;display:block}</style>")
+LAYOUT_PAGES.update({k: (LAYOUT_HEAD + SKIP_CSS % h + '<a class="sr-only focus:not-sr-only" href="#main">Skip to content</a>'
+                         '<main id=main>x</main>').encode() for k, h in (("/lay-skip-36", 36), ("/lay-skip-44", 44))})
 TITLE_CSS = "margin:0;font:32px/32px sans-serif"  # a 32 px line: 3 lines = 96 px (13% of 739), 2 lines = 64 px (9%)
 BAR_CSS = "position:fixed;left:0;right:0;bottom:0;background:#ccc"
 PAD_MAIN = '<main style="padding-bottom:100px">'  # keeps the last row clear of a 100 px bar at scroll end
@@ -744,6 +748,12 @@ class RenderChromeTest(unittest.TestCase):
         self.assertEqual(lines, ['/lay-click 430: button#tiny "X" 20x20 (min 44x44)',
                                  "/lay-click 430: dialog#late 300 px wide (min 398 at viewport 430)"])
 
+    def test_sr_only_skip_link_measured_when_focused(self):
+        self.assertEqual(self._layout("/lay-skip-36")[1]["fails"], ['a.sr-only "Skip to content" 414x36 (min 44x44)'])
+
+    def test_sr_only_skip_link_44_high_passes(self):
+        self.assertEqual(self._layout("/lay-skip-44")[1]["fails"], [])
+
     def _fails(self, path):
         code, page, lines, err = self._layout(path)
         self.assertEqual(code, 0, err)
@@ -847,12 +857,29 @@ class RenderChromeTest(unittest.TestCase):
         holds = [l for l in log if " hold: " in l]
         self.assertTrue(holds and all("1 request held" in l for l in holds), log)
 
+    def _click_waits_for_held(self, want):
+        """render._click that returns once the click's `want` requests are paused: a loaded machine can take longer
+        than render.BUSY_WITHIN to send them."""
+        click = render._click
+
+        def waited(cdp, *args):
+            before = len(cdp.held)
+            text = click(cdp, *args)
+            events, deadline = [], time.monotonic() + 30
+            while text is not None and len(cdp.held) - before < want and time.monotonic() < deadline:
+                if (ev := cdp.event(0.05)) is not None:
+                    events.append(ev)
+            cdp.events.extend(events)
+            return text
+        return mock.patch.object(render, "_click", waited)
+
     def test_busy_probe_skips_risky_and_requestless_buttons(self):
         page, lines, log = self._busy_render("/busy-skip")
         self.assertEqual((page["status"], page["fails"], lines), ("ok", [], []))
         self.assertEqual(self.srv.hits, [])  # Delete order and Pay now are never clicked, Saved is disabled
         self.assertFalse([l for l in log if " hold: " in l], log)  # Show more starts no request: not checked
-        code, _, err = run_main([self.url, str(self.out), "/busy-nav"])  # never retried: a hang must fail, not skip
+        with self._click_waits_for_held(2):  # the fetch and the reload
+            code, _, err = run_main([self.url, str(self.out), "/busy-nav"])  # never retried: a hang must fail, not skip
         page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
         log = (self.out / "console.log").read_text().splitlines()
         self.assertEqual((code, page["status"], page["fails"]), (0, "ok", []), err)  # held reload: no hang, no check
