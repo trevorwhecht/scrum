@@ -2593,5 +2593,127 @@ class SessionsTest(unittest.TestCase):
         self.assertIn("needs no paste", opening)
 
 
+class ActionLogTest(unittest.TestCase):
+    """Job 3140: call_tool appends one JSON line per call to mcp-actions.log, never any text."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.log = self.dir / "mcp-actions.log"
+        patch = unittest.mock.patch.dict(os.environ, {"SCRUM_MCP_ACTIONS_LOG": str(self.log)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def lines(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def tools(self, **handlers):
+        """TOOLS patched so each named action runs the given handler and keeps its real group and params."""
+        return unittest.mock.patch.dict(mcp_bridge.TOOLS, {
+            k: (h, *mcp_bridge.TOOLS[k][1:]) for k, h in handlers.items()})
+
+    def test_one_line_per_call(self):
+        before = time.time()
+        with self.tools(scrum_job=lambda a: {"ok": 1}, scrum_waiting=lambda a: "héllo",
+                        scrum_add=lambda a: {"added": True, "id": "55-foo"}):
+            r1 = mcp_bridge.call_tool("read", {"action": "scrum_job", "params": {"project": "Alpha", "job_id": "101-x"}})
+            r2 = mcp_bridge.call_tool("scrum_waiting", {})
+            r3 = mcp_bridge.call_tool("act", {"action": "scrum_add", "params": json.dumps({"project": "Alpha", "text": "T"})})
+        self.assertEqual(r1, {"content": [{"type": "text", "text": json.dumps({"ok": 1}, indent=1)}], "isError": False})
+        self.assertEqual(r2["content"][0]["text"], "héllo")
+        lines = self.lines()
+        self.assertEqual(len(lines), 3)
+        a, b, c = lines
+        self.assertEqual({k: a[k] for k in ("tool", "action", "outcome", "project", "job", "chars")},
+                         {"tool": "read", "action": "scrum_job", "outcome": "ok", "project": "Alpha", "job": "101-x",
+                          "chars": len(json.dumps({"ok": 1}, indent=1))})
+        self.assertGreaterEqual(a["t"], before)
+        self.assertIsInstance(a["ms"], int)
+        self.assertEqual((b["tool"], b["action"], b["chars"]), ("scrum_waiting", "scrum_waiting", 5))
+        self.assertNotIn("project", b)
+        self.assertNotIn("job", b)
+        self.assertEqual((c["tool"], c["action"], c["outcome"], c["project"], c["job"]),
+                         ("act", "scrum_add", "ok", "Alpha", "55-foo"))
+
+    def test_outcomes(self):
+        def tool_error(_a):
+            raise mcp_bridge.ToolError("nope")
+
+        def boom(_a):
+            raise RuntimeError("x")
+        with self.tools(scrum_board=tool_error, scrum_waiting=boom,
+                        scrum_add=lambda a: {"added": False, "reason": "dupe"}):
+            mcp_bridge.call_tool("read", {"action": "nonsense"})
+            mcp_bridge.call_tool("read", {"action": "scrum_add"})  # wrong group
+            mcp_bridge.call_tool("read", {"action": "scrum_board", "params": {}})  # missing project
+            mcp_bridge.call_tool("read", {"action": "scrum_board", "params": {"project": "A"}})  # ToolError
+            mcp_bridge.call_tool("act", {"action": "scrum_add", "params": {"project": "A", "text": "t"}})
+            mcp_bridge.call_tool("no_such_tool", {})
+            with self.assertRaises(RuntimeError):
+                mcp_bridge.call_tool("scrum_waiting", {})
+        self.assertEqual([l["outcome"] for l in self.lines()],
+                         ["refused", "refused", "refused", "refused", "refused", "refused", "error"])
+        self.assertEqual(self.lines()[-1]["chars"], 0)
+
+    def test_no_text_in_log(self):
+        def boom(_a):
+            raise mcp_bridge.ToolError("SECRETMSG body")
+        with self.tools(scrum_board=boom, scrum_job=lambda a: "reply BODYTEXT"):
+            mcp_bridge.call_tool("SECRETTOOL words", {"text": "ARGTEXT"})
+            mcp_bridge.call_tool("read", {"action": "BADACTION words", "params": {"text": "ARGTEXT"}})
+            mcp_bridge.call_tool("read", {"action": "scrum_board", "params": {"project": "A", "text": "ARGTEXT"}})
+            for project, job in (("a/b", "x y"), ("x" * 65, "j" * 81), ("A\n", "1\n"), ("", ""), ("A" * 64, "j" * 80),
+                                 ("Mr. A-b_1", "7.x-y"), (["A"], {"j": 1})):
+                mcp_bridge.call_tool("read", {"action": "scrum_job", "params": {"project": project, "job_id": job}})
+        raw = self.log.read_text()
+        for word in ("SECRETTOOL", "BADACTION", "ARGTEXT", "SECRETMSG", "BODYTEXT", "words"):
+            self.assertNotIn(word, raw)
+        lines = self.lines()
+        self.assertEqual((lines[0]["tool"], lines[0]["action"]), ("unknown", "unknown"))
+        self.assertEqual((lines[1]["tool"], lines[1]["action"]), ("read", "unknown"))
+        self.assertEqual(lines[2]["outcome"], "refused")
+        got = [(l.get("project"), l.get("job")) for l in lines[3:]]
+        self.assertEqual(got, [(None, None), (None, None), (None, None), (None, None), ("A" * 64, "j" * 80),
+                               ("Mr. A-b_1", "7.x-y"), (None, None)])
+
+    def test_cap_threads_and_unwritable(self):
+        with self.tools(scrum_waiting=lambda a: "x"), unittest.mock.patch.object(mcp_bridge, "ACTIONS_LOG_MAX", 600):
+            for _ in range(10):
+                mcp_bridge.call_tool("scrum_waiting", {})
+            old = Path(str(self.log) + ".1")
+            self.assertTrue(old.exists())
+            self.assertLessEqual(self.log.stat().st_size, 600)
+            self.assertLessEqual(old.stat().st_size, 600)
+            self.assertTrue(all(json.loads(l)["outcome"] == "ok" for l in old.read_text().splitlines()))
+        self.log.unlink()
+        Path(str(self.log) + ".1").unlink()
+        results = []
+        with self.tools(scrum_waiting=lambda a: "x"):
+            threads = [threading.Thread(target=lambda: results.append(mcp_bridge.call_tool("scrum_waiting", {})))
+                       for _ in range(40)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(len(self.lines()), 40)  # every line whole
+        blocked = self.dir / "file"
+        blocked.write_text("")
+        with self.tools(scrum_waiting=lambda a: "x"), unittest.mock.patch.dict(
+                os.environ, {"SCRUM_MCP_ACTIONS_LOG": str(blocked / "sub" / "mcp-actions.log")}):
+            reply = mcp_bridge.call_tool("scrum_waiting", {})
+        self.assertEqual(reply, {"content": [{"type": "text", "text": "x"}], "isError": False})
+
+    def test_real_log_not_written_under_test(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SCRUM_MCP_ACTIONS_LOG", None)
+            os.environ.pop("SCRUM_REGISTRY", None)
+            real = mcp_bridge.actions_log_path()
+            self.assertEqual(real, Path.home() / ".claude" / "trevskills-scrum" / "mcp-actions.log")
+            with unittest.mock.patch("builtins.open") as opened:
+                mcp_bridge.log_action({"t": 1})
+            opened.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

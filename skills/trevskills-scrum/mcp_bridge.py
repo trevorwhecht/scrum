@@ -86,6 +86,9 @@ scrum_status shows the dashboard's top bar: each Mac's load and cool-down, the g
 running jobs with the Mac each is on (it reads pulse.log and shop-room.json directly, the rest over the dashboard API).
 scrum/inflight (a JSON-RPC method behind the same secret gate, not a tool) answers {"inflight": n}, the tools/call
 requests running now; bridge_restart.py waits on it before it restarts this LaunchAgent after a merge changes this file.
+Every call_tool call appends one JSON line (t, tool, action, outcome, ms, chars, and project and job when known; never
+any text) to mcp-actions.log beside projects.json ($SCRUM_MCP_ACTIONS_LOG moves it); past ACTIONS_LOG_MAX bytes the
+file moves to mcp-actions.log.1. board.write_phone reads it for the digest's phone.md.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
 import argparse, concurrent.futures, contextlib, fcntl, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
@@ -1635,7 +1638,7 @@ def inflight_count() -> int:
         return _INFLIGHT
 
 
-def call_tool(name, args):
+def _call_tool(name, args):
     global _INFLIGHT
     if name in TOOL_GROUPS:
         args = dict(args) if isinstance(args, dict) else {}
@@ -1676,6 +1679,97 @@ def call_tool(name, args):
             _INFLIGHT -= 1
     text = result if isinstance(result, str) else json.dumps(result, indent=1)
     return {"content": [{"type": "text", "text": text}], "isError": False}
+
+
+ACTIONS_LOG_MAX = 1_000_000  # bytes of mcp-actions.log before it moves to mcp-actions.log.1
+_ACTIONS_LOCK = threading.Lock()
+LOG_PROJECT = re.compile(r"[\w .-]{1,64}")
+LOG_JOB = re.compile(r"[\w.-]{1,80}")
+
+
+def actions_log_path() -> Path:
+    return Path(os.environ.get("SCRUM_MCP_ACTIONS_LOG") or state_dir() / "mcp-actions.log")
+
+
+def log_action(record: dict) -> None:
+    """Append record as one JSON line to actions_log_path(). A line that would pass ACTIONS_LOG_MAX first moves the file
+    to <name>.1 (replacing any older one). Never raises: a log that cannot be written changes nothing. Under unittest
+    the real default path is never written."""
+    try:
+        path = actions_log_path()
+        if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / "mcp-actions.log":
+            return
+        line = (json.dumps(record) + "\n").encode()
+        with _ACTIONS_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            if size and size + len(line) > ACTIONS_LOG_MAX:
+                os.replace(path, path.with_name(path.name + ".1"))
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+    except Exception:
+        pass
+
+
+def _log_call(name, args, result, started, began, outcome):
+    """The one log line of a call_tool call: names, outcome, time and reply length only, never text."""
+    try:
+        a = dict(args) if isinstance(args, dict) else {}
+        params = a.get("params")
+        if isinstance(params, str):
+            try:
+                params = json.loads(params or "{}")
+            except ValueError:
+                params = None
+        if isinstance(params, dict):
+            a.update(params)
+        group = isinstance(name, str) and name in TOOL_GROUPS
+        called = a.get("action") if group else name
+        action = called if isinstance(called, str) and called in TOOLS else "unknown"
+        tool = name if isinstance(name, str) and (name in TOOLS or group) else "unknown"
+        text = ""
+        if isinstance(result, dict):
+            text = ((result.get("content") or [{}])[0]).get("text") or ""
+        job = a.get("job_id")
+        if action == "scrum_add" and outcome == "ok":
+            job = None
+            try:
+                reply = json.loads(text)
+            except ValueError:
+                reply = None
+            if isinstance(reply, dict):
+                if reply.get("added") is False:
+                    outcome = "refused"
+                else:
+                    job = reply.get("id")
+        record = {"t": round(started, 3), "tool": tool, "action": action, "outcome": outcome,
+                  "ms": int((time.monotonic() - began) * 1000), "chars": len(text)}
+        project = a.get("project")
+        if isinstance(project, str) and LOG_PROJECT.fullmatch(project):
+            record["project"] = project
+        if isinstance(job, (str, int)) and not isinstance(job, bool) and LOG_JOB.fullmatch(str(job)):
+            record["job"] = str(job)
+        log_action(record)
+    except Exception:
+        pass
+
+
+def call_tool(name, args):
+    """_call_tool, then one line in mcp-actions.log (log_action); the reply and any exception are unchanged."""
+    started, began = time.time(), time.monotonic()
+    try:
+        result = _call_tool(name, args)
+    except Exception:
+        _log_call(name, args, None, started, began, "error")
+        raise
+    _log_call(name, args, result, started, began, "refused" if result.get("isError") else "ok")
+    return result
 
 
 def rpc(msg):
