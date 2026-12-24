@@ -159,6 +159,7 @@ header{flex-wrap:wrap}header .btn,#filter,#laneFilter{min-height:44px}  /* every
 .stop p a{color:inherit;text-decoration:underline;overflow-wrap:anywhere}
 .stop .acts .badge{margin:0 0 0 2px;vertical-align:middle}.stop .acts .note{margin:-4px 0 0}
 .stop .sendback{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.stop .sendback .note,#actions form[data-act="rework"] .note{flex-basis:100%;margin:-4px 0 0}
 details.more summary{display:flex;align-items:center;min-height:44px;min-width:44px;width:max-content;cursor:pointer;color:var(--muted);font-size:13px}
 details.more form{margin-top:4px}
 #actions:empty{display:none}
@@ -1637,6 +1638,9 @@ const modalStatus = job => {
 // poll re-render keeps it. actionError: a refused POST's message per job key, kept across re-renders until the next
 // POST for that job succeeds or its stage changes.
 const answerState = {}, actionError = {}, merging = {}, viewing = {};  // viewing: job keys whose View POST is in flight  // merging: job keys whose Approve POST is in flight
+// feedbackDraft: the Send back to builder text per job key, kept across re-renders. attaching: note image uploads in flight per job key.
+const feedbackDraft = {}, attaching = {};
+const DROP_LINE = '<p class="note">Drop or paste images here</p>';
 const setActionError = (key, stage, msg) => {
   actionError[key] = {msg, stage};
   const p = $("viewer").dataset.key === key && $("actions").querySelector(":scope > .error");
@@ -1703,8 +1707,8 @@ function stopBox(job) {
   // Without options the reason's own fix (after " Fix: ") stays as the box's second line, as before.
   const fix = buttons ? "" : (job.reason || "").split(" Fix: ").slice(1).join(" Fix: ");
   const asks = specAnswer(job, job.options?.find(o => o.key === st.noteOpen)), hint = asks ? "Your answer" : "Anything the builder should know? (optional)";
-  const note = !st.noteOpen ? "" : `<div class="sendback"><textarea name="note" maxlength="2000" placeholder="${hint}" aria-label="${asks ? hint : "Note for the builder"}"${dis}>${esc(st.note || "")}</textarea>
-    <button class="btn primary tall" type="button" data-send="${esc(st.noteOpen)}"${dis}>${st.pending ? "Sending…" : asks ? "Send answer" : "Send back"}</button></div>`;
+  const note = !st.noteOpen ? "" : `<div class="sendback"><textarea name="note" maxlength="2000" placeholder="${hint}" aria-label="${asks ? hint : "Note for the builder"}"${dis}>${esc(st.note || "")}</textarea>${DROP_LINE}
+    <button class="btn primary tall" type="button" data-send="${esc(st.noteOpen)}"${off || attaching[job.key] ? " disabled" : ""}>${st.pending ? "Sending…" : asks ? "Send answer" : "Send back"}</button></div>`;
   return `<div class="stop${approveStop(job) ? " approve" : ""}" role="status"
     data-agent-hint="This job stopped and needs Trevor. The first line is the agent's question in full, or what went wrong; then either the exact fix or the buttons for the ways forward, the recommended one first.">
     <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${linkify(job.question || stopIssue(job.reason))}</p>${confirmPlaces(job)}${pageLink}${fix ? `<p>${linkify(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
@@ -1738,13 +1742,14 @@ function actionsHtml(job, err) {
   // A stalled job (board.py watchdog) never finished review or approval, so it resumes instead of merging.
   const noRework = /^obsolete/.test(reason) || (!!job.children?.length && !/^bigboy off track/.test(reason)), canApprove = job.worktree && !/^(blocked|spec writer|obsolete|stalled)/.test(reason);
   const resume = job.options?.length && !job.play_queued ? "" : resumeForm(job);
+  const busy = attaching[job.key] ? " disabled" : "";
   return banner + kids + last + resume + (resume ? err : "") + (job.options?.length ? "" : ""
     + (canApprove ? `<form data-act="approve">
       ${/Hard stop: schema/.test(reason) ? '<label><input type="checkbox" name="migrated"> I already ran /trevskills-migrate (skip it)</label>' : ""}
       <button class="btn primary" type="submit"${merging[job.key] ? " disabled>Merging…" : ">Approve &amp; merge"}</button></form>` : "")
-    + (noRework ? "" : `<form data-act="rework"><textarea name="feedback" required maxlength="2000" placeholder="What should the builder change?" aria-label="Feedback for the builder"></textarea>
-      <button class="btn" type="submit" data-act="discuss" formnovalidate data-agent-hint="Opens an interactive Claude session in a new Terminal window that explains why the job stopped and what a rework can or cannot fix, then runs the approve or rework you agree on.">Discuss first</button>
-      <button class="btn" type="submit">Send back to builder</button></form>`)) + reworkList(job) + moreMenu(job) + (resume ? "" : err);
+    + (noRework ? "" : `<form data-act="rework"><textarea name="feedback" required maxlength="2000" placeholder="What should the builder change?" aria-label="Feedback for the builder">${esc(feedbackDraft[job.key] || "")}</textarea>${DROP_LINE}
+      <button class="btn" type="submit" data-act="discuss" formnovalidate data-agent-hint="Opens an interactive Claude session in a new Terminal window that explains why the job stopped and what a rework can or cannot fix, then runs the approve or rework you agree on."${busy}>Discuss first</button>
+      <button class="btn" type="submit"${busy}>Send back to builder</button></form>`)) + reworkList(job) + moreMenu(job) + (resume ? "" : err);
 }
 
 $("actions").addEventListener("submit", async e => {
@@ -1770,6 +1775,7 @@ $("actions").addEventListener("submit", async e => {
       : act === "pause" || act === "setup-done" ? {} : {feedback: form.feedback.value, cooldown_bypass: true};
     const out = await post(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/${act}`, body);
     delete actionError[key];
+    if (act === "rework") delete feedbackDraft[key];
     if (act === "discuss") { btn.disabled = false; btn.textContent = "Opened in Terminal"; return; }
     await poll();
     delete merging[key];
@@ -1847,9 +1853,65 @@ $("actions").addEventListener("click", e => {
   else if (b?.dataset.answer) answer(key, b.dataset.answer);
   else if (b) answer(key, b.dataset.send, $("actions").querySelector('.stop textarea[name="note"]')?.value ?? "");
 });
-$("actions").addEventListener("input", e => {  // the note draft lives in answerState, so a re-render keeps it
-  const st = e.target.matches('.stop textarea[name="note"]') && answerState[$("viewer").dataset.key];
+const STOP_NOTE = '.stop textarea[name="note"]', REWORK_NOTE = 'form[data-act="rework"] textarea[name="feedback"]';
+$("actions").addEventListener("input", e => {  // the note drafts live in answerState and feedbackDraft, so a re-render keeps them
+  const key = $("viewer").dataset.key, st = e.target.matches(STOP_NOTE) && answerState[key];
   if (st) st.note = e.target.value;
+  else if (e.target.matches(REWORK_NOTE)) feedbackDraft[key] = e.target.value;
+});
+
+// Images dropped or pasted on the Backlog add input or on a waiting job's note upload to that project's
+// scrum/attachments/ and append a [screenshot: path] token. read and write are the text's home (it may re-render while
+// an upload runs), fail shows the error line, lock(+1/-1) holds the submit button.
+const toBase64 = file => new Promise((ok, fail) => {
+  const r = new FileReader();
+  r.onload = () => ok(String(r.result).split(",")[1] || "");
+  r.onerror = () => fail(r.error);
+  r.readAsDataURL(file);
+});
+async function attachImages(files, {project, noun, read, write, fail, lock}) {
+  fail("");
+  for (const file of files) {
+    if (!file.type.startsWith("image/")) { fail("Only images can be attached"); continue; }
+    lock(1);
+    try {
+      const {path} = await post(`api/p/${enc(project)}/attachments`, {data: await toBase64(file), type: file.type});
+      const text = read(), token = `[screenshot: ${path}]`, next = text + (text ? " " : "") + token;
+      if (next.length > 2000) fail(`${noun} is too long to add another screenshot`);
+      else write(next);
+    } catch (err) { fail(err.message); }
+    finally { lock(-1); }
+  }
+}
+function attachNote(area, files) {
+  const key = $("viewer").dataset.key, job = jobs.find(j => j.key === key);
+  if (!job || area.disabled) return;
+  const rework = area.matches(REWORK_NOTE), shown = () => $("viewer").dataset.key === key;
+  attachImages(files, {
+    project: job.project, noun: "Note",
+    read: () => (rework ? feedbackDraft[key] : answerState[key]?.note) || "",
+    write: next => {
+      if (rework) feedbackDraft[key] = next; else answerState[key] = {...answerState[key], note: next};
+      const now = shown() && $("actions").querySelector(rework ? REWORK_NOTE : STOP_NOTE);
+      if (now) now.value = next;
+    },
+    fail: msg => setActionError(key, job.stage, msg),
+    lock: d => {  // in place, not a redraw: the poll skips a re-render while the note has focus
+      attaching[key] = (attaching[key] || 0) + d;
+      if (!shown()) return;
+      for (const b of $("actions").querySelectorAll('.stop button[data-send], form[data-act="rework"] button'))
+        b.disabled = !!(attaching[key] || answerState[key]?.pending);
+    },
+  });
+}
+const noteArea = e => e.target.matches(`${STOP_NOTE}, ${REWORK_NOTE}`);
+$("actions").addEventListener("dragover", e => { if (noteArea(e)) e.preventDefault(); });
+$("actions").addEventListener("drop", e => {  // a text drag keeps the browser's own insert
+  if (noteArea(e) && e.dataTransfer?.files.length) { e.preventDefault(); attachNote(e.target, [...e.dataTransfer.files]); }
+});
+$("actions").addEventListener("paste", e => {
+  const files = noteArea(e) ? [...(e.clipboardData?.files || [])] : [];
+  if (files.length) { e.preventDefault(); attachNote(e.target, files); }
 });
 
 const blProject = () => $("blProject").value;
@@ -1989,37 +2051,28 @@ $("blAdd").addEventListener("submit", e => {
     if (urgency === "now") $("backlog").close();
   }).finally(() => { add.removeAttribute("aria-busy"); add.disabled = uploads > 0; });
 });
-// Images dropped or pasted on the add input upload to scrum/attachments/ and append a [screenshot: path] token.
-const toBase64 = file => new Promise((ok, fail) => {
-  const r = new FileReader();
-  r.onload = () => ok(String(r.result).split(",")[1] || "");
-  r.onerror = () => fail(r.error);
-  r.readAsDataURL(file);
-});
-let uploads = 0;
-async function attachImages(files) {
-  const form = $("blAdd"), add = form.querySelector("button[type=submit]"), url = `api/p/${enc(blProject())}/attachments`;
-  $("blError").textContent = "";
-  for (const file of files) {
-    if (!file.type.startsWith("image/")) { $("blError").textContent = "Only images can be attached"; continue; }
-    uploads++; add.disabled = $("blProject").disabled = true;  // a token must land in the project it uploaded to
-    try {
-      const {path} = await post(url, {data: await toBase64(file), type: file.type});
-      const text = form.text.value, token = `[screenshot: ${path}]`, next = text + (text ? " " : "") + token;
-      if (next.length > 2000) $("blError").textContent = "Item is too long to add another screenshot";
-      else form.text.value = next;
-    } catch (err) { $("blError").textContent = err.message; }
-    finally { if (!--uploads) { add.disabled = add.getAttribute("aria-busy") === "true"; $("blProject").disabled = false; } }
-  }
-}
+let uploads = 0;  // Backlog add uploads in flight
+const attachBacklog = files => {
+  const form = $("blAdd"), add = form.querySelector("button[type=submit]");
+  attachImages(files, {
+    project: blProject(), noun: "Item",
+    read: () => form.text.value, write: next => { form.text.value = next; },
+    fail: msg => { $("blError").textContent = msg; },
+    lock: d => {
+      uploads += d;
+      if (d > 0) add.disabled = $("blProject").disabled = true;  // a token must land in the project it uploaded to
+      else if (!uploads) { add.disabled = add.getAttribute("aria-busy") === "true"; $("blProject").disabled = false; }
+    },
+  });
+};
 $("blAdd").text.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); $("blAdd").requestSubmit(); } });
 $("blAdd").text.addEventListener("dragover", e => e.preventDefault());
 $("blAdd").text.addEventListener("drop", e => {  // a text drag keeps the browser's own insert
-  if (e.dataTransfer?.files.length) { e.preventDefault(); attachImages([...e.dataTransfer.files]); }
+  if (e.dataTransfer?.files.length) { e.preventDefault(); attachBacklog([...e.dataTransfer.files]); }
 });
 $("blAdd").text.addEventListener("paste", e => {
   const files = [...(e.clipboardData?.files || [])];
-  if (files.length) { e.preventDefault(); attachImages(files); }
+  if (files.length) { e.preventDefault(); attachBacklog(files); }
 });
 $("blList").addEventListener("click", e => {
   const b = e.target.closest("button[data-do]");
