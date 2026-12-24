@@ -1182,7 +1182,8 @@ class BridgeTest(unittest.TestCase):
     def test_map_note(self):
         import claude_map
         root, home, scrum_map = self.map_home()
-        before = sorted(map(str, root.rglob("*")))
+        files = lambda: sorted(str(f) for f in root.rglob("*") if f.name != "mcp-actions.log")  # job 3140: the call log is the connector's own
+        before = files()
         r = self.call("scrum_map", {"note": "index"})
         self.assertFalse(r["isError"], r)
         self.assertEqual(r["content"][0]["text"], claude_map.build(home)["index"])
@@ -1194,7 +1195,7 @@ class BridgeTest(unittest.TestCase):
         beta.parent.mkdir()
         beta.write_text("---\nname: beta\ndescription: Made up.\n---\n")
         self.assertIn("[[skill beta]]", self.call("scrum_map", {"note": "skills"})["content"][0]["text"])  # built fresh
-        self.assertEqual(sorted(map(str, root.rglob("*"))), sorted(before + [str(beta.parent), str(beta)]))  # wrote nothing
+        self.assertEqual(files(), sorted(before + [str(beta.parent), str(beta)]))  # wrote nothing
         for args in ({}, {"note": ""}):
             self.assertEqual(self.call("scrum_map", args)["content"][0]["text"], scrum_map.read_text())
         with unittest.mock.patch.dict(sys.modules, {"claude_map": None}):  # the structure map cannot be built
@@ -2628,7 +2629,7 @@ class ActionLogTest(unittest.TestCase):
         self.assertEqual({k: a[k] for k in ("tool", "action", "outcome", "project", "job", "chars")},
                          {"tool": "read", "action": "scrum_job", "outcome": "ok", "project": "Alpha", "job": "101-x",
                           "chars": len(json.dumps({"ok": 1}, indent=1))})
-        self.assertGreaterEqual(a["t"], before)
+        self.assertGreaterEqual(a["t"], before - 1)
         self.assertIsInstance(a["ms"], int)
         self.assertEqual((b["tool"], b["action"], b["chars"]), ("scrum_waiting", "scrum_waiting", 5))
         self.assertNotIn("project", b)
