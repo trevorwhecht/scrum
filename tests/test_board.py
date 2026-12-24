@@ -21535,6 +21535,162 @@ class WeeklyStopsTest(unittest.TestCase):
         self.assertNotEqual(run_board("weekly-stops", "999").returncode, 0)
 
 
+class PhoneAuditTest(unittest.TestCase):
+    """Job 3140: digest-start's write_phone writes phone.md from mcp-actions.log and the chat-filed jobs."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        tmp = Path(self.tmp.name)
+        self.repo = tmp / "alpha"
+        self.root = self.repo / "scrum"
+        self.other = tmp / "beta"
+        for r in (self.root, self.other / "scrum"):
+            r.mkdir(parents=True)
+        (tmp / "projects.json").write_text(json.dumps([str(self.repo), str(self.other)]))
+        self.log = tmp / "mcp-actions.log"
+        env = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(tmp / "projects.json"), "SCRUM_MCP_ACTIONS_LOG": str(self.log)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.now = time.time()
+        (self.root / "digests" / "001").mkdir(parents=True)
+        (self.root / "digests" / "002").mkdir(parents=True)
+
+    def rules(self):
+        f = self.repo / "skills" / "trevskills-scrum" / "phone-chat-rules.md"
+        f.parent.mkdir(parents=True)
+        f.write_text("rules\n")
+
+    def iso(self, t):
+        return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+
+    def phone(self, digest="002"):
+        return (self.root / "digests" / digest / "phone.md").read_text()
+
+    def calls(self, lines, name="mcp-actions.log"):
+        (self.log.parent / name).write_text("".join((l if isinstance(l, str) else json.dumps(l)) + "\n" for l in lines))
+
+    def job(self, root, job_id, feature, stage="done", updated=None, reason=None, files=None):
+        d = root / "jobs" / job_id
+        d.mkdir(parents=True)
+        (d / "feature.md").write_text(feature)
+        for name in files or ():
+            (d / name).write_text("x")
+        board_file = root / "board.json"
+        data = json.loads(board_file.read_text()) if board_file.exists() else {"jobs": []}
+        data["jobs"].append({"id": job_id, "stage": stage, "reason": reason,
+                             "updatedAt": self.iso(updated if updated is not None else self.now - 100)})
+        board_file.write_text(json.dumps(data))
+
+    def test_gate_and_window(self):
+        board.write_phone(self.root, "002")
+        self.assertFalse((self.root / "digests" / "002" / "phone.md").exists())  # no rules file in the repo
+        self.rules()
+        board.write_phone(self.root, "002")
+        text = self.phone()
+        self.assertTrue(text.startswith("# Phone chat\nSince: "), text)
+        m = re.match(r"# Phone chat\nSince: (\S+)\nUntil: (\S+)\n", text)
+        since, until = board._epoch(m.group(1)), board._epoch(m.group(2))
+        self.assertAlmostEqual(since, self.now - 7 * 86400, delta=60)
+        self.assertAlmostEqual(until, self.now, delta=60)
+        board.write_phone(self.root, "003")  # a second run inside 24 h writes nothing
+        self.assertFalse((self.root / "digests" / "003").exists() and (self.root / "digests" / "003" / "phone.md").exists())
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        old = self.iso(self.now - 2 * 86400)
+        (self.root / "digests" / "001" / "phone.md").write_text(f"# Phone chat\nSince: x\nUntil: {old}\n")
+        board.write_phone(self.root, "002")
+        self.assertIn(f"Since: {old}\n", self.phone())
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        (self.root / "digests" / "001" / "phone.md").write_text(f"# Phone chat\nSince: x\nUntil: {self.iso(self.now - 20 * 86400)}\n")
+        board.write_phone(self.root, "002")
+        self.assertAlmostEqual(board._epoch(re.search(r"Since: (\S+)", self.phone()).group(1)), self.now - 7 * 86400, delta=60)
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        (self.root / "digests" / "001" / "phone.md").write_text(f"# Phone chat\nSince: x\nUntil: {self.iso(self.now - 3600)}\n")
+        (self.root / "digests" / "001" / "error.md").write_text("failed\n")  # an errored digest does not count
+        board.write_phone(self.root, "002")
+        self.assertAlmostEqual(board._epoch(re.search(r"Since: (\S+)", self.phone()).group(1)), self.now - 7 * 86400, delta=60)
+
+    def test_failure_prints_one_line(self):
+        self.rules()
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "9-j", "stage": "done", "updatedAt": self.iso(self.now)}]}))
+        with mock.patch.object(board, "write_phone", side_effect=OSError("disk full")), \
+                mock.patch.object(board, "caller_claude_pid", return_value=None), \
+                mock.patch.object(board, "merge_refusal", return_value=None), \
+                mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json")}), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            out = board.cmd_digest_start(self.root)
+        self.assertIsNotNone(out["id"])
+        self.assertEqual([l for l in err.getvalue().splitlines() if "phone" in l], ["digest-start: phone: disk full"])
+
+    def test_calls_section(self):
+        self.rules()
+        t = self.now - 3600
+        board.write_phone(self.root, "002")
+        self.assertIn("## Calls\nNo calls logged\n", self.phone())
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        self.calls([{"t": t - 5, "action": "scrum_add", "outcome": "ok", "chars": 900}, "{not json",
+                    {"t": t, "action": "scrum_add", "outcome": "ok", "chars": 120},
+                    {"t": self.now - 30 * 86400, "action": "scrum_add", "outcome": "ok", "chars": 99999},  # outside the window
+                    {"t": t + 1, "action": "scrum_board", "outcome": "refused", "chars": 40, "project": "alpha"}])
+        self.calls([{"t": t - 9, "action": "scrum_add", "outcome": "error", "chars": 5, "job": "7-x"}], "mcp-actions.log.1")
+        board.write_phone(self.root, "002")
+        text = self.phone()
+        self.assertIn("- scrum_add: error 1, ok 2; largest reply 900 chars\n", text)
+        self.assertIn("- scrum_board: refused 1; largest reply 40 chars\n", text)
+        self.assertNotIn("99999", text)
+        self.assertNotIn("No calls logged", text)
+        bad = [l for l in text.split("## Jobs")[0].splitlines() if " project " in l]
+        self.assertEqual(len(bad), 2)
+        self.assertIn("scrum_board refused project alpha job None chars 40", bad[0])  # newest first
+        self.assertIn("scrum_add error project None job 7-x chars 5", bad[1])
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        self.calls([{"t": t + i, "action": "a", "outcome": "refused", "chars": i} for i in range(60)])
+        (self.log.parent / "mcp-actions.log.1").unlink()
+        board.write_phone(self.root, "002")
+        lines = [l for l in self.phone().split("## Jobs")[0].splitlines() if " project " in l]
+        self.assertEqual(len(lines), 50)
+        self.assertIn("chars 59", lines[0])
+        self.assertIn("chars 10", lines[-1])
+
+    def test_jobs_section(self):
+        self.rules()
+        n = self.now
+        self.job(self.root, "10-tag", "Fix the thing (via phone chat)\nmore\n")
+        self.job(self.root, "11-save", "Lane: simple \u2014 knowledge save.\nbody\n", stage="aborted", reason="moved to the home repo")
+        self.job(self.root, "12-human", "x" * 250 + " (via phone chat)\n", stage="needs-human", updated=n - 10, files=["promoted.md"])
+        self.job(self.root, "13-logged", "Plain request\n")
+        self.job(self.root, "14-plain", "Not from chat\n")
+        self.job(self.root, "15-old", "Old (via phone chat)\n", updated=n - 30 * 86400)
+        self.job(self.root, "16-nofile", "")
+        self.job(self.other / "scrum", "20-other", "Other repo (via phone chat)\n")
+        (self.root / "jobs" / "16-nofile" / "feature.md").unlink()
+        asks = [{"date": self.iso(n - 7200), "job": "12-human", "kind": "ask", "question": "q"},
+                {"date": self.iso(n - 20000), "job": "10-tag", "kind": "ask", "question": "q"},
+                {"date": self.iso(n - 20000 + 600), "job": "10-tag", "pick": "a"},
+                {"date": self.iso(n - 9000), "job": "11-save", "kind": "ask", "question": "q"},
+                {"date": self.iso(n - 1000), "job": "11-save", "pick": "a"}]
+        (self.root / "questions.log").write_text("".join(json.dumps(a) + "\n" for a in asks))
+        self.calls([{"t": n - 50, "action": "scrum_add", "outcome": "ok", "job": "13-logged", "project": "alpha"},
+                    {"t": n - 50, "action": "scrum_add", "outcome": "refused", "job": "14-plain", "project": "alpha"},
+                    {"t": n - 50, "action": "scrum_add", "outcome": "ok", "job": "16-nofile", "project": "alpha"}])
+        board.write_phone(self.root, "002")
+        jobs = self.phone().split("## Jobs\n")[1].splitlines()
+        by = {l.split()[2]: l for l in jobs}
+        self.assertEqual(sorted(by), ["10-tag", "11-save", "12-human", "13-logged", "16-nofile", "20-other"])
+        self.assertEqual(by["10-tag"], "- alpha 10-tag [done] no flags; reason: None; feature: Fix the thing (via phone chat)")
+        self.assertEqual(by["11-save"], "- alpha 11-save [aborted] aborted, parked over 1 h, wrong lane; reason: moved to the home repo; "
+                                        "feature: Lane: simple \u2014 knowledge save.")
+        self.assertEqual(by["12-human"], f"- alpha 12-human [needs-human] parked over 1 h, wrong lane; reason: None; feature: {'x' * 200}")
+        self.assertEqual(by["13-logged"], "- alpha 13-logged [done] no flags; reason: None; feature: Plain request")
+        self.assertEqual(by["16-nofile"], "- alpha 16-nofile [done] no flags; reason: None; feature: None")
+        self.assertTrue(by["20-other"].startswith("- beta 20-other [done]"))
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        shutil.rmtree(self.root / "jobs")
+        (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+        (self.other / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        board.write_phone(self.root, "002")
+        self.assertTrue(self.phone().endswith("## Jobs\nNone\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
 
