@@ -15738,6 +15738,16 @@ class SimpleFitTest(unittest.TestCase):
             self.assertNotIn("hand off", self.fit())
         self.assertNotIn("hand off", self.fit())  # inside a spawn session
 
+    def test_simple_fit_on_shop_never_hands_off(self):
+        """Job 3121: a shop session (SCRUM_SHOP set) is no Opus hand-start: no `hand off`, and lane simple is not set."""
+        self.points(1)
+        with mock.patch.dict(os.environ, SCRUM_SHOP="1"):
+            os.environ.pop("SCRUM_SPAWN", None)
+            out = self.fit()
+        self.assertTrue(out["fit"])
+        self.assertNotIn("hand off", out)
+        self.assertIsNone(board.find(board.read_board(self.root), self.job).get("lane"))
+
     def test_simple_fit_no_folder_writes_nothing(self):
         shutil.rmtree(self.jd)
         out = self.fit()

@@ -1520,6 +1520,120 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(gates("043-a"), "shop_no_tunnel:5434\n")
             self.assertEqual(self.calls(), [])
 
+    def test_live_board_ops_job_stays_home(self):
+        """Job 3121: a held ops job naming the live board (needs-human, board.json, jobs/) is out of shop_held_pool, never
+        sent, and fits() refuses a backlog item with that text, so cmd_next(shop=) skips it."""
+        terms = mock.patch.object(self.board, "main_only_terms", return_value=[])  # the real notes list `Kind: ops-data` as main-only
+        terms.start()
+        self.addCleanup(terms.stop)
+        root = self.project("mm", self.runall(
+            {"id": "043-a", "feature": "Kind: ops-data\nClear the needs-human list\n"},
+            {"id": "044-b", "feature": "Kind: ops-data\nEdit board.json by hand\n"},
+            {"id": "045-c", "feature": "Kind: ops-content\nAudit the jobs/ folder\n"},
+            {"id": "046-d", "feature": "Kind: ops-data\nTidy the vendor sheet\n", "likely": ["src/a.py"]},
+            {"id": "047-e", "feature": "Fix the board layout\n"}))
+        (root / "jobs" / "046-d" / "spec.md").write_text("# Spec\nRead jobs/ for the counts.\n")
+        self.assertEqual([j["id"] for j in self.serve.shop_held_pool("mm", root, self.board.read_board(root)["jobs"])], ["047-e"])
+        self.assertEqual(self.tick(), self.started("047-e"))
+        self.assertEqual({i: self.job(root, i)["stage"] for i in ("043-a", "044-b", "045-c", "046-d")}, {i: "waiting" for i in ("043-a", "044-b", "045-c", "046-d")})
+        root = self.project("mm", [], profile=AUTO)
+        (root / "backlog.md").write_text("# Backlog\n- [ ] Kind: ops-data Clear the needs-human list\n")
+        seen = []
+        with mock.patch.object(self.board, "cmd_next", side_effect=lambda r, shop=None, **kw: seen.append(shop) or {"id": None}):
+            self.assertEqual(self.tick(), (False, "", ""))
+        fits = seen[0]
+        self.assertFalse(fits({"text": "Kind: ops-data Clear the needs-human list"}))
+        self.assertTrue(fits({"text": "Kind: ops-data Tidy the vendor sheet"}))
+        self.assertTrue(fits({"text": "Fix the board layout"}))
+
+    def test_ops_job_not_naming_board_still_goes_to_shop(self):
+        """Job 3121: an ops job that names none of the live-board words, and a code job naming `board`, are still sent."""
+        terms = mock.patch.object(self.board, "main_only_terms", return_value=[])  # the real notes list `Kind: ops-data` as main-only
+        terms.start()
+        self.addCleanup(terms.stop)
+        root = self.project("mm", self.runall({"id": "043-a", "feature": "Kind: ops-data\nTidy the vendor sheet\n"}))
+        self.assertEqual(self.tick(), self.started("043-a"))
+        root = self.project("mm", self.runall({"id": "044-b", "feature": "Fix the board layout\n"}))
+        self.assertEqual(self.tick(), self.started("044-b"))
+
+    def test_stale_tunnel_gate_names_reason(self):
+        """Job 3121: a stale tunnel marker sends nothing; each held job's gate text names each worker's reason."""
+        self.workers("shopmac 2 owa,main\nmini2 2 owa,main\nmini3 2 owa,main\n")
+        profile = "# Project\n- Test: x\n- Notes: docker compose for Postgres\n- Shop database: tunnel 5434\n"
+        root = self.project("mm", self.runall({"id": "043-a"}), profile=profile)
+        (self.base / "shop-tunnel-5434-shopmac.err").write_text("first\nssh: connect refused\n\n")
+        (self.base / "shop-tunnel-5434-mini2.err").write_text("")
+        with mock.patch.object(self.serve, "shop_tunnel_aliases", return_value=["shopmac", "mini2"]):
+            self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.calls(), [])
+        cur = json.loads((root / "jobs" / "043-a" / "current-gates.json").read_text())
+        self.assertEqual(cur["shop_no_tunnel:5434"]["text"], "shop_no_tunnel:5434 (shopmac: ssh: connect refused; "
+                         "mini2: worker down; mini3: not wanted)")
+        self.assertEqual((root / "jobs" / "043-a" / "queue-gates.txt").read_text(), "shop_no_tunnel:5434\n")
+
+    def slow_tick(self, root_jobs, secs, **patches):
+        """shop_tick over a pool, with shop_worker stubbed to cost `secs` of a fake clock; (result, Watchdog log calls)."""
+        self.project("mm", root_jobs)
+        clock = [1000.0]
+
+        def slow_worker(quick=False):
+            clock[0] += secs
+            return iter([])
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve, "shop_worker", side_effect=slow_worker), \
+                mock.patch.object(self.board, "log_process") as log:
+            got = self.tick()
+        return got, log.call_args_list
+
+    def test_slow_shop_worker_named_in_slow_step_log(self):
+        got, logged = self.slow_tick(self.runall({"id": "043-a"}), 40)
+        self.assertEqual(got[0], False)
+        self.assertEqual(logged, [mock.call("Watchdog", "slow step", step="shop_tick", call="shop_worker", project="mm",
+                                            secs=40, n=1, total=40)])
+        self.assertNotIn("shop_tick", self.serve.TIMED_STEPS)
+
+    def test_fast_pass_logs_no_slow_step(self):
+        got, logged = self.slow_tick(self.runall({"id": "043-a"}), 1)
+        self.assertEqual(logged, [])
+        with self.subTest("early returns end through log_slowest too"):
+            with mock.patch.object(self.serve, "log_slowest") as ls:
+                self.project("mm", [])
+                self.tick()
+                self.project("mm", self.runall({"id": "043-a"}), profile="# Project\n- Test: x\n- Git: none\n")
+                self.tick()
+            self.assertEqual(ls.call_count, 2)
+
+    def test_failed_step_still_logs_slowest_call(self):
+        """Job 3121: an exception in a step still logs the slowest call; a failed dispatch step has its seconds in calls."""
+        self.project("mm", self.runall({"id": "043-a"}))
+        clock = [1000.0]
+
+        def slow_md_sync(alias=None):
+            clock[0] += 40
+            return False
+        self.sh.md_sync.side_effect = slow_md_sync
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.board, "log_process") as log:
+            self.assertEqual(self.tick()[0], False)
+        self.assertEqual(log.call_args_list, [mock.call("Watchdog", "slow step", step="shop_tick", call="md_sync",
+                                                        project="mm", secs=40, n=1, total=40)])
+        self.sh.md_sync.side_effect = None
+        clock[0] = 1000.0
+        self.serve.SHOP_RETRY_AT.clear()
+        self.serve.SHOP_JOB_HOLD.clear()
+        self.project("mm", self.runall({"id": "043-a"}))
+
+        def boom(quick=False):
+            clock[0] += 40
+            raise RuntimeError("boom")
+        with mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(self.serve, "shop_worker", side_effect=boom), \
+                mock.patch.object(self.board, "log_process") as log:
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.assertEqual(log.call_args_list, [mock.call("Watchdog", "slow step", step="shop_tick", call="shop_worker",
+                                                        project="mm", secs=40, n=1, total=40)])
+
     def test_tunnel_aliases_cover_every_worker_while_the_project_has_held_work(self):
         """Job 2941: a held job and a full shopmac keep shopmac (and every shop.workers() alias) in shop_tunnel_aliases, so
         the marker stays fresh before room appears; with no held work the list is today's (held shop jobs, then room)."""
@@ -1543,7 +1657,7 @@ class ShopTickTest(unittest.TestCase):
     def test_shop_pool_filter_shared(self):
         """Job 2936: the tunnel-marker branch and the main pool both call shop_held_pool; neither repeats the filter."""
         import inspect
-        src = inspect.getsource(self.serve.shop_tick)
+        src = inspect.getsource(self.serve.shop_pass)
         self.assertEqual(src.count("shop_held_pool("), 2)
         self.assertNotIn("board.shop_excluded(", src)
 
@@ -3885,6 +3999,39 @@ class ShopTunnelStderrTest(unittest.TestCase):
 
     def kills(self):
         return [a for a in self.runs if "kill" in a]
+
+    def test_tunnel_down_prints_hourly_while_work_waits(self):
+        """Job 3121: one `watchdog: shop tunnel <port> down <N>h` line per elapsed hour while the marker is stale and the
+        project holds work; none with no held work, none twice in an hour; the count restarts after a fresh marker."""
+        (self.root / "project.md").write_text("# Project\n- Test: x\n- Notes: docker compose\n- Shop database: tunnel 5434\n")
+        held = {"id": "050-q", "stage": "spec", "play_queued": True, "updatedAt": "2026-01-01T00:00:00Z", "reason": None,
+                "queued_launch": {"action": "start", "prompt": "/trevskills-scrum start 050-q", "stage": "spec"}}
+        (self.root / "jobs" / "050-q").mkdir()
+        (self.root / "jobs" / "050-q" / "feature.md").write_text("Fix the widget\n")
+        board_file = self.root / "board.json"
+        now = [1000000.0]
+        down = lambda: [l for l in self.tick().splitlines() if " down " in l]
+        with mock.patch.object(self.serve.time, "time", side_effect=lambda: now[0]), \
+                mock.patch.dict(self.serve.SHOP_TUNNEL_DOWN, clear=True):
+            self.assertEqual(down(), [], "no held work")
+            board_file.write_text(json.dumps({"jobs": [held]}))
+            self.assertEqual(down(), [], "just went stale: no whole hour yet")
+            now[0] += 3600
+            self.assertEqual(down(), ["watchdog: shop tunnel 5434 down 1h"])
+            now[0] += 600
+            self.assertEqual(down(), [], "not twice in the same hour")
+            now[0] += 3000
+            self.assertEqual(down(), ["watchdog: shop tunnel 5434 down 2h"])
+            now[0] += 3600
+            (self.base / "shop-tunnel-5434-shopmac.json").write_text(json.dumps({"at": now[0]}))
+            self.assertEqual(down(), [], "fresh marker: nothing, state reset")
+            (self.base / "shop-tunnel-5434-shopmac.json").unlink(missing_ok=True)
+            self.assertEqual(down(), [], "stale again: the count starts over")
+            now[0] += 3600
+            self.assertEqual(down(), ["watchdog: shop tunnel 5434 down 1h"])
+            board_file.write_text(json.dumps({"jobs": []}))
+            now[0] += 3600
+            self.assertEqual(down(), [], "pool emptied")
 
     def test_exit_print_has_last_stderr_line(self):
         self.tick()
