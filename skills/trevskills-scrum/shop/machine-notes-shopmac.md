@@ -22,6 +22,7 @@ Only the main Mac has these, so the main Mac's scrum never sends a job that need
 - Chrome profile, logged-in Chrome
 - .env.prod, prod data, /trevskills-migrate, /trevskills-datafix, Datafix:, on the main Mac
 - printer, film printing
+- shortcuts-playground, validate-shortcut, sign-shortcut
 - iMessage, Messages, Contacts
 - instagram.com, youtu.be, youtube.com, tiktok.com
 - Keychain, Homebrew, brew, PR merge, Playwright WebKit, webkit run, webkit spec
