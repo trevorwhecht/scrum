@@ -707,7 +707,7 @@ class FreeResetAlertTest(AlertBase):
     def test_free_reset_used_verified_and_texted(self):
         self.usage(100)
         self.drive(used=None, refresh_pct=3)
-        text = self.go()
+        self.go()
         self.assertEqual(self.sent[0], "Used the free weekly reset on Claude main. It was at 100% for the week, now 3%.")
         self.assertNotIn("main", self.stored())
         self.use.assert_called_once()
@@ -742,7 +742,7 @@ class FreeResetAlertTest(AlertBase):
 
     def test_free_reset_never_driven_twice(self):
         self.usage(100)
-        self.drive(used="no weekly reset option on the screen")
+        self.drive(used="no weekly reset option on the screen", held_after=self.END)  # still held on every later ask
         self.go()
         self.go()
         self.go()
@@ -763,7 +763,7 @@ class FreeResetAlertTest(AlertBase):
 
     def test_free_reset_failed_send_retried(self):
         self.usage(100)
-        self.drive(used="timed out waiting for the picker screen")
+        self.drive(used="timed out waiting for the picker screen", held_after=self.END)
         self.ok = False
         self.go()
         self.assertEqual(len(self.sent), 1)
