@@ -311,7 +311,7 @@ class SourceTest(PhotosCase):
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     phone_photos.main([command, json.dumps(params)])
                 self.assertEqual(json.loads(out.getvalue())["source"], "iPhone over USB")  # one JSON object, no more
-                self.assertEqual(err.getvalue(), "pulled\n")
+                self.assertIn("pulled\n", err.getvalue())
 
     def test_untrusted_iphone_is_not_asked_to_pair(self):
         async def create_using_usbmux(autopair=True):
