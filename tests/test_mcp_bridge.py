@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import io, json, os, re, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import http.client, io, json, os, re, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -431,14 +431,17 @@ class BridgeTest(unittest.TestCase):
             if isinstance(answer, Exception):
                 raise answer
             status, body = answer
-            raw = io.BytesIO(json.dumps(body).encode())
+            raw = io.BytesIO(json.dumps(None if isinstance(body, Exception) else body).encode())
+            if isinstance(body, Exception):  # the status arrives, then the body breaks off
+                raw.read = unittest.mock.Mock(side_effect=body)
             if status >= 400:
                 raise urllib.error.HTTPError(req.full_url, status, "refused", {}, raw)
             raw.status = status
             return raw
 
         with tempfile.TemporaryDirectory() as owa:
-            (Path(owa) / ".env.prod").write_text(env_prod)
+            if env_prod is not None:
+                (Path(owa) / ".env.prod").write_text(env_prod)
             self.env(SCRUM_OWA_DIR=owa, SCRUM_OWA_URL="http://owa.test")
             with unittest.mock.patch.object(mcp_bridge.urllib.request, "urlopen", fake):
                 result = mcp_bridge._call_tool("act", {"action": "owa_order_discount", "params": params})
@@ -492,10 +495,11 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(sent, [], params)
 
     def test_owa_order_discount_without_a_token_sends_nothing(self):
-        (error, text), sent = self.discount(self.ASK, env_prod="OTHER=1\n")
-        self.assertTrue(error)
-        self.assertIn("AGENT_API_TOKEN is not set", text)
-        self.assertEqual(sent, [])
+        for env_prod in ("OTHER=1\n", None):  # None: no .env.prod file at all
+            (error, text), sent = self.discount(self.ASK, env_prod=env_prod)
+            self.assertTrue(error)
+            self.assertIn("AGENT_API_TOKEN is not set", text)
+            self.assertEqual(sent, [])
 
     def test_owa_order_discount_no_answer_says_whether_it_may_have_saved(self):
         for params, words in ((self.ASK, "Nothing was saved"),
@@ -503,6 +507,39 @@ class BridgeTest(unittest.TestCase):
             (error, text), _ = self.discount(params, urllib.error.URLError("down"))
             self.assertTrue(error, text)
             self.assertIn("One With Arts didn't answer (URLError). " + words, text)
+
+    UNSURE = "It may or may not have saved: run it again without confirm and read the discount back."
+
+    def test_owa_order_discount_server_error_after_confirm_may_have_saved(self):
+        for status in (500, 504):
+            (error, text), _ = self.discount({**self.ASK, "confirm": self.CONFIRM}, (status, {"error": "Reward sync failed"}))
+            self.assertEqual((error, text), (True, f"One With Arts returned {status}: Reward sync failed. {self.UNSURE}"))
+            (error, text), _ = self.discount(self.ASK, (status, {"error": "Reward sync failed"}))
+            self.assertEqual((error, text), (True, f"One With Arts returned {status}: Reward sync failed. Nothing was saved."))
+
+    def test_owa_order_discount_200_with_no_order_is_never_a_preview(self):
+        for body in ("<html>", {}):
+            (error, text), _ = self.discount({**self.ASK, "confirm": self.CONFIRM}, (200, body))
+            self.assertEqual((error, text), (True, f"One With Arts returned 200 with no order in it. {self.UNSURE}"))
+            (error, text), _ = self.discount(self.ASK, (200, body))
+            self.assertEqual((error, text), (True, "One With Arts returned 200 with no order in it. Nothing was saved."))
+
+    def test_owa_order_discount_reply_that_breaks_off_may_have_saved(self):
+        for status in (200, 500):
+            for params, words in ((self.ASK, "Nothing was saved."), ({**self.ASK, "confirm": self.CONFIRM}, self.UNSURE)):
+                (error, text), _ = self.discount(params, (status, http.client.IncompleteRead(b"")))
+                self.assertEqual((error, text), (True, f"One With Arts didn't answer (IncompleteRead). {words}"))
+
+    def test_owa_order_discount_invalid_request_says_what_to_change(self):
+        details = {"formErrors": ["Body is odd"], "fieldErrors": {"reason": ["reason takes at most 500 characters"],
+                                                                  "amount": ["amount takes at most 2 decimals"]}}
+        (error, text), _ = self.discount(self.ASK, (400, {"error": "Invalid discount request", "details": details}))
+        self.assertEqual((error, text), (True, "Invalid discount request: Body is odd; reason takes at most 500 characters; "
+                                               "amount takes at most 2 decimals"))
+
+    def test_owa_order_discount_409_with_totals_on_a_preview_is_the_apps_refusal(self):
+        (error, text), sent = self.discount(self.ASK, (409, {"error": "The order changed", "totalBefore": 3000, "totalAfter": 2970}))
+        self.assertEqual((error, text, len(sent)), (True, "The order changed", 1))
 
     def test_owa_order_discount_replay_says_nothing_changed(self):
         (error, text), _ = self.discount({**self.ASK, "confirm": self.CONFIRM}, (200, {**self.DISCOUNT, "replayed": True}))
@@ -522,7 +559,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_owa_order_discount_reply_that_is_not_an_object_is_an_error(self):
         (error, text), _ = self.discount(self.ASK, (502, "Bad gateway"))
-        self.assertEqual((error, text), (True, "One With Arts returned 502; nothing was confirmed saved"))
+        self.assertEqual((error, text), (True, "One With Arts returned 502. Nothing was saved."))
 
     def test_launchagent_runs_interactive(self):
         # An Interactive agent keeps the bridge (and the label renderer it starts) off macOS's background CPU cap.
@@ -2792,6 +2829,15 @@ class SessionsTest(unittest.TestCase):
                               ("j", "Answer what he just asked first"), ("k", "exactly as he said it"),
                               ("l", '"not yet, Scrum has it"')):
             self.assertIn(phrase, section, check)
+
+    def test_phone_rules_let_the_chat_set_an_order_discount(self):
+        """Job 3243: the no-order-edits rule, its pasted copy and the do-it-now list all allow owa_order_discount."""
+        here = Path(mcp_bridge.__file__).resolve().parent
+        rules = {ln.split(". ", 1)[0]: ln for ln in (here / "phone-chat-rules.md").read_text().splitlines()}
+        for phrase in ("except a discount or credit with owa_order_discount", "save only after his spoken yes"):
+            self.assertIn(phrase, rules["57"])
+        self.assertIn("a discount or credit on a One With Arts order (owa_order_discount, rule 57)", rules["7"])
+        self.assertIn("except a discount or credit with owa_order_discount", (here / "phone-chat-handoff.md").read_text())
 
     def test_phone_rules_numbers_are_unique_and_merged(self):
         """Job 3100: no rule number twice, and the new corrections live in the rule that already covered them."""

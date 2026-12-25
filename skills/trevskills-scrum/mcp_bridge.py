@@ -99,7 +99,7 @@ any text) to mcp-actions.log beside projects.json ($SCRUM_MCP_ACTIONS_LOG moves 
 file moves to mcp-actions.log.1. board.write_phone reads it for the digest's phone.md.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, contextlib, fcntl, hashlib, hmac, json, os, plistlib, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, contextlib, fcntl, hashlib, hmac, http.client, json, os, plistlib, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -958,6 +958,12 @@ def _owa_token():
     raise ToolError(f"AGENT_API_TOKEN is not set in {path}, so no discount was read or saved")
 
 
+def _maybe_saved(body):
+    """What a call that got no clear answer may have done: only one with confirm can save."""
+    return ("It may or may not have saved: run it again without confirm and read the discount back."
+            if "confirm" in body else "Nothing was saved.")
+
+
 def _owa_post(path, body):
     """(status, parsed JSON object or {}) from the live One With Arts app. SCRUM_OWA_URL overrides the host (tests)."""
     data = json.dumps(body, sort_keys=True).encode()
@@ -966,14 +972,13 @@ def _owa_post(path, body):
         headers={"Authorization": f"Bearer {_owa_token()}", "Content-Type": "application/json",
                  "Idempotency-Key": "phone-" + hashlib.sha256(data).hexdigest()})
     try:
-        with urllib.request.urlopen(req, timeout=OWA_DISCOUNT_SECONDS) as r:
-            status, raw = r.status, r.read()
-    except urllib.error.HTTPError as e:
-        status, raw = e.code, e.read()
-    except (urllib.error.URLError, OSError) as e:
-        unsure = ("It may or may not have saved: run it again without confirm and read the discount back"
-                  if "confirm" in body else "Nothing was saved")
-        raise ToolError(f"One With Arts didn't answer ({e.__class__.__name__}). {unsure}.") from None
+        try:
+            with urllib.request.urlopen(req, timeout=OWA_DISCOUNT_SECONDS) as r:
+                status, raw = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            status, raw = e.code, e.read()
+    except (OSError, http.client.HTTPException) as e:  # URLError is an OSError; a reply cut off mid-body is not
+        raise ToolError(f"One With Arts didn't answer ({e.__class__.__name__}). {_maybe_saved(body)}") from None
     try:
         obj = json.loads(raw)
     except ValueError:
@@ -1008,6 +1013,19 @@ def _discount_readback(d):
         f"Balance: {_money(d.get('balanceBefore'))} -> {_money(d.get('balanceAfter'))}"])
 
 
+def _discount_refusal(status, d, body):
+    """The app's own words for a refusal, with each field it names; a 5xx or an empty 200 says what may have saved."""
+    if status == 200:
+        return f"One With Arts returned 200 with no order in it. {_maybe_saved(body)}"
+    error = d.get("error")
+    if status >= 500 or not error:
+        return f"One With Arts returned {status}{f': {error}' if error else ''}. {_maybe_saved(body)}"
+    details = d.get("details") or {}
+    fields = (details.get("fieldErrors") or {}).values()
+    why = [*(details.get("formErrors") or []), *(message for messages in fields for message in messages)]
+    return f"{error}: {'; '.join(why)}" if why else error
+
+
 def t_owa_order_discount(a):
     body = {"orderId": a["order"], "amount": _dollars("amount", a["amount"])}
     reason = (a.get("reason") or "").strip()
@@ -1026,8 +1044,8 @@ def t_owa_order_discount(a):
         changed = "NOT saved: the numbers changed since they were read to him. "
         del body["confirm"]
         status, d = _owa_post("/api/orders/agent/discount", body)
-    if status != 200:
-        raise ToolError(changed + str(d.get("error") or f"One With Arts returned {status}; nothing was confirmed saved"))
+    if status != 200 or not d.get("orderId"):
+        raise ToolError(changed + _discount_refusal(status, d, body))
     text = _discount_readback(d)
     if d.get("replayed"):
         return f"Already saved before, nothing changed now.\n{text}"
@@ -1746,7 +1764,7 @@ TOOLS = {
                                         "properties": {"totalBefore": {"type": "number"},
                                                        "totalAfter": {"type": "number"}}}},
                            ["order", "amount"], RW),
-    "botwork_needs": (t_botwork_needs,"List the jobs waiting on each botwork person (Chang, Weslee, Korbin): their "
+    "botwork_needs": (t_botwork_needs, "List the jobs waiting on each botwork person (Chang, Weslee, Korbin): their "
                       "Needs you lane, with project, job title, what is asked and how long it has waited. Read-only; "
                       "a Mac that is asleep is said so. Say the names as given.",
                       {"person": {"type": "string", "description": "One name (e.g. chang); omit for everyone"}}, [], RO),
