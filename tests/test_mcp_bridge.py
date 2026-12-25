@@ -1671,7 +1671,7 @@ class BridgeTest(unittest.TestCase):
         try:
             r = self.call("send_me_text", {"message": 'hi "there" & end tell'})
             self.assertFalse(r["isError"])
-            self.assertEqual(calls[-1][-2:], ['hi "there" & end tell', "+15555550100"])
+            self.assertEqual(calls[-1][-2:], ['🤖 hi "there" & end tell', "+15555550100"])
             self.assertNotIn("hi", " ".join(calls[-1][:-2]))
             self.assertEqual(calls[-1][-3], "--")  # or osascript reads a message starting with -e as script
             self.assertTrue(self.call("send_me_text", {"message": "x" * 2000})["isError"])
@@ -1685,6 +1685,17 @@ class BridgeTest(unittest.TestCase):
         finally:
             mcp_bridge.subprocess.run = orig
             os.environ.pop("SCRUM_NOTIFY_TO", None)
+
+    def test_send_me_text_marks_unmarked_text_only(self):
+        calls = []
+
+        class R:
+            returncode, stderr = 0, ""
+        with unittest.mock.patch.object(mcp_bridge.subprocess, "run", lambda argv, **kw: calls.append(argv) or R()), \
+                unittest.mock.patch.dict(os.environ, {"SCRUM_NOTIFY_TO": "+15555550100"}):
+            self.call("send_me_text", {"message": "job 5 done"})
+            self.call("send_me_text", {"message": "📦 job 5 done"})
+        self.assertEqual([c[-2] for c in calls], ["🤖 job 5 done", "📦 job 5 done"])
 
     def test_contacts_search_runs_module_read_only(self):
         calls = []

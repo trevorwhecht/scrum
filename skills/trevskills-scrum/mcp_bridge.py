@@ -820,6 +820,8 @@ def t_memory_save(a):
 
 
 TEXT_MAX = 1500
+# messageManager selfdm.BOT_MARKERS: a text to Trevor opening with one of these is never read as his answer to a customer draft.
+BOT_MARKERS = ("📋", "🌀", "📦", "💧", "🧰", "📅", "📬", "💵", "🎨", "🧾", "🤖")
 SEND_SCRIPT = ['on run argv', 'tell application "Messages"',
                'set svc to 1st account whose service type = iMessage',
                'send (item 1 of argv) to participant (item 2 of argv) of svc', 'end tell', 'end run']
@@ -836,6 +838,8 @@ def t_text(a):
     msg = (a.get("message") or "").strip()
     if not msg:
         raise ToolError("message is required")
+    if not msg.startswith(BOT_MARKERS):
+        msg = "🤖 " + msg
     if len(msg) > TEXT_MAX:
         raise ToolError(f"message is over {TEXT_MAX} characters; shorten it")
     to = notify_to()
