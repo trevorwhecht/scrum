@@ -2052,7 +2052,7 @@ class BridgeTest(unittest.TestCase):
     READ_ONLY_TOOLS = {"scrum_status", "scrum_projects", "scrum_waiting", "scrum_board", "scrum_job", "scrum_backlog",
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
                        "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
-                       "sessions_read", "sessions_search", "botwork_needs", "owa_orders"}
+                       "sessions_read", "sessions_search", "botwork_needs", "owa_orders", "photos_search", "photos_view"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
@@ -2065,6 +2065,99 @@ class BridgeTest(unittest.TestCase):
     def test_read_only_tool_set_pinned(self):
         tools = by_action(self.listed())
         self.assertEqual({n for n, t in tools.items() if t["annotations"].get("readOnlyHint") is True}, self.READ_ONLY_TOOLS)
+
+    def fake_photo_reader(self, body):
+        """A stand-in for uv that runs body as the photo worker; argv[-2:] are the command and its JSON."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        script = folder / "uv"
+        script.write_text(f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n"
+                          f"open({str(folder / 'seen')!r}, 'w').write(os.environ['TMPDIR'])\n"
+                          f"open(os.path.join(os.environ['TMPDIR'], 'copy.sqlite'), 'w').write('x')\n{body}\n")
+        script.chmod(0o755)
+        patch = unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda *a: str(script))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return folder
+
+    def photo(self, action, params):
+        return self.call("read", {"action": action, "params": params})
+
+    def test_view_returns_text_then_image_block(self):
+        folder = self.fake_photo_reader(
+            "assert sys.argv[-3].endswith('phone_photos.py') and sys.argv[-2] == 'view'\n"
+            f"assert sys.argv[sys.argv.index('--python') + 1] == {sys.executable!r}  # the one with Full Disk Access\n"
+            "print(json.dumps({'id': json.loads(sys.argv[-1])['id'], 'date': '2026-09-01 12:00', 'place': 'La Playa',"
+            " 'source': 'x', 'jpeg': '/9j/AAAA'}))")
+        r = self.photo("photos_view", {"id": "ABC"})
+        self.assertFalse(r["isError"])
+        self.assertEqual(r["content"], [{"type": "text", "text": "id: ABC\ndate: 2026-09-01 12:00\nplace: La Playa"},
+                                        {"type": "image", "data": "/9j/AAAA", "mimeType": "image/jpeg"}])
+        self.assertFalse(Path((folder / "seen").read_text()).exists())
+
+    def test_photos_search_passes_filters_and_returns_the_reply(self):
+        self.fake_photo_reader("print(json.dumps({'source': sys.argv[-2], 'got': json.loads(sys.argv[-1])}))")
+        r = self.photo("photos_search", {"words": "-lamp", "from": "2026-09-01"})
+        self.assertEqual(json.loads(r["content"][0]["text"]),
+                         {"source": "search", "got": {"words": "-lamp", "from": "2026-09-01"}})
+
+    def test_photo_reader_failures_are_one_sentence_and_leave_nothing(self):
+        for body, words in (("print(json.dumps({'error': 'No photo with that id.'}))", "No photo with that id."),
+                            ("sys.exit('Traceback: boom')", "could not run"),
+                            ("print('[1]')", "could not run")):
+            with self.subTest(body):
+                folder = self.fake_photo_reader(body)
+                r = self.photo("photos_view", {"id": "ABC"})
+                self.assertTrue(r["isError"])
+                self.assertIn(words, r["content"][0]["text"])
+                self.assertNotIn("Traceback", r["content"][0]["text"])
+                self.assertFalse(Path((folder / "seen").read_text()).exists())
+
+    def test_photo_reader_over_its_time_is_stopped_with_its_children(self):
+        self.assertEqual(mcp_bridge.PHOTOS_SECONDS, 90)
+        folder = self.fake_photo_reader(
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\ntime.sleep(60)")
+        pidfile = folder / "pid"
+        started = time.monotonic()
+        with unittest.mock.patch.dict(os.environ, PIDFILE=str(pidfile)), \
+                unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 3):
+            r = mcp_bridge.call_tool("read", {"action": "photos_search", "params": {}})
+        self.assertTrue(r["isError"])
+        self.assertIn("took too long", r["content"][0]["text"])
+        self.assertLess(time.monotonic() - started, 30)  # not the child's 60 s
+        self.assertFalse(Path((folder / "seen").read_text()).exists())
+        child = int(pidfile.read_text())
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the worker's child was left running")
+
+    def test_photo_actions_are_read_only(self):
+        listed = {e["action"]: e for e in json.loads(mcp_bridge.t_actions({}))}
+        tools = {t["name"]: t for t in self.listed()}
+        for action in ("photos_search", "photos_view"):
+            self.assertEqual(listed[action]["tool"], "read")
+            self.assertIs(tools["read"]["annotations"]["readOnlyHint"], True)
+            for group in ("act", "decide"):
+                r = self.call(group, {"action": action, "params": {"id": "ABC"}})
+                self.assertTrue(r["isError"])
+                self.assertIn(f"{action} is an action of the read tool", r["content"][0]["text"])
+            self.assertIn(action, mcp_bridge.__doc__)
+        self.assertEqual(listed["photos_search"]["required"], [])
+        self.assertEqual(sorted(listed["photos_search"]["params"]), ["from", "near", "place", "to", "words"])
+        self.assertEqual(listed["photos_view"]["required"], ["id"])
+        with urllib.request.urlopen(urllib.request.Request(
+                f"{self.base}/mcp/{self.secret}", method="POST",
+                data=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode()), timeout=30) as r:
+            saved = (Path(__file__).resolve().parent / "mcp_tools_list.json").read_bytes().rstrip(b"\n")
+            self.assertEqual(r.read(), b'{"jsonrpc": "2.0", "id": 2, "result": ' + saved + b"}")
 
     def test_botwork_needs_listed_with_schema(self):
         t = by_action(self.listed())["botwork_needs"]
