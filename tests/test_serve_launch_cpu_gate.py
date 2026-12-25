@@ -83,8 +83,8 @@ class LaunchCpuGate(ServeBase):
         approve = self.task_job("Now task approve", started_by="hand", stage="needs-human")
         with mock.patch.object(self.serve, "cpu_first", return_value=("repo", "000-other")), \
                 mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
+            self.assertIsNone(self.serve.spawn("repo", self.root, approve, "approve", "p"))  # first: no now task runs yet
             self.assertIsNotNone(self.start_job(chat))
-            self.assertIsNone(self.serve.spawn("repo", self.root, approve, "approve", "p"))
         self.assertEqual([c.args[1] for c in spawn.call_args_list], [chat])
 
     def test_now_task_check_and_mark_share_the_launch_lock(self):

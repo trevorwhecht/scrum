@@ -292,13 +292,15 @@ class HandQueueTickTest(Base):
     def test_now_task_left_behind_a_stop_names_ram_not_the_budget(self):
         self.put(self.a, self.now("001-now", "2026-11-24T22:40:00+00:00"), self.now("002-now"))
         self.folders(self.a, "001-now", "002-now")
+        self.addCleanup(setattr, serve, "SOLO_HOLDER", None)
+        serve.SOLO_HOLDER = "009-solo"  # budget_gate would name runs_alone
         with mock.patch.object(serve, "spawn", return_value="log") as spawn, \
                 mock.patch.object(board, "ram_room", return_value=0):
             serve.RESUME_ROOM = 0
             serve.hand_queue_tick()
         spawn.assert_not_called()
         self.assertIn("ram_room", self.gates(self.a, "002-now"))
-        self.assertNotIn("tick_budget", self.gates(self.a, "002-now"))
+        self.assertNotIn("runs_alone", self.gates(self.a, "002-now"))
 
     def test_now_task_second_waits_then_starts(self):
         self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
