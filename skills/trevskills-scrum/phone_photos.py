@@ -5,7 +5,7 @@
   uv run -q --with pymobiledevice3 --with pillow python phone_photos.py view '{"id": "<id from search>"}'
 
 Prints exactly one JSON object: the result, or {"error": "<one sentence>"}."""
-import asyncio, base64, contextlib, json, math, os, re, sqlite3, struct, subprocess, sys, tempfile, uuid  # noqa: E401
+import asyncio, base64, contextlib, importlib.util, json, math, os, re, sqlite3, struct, subprocess, sys, tempfile, uuid  # noqa: E401
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -26,11 +26,18 @@ end run"""
 # psi.sqlite group categories. Place names run from most to least exact; 1000 is Home.
 PLACE_CATEGORIES = (1, 1000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 WORD_CATEGORIES = PLACE_CATEGORIES + (1203, 1500)  # also text found in the photo and scene labels
+VISIBLE = "ZTRASHEDSTATE=0 and ZHIDDEN=0"  # not hidden, not in Recently Deleted
+PHONE = "iPhone over USB"
 MAC_LIBRARY = "this Mac's Photos library"
 
 
 class PhotoError(Exception):
     """One plain sentence for the chat."""
+
+
+def photos_py_path() -> Path:
+    return Path(os.environ.get("SCRUM_PHOTOS_PY")
+                or Path.home() / ".claude" / "skills" / "trevskills-photo-scan-iphone" / "photos.py")
 
 
 def library_path() -> Path:
@@ -44,14 +51,15 @@ def _open_ro(path: Path) -> sqlite3.Connection:
 
 
 class Source:
-    def __init__(self, name, photos_db, labels_db, note=""):
+    def __init__(self, name, photos_db, labels_db, note="", photos=None):
         self.name, self.photos_db, self.labels_db, self.note = name, photos_db, labels_db, note
+        self.photos = photos  # the loaded photos.py when this is the iPhone
 
     def assets(self, where="", args=()):
         """(id, taken, latitude, longitude) of the photos that may be shown, newest first."""
         return self.photos_db.execute(
             "select ZUUID, ZDATECREATED, ZLATITUDE, ZLONGITUDE from ZASSET where ZKIND=0 "
-            f"and ZDATECREATED is not null{where} order by ZDATECREATED desc", args).fetchall()
+            f"and {VISIBLE} and ZDATECREATED is not null{where} order by ZDATECREATED desc", args).fetchall()
 
     def newest(self) -> str:
         rows = self.assets()
@@ -86,6 +94,39 @@ async def _phone_ready() -> bool:
     return lockdown.paired
 
 
+def _load_photos_py():
+    path = photos_py_path()
+    if not path.is_file():
+        return None
+    sys.dont_write_bytecode = True  # no __pycache__ in the skill folder
+    spec = importlib.util.spec_from_file_location("owa_photos", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def _pull(photos, folder: str) -> bool:
+    if not await _phone_ready():
+        return False
+    await photos.pull(folder)
+    return True
+
+
+def _phone_source(folder: str):
+    """The iPhone on USB, from a fresh copy of its databases in folder; None when it cannot be read."""
+    try:
+        photos = _load_photos_py()
+        if not photos or not asyncio.run(_pull(photos, folder)):
+            return None
+        databases = Path(folder) / "db"
+        photos_db = sqlite3.connect(databases / "Photos.sqlite")
+        photos_db.execute("select 1 from ZASSET limit 1").fetchall()
+    except Exception as e:  # no iPhone, a locked or untrusted one, a broken copy: the Mac's library is read
+        _log(f"iPhone not read ({type(e).__name__}: {e})")
+        return None
+    return Source(PHONE, photos_db, _labels(databases / "psi.sqlite", sqlite3.connect), photos=photos)
+
+
 def _mac_source() -> Source:
     database = library_path() / "database"
     try:
@@ -103,7 +144,7 @@ def _mac_source() -> Source:
 def _source():
     """(source, temp folder) for one call. The folder and everything in it is removed on the way out."""
     with tempfile.TemporaryDirectory(prefix="phone-photos-") as folder:
-        source = _mac_source()
+        source = _phone_source(folder) or _mac_source()
         try:
             yield source, folder
         finally:
@@ -304,6 +345,23 @@ def _mac_jpeg(source, uid: str, folder: str) -> bytes:
     return _jpeg(exported, folder)
 
 
+async def _phone_copy(photos, photos_db, uid: str, folder: str):
+    with open(Path(folder) / "files.json") as listing:
+        files = json.load(listing)
+    return await photos.best_copy(await photos.phone(), photos_db, files, uid, folder)
+
+
+def _phone_jpeg(source, uid: str, folder: str) -> bytes:
+    try:
+        copy = asyncio.run(_phone_copy(source.photos, source.photos_db, uid, folder))
+        if copy:
+            return _jpeg(copy, folder)
+    except Exception as e:
+        _log(f"the iPhone copy could not be read ({type(e).__name__}: {e})")
+        raise PhotoError("That photo could not be fetched from the iPhone; keep it unlocked and try again.")
+    raise PhotoError("That photo is only in iCloud, not on the iPhone.")
+
+
 def view(params: dict) -> dict:
     """One photo by its id: date, place and the JPEG as base64."""
     wanted = params.get("id")
@@ -311,15 +369,13 @@ def view(params: dict) -> dict:
         raise PhotoError("id is required.")
     wanted = wanted.strip().upper()
     with _source() as (source, folder):
-        kind = source.photos_db.execute("select ZKIND from ZASSET where ZUUID=?", (wanted,)).fetchone()
-        rows = source.photos_db.execute(
-            "select ZUUID, ZDATECREATED, ZLATITUDE, ZLONGITUDE from ZASSET where ZUUID=? and ZDATECREATED is not null",
-            (wanted,)).fetchall()
+        kind = source.photos_db.execute(f"select ZKIND from ZASSET where ZUUID=? and {VISIBLE}", (wanted,)).fetchone()
+        rows = source.assets(" and ZUUID=?", (wanted,))
         if kind and kind[0] != 0:
             raise PhotoError("That id is a video, and only photos can be viewed.")
         if not rows:
             raise PhotoError(f"No photo with that id in {source.name}; search again.")
-        jpeg = _mac_jpeg(source, wanted, folder)
+        jpeg = (_phone_jpeg if source.photos else _mac_jpeg)(source, wanted, folder)
         return {**_described(source, rows)[0], "source": source.name, "jpeg": base64.b64encode(jpeg).decode()}
 
 

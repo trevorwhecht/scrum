@@ -305,11 +305,11 @@ class SourceTest(PhotosCase):
                                  text=True, timeout=60)
             self.assertNotIn("Traceback", run.stdout + run.stderr)
             return json.loads(run.stdout)
-        self.assertIn("could not be read", cli()["error"])  # no library at all
+        self.assertIn("iPhone nor this Mac's Photos library could be read", cli()["error"])  # no library at all
         database = self.library / "database" / "Photos.sqlite"
         database.parent.mkdir(parents=True)
         database.write_bytes(b"not a database" * 100)
-        self.assertIn("could not be read", cli()["error"])
+        self.assertIn("iPhone nor this Mac's Photos library could be read", cli()["error"])
         database.unlink()
         self.mac([{"n": 1, "when": (2026, 9, 1, 12, 0)}])
         database.chmod(0)  # what a macOS permission refusal looks like to the reader
