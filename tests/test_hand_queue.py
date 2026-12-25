@@ -152,9 +152,12 @@ class HandQueueTickTest(Base):
 
     def hot(self, **env):
         """CPU busy 95% and load 600%, real machine_ok; no session alive and no RUNS left over."""
-        env = dict({"SCRUM_CPU_BUSY_PCT": "95", "SCRUM_CPU_LOAD_PCT": "600"}, **env)
+        env = dict({"SCRUM_CPU_BUSY_PCT": "95", "SCRUM_CPU_LOAD_PCT": "600", "SCRUM_FREE_RAM": "100",
+                    "SCRUM_SWAP_PCT": "1", "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "1000",
+                    "SCRUM_PS": os.devnull}, **env)
         for p in (mock.patch.dict(os.environ, env), mock.patch.dict(serve.RUNS, {}, clear=True),
                   mock.patch.object(board, "session_alive_fn", return_value=lambda j: False),
+                  mock.patch.multiple(serve, MACHINE_WHY=None, RESUME_ONLY=None, SOLO_HOLDER=None),  # another module's leftovers
                   mock.patch("sys.stderr", new=io.StringIO())):
             p.start()
             self.addCleanup(p.stop)
@@ -218,6 +221,7 @@ class HandQueueTickTest(Base):
                     self.assertIn(want, self.gate_texts(self.a, "001-now"))
 
     def test_now_task_sorts_ahead_of_older_hand_starts(self):
+        self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
         self.put(self.a, start("001-old", "2026-11-24T22:00:00+00:00", started_by="hand"),
                  self.now("002-newer-now", "2026-11-24T22:50:00+00:00"))
         self.put(self.b, self.now("001-older-now", "2026-11-24T22:40:00+00:00"),
@@ -278,6 +282,7 @@ class HandQueueTickTest(Base):
             self.assertEqual(board.now_task(root, {**task, **extra}, manual), want, extra)
 
     def test_now_task_resume_keeps_the_budget_hold(self):
+        self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
         job = dict(self.now("001-now"), stage="needs-human",
                    queued_launch={"action": "approve", "prompt": "p", "stage": "needs-human"})
         self.put(self.a, job)
@@ -290,6 +295,7 @@ class HandQueueTickTest(Base):
         self.assertEqual(self.gates(self.a, "001-now"), "tick_budget\n")
 
     def test_now_task_left_behind_a_stop_names_ram_not_the_budget(self):
+        self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
         self.put(self.a, self.now("001-now", "2026-11-24T22:40:00+00:00"), self.now("002-now"))
         self.folders(self.a, "001-now", "002-now")
         self.addCleanup(setattr, serve, "SOLO_HOLDER", None)
