@@ -48,7 +48,7 @@ For each failing spec:
 3. Otherwise decide:
    - `real bug`: the app does the wrong thing (the asserted content is wrong or missing because of the code).
    - `stale test`: the app is right, the spec out of date (renamed label, moved route, new copy). Fix the spec and re-run it.
-   - `flake`: environment or timing only: a column the branch adds (`does not exist in the current database`) or no browser (judge by `--project` runs with one).
+   - `flake`: timing, no browser (judge by `--project` runs with one) or `does not exist in the current database` (rerun on the project's scratch clone if any).
 
 An assertion is never weakened or deleted to make a test pass: a `stale test` fix changes what is asserted to the new correct value, never removes the check. When in doubt, the verdict is `real bug`.
 
