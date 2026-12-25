@@ -141,6 +141,10 @@ class MacCase(unittest.TestCase):
         patcher = unittest.mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # A fake ssh that starts slowly under full-run load must not read as "asleep or not reachable".
+        timeout = unittest.mock.patch.object(open_order, "MAC_TIMEOUT", 600)
+        timeout.start()
+        self.addCleanup(timeout.stop)
         self.rows([order_row(560, company="Compa Coffee", due="2026-12-30T20:00:00.000Z")])
 
     def mac(self, **over):
@@ -851,10 +855,11 @@ class DigestTextTest(unittest.TestCase):
         self.assertNotIn("hunter2", self.cache.read_text())
 
     def test_old_cache_is_labeled_may_be_out_of_date(self):
-        self.write(age=16 * 60, orders=[self.necessity()])
-        self.assertRegex(open_order.orders_digest_text().splitlines()[0], r"\(Pacific\), may be out of date")
-        self.write(age=10 * 60, orders=[self.necessity()])
-        self.assertNotIn("out of date", open_order.orders_digest_text())
+        with unittest.mock.patch.object(open_order.threading, "Thread"):  # a left refresh would hold the lock
+            self.write(age=16 * 60, orders=[self.necessity()])
+            self.assertRegex(open_order.orders_digest_text().splitlines()[0], r"\(Pacific\), may be out of date")
+            self.write(age=10 * 60, orders=[self.necessity()])
+            self.assertNotIn("out of date", open_order.orders_digest_text())
 
     def test_missing_or_empty_cache_says_not_loaded_and_lists_nothing(self):
         with unittest.mock.patch.object(open_order.threading, "Thread"):  # a refresh would write over the empty cache
