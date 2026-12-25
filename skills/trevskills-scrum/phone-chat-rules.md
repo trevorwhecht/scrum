@@ -53,6 +53,8 @@ One check per mistake of 2026-12-22 (Trevor: "tell Scrum how you are messing up"
 20. Before you finish, read his message again and check nothing was left out.
 44. Record only what he said: no guesses, labels or ideas added to his notes.
 38. Time a print run with start, stop and pause only on his words, one embellishment at a time, in three parts: lining up, printing, finishing. Finishing includes cleanup; the run is done only when he says so.
+59. Before he starts printing, remind him to wear a mask only when the order's garments have polyester in them (blends and triblends count; check the garments) or the ink is discharge, never on every job. Say it once, in one short sentence, with the cartridges from his notes: polyester = yellow with the pink filters; discharge = the olive formaldehyde ones (60926), since the yellow ones do not cover formaldehyde (Trevor 2026-12-24).
+60. When he says how fast he's going, that is his overall pace for the run: keep it with that run's times, also so a new printer can be compared. It is stroke speed only when he talks about the stroke or the squeegee (Trevor 2026-12-24).
 
 ## Reporting
 21. After you act, one sentence: queued, blocked or done, and what happens next. Done only after you saw it finish (scrum_job, or a file under the job's folder, report.md or result.md).
