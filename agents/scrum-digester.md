@@ -86,6 +86,7 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 
 **Waste.** From `notes.md`'s `## Waste` section (the reader's per-kind summary of `DIGEST_DIR/waste.md`, the machine-wide waste.log catches):
 - Every line becomes exactly one proposal whose `why` starts `Waste:` and names the kind and its catch count.
+- A `Top CPU:` line is no kind: it gets a proposal only when one step stands out (its `cpu=` is at least twice the next line's, or over half the lines' total), one proposal whose `why` starts `Waste: Top CPU` and names the step, its `cpu=` and `run=`, and is an edit to the lane or agent that runs that step, else the **Backlog fallback**.
 - It is a text edit to the lane or agent whose step let the waste happen (for example a second session started on one job, or the same tests run twice) when one would stop it.
 - Otherwise it is the **Backlog fallback**.
 - A `None` section gets no proposal. It counts toward the at-most-8 cap.

@@ -93,6 +93,7 @@ Add `Skill: trevskills-<name>` to a recurring finding's `Source:` line by area: 
     - <process> — runs: <n> (<results>) — flags: <flags or none> — files read: <changed files read, or none>
     ## Waste
     - <kind> — catches: <n> — projects: <names> — jobs: <ids, or none> — CPU: <total cpu_min> min
+    - Top CPU: <stem> <cwd> — cpu=<s>s run=<s>s wait=<s>s — <UTC time> (one line per `## Top CPU steps` line)
     ## Token sinks
     - <job id> — $<usd> — <x.x>x lane median or - — <per line> tokens per added line — cause: <one line> — needed|not needed — source: <file>
     ## Escapes
@@ -160,6 +161,7 @@ For `## Waste`, use `DIGEST_DIR/waste.md`:
 - Leave out of that count a mem-hog catch for an app that is not `node`, `next-server` or another dev or test process (such as `Chrome`, `claude chats`, `claude.exe`, `Spotify Helper (Renderer)`) whose `cmds` are empty or show no scrum run (no `--headless`, `-p /trevskills-scrum`, `/tmp/scrum-`, worktree path or `--user-data-dir` outside `~/Library`): it is Trevor's own app, serve.py `mem_alert` already told him to quit it, and no scrum edit stops it.
 - `projects` and `jobs` list the distinct names and ids from its catch lines (`null` as `none`); `CPU` is the sum of their `cpu_min`.
 - Write `None` when the file is missing, says `No catches` or no kind has 2 or more catches.
+- Copy each `## Top CPU steps` line, as many as the file has, as a `Top CPU:` line (stem, cwd, `cpu=`, `run=`, `wait=`, time), written even when no kind has 2 or more catches (then it is the only line, no `None`); it is not a kind and needs no 2 catches.
 
 For `## Token sinks`, use `DIGEST_DIR/tokens.md`:
 - Write one line per `## Flagged` job, costliest first. The median is its `<x.x>x lane median` reason, else `-`. `<per line>` is copied from the job's `## Jobs` line as written, never recomputed, `-` included.
