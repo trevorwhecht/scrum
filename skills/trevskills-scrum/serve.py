@@ -1378,7 +1378,7 @@ def launch_queued(project, root, job, jobs, timed=None) -> str:
     it) the hold is noted queued_launch:<id> (note_hold) for pulse_tick) or "started". One held past RAM_HOLD_SECS
     (held_over) re-runs with idle=True, as idle_claim's does, while board.machine_ok(root, claim=True) passes (job
     1356). A click Trevor made (play_queued_manual) is gated as his click: no CPU gate. A now task's start (board.now_task)
-    gets no "stop" from a spent budget or solo_only while MACHINE_WHY is None and board.ram_room(floor=0, light=True) has
+    gets no "stop" from a spent budget or solo_only while now_machine_hold is None and board.ram_room(floor=0, light=True) has
     room, and gives back only room it took; held, it is noted with the machine_ok refusal or ram_room, never tick_budget
     or runs_alone. A "stop" while MACHINE_WHY names
     this tick's machine_ok refusal (never a solo_only hold) writes it as machine_hold (note_machine_hold); once
@@ -1410,19 +1410,32 @@ def launch_queued(project, root, job, jobs, timed=None) -> str:
         release_launch(root, job["id"])  # job 1932
 
 
+def now_machine_hold(root) -> str | None:
+    """MACHINE_WHY as a now task's start sees it: a CPU refusal does not hold it, so there board.machine_ok(root,
+    manual=True) decides (it names a disk or session refusal the CPU one hid, else None)."""
+    return board.machine_ok(root, manual=True) if MACHINE_WHY and MACHINE_WHY.startswith("CPU ") else MACHINE_WHY
+
+
+def queued_now(root, job) -> bool:
+    """True when the job's queued launch is a now task's start (board.now_task)."""
+    launch = job.get("queued_launch")
+    return isinstance(launch, dict) and launch.get("action") == "start" and board.now_task(root, job)
+
+
 def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str:
     """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's."""
     timed = timed or board.untimed
     now = launch["action"] == "start" and board.now_task(root, job, manual)
     took = timed("launch_queued.take_room", take_room, root, job["id"])
-    if not took and not (now and not MACHINE_WHY and board.ram_room(floor=0, light=True) >= 1):
+    machine = now_machine_hold(root) if now and not took else MACHINE_WHY
+    if not took and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
         noted = RESUME_ROOM is not None and (now or not solo_only(root, job["id"]))
-        if MACHINE_WHY and noted:
-            note_machine_hold(root, job["id"], MACHINE_WHY)
-            board.note_queue_gate(root, job["id"], held_gate(MACHINE_WHY),  # job 1903: timing.md's Queue gate, as hand_queue_tick
-                                  reason=MACHINE_WHY)
-        elif MACHINE_WHY is None and noted:
+        if machine and noted:
+            note_machine_hold(root, job["id"], machine)
+            board.note_queue_gate(root, job["id"], held_gate(machine),  # job 1903: timing.md's Queue gate, as hand_queue_tick
+                                  reason=machine)
+        elif machine is None and noted:
             board.note_queue_gate(root, job["id"], board.ram_room_reason(True) if now else budget_gate(root, job))  # job 1942: why the budget is 0; no machine_hold
         return "stop"
     if job.get("machine_hold"):  # job 1540: past the machine gate, so its reason no longer holds it
@@ -1587,16 +1600,20 @@ def note_left_queued(root, left, refusal=None):
     """Job 2297: note_queue_gate on each queued launch (queued_launch) in `left` that play_queue_tick's stop or machine
     wait leaves behind, so timing.md's Queue gate is never blank: held_gate(`refusal`) with the refusal as its reason
     (a machine-guard break, or a "stop" while MACHINE_WHY names one), else the job's budget_gate. A hand-queued or
-    solo_only job is skipped (hand_queue_tick and the solo holder own those)."""
+    solo_only job is skipped (hand_queue_tick and the solo holder own those). A now task's start gets now_machine_hold,
+    else ram_room: neither a CPU refusal, the budget nor a solo run holds it."""
     for job in left:
         if not job.get("queued_launch") or board.hand_queued(root, job) or solo_only(root, job["id"]):
             continue
-        why = refusal or MACHINE_WHY
-        board.note_queue_gate(root, job["id"], held_gate(why) if why else budget_gate(root, job), reason=why)
+        now = queued_now(root, job)
+        why = refusal or (now_machine_hold(root) if now else MACHINE_WHY)
+        gate = held_gate(why) if why else board.ram_room_reason(True) if now else budget_gate(root, job)
+        board.note_queue_gate(root, job["id"], gate, reason=why)
 
 
 def play_queue_tick(project, root, jobs) -> bool:
-    """Start the Play clicks the machine guard or a sibling queued, CPU-held launches (cpu_held) first, then light jobs
+    """Start the Play clicks the machine guard or a sibling queued, now tasks' starts (queued_now: a child Trevor clicked)
+    first, then CPU-held launches (cpu_held), then light jobs
     first then oldest (held_order), before any other start this tick. A
     job no longer resumable, limit-held (a sibling-blocked click) or answered, or already running, is dropped from the
     queue; another kind of refusal keeps it queued and moves on; a machine-guard refusal or a spent resume budget
@@ -1607,7 +1624,7 @@ def play_queue_tick(project, root, jobs) -> bool:
     skipped and stays queued: hand_queue_tick launches it (job 1454). True when it
     started one or one waits on a slot ("capped", held only on heavy_cap, is not a wait: job 1668; a wait past
     WAIT_CLAIM_SECS since play_queued is not one either: job 1938). While RESUME_ONLY names a queued solo holder, every other job is skipped and
-    stays queued (solo_only, job 1375). When the pass runs past SLOW_STEP_S, early returns too, its slowest timed
+    stays queued (solo_only, job 1375), except a now task's start, whose "stop" then does not end the pass. When the pass runs past SLOW_STEP_S, early returns too, its slowest timed
     call (launch_queued.<call>, resume_refusal, resume_job, mark_ram_hold, unqueue) is logged as a Watchdog `slow step` with
     step=play_queue_tick (log_slowest, job 2292), as idle_claim does."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
@@ -1618,10 +1635,12 @@ def play_queue_tick(project, root, jobs) -> bool:
     readings.__enter__()
     PASS_CPU_FIRST[threading.get_ident()] = []
     try:
-        # cpu_held first, so the order agrees with cpu_first(): spawn holds every other start while it waits
-        order = sorted((j for j in jobs if j.get("play_queued")), key=lambda j: (not cpu_held(root, j), *held_order(root, j)))
+        # now tasks first (they skip the CPU gates), then cpu_held, so the order agrees with cpu_first(): spawn holds every other start while it waits
+        order = sorted((j for j in jobs if j.get("play_queued")),
+                       key=lambda j: (not queued_now(root, j), not cpu_held(root, j), *held_order(root, j)))
         for n, job in enumerate(order):
-            if solo_only(root, job["id"]):
+            beside_solo = solo_only(root, job["id"])
+            if beside_solo and not queued_now(root, job):
                 continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
             if board.hand_queued(root, job):
                 continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
@@ -1634,12 +1653,17 @@ def play_queue_tick(project, root, jobs) -> bool:
                 result = launch_queued(project, root, job, jobs, timed)
                 if result in ("waits", "capped") and is_start:
                     heads = gate_heads(root, job)
+                    if "now_task" in heads:
+                        heads = set()  # it waits for another now task, which holds no other start; its older gates may be stale
                     skip_starts = skip_starts or bool(heads & {"hot_mac", "hard_stop"})
                     skip_heavy = skip_heavy or "heavy_cap" in heads
                 if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
                     continue  # job 1938: waited past WAIT_CLAIM_SECS, so it no longer keeps claims off
                 if result in ("stop", "waits", "started"):
                     claim_cause(job["id"], project)
+                if result == "stop" and beside_solo:
+                    waits = True  # a now task RAM or the machine holds: the solo holder behind it still gets its turn
+                    continue
                 if result == "stop":
                     note_left_queued(root, order[n + 1:])  # job 2297
                     return True

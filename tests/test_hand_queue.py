@@ -308,6 +308,88 @@ class HandQueueTickTest(Base):
         self.assertIn("ram_room", self.gates(self.a, "002-now"))
         self.assertNotIn("runs_alone", self.gates(self.a, "002-now"))
 
+    def test_now_task_left_behind_a_stop_is_named_beside_a_solo_holder(self):
+        self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
+        self.put(self.a, self.now("001-now", "2026-11-24T22:40:00+00:00"), self.now("002-now"),
+                 start("003-build", started_by="hand"))
+        self.folders(self.a, "001-now", "002-now", "003-build")
+        serve.RESUME_ONLY = (str((self.b / "scrum").resolve()), "009-solo")
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn, \
+                mock.patch.object(board, "ram_room", return_value=0):
+            serve.RESUME_ROOM = 1
+            serve.hand_queue_tick()
+        spawn.assert_not_called()
+        self.assertIn("ram_room", self.gates(self.a, "002-now"))
+        self.assertEqual(self.gates(self.a, "003-build"), "", "the solo run holds it, so no gate is noted")
+
+    def child(self, job_id="002-child", **extra):
+        """A Run all child Trevor clicked Start now on: board.hand_queued leaves it to play_queue_tick."""
+        return self.now(job_id, parent="000-run", started_by="runall", play_queued_manual=True, **extra)
+
+    def play(self, *jobs, room=0, only=None, holder=None, why=None, ram=1, spawned=lambda *a, **kw: "log"):
+        """One play_queue_tick over `jobs`: the ids it handed to spawn, in order."""
+        self.put(self.a, *jobs)
+        self.folders(self.a, *(j["id"] for j in jobs))
+        serve.RESUME_ROOM, serve.RESUME_ONLY, serve.SOLO_HOLDER, serve.MACHINE_WHY = room, only, holder, why
+        with mock.patch.object(serve, "spawn", side_effect=spawned) as spawn, \
+                mock.patch.object(board, "ram_room", return_value=ram):
+            serve.play_queue_tick("a", self.a / "scrum", list(jobs))
+        return [c.args[2] for c in spawn.call_args_list]
+
+    def test_now_task_child_starts_past_a_spent_budget(self):
+        self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
+        older = start("001-wake", "2026-11-24T22:00:00+00:00", started_by="wake", lane="fast")
+        self.assertEqual(self.play(older, self.child()), ["002-child"])
+        self.assertEqual(self.gates(self.a, "001-wake"), "tick_budget\n")
+        self.assertEqual(self.gates(self.a, "002-child"), "")
+        approve = self.child("003-approve")
+        approve["queued_launch"]["action"] = "approve"
+        self.assertEqual(self.play(older, approve, room=1), ["001-wake"], "only a start goes first")
+
+    def test_now_task_child_starts_beside_a_solo_holder(self):
+        self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
+        solo = (str((self.a / "scrum").resolve()), "009-solo")
+        older = start("001-wake", "2026-11-24T22:00:00+00:00", started_by="wake")
+        self.assertEqual(self.play(older, self.child(), room=1, only=solo), ["002-child"])
+        holder = start("009-solo", "2026-11-24T22:00:00+00:00", started_by="wake")
+        self.assertEqual(self.play(self.child(), holder, room=1, only=solo, ram=0), ["009-solo"],
+                         "a now task RAM stops never ends the solo run's turn")
+        self.assertIn("ram_room", self.gates(self.a, "002-child"))
+
+    def test_now_task_child_starts_past_a_cpu_machine_hold_only(self):
+        self.hot()
+        for why in ("CPU load 600% of 8 cores (> 300%)", "CPU busy 95% (> 90%)"):
+            self.assertEqual(self.play(self.child(), why=why), ["002-child"], why)
+        self.assertEqual(self.play(self.child(), why="free RAM 10% (< 20%)"), [])
+        self.assertEqual(self.gates(self.a, "002-child"), "ram\n")
+        with mock.patch.dict(os.environ, SCRUM_FREE_DISK_GB="1"):
+            self.assertEqual(self.play(self.child("003-disk"), why="CPU busy 95% (> 90%)"), [])
+        self.assertIn("free disk 1.0 GB", self.gate_texts(self.a, "003-disk"))
+        approve = self.child("004-approve")
+        approve["queued_launch"]["action"] = "approve"
+        self.assertEqual(self.play(approve, why="CPU busy 95% (> 90%)"), [], "only a start skips the CPU")
+
+    def test_now_task_child_left_behind_names_ram_or_the_refusal(self):
+        self.hot()
+        self.assertEqual(self.play(self.child(), self.child("003-child"), holder="009-solo", ram=0), [])
+        self.assertIn("ram_room", self.gates(self.a, "003-child"))
+        self.assertNotIn("runs_alone", self.gates(self.a, "003-child"))
+        with mock.patch.dict(os.environ, SCRUM_FREE_DISK_GB="1"):
+            self.assertEqual(self.play(self.child(), self.child("004-child"), why="CPU busy 95% (> 90%)"), [])
+        self.assertIn("free disk 1.0 GB", self.gate_texts(self.a, "004-child"))
+
+    def test_now_task_child_waiting_its_turn_holds_no_other_start(self):
+        self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
+        self.folders(self.a, "002-child")
+        board.note_queue_gate(self.a / "scrum", "002-child", "hot_mac")  # an earlier tick's hold, still fresh
+
+        def spawned(project, root, job_id, *a, **kw):
+            if job_id != "002-child":
+                return "log"
+            board.note_queue_gate(root, job_id, "now_task")
+        other = start("003-wake", "2026-11-24T22:55:00+00:00", started_by="wake")
+        self.assertEqual(self.play(self.child(), other, room=2, spawned=spawned), ["002-child", "003-wake"])
+
     def test_now_task_second_waits_then_starts(self):
         self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
         alive = {"001-running"}
