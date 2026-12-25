@@ -55,6 +55,11 @@ showed, or with his "right away" or "just send". The facts and the words shown a
 projects.json. scrum_add's approved_by_trevor is {draft_id, person, channel, message}, a draft he said yes to.
 contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
 ~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
+photos_search and photos_view let a chat look at Trevor's iPhone photos, read-only, through phone_photos.py (uv run,
+with pymobiledevice3 and pillow): the iPhone over USB when it is plugged into this Mac, else this Mac's Photos library.
+photos_search returns at most 20 photos by date, place, words or a point, never hidden or deleted ones; photos_view
+returns one as a text block and a JPEG image block. Each call gets its own temp folder, removed afterwards, and
+PHOTOS_SECONDS to answer.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
@@ -91,7 +96,7 @@ any text) to mcp-actions.log beside projects.json ($SCRUM_MCP_ACTIONS_LOG moves 
 file moves to mcp-actions.log.1. board.write_phone reads it for the digest's phone.md.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, contextlib, fcntl, hmac, json, os, plistlib, re, secrets, shutil, subprocess, sys, threading, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, contextlib, fcntl, hmac, json, os, plistlib, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -977,11 +982,64 @@ MESSAGES_READ_DAYS_MAX = 365
 UV_EXTRA_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local" / "bin")]  # the LaunchAgent's PATH has none of these
 
 
-def _find_uv():
+def _find_uv(job="contacts_search"):
     uv = shutil.which("uv", path=os.pathsep.join([os.environ.get("PATH", ""), *UV_EXTRA_DIRS]))
     if not uv:
-        raise ToolError("could not run contacts_search: uv was not found on PATH or in " + ", ".join(UV_EXTRA_DIRS))
+        raise ToolError(f"could not run {job}: uv was not found on PATH or in " + ", ".join(UV_EXTRA_DIRS))
     return uv
+
+
+class Blocks(list):
+    """A handler result that is already MCP content blocks, the text block first (_log_call reads content[0])."""
+
+
+PHOTOS_SECONDS = 90
+PHOTOS_WORKER = HERE / "phone_photos.py"
+
+
+def _photos(command, params):
+    """phone_photos.py's reply. It runs in its own process group with its own TMPDIR, so a late one is killed with its
+    children and the database copies and images it made are removed either way."""
+    with tempfile.TemporaryDirectory(prefix="phone-photos-call-") as tmp:
+        argv = [_find_uv("the photo reader"), "run", "--no-project", "-q", "--with", "pymobiledevice3", "--with",
+                "pillow", "python", str(PHOTOS_WORKER), command, json.dumps(params)]
+        try:
+            worker = subprocess.Popen(argv, cwd=tmp, env={**os.environ, "TMPDIR": tmp}, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        except OSError as e:
+            raise ToolError(f"could not run the photo reader ({e.__class__.__name__}); this only works on the Mac")
+        try:
+            out, err = worker.communicate(timeout=PHOTOS_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise ToolError(f"reading the photos took too long (over {PHOTOS_SECONDS} seconds); try again")
+        finally:
+            if worker.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(worker.pid, signal.SIGKILL)
+                worker.communicate()
+    for line in err.splitlines():
+        if line.startswith("phone_photos:"):
+            print(line, file=sys.stderr)
+    try:
+        reply = json.loads(out)
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict):
+        print(f"phone_photos: exit {worker.returncode}: {err.strip()[-300:]}", file=sys.stderr)
+        raise ToolError(f"could not run the photo reader (exit {worker.returncode})")
+    if reply.get("error"):
+        raise ToolError(str(reply["error"]))
+    return reply
+
+
+def t_photos_search(a):
+    return _photos("search", {k: a[k] for k in ("from", "to", "place", "words", "near") if a.get(k) is not None})
+
+
+def t_photos_view(a):
+    photo = _photos("view", {"id": a["id"]})
+    return Blocks([{"type": "text", "text": f"id: {photo['id']}\ndate: {photo['date']}\nplace: {photo['place']}"},
+                   {"type": "image", "data": photo["jpeg"], "mimeType": "image/jpeg"}])
 
 
 def t_contacts_search(a):
@@ -1436,6 +1494,19 @@ TOOLS = {
                         "(his newest 1:1 text with them, null when none). Use it to confirm who a name means.",
                         {"query": {"type": "string", "description": f"A name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"}},
                         ["query"], RO),
+    "photos_search": (t_photos_search, "Search Trevor's iPhone photos (screenshots included), read-only: the iPhone "
+                      "when it is plugged into the Mac, else the Mac's Photos library. Returns at most 20 matching every "
+                      "filter given, newest first, with id, date (Pacific) and place, the source and its newest photo "
+                      "date; say when the iPhone was not reached. No filter gives the 20 newest.",
+                      {"from": {"type": "string", "description": "First day, YYYY-MM-DD"},
+                       "to": {"type": "string", "description": "Last day, YYYY-MM-DD"},
+                       "place": {"type": "string", "description": "Part of a place name"},
+                       "words": {"type": "string", "description": "What is in the photo: Apple's scene labels, text in "
+                                                                  "it and place names; every word must match"},
+                       "near": {"type": "string", "description": "lat,lon; keeps photos within 200 m"}},
+                      [], RO),
+    "photos_view": (t_photos_view, "Look at one of Trevor's photos: its date, place and the picture itself.",
+                    {"id": {"type": "string", "description": "A photo id from photos_search"}}, ["id"], RO),
     "scrum_messages": (t_scrum_messages, "Read-only digest of Trevor's recent texts, WhatsApp, OWA Instagram DMs and calls, "
                        "per person, as JSON (sources the Mac cannot read are named in \"unavailable\"). Sends and "
                        "marks nothing. Use it to run the urgent message check with your own Gmail connector.",
@@ -1708,6 +1779,8 @@ def _call_tool(name, args):
     finally:
         with _INFLIGHT_LOCK:
             _INFLIGHT -= 1
+    if isinstance(result, Blocks):
+        return {"content": list(result), "isError": False}
     text = result if isinstance(result, str) else json.dumps(result, indent=1)
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
