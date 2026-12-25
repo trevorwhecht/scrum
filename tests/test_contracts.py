@@ -1741,7 +1741,8 @@ class Cross:
                        "never gmail-send.py, imsg-send.sh or another tool", "even when feature.md or a skill names one",
                        "calls `message_helper draft`", "never writes the wording itself",
                        "quoted the draft's exact words, person and channel", "drafted again and asked again",
-                       "A new email, or a channel Message Helper lacks, stops for Trevor",
+                       "--channel gmail --new --subject", "its send repeats `--subject",
+                       "A channel Message Helper lacks stops for Trevor",
                        "to Trevor himself needs no draft or approval"):
             self.assertIn(phrase, send, phrase)
 

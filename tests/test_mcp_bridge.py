@@ -78,6 +78,7 @@ class FakeHelper:
             draft_id = f"{self.made:016x}"
             record = {"id": draft_id, "person": "Nick Poma", "channel": args[1].split("=", 1)[1], "to": "+1555",
                       "text": f"Draft number {self.made}", "created": time.time()}
+            record.update({k[2:].split("=")[0]: k.split("=", 1)[1] for k in args if k.startswith("--subject=")})
             (self.drafts / f"{draft_id}.json").write_text(json.dumps({**record, "sent": None}))
             if self.on_draft:
                 self.on_draft()
@@ -1034,6 +1035,34 @@ class BridgeTest(unittest.TestCase):
                     {"query": "nick", "channel": "sms", "about": "x"}, {"draft_id": "../x"}):
             with self.subTest(bad=bad):
                 self.refused("message_draft", bad)
+
+    def test_message_draft_new_email_passes_subject_and_send_repeats_it(self):
+        """Job 3181: a new email draft passes --new, --subject, --to and --body; send repeats --subject."""
+        fake = self.helper()
+        table = "| a | b |\n| 1 | 2 |"
+        out = self.ok("message_draft", {"query": "nick", "channel": "gmail", "subject": "Hello", "to": "n@x.com",
+                                        "body": table})
+        self.assertEqual(fake.calls[-1], ["draft", "--channel=gmail", "--new", "--subject=Hello", "--to=n@x.com",
+                                          f"--body={table}", "--", "nick"])
+        shown = self.ok("message_draft", {"draft_id": out["draft_id"]})
+        self.assertEqual(shown["subject"], "Hello")
+        self.ok("message_draft", {"query": "nick", "channel": "gmail", "subject": "S2", "body": "b", "about": "x"})
+        again = self.ok("message_draft", {"query": "nick", "channel": "gmail", "subject": "S3", "body": "b", "about": "x"})
+        self.assertIn("own words", self.refused("message_draft", {"draft_id": again["draft_id"], "about": "more"}))
+        self.ok("message_send", self.send_args(out))
+        self.assertEqual(fake.calls[-1][-2:], ["--subject=Hello", "--yes"])
+
+    def test_message_draft_new_email_refusals_and_reply_unchanged(self):
+        fake = self.helper()
+        for bad in ({"channel": "text", "subject": "S", "body": "b"}, {"channel": "gmail", "subject": "S"},
+                    {"channel": "gmail", "body": "b"}, {"channel": "gmail", "to": "a@b.c", "about": "x"}):
+            with self.subTest(bad):
+                self.assertIn("new email needs", self.refused("message_draft", {"query": "nick", **bad}))
+        self.assertEqual(fake.calls, [])
+        reply = self.ok("message_draft", {"query": "nick", "channel": "gmail", "about": "hi"})
+        self.assertNotIn("subject", reply)
+        self.ok("message_send", self.send_args(reply))
+        self.assertNotIn("--subject", " ".join(fake.calls[-1]))
 
     def test_message_draft_revision_keeps_all_facts_and_retires_old(self):
         fake = self.helper()
