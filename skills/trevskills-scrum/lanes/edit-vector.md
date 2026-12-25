@@ -3,13 +3,14 @@
 Vector art made with the VectorCraft skill (`$HOME/.claude/skills/trevskills-vectorcraft/SKILL.md`; job 1365). Trevor approves every version. The session loads the VectorCraft MCP (`board.spawn` adds `--mcp-config`); the builder and reviewer inherit it.
 
 1. **Folder.** The job's feature.md names the work file or folder. The job ledger is `$F/jobs/$ID/vector.md`. The kind's rules file is the skill's SKILL.md, read in full by every builder and reviewer.
-   - **Bad folder:** when the work file or folder is missing or is not under `~/Developer/vid-img-editing/`, start nothing. Write the path and why to stop.md in the job folder, then run the shared step 4 ask (`BUILDER_BLOCKED`) and stop.
+   - **Bad folder:** when the work file or folder is missing or is not under `~/Developer/vid-img-editing/`, `~/Desktop/Mockups/` or `~/Desktop/ArtFiles/`, start nothing. Write the path and why to stop.md in the job folder, then run the shared step 4 ask (`BUILDER_BLOCKED`) and stop.
 2. **Ledger.** `vector.md`, created on the first run: `# Vector ledger`, then `## Versions` (`- v<V>: <file's absolute path> — reviewer PASS | capped — Trevor: pending | notes | approved`), `## Reviews` (`- review-N.md: v<V> — RECUT | PASS`) and `## Trevor's notes` (`- <ISO time> (v<V>): <his note, word for word>`). Each note is also copied word for word into the skill's notes for the job. The next version is one more than the highest `v<V>` in the ledger. An `approve` means the newest version.
 3. **Build.** `B set $ID stage=build`. Spawn `edit-builder` and wait for it, with this prompt:
    ```
    KIND: edit-vector. Step: build. JOB_DIR: <JOB_DIR> (job ledger vector.md). Brief: <JOB_DIR>/feature.md. Follow
    $HOME/.claude/skills/trevskills-vectorcraft/SKILL.md (Mockups folder, one layer per option, vectorize only the pick, one current version), with VectorCraft launched with `--control 7979`. Apply every note in the ledger's "Trevor's notes" section and every
-   must fix line in the newest review-N.md whose first line is RECUT. Last line of your reply: the file's absolute
+   must fix line in the newest review-N.md whose first line is RECUT. Before you overwrite an existing file, zip it into its area's Archivve
+   zip as ~/.claude/rules/one-current-version.md says. Last line of your reply: the file's absolute
    path, or BLOCKED: <reason>.
    ```
    A `BLOCKED:` line takes the shared step 4 ask.
