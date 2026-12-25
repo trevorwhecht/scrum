@@ -724,6 +724,18 @@ class HeavyHoldTest(unittest.TestCase):
             with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"):
                 self.assertEqual(board.heavy_hold(), self.LOAD, "load is read before swap")
 
+    def test_now_task_heavy_hold_skips_load_only(self):
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="600", SCRUM_VM_PRESSURE="1", SCRUM_FREE_DISK_GB="1000",
+                             SCRUM_PS=os.devnull, SCRUM_CPU_BUSY_PCT="95"):
+            self.assertEqual(board.heavy_hold(), "CPU load 600% of 8 cores (> 300%)")
+            self.assertIsNone(board.heavy_hold(cpu=False))
+            self.assertIsNone(board.hand_hold(self.tmp, now_task=True))
+            self.assertEqual(board.hand_hold(self.tmp), "CPU load 600% of 8 cores (> 300%)")
+            with mock.patch.dict(os.environ, SCRUM_VM_PRESSURE="4"):
+                self.assertEqual(board.heavy_hold(cpu=False), "memory pressure critical (kernel level 4)")
+            with mock.patch.dict(os.environ, SCRUM_SWAP_PCT="40", SCRUM_FREE_RAM="30"):
+                self.assertEqual(board.hand_hold(self.tmp, now_task=True), "swap used 40.0% of RAM (> 25%)")
+
     def test_memory_pressure_reason_matches_machine_ok(self):
         for level, text in (("2", "memory pressure warn (kernel level 2)"), ("3", "memory pressure warn (kernel level 3)"),
                             ("4", "memory pressure critical (kernel level 4)")):
