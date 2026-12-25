@@ -1,6 +1,7 @@
 """phone_photos.py: searching and viewing Trevor's iPhone photos, over a fake iPhone (a stand-in photos.py) or a fake
 Mac Photos library built in a temp folder. Nothing here touches the real library, a real phone or the Photos app."""
-import base64, contextlib, json, os, sqlite3, struct, subprocess, sys, tempfile, unittest, unittest.mock, uuid  # noqa: E401
+import asyncio, base64, contextlib, io, json, os, shutil, sqlite3, struct, subprocess, sys, tempfile, types  # noqa: E401
+import unittest, unittest.mock, uuid  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -11,6 +12,7 @@ import phone_photos  # noqa: E402
 
 LA = ZoneInfo("America/Los_Angeles")
 APPLE = datetime(2001, 1, 1, tzinfo=timezone.utc)
+PHONE_READY = phone_photos._phone_ready  # the real probe; setUp replaces it
 
 FAKE_PHOTOS_PY = '''
 import json, os, shutil
@@ -219,6 +221,7 @@ class ViewTest(PhotosCase):
         with self.assertRaisesRegex(phone_photos.PhotoError, "id is required"):
             phone_photos.view({})
 
+    @unittest.skipUnless(Path("/usr/bin/sips").exists() and shutil.which("uv"), "needs macOS sips, and uv for Pillow")
     def test_view_jpeg_is_upright_and_at_most_1280(self):
         """The real image step, through the CLI with sips and Pillow (uv downloads it when it is not cached)."""
         pillow = ["uv", "run", "--no-project", "-q", "--with", "pillow", "python"]
@@ -228,7 +231,7 @@ class ViewTest(PhotosCase):
         bmp = self.root / "wide.bmp"
         bmp.write_bytes(b"BM" + struct.pack("<IHHIIiiHHIIiiII", 54 + len(pixels), 0, 0, 54, 40, width, height, 1, 24,
                                             0, len(pixels), 2835, 2835, 0, 0) + pixels)
-        subprocess.run(["sips", "-s", "format", "jpeg", str(bmp), "--out", str(self.root / "wide.jpg")],
+        subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", str(bmp), "--out", str(self.root / "wide.jpg")],
                        capture_output=True, check=True, timeout=60)
         jpeg = (self.root / "wide.jpg").read_bytes()
         exif = b"Exif\0\0II*\0" + struct.pack("<IHHHIHHI", 8, 1, 0x0112, 3, 1, 6, 0, 0)  # orientation 6: turn right
@@ -238,17 +241,18 @@ class ViewTest(PhotosCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         out = self.root / "out.jpg"
         out.write_bytes(base64.b64decode(json.loads(run.stdout)["jpeg"]))
-        sizes = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(out)], capture_output=True,
+        sizes = subprocess.run(["/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", str(out)], capture_output=True,
                                text=True, check=True, timeout=60).stdout.split()
         self.assertEqual(sizes[-4:], ["pixelWidth:", "427", "pixelHeight:", "1280"])
 
 
 class SourceTest(PhotosCase):
-    def test_hidden_and_trashed_never_returned(self):
+    def test_hidden_trashed_and_videos_never_returned(self):
         self.raw_jpeg()
         assets = [{"n": 1, "when": (2026, 9, 1, 12, 0)}, {"n": 2, "when": (2026, 9, 2, 12, 0), "hidden": 1},
-                  {"n": 3, "when": (2026, 9, 3, 12, 0), "trashed": 1}]
-        groups = [(1500, "Lamp", [1, 2, 3])]
+                  {"n": 3, "when": (2026, 9, 3, 12, 0), "trashed": 1},
+                  {"n": 4, "when": (2026, 9, 4, 12, 0), "kind": 1}]  # a video
+        groups = [(1500, "Lamp", [1, 2, 3, 4])]
         for source in ("mac", "phone"):
             with self.subTest(source):
                 getattr(self, source)(assets, groups)
@@ -296,6 +300,29 @@ class SourceTest(PhotosCase):
                 self.assertEqual((out["source"], out["newest"]), ("this Mac's Photos library", "2026-10-01"))
                 self.assertEqual(out["photos"], [])
                 self.assertIn("iPhone was not reached", out["note"])
+
+    def test_photos_py_prints_stay_out_of_the_reply(self):
+        self.raw_jpeg()
+        self.phone([{"n": 2, "when": (2026, 12, 23, 12, 0)}])
+        (self.phone_dir / f"{uid(2)}.jpg").write_bytes(b"two")
+        for command, params in (("search", {}), ("view", {"id": uid(2)})):
+            with self.subTest(command):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    phone_photos.main([command, json.dumps(params)])
+                self.assertEqual(json.loads(out.getvalue())["source"], "iPhone over USB")  # one JSON object, no more
+                self.assertEqual(err.getvalue(), "pulled\n")
+
+    def test_untrusted_iphone_is_not_asked_to_pair(self):
+        async def create_using_usbmux(autopair=True):
+            if autopair:
+                raise AssertionError("this would raise the Trust dialog")
+            return types.SimpleNamespace(paired=False)
+        lockdown = types.ModuleType("pymobiledevice3.lockdown")
+        lockdown.create_using_usbmux = create_using_usbmux
+        modules = {"pymobiledevice3": types.ModuleType("pymobiledevice3"), "pymobiledevice3.lockdown": lockdown}
+        with unittest.mock.patch.dict(sys.modules, modules):
+            self.assertIs(asyncio.run(PHONE_READY()), False)
 
     def test_neither_source_is_one_sentence(self):
         def cli(command="search"):
