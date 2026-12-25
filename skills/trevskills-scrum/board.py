@@ -10523,14 +10523,14 @@ def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
     return None
 
 
-def heavy_hold(warn_ok=False) -> str | None:
-    """machine_ok's CPU load reason, else its memory pressure reason (vm_pressure_reason, kernel level 2+), else its swap
+def heavy_hold(warn_ok=False, cpu=True) -> str | None:
+    """machine_ok's CPU load reason (skipped with cpu=False, for a now task's hand start), else its memory pressure reason (vm_pressure_reason, kernel level 2+), else its swap
     reason, else None: gates running jobs' Build, Test/Typecheck/Lint, E2E and render.py starts (buildlock.py on
     build.lock, check.lock and e2e.lock, render.py; jobs 1227, 1312) and the hot stop of a UI sweep or full E2E on main
     (serve.py hot_stop_tick). No cool-down, disk, busy or session check; free RAM is read only when swap is over
     MAX_SWAP_PCT. An unknown reading passes. warn_ok=True lets kernel level 2 (warn) pass, so the swap check still
     runs; critical, CPU load and swap still hold (serve.py hot_stop_tick keeps a full E2E that caused the warn)."""
-    load = cpu_load_pct()
+    load = cpu_load_pct() if cpu else None
     if load is not None and load > MAX_CPU_LOAD_PCT:
         return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
     if (mem := vm_pressure_reason(new=0)) and not (warn_ok and vm_pressure_level() == 2):
@@ -10541,10 +10541,11 @@ def heavy_hold(warn_ok=False) -> str | None:
     return None
 
 
-def hand_hold(root) -> str | None:
+def hand_hold(root, now_task=False) -> str | None:
     """Why Trevor's hand start (Run now, Start now, a chat hand-off) of a not-yet-started job waits: heavy_hold, else
-    machine_ok(root, manual=True) (memory, swap, disk; no CPU checks), else None (job 1312)."""
-    return heavy_hold() or machine_ok(root, manual=True)
+    machine_ok(root, manual=True) (memory, swap, disk; no CPU checks), else None (job 1312). With now_task (see now_task),
+    heavy_hold skips its CPU load check too."""
+    return heavy_hold(cpu=not now_task) or machine_ok(root, manual=True)
 
 
 LIGHT_LANES = ("fast", "simple", "task")  # light_job: lanes that run no E2E, so ram_room sizes them at LIGHT_SESSION_RAM_PCT
@@ -10558,6 +10559,14 @@ def job_lane(root, job: dict):
         d = Path(root) / "jobs" / str(job["id"])
         lane = header_value(d / "feature.md", "Lane", LANES) or header_value(d / "spec.md", "Lane", LANES)
     return legacy_lane(lane)
+
+
+def now_task(root, job: dict, manual: bool = False) -> bool:
+    """A `start` of a Lilguy lane job (job_lane task) that is Trevor's: `manual`, his queued click (play_queued_manual)
+    or a parentless hand start (started_by "hand"). A Run all or BigBoy child nobody clicked is not one. It skips the CPU
+    gates, goes first in the hand queue and runs one at a time (serve.spawn)."""
+    trevors = manual or job.get("play_queued_manual") or not job.get("parent") and job.get("started_by") == "hand"
+    return bool(trevors) and job_lane(root, job) == "task"
 
 
 QUICK_LANES = ("fast", "simple", "task")  # job 3106: the lanes an urgent job may take a shop worker's reserved slot in
@@ -16345,7 +16354,7 @@ UNUSED_TOOLS = ("ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents")
 
 def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags=("--permission-mode", "acceptEdits"),
           model: str | None = None, account: str | None = None, nice: int = SESSION_NICE,
-          caller: int | None = None, hot_hold: bool = True) -> tuple[subprocess.Popen, str]:
+          caller: int | None = None, hot_hold: bool = True, now_task: bool = False) -> tuple[subprocess.Popen, str]:
     """Start `claude -p <prompt> <flags>` in the repo, detached, logging to scrum/runs/, and set the job's runlog and account.
     A job on the board whose session reads alive (session_alive_fn, ps unreadable counting as alive) launches nothing:
     LiveSession (a SystemExit) names it. `caller` (`B spawn`'s caller_claude_pid) is left out of that scan, so the job's
@@ -16357,7 +16366,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     the UI sweep passes 19). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
     whose job_lane is not simple runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
-    reason, or heavy_cap_reason(root, job) gives one (job 1314: a heavy job at this Mac's heavy cap): queue_start queues it,
+    reason (with `now_task`, serve.spawn's now task, no CPU load reason), or heavy_cap_reason(root, job) gives one (job 1314: a heavy job at this Mac's heavy cap): queue_start queues it,
     note_queue_gate names it (heavy_cap or hot_mac, job 1780) and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
     root = Path(root)  # a chat hand-off passes a str
     if not SPAWN_ID_RE.fullmatch(job_id):
@@ -16386,7 +16395,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         pid = job.get("pid") if job.get("pid") != caller else None  # the caller's own pid is not the live one
         raise LiveSession(f"job {job_id} already has a live session (pid {pid or 'unknown'})")
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") \
-            and (why := hand_hold(root) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
+            and (why := hand_hold(root, now_task=now_task) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
         then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else
                 "the shop Mac takes it when a worker has room, else it starts here once this Mac's guard clears")

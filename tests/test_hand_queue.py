@@ -145,6 +145,207 @@ class HandQueueTickTest(Base):
         gates = (self.a / "scrum" / "jobs" / "002-hand" / "queue-gates.txt")
         self.assertTrue(gates.exists() and gates.read_text().strip(), "the second job names no gate")
 
+    # --- now tasks (a task-lane start Trevor made) ---
+    def now(self, job_id, queued="2026-11-24T22:50:00+00:00", **extra):
+        extra.setdefault("started_by", "hand")
+        return start(job_id, queued, lane="task", **extra)
+
+    def hot(self, **env):
+        """CPU busy 95% and load 600%, real machine_ok; no session alive and no RUNS left over."""
+        env = dict({"SCRUM_CPU_BUSY_PCT": "95", "SCRUM_CPU_LOAD_PCT": "600"}, **env)
+        for p in (mock.patch.dict(os.environ, env), mock.patch.dict(serve.RUNS, {}, clear=True),
+                  mock.patch.object(board, "session_alive_fn", return_value=lambda j: False),
+                  mock.patch("sys.stderr", new=io.StringIO())):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def folders(self, repo, *ids):
+        for i in ids:
+            (repo / "scrum" / "jobs" / i).mkdir(exist_ok=True)
+
+    def gates(self, repo, job_id):
+        path = repo / "scrum" / "jobs" / job_id / "queue-gates.txt"
+        return path.read_text() if path.exists() else ""
+
+    def gate_texts(self, repo, job_id):
+        path = repo / "scrum" / "jobs" / job_id / "current-gates.json"
+        return " ".join(g["text"] for g in json.loads(path.read_text()).values()) if path.exists() else ""
+
+    def fake_session(self, root, jid, action, prompt=None, flags=(), **kw):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        return proc, f"runs/{jid}-{action}.log"
+
+    def test_now_task_starts_on_cpu_only_refusal(self):
+        self.hot()
+        self.put(self.a, self.now("001-clicked", started_by="wake", play_queued_manual=True),
+                 self.now("002-hand"), start("003-build", "2026-11-24T22:55:00+00:00", started_by="hand"))
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn:
+            serve.RESUME_ROOM = 3
+            serve.hand_queue_tick()
+        self.assertEqual(self.spawned(spawn), [("a", "001-clicked", "start"), ("a", "002-hand", "start")])
+        self.assertEqual(serve.RESUME_ROOM, 0)
+        self.assertTrue(self.jobs(self.a)["003-build"].get("play_queued"))
+
+    def test_now_task_still_held_by_memory_swap_disk_hard_stop(self):
+        cases = (("free RAM 10%", {"SCRUM_FREE_RAM": "10"}, None),  # the immediate start names it as ram_room(free=10%
+                 ("memory pressure critical", {"SCRUM_VM_PRESSURE": "4"}, None),
+                 ("swap used 40.0%", {"SCRUM_SWAP_PCT": "40", "SCRUM_FREE_RAM": "30"}, None),
+                 ("free disk 1.0 GB", {"SCRUM_FREE_DISK_GB": "1"}, None),
+                 ("usage limit test", {}, "usage limit test"))
+        self.hot()
+        for why, env, stop in cases:
+            for path in ("queue", "immediate"):
+                with self.subTest(why=why, path=path), mock.patch.dict(os.environ, env), \
+                        mock.patch.object(board, "hard_stop", return_value=stop), \
+                        mock.patch.object(board.subprocess, "Popen", side_effect=AssertionError("launched")):
+                    serve.RUNS.clear()
+                    job = self.now("001-now")
+                    if path == "immediate":
+                        job = {k: v for k, v in job.items() if k not in ("play_queued", "queued_launch")}
+                    self.put(self.a, job)
+                    self.folders(self.a, "001-now")
+                    for f in (self.a / "scrum" / "jobs" / "001-now").iterdir():
+                        f.unlink()
+                    if path == "queue":
+                        serve.RESUME_ROOM = 3
+                        serve.hand_queue_tick()
+                        serve.RESUME_ROOM = None
+                    else:
+                        self.assertIsNone(serve.spawn("a", self.a / "scrum", "001-now", "start", "p", manual=True))
+                    self.assertTrue(self.jobs(self.a)["001-now"].get("play_queued"))
+                    want = "ram_room(free=10%" if why == "free RAM 10%" and path == "immediate" else why
+                    self.assertIn(want, self.gate_texts(self.a, "001-now"))
+
+    def test_now_task_sorts_ahead_of_older_hand_starts(self):
+        self.put(self.a, start("001-old", "2026-11-24T22:00:00+00:00", started_by="hand"),
+                 self.now("002-newer-now", "2026-11-24T22:50:00+00:00"))
+        self.put(self.b, self.now("001-older-now", "2026-11-24T22:40:00+00:00"),
+                 start("002-later", "2026-11-24T22:45:00+00:00", started_by="hand"))
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn:
+            serve.hand_queue_tick()
+        self.assertEqual([c.args[2] for c in spawn.call_args_list],
+                         ["001-older-now", "002-newer-now", "001-old", "002-later"])
+        self.put(self.a, start("001-old", "2026-11-24T22:00:00+00:00", started_by="hand"), self.now("002-newer-now"))
+        self.put(self.b)
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn:
+            serve.RESUME_ROOM = 1
+            serve.hand_queue_tick()
+        self.assertEqual([c.args[2] for c in spawn.call_args_list], ["002-newer-now"])
+
+    def test_now_task_not_held_by_tick_budget_or_solo_run(self):
+        self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
+        solo = (str((self.b / "scrum").resolve()), "009-solo")
+        self.addCleanup(setattr, serve, "RESUME_ONLY", None)
+        self.addCleanup(setattr, serve, "SOLO_HOLDER", None)
+        self.addCleanup(setattr, serve, "MACHINE_WHY", None)
+
+        def tick(room, spawned="log", ram=1, only=None, why=None, job=None):
+            self.put(self.a, job or self.now("001-now"))
+            self.folders(self.a, "001-now", "001-build")
+            for f in (self.a / "scrum" / "jobs").glob("*/*"):
+                f.unlink()
+            serve.RESUME_ROOM, serve.RESUME_ONLY, serve.MACHINE_WHY = room, only, why
+            serve.SOLO_HOLDER = only and only[1]
+            with mock.patch.object(serve, "spawn", return_value=spawned) as spawn, \
+                    mock.patch.object(board, "ram_room", return_value=ram):
+                serve.hand_queue_tick()
+            return spawn.call_count, serve.RESUME_ROOM
+
+        self.assertEqual(tick(0), (1, 0), "budget spent")
+        self.assertEqual(tick(0, spawned=None), (1, 0), "nothing given back beyond the budget")
+        self.assertEqual(tick(1, spawned=None), (1, 1), "a taken room is given back")
+        self.assertEqual(tick(2, only=solo), (1, 2), "solo_only would skip it")
+        self.assertEqual(tick(0, only=solo), (1, 0), "a solo run zeroed the budget")
+        self.assertEqual(tick(0, ram=0, only=solo), (0, 0))
+        self.assertIn("ram_room", self.gates(self.a, "001-now"))
+        self.assertNotIn("runs_alone", self.gates(self.a, "001-now"))
+        self.assertNotIn("tick_budget", self.gates(self.a, "001-now"))
+        self.assertEqual(tick(0, why="free RAM 10% (< 20%)"), (0, 0))
+        self.assertEqual(self.gates(self.a, "001-now"), "ram\n")
+        build = start("001-build", started_by="hand")
+        self.assertEqual(tick(0, job=build), (0, 0))
+        self.assertIn("tick_budget", self.gates(self.a, "001-build"))
+        self.assertEqual(tick(2, only=solo, job=build), (0, 2))
+
+    def test_now_task_is_only_a_start_trevor_made(self):
+        root = self.a / "scrum"
+        task = {"id": "001-t", "lane": "task"}
+        for extra, manual, want in (({"started_by": "hand"}, False, True), ({"play_queued_manual": True}, False, True),
+                                    ({"parent": "000-p", "started_by": "runall"}, True, True),
+                                    ({"parent": "000-p", "started_by": "hand"}, False, False),
+                                    ({"started_by": "wake"}, False, False), ({"lane": "fast", "started_by": "hand"}, True, False)):
+            self.assertEqual(board.now_task(root, {**task, **extra}, manual), want, extra)
+
+    def test_now_task_resume_keeps_the_budget_hold(self):
+        job = dict(self.now("001-now"), stage="needs-human",
+                   queued_launch={"action": "approve", "prompt": "p", "stage": "needs-human"})
+        self.put(self.a, job)
+        self.folders(self.a, "001-now")
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn, \
+                mock.patch.object(board, "ram_room", return_value=1):
+            serve.RESUME_ROOM = 0
+            self.assertEqual(serve.launch_queued("a", self.a / "scrum", job, [job]), "stop")
+        spawn.assert_not_called()
+        self.assertEqual(self.gates(self.a, "001-now"), "tick_budget\n")
+
+    def test_now_task_left_behind_a_stop_names_ram_not_the_budget(self):
+        self.put(self.a, self.now("001-now", "2026-11-24T22:40:00+00:00"), self.now("002-now"))
+        self.folders(self.a, "001-now", "002-now")
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn, \
+                mock.patch.object(board, "ram_room", return_value=0):
+            serve.RESUME_ROOM = 0
+            serve.hand_queue_tick()
+        spawn.assert_not_called()
+        self.assertIn("ram_room", self.gates(self.a, "002-now"))
+        self.assertNotIn("tick_budget", self.gates(self.a, "002-now"))
+
+    def test_now_task_second_waits_then_starts(self):
+        self.hot(SCRUM_CPU_BUSY_PCT="1", SCRUM_CPU_LOAD_PCT="1")
+        alive = {"001-running"}
+        self.put(self.a, {"id": "001-running", "stage": "build", "now_task": True, "lane": "task"})
+        second = self.now("001-second")
+        self.put(self.b, second, start("002-build", "2026-11-24T22:55:00+00:00", started_by="hand"),
+                 self.now("003-chat", "2026-11-24T22:56:00+00:00"))
+        self.folders(self.b, "001-second", "002-build", "003-chat")
+        root = self.b / "scrum"
+        with mock.patch.object(board, "session_alive_fn", return_value=lambda j: j["id"] in alive), \
+                mock.patch.object(board, "spawn", side_effect=self.fake_session) as spawn:
+            serve.hand_queue_tick()
+            self.assertEqual([c.args[1] for c in spawn.call_args_list], ["002-build"])
+            self.assertEqual(self.gates(self.b, "001-second"), "now_task\n")
+            self.assertIn("a/001-running", self.gate_texts(self.b, "001-second"))
+            self.assertIsNone(serve.spawn("b", root, "003-chat", "start", "p", manual=True))
+            self.assertIn("now_task", self.gates(self.b, "003-chat"))
+            # cpu_first never names it, even when its CPU gate held it earlier
+            board.note_queue_gate(root, "001-second", "cpu_load(600%)")
+            self.assertIsNone(serve.cpu_first())
+            alive.clear()
+            serve.hand_queue_tick()
+        self.assertIn("001-second", [c.args[1] for c in spawn.call_args_list])
+        self.assertTrue(self.jobs(self.b)["001-second"].get("now_task"))
+        self.assertFalse(self.jobs(self.b)["002-build"].get("now_task"))
+
+    def test_now_task_dead_session_does_not_block(self):
+        self.hot()
+        marked = lambda i, stage: {"id": i, "stage": stage, "now_task": True}
+        self.put(self.a, marked("001-dead", "build"))
+        self.put(self.b, marked("001-self", "build"))
+        alive = mock.patch.object(board, "session_alive_fn", return_value=lambda j: True)
+        self.assertIsNone(serve.now_task_holder("001-self", "b"))
+        with alive:
+            self.assertEqual(serve.now_task_holder("001-self", "b"), "a/001-dead")
+            for stage in ("done", "aborted", "needs-human"):
+                self.put(self.a, marked("001-dead", stage))
+                self.assertIsNone(serve.now_task_holder("001-self", "b"), stage)
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            serve.RUNS["a/001-dead"] = {"proc": proc}
+            self.assertEqual(serve.now_task_holder("001-self", "b"), "a/001-dead", "a live RUNS process holds")
+            serve.RUNS.clear()
+            (self.a / "scrum" / "board.json").write_text("not json")
+            self.assertIsNone(serve.now_task_holder("001-self", "b"), "an unreadable board is ignored")
+
     def test_play_queue_tick_leaves_hand_start_to_hand_pass(self):
         hand = start("001-hand", "2026-11-24T22:40:00+00:00", started_by="hand")
         other = start("002-wake", "2026-11-24T22:45:00+00:00", started_by="wake")

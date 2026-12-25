@@ -512,14 +512,14 @@ def held_order(root, job, light=None):
     return not (board.light_job(root, job) if light is None else light), not job.get("queued_launch"), job.get("play_queued") or ""
 
 
-CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off", "heavy_cap")  # gate heads a CPU-only start cannot clear
+CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off", "heavy_cap", "now_task")  # gate heads a CPU-only start cannot clear
 
 
 def cpu_first():
     """(project, job id) of the CPU-held launch (cpu_held, or a mem_held light job in held_work; not running) that starts first across every board.projects()
     board, by held_order; None when none waits. A candidate the RAM gate refuses at its own share (spawn's ram_short test)
     is skipped, so it never holds the others. So is one whose fresh gate_heads include a head CPU room cannot clear
-    (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop, claim_off: claims are off, job 2201; heavy_cap: this Mac's heavy cap, jobs 2251, 2252, 2255), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
+    (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop, claim_off: claims are off, job 2201; heavy_cap: this Mac's heavy cap, jobs 2251, 2252, 2255; now_task: another now task runs), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
     its project (job 1499): idle_claim starts none then. finish_first is read at most once per call (job 2396; it scans every board), and only for
     such a candidate. A runs_alone head counts only while board.solo_hold(waiting=False) names a holder (job 2207: after the
     solo run ends its entry stays fresh up to GATE_FRESH_SECS). spawn holds every other non-manual start while one waits."""
@@ -588,6 +588,31 @@ def stop_live_idle(project, job) -> bool:
         return False
     print(f"live-idle: stopping {project}/{job['id']} pid {pid} before its resume", file=sys.stderr, flush=True)
     return bool(board.term_kill([pid], LIVE_IDLE_STOP_S))
+
+
+def now_task_holder(job_id: str, project: str) -> str | None:
+    """`<project>/<id>` of another running now task in any registered project, else None: a job marked `now_task` with a
+    live RUNS process, or one not done, aborted or needs-human whose session reads alive (board.session_alive_fn). An
+    unreadable board is ignored, and a job never waits on itself."""
+    alive = once(lambda: board.session_alive_fn())
+    for name, repo in board.projects().items():
+        try:
+            jobs = board.read_board(repo / "scrum")["jobs"]
+        except (SystemExit, OSError, ValueError, KeyError):
+            continue
+        for j in jobs:
+            if j.get("now_task") and (name, j["id"]) != (project, job_id) and (
+                    running(name, j["id"]) or j.get("stage") not in ("done", "aborted", "needs-human") and alive()(j)):
+                return f"{name}/{j['id']}"
+    return None
+
+
+def note_run(project, job_id, action, proc, log, account, reason):
+    """The RUNS entry for a session spawn just launched."""
+    with RUNS_LOCK:
+        RUNS[f"{project}/{job_id}"] = {"action": action, "started": time.time(), "proc": proc, "log": log,
+                                       "account": account or (a if isinstance(a := getattr(proc, "account", None), str) else None),
+                                       **({"reason": reason} if action in ("approve", "rework", "resume") else {})}
 
 
 def cloud_home_prompt(root, job_id, prompt):
@@ -760,6 +785,10 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     project (live_ids). A launched non-manual `start` of a board job appends {project, job, cpu} (the gate's reading)
     to PULSE_STARTS for pulse_tick. While the CPU gate is open, a non-manual `start` of any job other than cpu_first()
     (the longest-held CPU launch), unless cpu_exempt (job 1866), is queued too, noted cpu_queue(<project>/<job id>) naming that holder (job 1875), so that job starts ahead of new claims and other projects.
+    A now task's `start` (board.now_task) skips the CPU gate and the cpu_queue wait, and board.spawn gets now_task=True so
+    its hand_hold skips CPU load too; RAM, swap, disk, net_down, reinstalling and HardStop still hold it. Only one now task
+    runs at a time: while now_task_holder names another it is queued, noted now_task. The check, the launch, the RUNS entry
+    and the job's `now_task` mark share one LAUNCH_LOCK hold.
     `nice` (the UI sweep's UI_SWEEP_NICE) goes to board.spawn only when given; every other session keeps SESSION_NICE.
     A board job whose session is still alive (board.spawn's LiveSession, job 1275) starts nothing: one stderr line, its
     queued launch dropped (unqueue), None. A `start` that board.spawn holds on a hot Mac (board.HeldStart, job 1312) stays
@@ -772,6 +801,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     stop_live_idle, slim_prompt, board.spawn, note_queue_gate and locked_board; untimed by default."""
     timed = timed or board.untimed
     reason, on_board, queued_at, hold, refused_live, held = None, False, None, None, None, None
+    now, marked = False, False
     niced = {} if nice is None else {"nice": nice}
     if action in GATED:
         try:
@@ -797,24 +827,27 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             reinstall_hold.close()
             raise
         try:
+            now = action == "start" and board.now_task(root, job, manual)
             cpu = None if manual else timed("launch_queued.spawn.cpu_load_pct", board.cpu_load_pct)
             light = board.light_job(root, job)
             ram_short = not idle and timed("launch_queued.spawn.ram_room", board.ram_room, floor=0, light=light) < 1
             # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
-            exempt = (not manual and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT or action == "start")
+            exempt = (not manual and not now and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT or action == "start")
                       and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
-            cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt
-            first = None if manual or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first_pass)
+            cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt and not now
+            first = None if manual or now or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first_pass)
             behind = first is not None and tuple(first) != (project, job_id)  # the longest-held CPU launch goes first
-            if ram_short or cpu_short or behind or net_short or reinstall_short:
+            holder = now_task_holder(job_id, project) if now else None
+            if ram_short or cpu_short or behind or net_short or reinstall_short or holder:
                 proc = None
                 gates = (["reinstalling"] if reinstall_short else ["net_down"] if net_short else [board.ram_room_reason(light)] + [f"ram_room:{i}" for i in sorted(live_ids(project))]
-                         if ram_short else [f"cpu_load({cpu:.0f}%)"] if cpu_short else [f"cpu_queue({first[0]}/{first[1]})"])
+                         if ram_short else ["now_task"] if holder else [f"cpu_load({cpu:.0f}%)"] if cpu_short else [f"cpu_queue({first[0]}/{first[1]})"])
                 for gate in gates:
                     timed("launch_queued.spawn.note_queue_gate", board.note_queue_gate, root, job_id, gate, reason=(
                         f"{gate}: CPU load is over the {board.MAX_LAUNCH_CPU_LOAD_PCT}% launch limit" if gate.startswith("cpu_load(")
                         else "net_down: api.anthropic.com does not resolve (the network is down)" if gate == "net_down"
-                        else "reinstalling: npm install is running for the job's worktree" if gate == "reinstalling" else None))
+                        else "reinstalling: npm install is running for the job's worktree" if gate == "reinstalling"
+                        else f"now_task: waiting for the running now task {holder}" if gate == "now_task" else None))
                 if ram_short and not net_short and not reinstall_short:
                     note_ram_hold(root, job_id)
                 if ram_short and not net_short and not reinstall_short and held_over(queued_at):
@@ -824,7 +857,13 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     timed("launch_queued.spawn.stop_live_idle", stop_live_idle, project, job)
                 try:
                     proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action,
-                                     timed("launch_queued.spawn.slim_prompt", slim_prompt, root, job, action, prompt), flags, **niced)
+                                     timed("launch_queued.spawn.slim_prompt", slim_prompt, root, job, action, prompt), flags, **niced,
+                                     **({"now_task": True} if now else {}))
+                    if now:  # still under LAUNCH_LOCK, so the next now task sees this one
+                        note_run(project, job_id, action, proc, log, account, reason)
+                        with board.locked_board(root) as b:
+                            next((j for j in b["jobs"] if j["id"] == job_id), {})["now_task"] = True
+                        marked = True
                     if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                         memo.clear()  # job 2396: a job started, so who leads may have changed
                     claude_missing_clear()
@@ -901,10 +940,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
         if action == "run-all" and not manual:  # a run-all launch (not a board job) is a start too, for pulse_tick
             with PULSE_STARTS_LOCK:
                 PULSE_STARTS.append({"project": project, "job": job_id, "cpu": board.cpu_load_pct()})
-    with RUNS_LOCK:
-        RUNS[f"{project}/{job_id}"] = {"action": action, "started": time.time(), "proc": proc, "log": log,
-                                       "account": account or (a if isinstance(a := getattr(proc, "account", None), str) else None),
-                                       **({"reason": reason} if action in ("approve", "rework", "resume") else {})}
+    if not marked:
+        note_run(project, job_id, action, proc, log, account, reason)
     board.log_process("Session starts", action, repo=str(Path(root).parent), job=job_id, manual=manual)
     return log
 
@@ -1209,13 +1246,15 @@ MACHINE_WHY: str | None = None  # job 1540: the board.machine_ok refusal that ze
 
 
 def solo_only(root, job_id) -> bool:
-    """True while RESUME_ONLY names a queued solo holder and (root, job_id) is not it: that job waits for the solo run."""
+    """True while RESUME_ONLY names a queued solo holder and (root, job_id) is not it: that job waits for the solo run.
+    A now task's start does not (hand_queue_pass, launch_reserved)."""
     return RESUME_ONLY is not None and (str(Path(root).resolve()) if root is not None else None, job_id) != RESUME_ONLY
 
 
 def take_room(root=None, job_id=None) -> bool:
     """Spend one session of the tick's resume budget. False when it is used up (the job waits on a slot), or while
-    solo_only(root, job_id) holds it beside the solo run (a call with no job is never the holder)."""
+    solo_only(root, job_id) holds it beside the solo run (a call with no job is never the holder). launch_reserved starts
+    a now task anyway when RAM has room."""
     global RESUME_ROOM
     if solo_only(root, job_id):
         return False
@@ -1338,7 +1377,10 @@ def launch_queued(project, root, job, jobs, timed=None) -> str:
     "capped" ("waits" whose only current gate is heavy_cap, job 1668), "waits" (spawn held it again: the room goes back, and when the job is still queued (re-read; LiveSession unqueues
     it) the hold is noted queued_launch:<id> (note_hold) for pulse_tick) or "started". One held past RAM_HOLD_SECS
     (held_over) re-runs with idle=True, as idle_claim's does, while board.machine_ok(root, claim=True) passes (job
-    1356). A click Trevor made (play_queued_manual) is gated as his click: no CPU gate. A "stop" while MACHINE_WHY names
+    1356). A click Trevor made (play_queued_manual) is gated as his click: no CPU gate. A now task's start (board.now_task)
+    gets no "stop" from a spent budget or solo_only while MACHINE_WHY is None and board.ram_room(floor=0, light=True) has
+    room, and gives back only room it took; held, it is noted with the machine_ok refusal or ram_room, never tick_budget
+    or runs_alone. A "stop" while MACHINE_WHY names
     this tick's machine_ok refusal (never a solo_only hold) writes it as machine_hold (note_machine_hold); once
     take_room passes, machine_hold is dropped (job 1540). A "stop" with no MACHINE_WHY and no solo_only hold notes
     (jobs 1942, 2197) runs_alone:<SOLO_HOLDER> when a solo run zeroed the budget, else ram_room when
@@ -1371,14 +1413,17 @@ def launch_queued(project, root, job, jobs, timed=None) -> str:
 def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str:
     """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's."""
     timed = timed or board.untimed
-    if not timed("launch_queued.take_room", take_room, root, job["id"]):
+    now = launch["action"] == "start" and board.now_task(root, job, manual)
+    took = timed("launch_queued.take_room", take_room, root, job["id"])
+    if not took and not (now and not MACHINE_WHY and board.ram_room(floor=0, light=True) >= 1):
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
-        if MACHINE_WHY and RESUME_ROOM is not None and not solo_only(root, job["id"]):
+        noted = RESUME_ROOM is not None and (now or not solo_only(root, job["id"]))
+        if MACHINE_WHY and noted:
             note_machine_hold(root, job["id"], MACHINE_WHY)
             board.note_queue_gate(root, job["id"], held_gate(MACHINE_WHY),  # job 1903: timing.md's Queue gate, as hand_queue_tick
                                   reason=MACHINE_WHY)
-        elif MACHINE_WHY is None and RESUME_ROOM is not None and not solo_only(root, job["id"]):
-            board.note_queue_gate(root, job["id"], budget_gate(root, job))  # job 1942: why the budget is 0; no machine_hold
+        elif MACHINE_WHY is None and noted:
+            board.note_queue_gate(root, job["id"], board.ram_room_reason(True) if now else budget_gate(root, job))  # job 1942: why the budget is 0; no machine_hold
         return "stop"
     if job.get("machine_hold"):  # job 1540: past the machine gate, so its reason no longer holds it
         with board.locked_board(root) as b:
@@ -1386,7 +1431,8 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
     # job 1356: held past RAM_HOLD_SECS while machine_ok(claim=True) has room, it skips the RAM gate as idle_claim's does
     idle = held_over(job.get("play_queued")) and not timed("launch_queued.machine_ok", board.machine_ok, root, claim=True)
     if spawn(project, root, job["id"], launch["action"], launch["prompt"], manual=manual, idle=idle, timed=timed) is None:
-        give_room()  # the gate held it: nothing started, so idle_claim may still use the session
+        if took:
+            give_room()  # the gate held it: nothing started, so idle_claim may still use the session
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, skip=job["id"])
         try:
             if board.find(timed("launch_queued.read_board", board.read_board, root), job["id"]).get("queued_launch"):  # still queued: name the hold
@@ -1402,7 +1448,9 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
 def hand_queue_tick() -> set[str]:
     """watchdog_tick's first launch pass (job 1454), before any project's play_queue_tick or auto_resume: start every
     registered project's hand-queued starts (board.hand_queued), oldest play_queued first across projects (ties: project,
-    then id), each through launch_queued on the tick's resume budget. Before each, board.machine_ok(root): a refusal
+    then id), each through launch_queued on the tick's resume budget. Now tasks (board.now_task) go before every other
+    hand start, oldest first among themselves; their machine_ok is manual=True (no CPU checks), solo_only never skips them,
+    and a free-disk refusal notes their queue gate. Before each, board.machine_ok(root): a refusal
     other than free disk sets RESUME_ROOM to 0 (inside a tick), writes the refusal as that job's machine_hold
     (note_machine_hold, job 1540) and its held_gate queue gate (job 1780) and ends the pass, a free-disk refusal skips that job; a "stop" from
     launch_queued ends the pass too. A job solo_only holds is skipped (job 1375). Returns the projects where one started
@@ -1430,15 +1478,18 @@ def hand_queue_pass(calls, timers) -> set[str]:
             jobs = timer(project)("read_board", board.read_board, root)["jobs"]
         except (SystemExit, OSError, ValueError, KeyError):
             continue
-        found += [(j.get("play_queued") or "", project, j["id"], root, j, jobs) for j in jobs if board.hand_queued(root, j)]
+        found += [(not board.now_task(root, j), j.get("play_queued") or "", project, j["id"], root, j, jobs)
+                  for j in jobs if board.hand_queued(root, j)]
     pending = set()
-    ordered = sorted(found, key=lambda f: f[:3])
-    for n, (_, project, job_id, root, job, jobs) in enumerate(ordered):
-        if solo_only(root, job_id):
+    ordered = sorted(found, key=lambda f: f[:4])
+    for n, (other, _, project, job_id, root, job, jobs) in enumerate(ordered):
+        if other and solo_only(root, job_id):
             continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
         timed = timer(project)
-        refused = timed("machine_ok", board.machine_ok, root)
+        refused = timed("machine_ok", board.machine_ok, root, **({} if other else {"manual": True}))
         if refused and refused.startswith("free disk"):
+            if not other:
+                timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused), reason=refused)
             continue  # only this project's volume is full: a later project's start may still go
         if refused:
             if RESUME_ROOM is not None:
@@ -1464,10 +1515,11 @@ def hand_queue_pass(calls, timers) -> set[str]:
 def note_hand_queued_behind(later, why):
     """Job 2464: hand_queue_pass breaks at a machine refusal or a launch_queued stop, so every later hand-queued entry
     (a solo_only one is skipped) gets its gate noted as note_left_queued does: held_gate(`why`) with `why` as the reason,
-    else budget_gate."""
-    for _, _, job_id, root, job, _ in later:
-        if not solo_only(root, job_id):
-            board.note_queue_gate(root, job_id, held_gate(why) if why else budget_gate(root, job), reason=why)
+    else budget_gate (a now task: ram_room, the one thing left that stops it)."""
+    for other, _, _, job_id, root, job, _ in later:
+        if not (other and solo_only(root, job_id)):
+            gate = held_gate(why) if why else budget_gate(root, job) if other else board.ram_room_reason(True)
+            board.note_queue_gate(root, job_id, gate, reason=why)
 
 
 # A cool-down park, or a shop-built job with an open PR that _cloud_home_plan left as a spec stall (job 2564).
