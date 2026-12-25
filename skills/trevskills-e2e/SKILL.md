@@ -44,7 +44,7 @@ Never install Playwright or run `init-agents` for the user; when Playwright is m
 For each failing spec:
 
 1. Read only its trace/error-context (`test-results/**/error-context.md`, or the trace's error) and the page's `innerText` at the failure (from the error context, or `await page.locator('body').innerText()` in a one-off run).
-2. Retry that spec once. When it passes on the retry, its verdict is `flake`. Never call a failure a flake without that retry.
+2. Outside the diff and on an open `scrum/backlog.md` line: cite the line, stop. Else retry once: only a pass then is `flake`.
 3. Otherwise decide:
    - `real bug`: the app does the wrong thing (the asserted content is wrong or missing because of the code).
    - `stale test`: the app is right, the spec out of date (renamed label, moved route, new copy). Fix the spec and re-run it.
