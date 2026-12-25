@@ -5323,6 +5323,18 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertEqual(text.index("\n## ", text.index("\n## Digest\n") + 1), text.index("\n## Edit lane\n"))
         self.assertEqual(text.index("\n## ", text.index("\n## Edit lane\n") + 1), text.index("\n## Final report\n"))
 
+    def test_edit_vector_and_photo_work_folders(self):
+        # Job 3250: each kind's work file may sit where its own skill saves it, and is zipped before an overwrite.
+        for kind, allowed in (("edit-vector", "is not under `~/Developer/vid-img-editing/`, `~/Desktop/Mockups/` "
+                                              "or `~/Desktop/ArtFiles/`, start nothing"),
+                              ("edit-photo", "is not under `~/Developer/vid-img-editing/` or "
+                                             "`~/Desktop/ArtFiles/`, start nothing")):
+            text = self.lane(kind)
+            self.assertIn(allowed, self.section(text, "**Bad folder:**", "\n"), kind)
+            self.assertIn("Before you overwrite an existing file, zip it into its area's Archivve\n   "
+                          "zip as ~/.claude/rules/one-current-version.md says.",
+                          self.section(text, "3. **Build.**", "A `BLOCKED:` line"), kind)
+
     def test_edit_embroidery_ships_pdf_worksheet(self):
         """Job 1525: the embroidery lane builds, reviews and delivers the PDF worksheet."""
         text = self.lane("edit-embroidery")
