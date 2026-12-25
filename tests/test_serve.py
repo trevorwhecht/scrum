@@ -23791,12 +23791,12 @@ class ProdErrorsTest(unittest.TestCase):
 
     def sweep(self, rows=(), code=0, now=None, machine=None, raw=None, commits=None):
         """prod_errors_tick with vercel logs answering rows (JSON Lines) and machine_ok answering machine; returns the
-        subprocess.run mock (vercel inspect answers the sha in commits[deployment], else fails)."""
+        subprocess.run mock (vercel api answers the sha in commits[deployment], else fails)."""
         out = raw if raw is not None else "".join(json.dumps(r) + "\n" for r in rows)
 
         def fake(argv, **kw):
-            if argv[1] == "inspect":
-                sha = (commits or {}).get(argv[2])
+            if argv[1] == "api":
+                sha = (commits or {}).get(argv[2].rsplit("/", 1)[-1])
                 return subprocess.CompletedProcess(argv, 0 if sha else 1, json.dumps({"meta": {"githubCommitSha": sha}}), "")
             return subprocess.CompletedProcess(self.ARGV, code, out, "auth failed")
         with mock.patch.object(self.serve.subprocess, "run", side_effect=fake) as run, \
@@ -23872,10 +23872,10 @@ class ProdErrorsTest(unittest.TestCase):
         run = self.sweep(rows, commits={"dpl_1": sha})
         text = self.backlog()[0]["text"]
         self.assertIn("deployment dpl_1 (commit 0123456789ab), hosts shop.example.com 2x, www.example.com 1x (sig ", text)
-        self.assertEqual([c.args[0][:3] for c in run.call_args_list if c.args[0][1] == "inspect"],
-                         [["vercel", "inspect", "dpl_1"]])
+        self.assertEqual([c.args[0][:3] for c in run.call_args_list if c.args[0][1] == "api"],
+                         [["vercel", "api", "/v13/deployments/dpl_1"]])
         self.assertEqual(self.state()["commits"], {"dpl_1": sha})
-        later = self.sweep(rows, now=self.NOW + 86400)  # cached: no second inspect
+        later = self.sweep(rows, now=self.NOW + 86400)  # cached: no second lookup
         self.assertEqual([c.args[0][1] for c in later.call_args_list], ["logs"])
 
     def test_many_hosts_are_capped_and_later_signatures_still_added(self):

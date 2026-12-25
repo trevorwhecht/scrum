@@ -6928,10 +6928,13 @@ def prod_errors_fetch(repo, project) -> list[dict] | None:
 
 
 def prod_deployment_commit(repo, deployment) -> str | None:
-    """The git commit sha of a Vercel deployment id from one `vercel inspect <id> --json` in repo (meta.*CommitSha or
-    gitSource.sha); None when the CLI fails, times out, is missing or prints no sha."""
+    """The git commit sha of a Vercel deployment id from one `vercel api /v13/deployments/<id>` GET in repo (meta.*CommitSha
+    or gitSource.sha; `vercel inspect --json` prints neither); None when the id is not a plain word, or the CLI fails,
+    times out, is missing or prints no sha."""
+    if not re.fullmatch(r"\w+", str(deployment)):
+        return None
     try:
-        r = subprocess.run(["vercel", "inspect", str(deployment), "--json", "--non-interactive"], cwd=repo,
+        r = subprocess.run(["vercel", "api", f"/v13/deployments/{deployment}", "--non-interactive"], cwd=repo,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         data = json.loads(r.stdout) if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
