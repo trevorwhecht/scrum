@@ -15000,7 +15000,7 @@ def port_open(host: str, port: int) -> bool:
 
 def start_local_db(cwd=None, sleep=time.sleep) -> str | None:
     """Start the local database: `brew services start` the first postgres* service `brew services list` names, else
-    `npm run db:up` when cwd's package.json has that script, else
+    `npm run db:up` when cwd's package.json has that script (when it fails, the compose path below still runs), else
     `docker compose up -d` when cwd (default the current folder) holds a compose file, after waiting up to 120 s for
     Docker (`open -a Docker`, then `docker info` every 5 s). Returns None when the start command succeeded, else the
     reason; never raises."""
@@ -15019,11 +15019,14 @@ def start_local_db(cwd=None, sleep=time.sleep) -> str | None:
             has_script = "db:up" in (json.loads((Path(cwd or ".") / "package.json").read_text()).get("scripts") or {})
         except (OSError, ValueError, AttributeError):
             has_script = False
+        npm_failed = None
         if has_script:  # the project's own script knows its compose file and port
             r = subprocess.run(["npm", "run", "db:up"], capture_output=True, text=True, timeout=300, cwd=cwd)
-            return None if r.returncode == 0 else f"npm run db:up exited {r.returncode}: {r.stderr.strip()}"
+            if r.returncode == 0:
+                return None
+            npm_failed = f"npm run db:up exited {r.returncode}: {r.stderr.strip()}"  # fall through to compose
         if not any((Path(cwd or ".") / f).exists() for f in COMPOSE_FILES):
-            return "no postgres brew service and no compose file"
+            return npm_failed or "no postgres brew service and no compose file"
         if run("docker", "info").returncode != 0:
             run("open", "-a", "Docker")
             for _ in range(24):
