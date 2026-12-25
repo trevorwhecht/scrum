@@ -5,19 +5,19 @@ Digest 231 found 11 of jobs 3003-3163 diverged, against 3 of the 100 before. Thi
 - planning gap: the request or plan was wrong, stale or missing a fact or link, so departing was right.
 - stray: the request could and should have been followed, or the spec writer or builder got it wrong.
 
-A stray ends with the backlog item that covers it, or `no rule: <why>`. SW = `agents/scrum-spec-writer.md`, B = `agents/scrum-builder.md`.
+A stray ends with the backlog item that covers it, or `no rule: <why>`.
 
 ## Bullets
 
 - 3027: label page checked as 4 x 6 with a 4 x 3.5 frame. planning gap: the request had the page size wrong.
 - 3035: built only two of six parts. planning gap: the request was far past one job.
-- 3050: phone-app taps written from memory, not checked on the help page. stray: the orchestrator could look the page up afterwards; a rule should have stopped it: SW, item #x2x5.
+- 3050: phone-app taps written from memory, not checked on the help page. stray: the orchestrator could look the page up afterwards; a rule should have stopped it: `agents/scrum-spec-writer.md`, item #x2x5.
 - 3079: two new tools became two actions on an existing tool. planning gap: the request missed that the tool list is fixed.
 - 3081: manual check on both accounts not run. planning gap: it can only run after merge, by Trevor.
 - 3100: orders keep garment and print lines, not one line each. planning gap: the item missed a phone rule that needs those lines.
-- 3100: held-start sentence changed for the no-reason case. stray: the spec's template repeated itself; a rule should have stopped it: SW Self-review, item #nbfw.
+- 3100: held-start sentence changed for the no-reason case. stray: the spec's template repeated itself; a rule should have stopped it: `agents/scrum-spec-writer.md` Self-review, item #nbfw.
 - 3106: quick slot reserved without sending task jobs to the shop Mac. planning gap: the request missed that the shop takes none yet.
-- 3106: word match for main-only applies only to tagged jobs. stray: the spec did not check how dispatch treats untagged jobs; a rule should have stopped it: SW Check concrete details, item #z9ko.
+- 3106: word match for main-only applies only to tagged jobs. stray: the spec did not check how dispatch treats untagged jobs; a rule should have stopped it: `agents/scrum-spec-writer.md` Check concrete details, item #z9ko.
 - 3110: doc says `/new?q=` is claimed by the app. stray: the spec misread the app's association file; no rule: a one-off reading of Apple's match order, already measured live and caught in review.
 - 3111: no Sonos favorites added, message points to Spotify. planning gap: the system has none.
 - 3111: live playback check not run. planning gap: it waits on an app only Trevor can create.
@@ -42,8 +42,8 @@ A stray ends with the backlog item that covers it, or `no rule: <why>`. SW = `ag
 - 3162: a flagged file is left out instead of stopping the push. planning gap: a whole stop would never push once.
 - 3162: a failed push becomes a manual check and a text. planning gap: Needs you holds only jobs.
 - 3162: notes named like logins left out. planning gap: two parts of the request clashed.
-- 3162: a clone with no commit adopts an existing remote commit. stray: the builder's own mutation run had pushed it for real; a rule should have stopped it: B RED (mutation), item #geqe.
-- 3164: a CPU-only machine reason no longer holds a now task. stray: the spec's criterion contradicted its own Scope; a rule should have stopped it: SW Self-review, item #nbfw.
+- 3162: a clone with no commit adopts an existing remote commit. stray: the builder's own mutation run had pushed it for real; a rule should have stopped it: `agents/scrum-builder.md` RED (mutation), item #geqe.
+- 3164: a CPU-only machine reason no longer holds a now task. stray: the spec's criterion contradicted its own Scope; a rule should have stopped it: `agents/scrum-spec-writer.md` Self-review, item #nbfw.
 - 3177: one test left unchanged. planning gap: the fix was already on the base branch.
 - 3200: drop check run on an isolated dashboard. planning gap: the live one cannot serve unmerged code.
 - 3200: helper line under the textarea became a hidden hint. planning gap: the request broke the no-helper-text UI rule.
@@ -52,8 +52,8 @@ A stray ends with the backlog item that covers it, or `no rule: <why>`. SW = `ag
 - 3249: time between order and cancel corrected. planning gap: the request had it wrong.
 - 3249: the source note corrected and the cause restated. planning gap: the request did not have the chat record.
 - 3249: cancelled pieces noted with a reminder. planning gap: the request assumed the app re-queues them.
-- 3249: report put in build.md, not `JOB_DIR/report.md`. stray: the spec told the builder to write a file it may not; a rule should have stopped it: SW, item #fowj.
-- 3249: skill text drafted, not committed or pushed. stray: the spec gave the builder work outside its worktree; a rule should have stopped it: SW, item #fowj.
+- 3249: report put in build.md, not `JOB_DIR/report.md`. stray: the spec told the builder to write a file it may not; a rule should have stopped it: `agents/scrum-spec-writer.md`, item #fowj.
+- 3249: skill text drafted, not committed or pushed. stray: the spec gave the builder work outside its worktree; a rule should have stopped it: `agents/scrum-spec-writer.md`, item #fowj.
 
 ## New items
 
