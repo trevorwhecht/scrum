@@ -81,6 +81,9 @@ front or opens the staff dashboard link through open-link, and reads the front t
 owa_orders lists One With Arts' live orders under the dashboard's column titles, all five or the one named, through
 open_order.orders_by_column: read from prod read-only, no older than open_order.DIGEST_REFRESH unless another read is
 running, with no price or contact detail.
+owa_order_discount sets a discount or credit on one One With Arts order through the app's POST
+/api/orders/agent/discount with AGENT_API_TOKEN from the checkout's .env.prod: without confirm it only previews; with
+confirm (the previewed totals, after Trevor's spoken yes) it saves, and a 409 previews the changed numbers again.
 botwork_needs lists each botwork Mac's Needs you jobs (project, title, the ask, how long it has waited) through
 botwork_needs.py (imported only when it is called): one read-only ssh call per Mac over its jobs folder; a Mac
 that is asleep is said so and never hides the others. It answers nothing and changes nothing there.
@@ -96,7 +99,7 @@ any text) to mcp-actions.log beside projects.json ($SCRUM_MCP_ACTIONS_LOG moves 
 file moves to mcp-actions.log.1. board.write_phone reads it for the digest's phone.md.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, contextlib, fcntl, hmac, json, os, plistlib, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, contextlib, fcntl, hashlib, hmac, http.client, json, os, plistlib, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -935,6 +938,126 @@ def t_owa_orders(a):
         raise ToolError(str(e)) from None
 
 
+OWA_URL = "https://onewitharts.vercel.app"
+OWA_DISCOUNT_SECONDS = 45  # the app's save transaction may take 30 s
+OWA_DISCOUNT_FIELDS = {"discountMistake": "mishap discount (credit)", "discountManual": "quote discount"}
+
+
+def _owa_token():
+    """AGENT_API_TOKEN from the onewitharts checkout's .env.prod, read per call and never put in a reply."""
+    from ink_label import owa_dir  # beside this file, so on sys.path when the connector runs as a script
+    path = owa_dir() / ".env.prod"
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        key, _, value = line.partition("=")
+        if key.strip() == "AGENT_API_TOKEN" and value.strip().strip("\"'"):
+            return value.strip().strip("\"'")
+    raise ToolError(f"AGENT_API_TOKEN is not set in {path}, so no discount was read or saved")
+
+
+def _maybe_saved(body):
+    """What a call that got no clear answer may have done: only one with confirm can save."""
+    return ("It may or may not have saved: run it again without confirm and read the discount back."
+            if "confirm" in body else "Nothing was saved.")
+
+
+def _owa_post(path, body):
+    """(status, parsed JSON object or {}) from the live One With Arts app. SCRUM_OWA_URL overrides the host (tests)."""
+    data = json.dumps(body, sort_keys=True).encode()
+    req = urllib.request.Request(
+        (os.environ.get("SCRUM_OWA_URL") or OWA_URL).rstrip("/") + path, data=data, method="POST",
+        headers={"Authorization": f"Bearer {_owa_token()}", "Content-Type": "application/json",
+                 "Idempotency-Key": "phone-" + hashlib.sha256(data).hexdigest()})
+    try:
+        try:
+            with urllib.request.urlopen(req, timeout=OWA_DISCOUNT_SECONDS) as r:
+                status, raw = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            status, raw = e.code, e.read()
+    except (OSError, http.client.HTTPException) as e:  # URLError is an OSError; a reply cut off mid-body is not
+        raise ToolError(f"One With Arts didn't answer ({e.__class__.__name__}). {_maybe_saved(body)}") from None
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        obj = None
+    return status, obj if isinstance(obj, dict) else {}
+
+
+def _dollars(name, v):
+    try:
+        n = float(v.replace("$", "").replace(",", "") if isinstance(v, str) else v)
+    except (TypeError, ValueError):
+        n = None
+    if isinstance(v, bool) or n is None or not 0 <= n < float("inf"):
+        raise ToolError(f"{name} must be a dollar amount, 0 or more")
+    return n
+
+
+def _money(v):
+    return f"${v:,.2f}" if isinstance(v, (int, float)) else "unknown"
+
+
+def _discount_readback(d):
+    who = d.get("customerName") or "no customer name"
+    nickname = f", {d['nickname']}" if d.get("nickname") else ""
+    return "\n".join([
+        f"Order {d.get('orderId')}{nickname} ({d.get('stateTitle')})",
+        f"Customer: {who}",
+        f"Note: {d.get('note') or 'none'}",
+        f"{OWA_DISCOUNT_FIELDS.get(d.get('field'), 'discount').capitalize()}: "
+        f"{_money(d.get('discountBefore'))} -> {_money(d.get('discountAfter'))}",
+        f"Total: {_money(d.get('totalBefore'))} -> {_money(d.get('totalAfter'))}",
+        f"Balance: {_money(d.get('balanceBefore'))} -> {_money(d.get('balanceAfter'))}"])
+
+
+def _discount_refusal(status, d, body):
+    """The app's own words for a refusal, with each field it names; a 5xx or an empty 200 says what may have saved."""
+    if status == 200:
+        return f"One With Arts returned 200 with no order in it. {_maybe_saved(body)}"
+    error = d.get("error")
+    if status >= 500 or not error:
+        return f"One With Arts returned {status}{f': {error}' if error else ''}. {_maybe_saved(body)}"
+    details = d.get("details") or {}
+    fields = (details.get("fieldErrors") or {}).values()
+    why = [*(details.get("formErrors") or []), *(message for messages in fields for message in messages)]
+    return f"{error}: {'; '.join(why)}" if why else error
+
+
+def t_owa_order_discount(a):
+    body = {"orderId": a["order"], "amount": _dollars("amount", a["amount"])}
+    reason = (a.get("reason") or "").strip()
+    if body["amount"] > 0 and not reason:
+        raise ToolError("owa_order_discount needs reason when amount is above 0")
+    if reason:
+        body["reason"] = reason
+    confirm = a.get("confirm")
+    if confirm is not None:
+        if not isinstance(confirm, dict):
+            raise ToolError("confirm must be {totalBefore, totalAfter} from the preview")
+        body["confirm"] = {k: _dollars(f"confirm.{k}", confirm.get(k)) for k in ("totalBefore", "totalAfter")}
+    status, d = _owa_post("/api/orders/agent/discount", body)
+    changed = ""
+    if status == 409 and "confirm" in body and "totalBefore" in d:
+        changed = "NOT saved: the numbers changed since they were read to him. "
+        del body["confirm"]
+        status, d = _owa_post("/api/orders/agent/discount", body)
+    if status != 200 or not d.get("orderId"):
+        raise ToolError(changed + _discount_refusal(status, d, body))
+    text = _discount_readback(d)
+    if d.get("replayed"):
+        return f"Already saved before, nothing changed now.\n{text}"
+    if d.get("applied"):
+        return (f"SAVED. Nothing was sent to the customer.\n{text}\n"
+                f"Undo: restore version {d.get('undoVersion')} in the order's history.")
+    totals = json.dumps({"totalBefore": d.get("totalBefore"), "totalAfter": d.get("totalAfter")})
+    return (f"{changed}PREVIEW, nothing saved.\n{text}\n"
+            f"Read Trevor all of this and ask. Only after his spoken yes to these exact numbers, call again with the "
+            f"same order, amount and reason plus confirm={totals}")
+
+
 def t_botwork_needs(a):
     import botwork_needs  # beside this file, so on sys.path when the connector runs as a script
     try:
@@ -1626,6 +1749,21 @@ TOOLS = {
                    "Read from prod read-only; the answer says when it was read. No prices or contact details.",
                    {"column": {"type": "string", "description": "One column title, e.g. Print Ready; omit for all five"}},
                    [], RO),
+    "owa_order_discount": (t_owa_order_discount, "Set a discount or credit on a One With Arts order. Call it without "
+                           "confirm first: it saves nothing and returns the order, customer, note, and discount, total "
+                           "and balance before and after. Read Trevor all of them. Call again with confirm only after "
+                           "his spoken yes to those exact numbers. If the numbers changed, read the new ones and ask "
+                           "again. Sends the customer nothing.",
+                           {"order": {"type": "integer", "description": "Order number, e.g. 560"},
+                            "amount": {"type": "number", "description": "The discount's new value in dollars, not an "
+                                                                        "amount added to it; 0 clears it"},
+                            "reason": {"type": "string", "description": "Why, saved as the discount's note; needed "
+                                                                        "when amount is above 0"},
+                            "confirm": {"type": "object", "description": "Only after his yes: totalBefore and "
+                                                                         "totalAfter exactly as previewed",
+                                        "properties": {"totalBefore": {"type": "number"},
+                                                       "totalAfter": {"type": "number"}}}},
+                           ["order", "amount"], RW),
     "botwork_needs": (t_botwork_needs, "List the jobs waiting on each botwork person (Chang, Weslee, Korbin): their "
                       "Needs you lane, with project, job title, what is asked and how long it has waited. Read-only; "
                       "a Mac that is asleep is said so. Say the names as given.",
