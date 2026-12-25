@@ -10355,7 +10355,8 @@ class QuickJobTest(unittest.TestCase):
                      ("Runs on: main\n\nFix the typo", "it is marked Runs on: main"),
                      ("Cut the clip\nKind: edit-reel", "edit jobs drive apps on this Mac"),
                      ("Render it in blender", None),  # untagged: dispatch asks Jev, which may send it to the shop
-                     ("Runs on: any\n\nRender it in blender", None)]
+                     ("Runs on: any\n\nRender it in blender", None),
+                     ("Runs on: any\n\nCut the clip\nKind: edit-reel", None)]  # a tag other than main/none lets an edit kind through
             for n, (text, want) in enumerate(cases):
                 with self.subTest(text=text):
                     self.write_board(self.job(f"{n:03d}-j", urgent=True), text)
@@ -22083,6 +22084,25 @@ class TestDbUp(unittest.TestCase):
         with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
             self.assertEqual(board.start_local_db(cwd=self.dir, sleep=lambda s: None),
                              "npm run db:up exited 3: boom")
+
+    def test_npm_db_up_failure_falls_through_to_compose_wait(self):
+        """A failed `npm run db:up` still reaches the compose path, so its Docker wait runs."""
+        (self.dir / "package.json").write_text(json.dumps({"scripts": {"db:up": "x"}}))
+        (self.dir / "docker-compose.yml").write_text("services: {}\n")
+        seen = []
+
+        def fake_run(argv, **kw):
+            seen.append(argv)
+            if argv[:3] == ["brew", "services", "list"]:
+                return subprocess.CompletedProcess(argv, 0, "Name Status\n", "")
+            if argv[0] == "npm":
+                return subprocess.CompletedProcess(argv, 3, "", "boom")
+            ok = argv != ["docker", "info"] or seen.count(["docker", "info"]) > 1
+            return subprocess.CompletedProcess(argv, 0 if ok else 1, "", "")
+        with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+            self.assertIsNone(board.start_local_db(cwd=self.dir, sleep=lambda s: None))
+        self.assertEqual(seen[2:], [["docker", "info"], ["open", "-a", "Docker"], ["docker", "info"],
+                                    ["docker", "compose", "up", "-d"]])
 
     def test_package_json_without_db_up_script_falls_through(self):
         (self.dir / "package.json").write_text(json.dumps({"scripts": {"dev": "next dev"}}))
