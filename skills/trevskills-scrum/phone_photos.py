@@ -5,7 +5,7 @@
   uv run -q --with pymobiledevice3 --with pillow python phone_photos.py view '{"id": "<id from search>"}'
 
 Prints exactly one JSON object: the result, or {"error": "<one sentence>"}."""
-import asyncio, contextlib, math, os, re, sqlite3, struct, sys, tempfile, uuid  # noqa: E401
+import asyncio, base64, contextlib, json, math, os, re, sqlite3, struct, subprocess, sys, tempfile, uuid  # noqa: E401
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -15,6 +15,14 @@ APPLE_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)  # Photos.sqlite dates a
 MAX_RESULTS = 20
 NEAR_METERS = 200
 PROBE_SECONDS = 10
+EXPORT_SECONDS = 60
+LONG_SIDE = 1280
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".heic", ".png", ".tif", ".tiff", ".gif", ".webp", ".dng")
+EXPORT_SCRIPT = f"""on run argv
+  with timeout of {EXPORT_SECONDS} seconds
+    tell application "Photos" to export {{media item id (item 1 of argv)}} to (POSIX file (item 2 of argv))
+  end timeout
+end run"""
 # psi.sqlite group categories. Place names run from most to least exact; 1000 is Home.
 PLACE_CATEGORIES = (1, 1000, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 WORD_CATEGORIES = PLACE_CATEGORIES + (1203, 1500)  # also text found in the photo and scene labels
@@ -230,3 +238,107 @@ def search(params: dict) -> dict:
                 rows = [r for r in rows if r[0] in found]
         return {"source": source.name, "newest": source.newest(), "note": source.note,
                 "photos": _described(source, rows[:MAX_RESULTS])}
+
+
+def _images(folder: Path, pattern: str) -> list:
+    """The image files in folder matching pattern, biggest first."""
+    found = [p for p in folder.glob(pattern) if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file()]
+    return sorted(found, key=lambda p: p.stat().st_size, reverse=True)
+
+
+def _local_files(uid: str, directory: str, filename: str, adjusted) -> list:
+    """This Mac's own copies of a photo, best first. An edited photo's original comes last: it lacks the edit."""
+    library = library_path()
+    original = library / "originals" / (directory or "") / (filename or "")
+    originals = [original] if filename and original.is_file() else []
+    derived = [p for base in ("derivatives", "derivatives/masters")
+               for p in _images(library / "resources" / base / uid[0], f"{uid}_*")]
+    derived.sort(key=lambda p: p.stat().st_size, reverse=True)
+    if not adjusted:
+        return originals + derived
+    return _images(library / "resources" / "renders" / uid[0], f"{uid}_*") + derived + originals
+
+
+def _export(uid: str, folder: str):
+    """The one photo, exported by the Photos app (which fetches it from iCloud) into folder; None when it cannot."""
+    target = Path(folder) / "export"
+    target.mkdir(exist_ok=True)
+    try:
+        run = subprocess.run(["osascript", "-e", EXPORT_SCRIPT, f"{uid}/L0/001", str(target)], capture_output=True,
+                             text=True, timeout=EXPORT_SECONDS + 5, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        _log(f"Photos export failed ({type(e).__name__})")
+        return None
+    if run.returncode:
+        _log(f"Photos export failed: {(run.stderr or '').strip()[:200]}")
+        return None
+    return next(iter(_images(target, "*")), None)
+
+
+def _jpeg(source, folder: str) -> bytes:
+    """source as an upright JPEG, long side at most LONG_SIDE, with no EXIF (so no GPS)."""
+    from PIL import Image, ImageOps
+    converted = Path(folder) / "converted.jpg"
+    subprocess.run(["sips", "-s", "format", "jpeg", str(source), "--out", str(converted)], capture_output=True,
+                   check=True, timeout=30)  # Pillow cannot read HEIC
+    with Image.open(converted) as opened:
+        profile = opened.info.get("icc_profile")
+        image = ImageOps.exif_transpose(opened).convert("RGB")
+    image.thumbnail((LONG_SIDE, LONG_SIDE))
+    small = Path(folder) / "small.jpg"
+    image.save(small, "JPEG", quality=85, icc_profile=profile)
+    return small.read_bytes()
+
+
+def _mac_jpeg(source, uid: str, folder: str) -> bytes:
+    directory, filename, adjusted = source.photos_db.execute(
+        "select ZDIRECTORY, ZFILENAME, ZADJUSTMENTSSTATE from ZASSET where ZUUID=?", (uid,)).fetchone()
+    for path in _local_files(uid, directory, filename, adjusted):
+        try:
+            return _jpeg(path, folder)
+        except (OSError, subprocess.SubprocessError) as e:
+            _log(f"a local copy could not be read ({type(e).__name__})")
+    exported = _export(uid, folder)
+    if not exported:
+        raise PhotoError("That photo is only in iCloud and the Photos app could not fetch it.")
+    return _jpeg(exported, folder)
+
+
+def view(params: dict) -> dict:
+    """One photo by its id: date, place and the JPEG as base64."""
+    wanted = params.get("id")
+    if not isinstance(wanted, str) or not wanted.strip():
+        raise PhotoError("id is required.")
+    wanted = wanted.strip().upper()
+    with _source() as (source, folder):
+        kind = source.photos_db.execute("select ZKIND from ZASSET where ZUUID=?", (wanted,)).fetchone()
+        rows = source.photos_db.execute(
+            "select ZUUID, ZDATECREATED, ZLATITUDE, ZLONGITUDE from ZASSET where ZUUID=? and ZDATECREATED is not null",
+            (wanted,)).fetchall()
+        if kind and kind[0] != 0:
+            raise PhotoError("That id is a video, and only photos can be viewed.")
+        if not rows:
+            raise PhotoError(f"No photo with that id in {source.name}; search again.")
+        jpeg = _mac_jpeg(source, wanted, folder)
+        return {**_described(source, rows)[0], "source": source.name, "jpeg": base64.b64encode(jpeg).decode()}
+
+
+def main(argv) -> int:
+    real = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):  # photos.py prints; stdout carries only the reply
+        try:
+            command, params = argv[0], json.loads(argv[1]) if len(argv) > 1 else {}
+            if command not in ("search", "view") or not isinstance(params, dict):
+                raise PhotoError("usage: phone_photos.py search|view '<json object>'")
+            reply = (search if command == "search" else view)(params)
+        except PhotoError as e:
+            reply = {"error": str(e)}
+        except Exception as e:
+            _log(f"{type(e).__name__}: {e}")
+            reply = {"error": f"The photos could not be read ({type(e).__name__})."}
+    print(json.dumps(reply), file=real)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
