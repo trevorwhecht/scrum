@@ -1,6 +1,6 @@
 """phone_photos.py: searching and viewing Trevor's iPhone photos, over a fake iPhone (a stand-in photos.py) or a fake
 Mac Photos library built in a temp folder. Nothing here touches the real library, a real phone or the Photos app."""
-import base64, contextlib, json, os, shutil, sqlite3, struct, subprocess, sys, tempfile, unittest, unittest.mock, uuid  # noqa: E401
+import base64, contextlib, json, os, sqlite3, struct, subprocess, sys, tempfile, unittest, unittest.mock, uuid  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -219,12 +219,9 @@ class ViewTest(PhotosCase):
         with self.assertRaisesRegex(phone_photos.PhotoError, "id is required"):
             phone_photos.view({})
 
-    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("uv"), "needs macOS sips and uv")
     def test_view_jpeg_is_upright_and_at_most_1280(self):
-        """The real image step, through the CLI with Pillow from uv's cache."""
-        pillow = ["uv", "run", "--offline", "--no-project", "-q", "--with", "pillow", "python"]
-        if subprocess.run([*pillow, "-c", "import PIL"], capture_output=True, timeout=120).returncode:
-            self.skipTest("Pillow is not in uv's cache")
+        """The real image step, through the CLI with sips and Pillow (uv downloads it when it is not cached)."""
+        pillow = ["uv", "run", "--no-project", "-q", "--with", "pillow", "python"]
         self.mac([{"n": 1, "when": (2026, 9, 1, 12, 0)}])
         width, height = 3000, 1000
         pixels = b"\x40\x80\xc0" * width * height
@@ -238,6 +235,7 @@ class ViewTest(PhotosCase):
         self.local(f"originals/A/{uid(1)}.jpeg", jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + jpeg[2:])
         run = subprocess.run([*pillow, str(SKILL / "phone_photos.py"), "view", json.dumps({"id": uid(1)})],
                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
         out = self.root / "out.jpg"
         out.write_bytes(base64.b64decode(json.loads(run.stdout)["jpeg"]))
         sizes = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(out)], capture_output=True,
