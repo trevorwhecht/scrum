@@ -998,11 +998,11 @@ PHOTOS_WORKER = HERE / "phone_photos.py"
 
 
 def _photos(command, params):
-    """phone_photos.py's reply. It runs in its own process group with its own TMPDIR, so a late one is killed with its
+    """phone_photos.py's reply, run by this same python (the one Full Disk Access is given to). It runs in its own process group with its own TMPDIR, so a late one is killed with its
     children and the database copies and images it made are removed either way."""
     with tempfile.TemporaryDirectory(prefix="phone-photos-call-") as tmp:
-        argv = [_find_uv("the photo reader"), "run", "--no-project", "-q", "--with", "pymobiledevice3", "--with",
-                "pillow", "python", str(PHOTOS_WORKER), command, json.dumps(params)]
+        argv = [_find_uv("the photo reader"), "run", "--no-project", "-q", "--python", sys.executable, "--with",
+                "pymobiledevice3", "--with", "pillow", "python", str(PHOTOS_WORKER), command, json.dumps(params)]
         try:
             worker = subprocess.Popen(argv, cwd=tmp, env={**os.environ, "TMPDIR": tmp}, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)

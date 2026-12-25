@@ -2087,6 +2087,7 @@ class BridgeTest(unittest.TestCase):
     def test_view_returns_text_then_image_block(self):
         folder = self.fake_photo_reader(
             "assert sys.argv[-3].endswith('phone_photos.py') and sys.argv[-2] == 'view'\n"
+            f"assert sys.argv[sys.argv.index('--python') + 1] == {sys.executable!r}  # the one with Full Disk Access\n"
             "print(json.dumps({'id': json.loads(sys.argv[-1])['id'], 'date': '2026-09-01 12:00', 'place': 'La Playa',"
             " 'source': 'x', 'jpeg': '/9j/AAAA'}))")
         r = self.photo("photos_view", {"id": "ABC"})
