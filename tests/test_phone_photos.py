@@ -324,9 +324,15 @@ class SourceTest(PhotosCase):
         database = self.library / "database" / "Photos.sqlite"
         with contextlib.closing(sqlite3.connect(database)) as connection:
             connection.execute("pragma journal_mode=wal")  # closed, so no -wal or -shm file is left beside it
+        beside = sorted(p.name for p in database.parent.iterdir())
         with contextlib.closing(phone_photos._open_ro(database)) as connection:
-            with self.assertRaises(sqlite3.OperationalError):
-                connection.execute("delete from ZASSET")
+            self.assertEqual(connection.execute("select count(*) from ZASSET").fetchone(), (2,))
+            self.assertEqual(sorted(p.name for p in database.parent.iterdir()), beside)
+        with contextlib.closing(sqlite3.connect(database)) as writer:  # Photos is running: there is a -wal
+            writer.execute("select count(*) from ZASSET")
+            with contextlib.closing(phone_photos._open_ro(database)) as connection:
+                with self.assertRaises(sqlite3.OperationalError):
+                    connection.execute("delete from ZASSET")
 
         def snapshot():
             return {str(p.relative_to(self.root)): p.read_bytes()
