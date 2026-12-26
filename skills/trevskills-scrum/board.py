@@ -14682,7 +14682,7 @@ def finish_first(root=None, jobs=None) -> str | None:
             if hand is None and hand_queued(scrum, j) \
                     and not ((at := _epoch(j.get("play_queued"))) is not None and time.time() - at > WAIT_CLAIM_SECS):
                 hand = f"{FINISH_FIRST}: {name}/{j.get('id')} hand start is queued"
-            if resume_waits(j, by_id, scrum):
+            if resume_waits(j, by_id, scrum) and flight_holds(scrum, j):
                 waiting.append((scrum, name, j))
     if hand:  # after every board's queue waits, before the resume waits
         return hand
