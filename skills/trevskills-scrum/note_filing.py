@@ -227,7 +227,8 @@ def raise_pick(batch: dict, step: dict) -> str:
     root = repo / "scrum"
     title = f"Pick: {note_contradiction.spoken(step['after'], 8)} ({step['id']})"
     job = job_for(root, title, feature_md(batch, repo, [step], "Use the new line, only once Trevor picks it.")
-                  + "\nThis job starts stopped on a PICK. A resume means he picked Use the new line.\n")
+                  + "\nThis job starts stopped on a PICK. A resume means he picked Use the new line: "
+                  "run `B set --unpause <this job's id> stage=spec reason=`, then the Simple scrum lane from step 1.\n")
     if next(j["stage"] for j in board.read_board(root)["jobs"] if j["id"] == job) != "spec":
         return job  # asked before the filing was cut short
     note_queue.write(root / "jobs" / job / "stop.md", step["stop_md"])
