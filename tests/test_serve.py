@@ -16519,6 +16519,27 @@ class IdleClaimTest(unittest.TestCase):
             self.claim()
         self.assertEqual(read.call_count, 1)
 
+    def test_shop_pass_heavy_step_reads_backlog_once(self):
+        """Job 3326: 3 held no-lane jobs make one board.read_backlog call in shop_pass's heavy step."""
+        s, b = self.serve, self.board
+        self.write(kids={"002-a": ["a.py"], "003-b": ["b.py"], "004-c": ["c.py"]})
+        pool = [j for j in self.jobs() if j.get("parent")]
+        with mock.patch.object(b, "read_backlog", wraps=b.read_backlog) as read:
+            reads = {}
+            def step_timer(calls, project):
+                def timed(name, fn, *args, **kw):
+                    before = read.call_count
+                    out = fn(*args, **kw)
+                    reads[name] = read.call_count - before
+                    return out
+                return timed
+            with mock.patch.object(s, "step_timer", step_timer), mock.patch.object(s, "shop_held_pool", return_value=pool), \
+                    mock.patch.object(b, "shop_project_excluded", return_value=False), mock.patch.object(b, "job_lane", return_value=None), \
+                    mock.patch.object(s, "shop_worker", return_value=[]), mock.patch.object(s.shop, "workers", return_value=[]), \
+                    mock.patch.object(s, "passed_full"):
+                self.assertIs(s.shop_pass("ic", self.repo, self.root, 0.0, []), False)
+        self.assertEqual(reads["heavy"], 1)
+
     def cause(self, cause):
         s = self.serve
         with mock.patch.object(s, "CLAIM_OFF_BY", cause):

@@ -5758,7 +5758,10 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
     by_id = {j["id"]: j for j in jobs}
     pool = shop_held_pool(project, root, jobs)
     # job 2114: heavy only for the pool, with each child's parent_lane from by_id (as board.heavy_ids does), so heavy_job never re-reads board.json per job
-    heavy = tm("heavy", lambda: {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None) for j in pool})
+    def heavy_flags():
+        items = board.read_backlog(root)[1] if pool else None  # job 3326: one parse, not one per no-lane job
+        return {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None, items=items) for j in pool}
+    heavy = tm("heavy", heavy_flags)
     pool.sort(key=lambda j: (0, *quick_order(j)) if board.quick_job(root, j) else  # job 3106: quick jobs before all else
               (1, not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
     # new work, under auto_continue_tick's own rules (opted in, its run-all not running, a claimable line), without finish_first: it holds claims for work starved by this Mac's load,
