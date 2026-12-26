@@ -492,8 +492,9 @@ class SlowestCallGapTest(unittest.TestCase):
 
 class PlayQueueTickMachineReadingsTest(unittest.TestCase):
     """Job 2309: held launches in one play_queue_tick pass read free RAM once; a start between two re-reads it."""
-    def run_pass(self, results):
+    def run_pass(self, results, during=None):
         reads = []
+        hooks = [during] if during else []
         env = {k: v for k, v in serve.os.environ.items() if k != "SCRUM_FREE_RAM"}
         jobs = [{"id": str(i), "stage": "plan", "play_queued": "2026-01-01T00:00:0%dZ" % i, "queued_launch": True}
                 for i in range(len(results))]
@@ -501,12 +502,19 @@ class PlayQueueTickMachineReadingsTest(unittest.TestCase):
 
         def launch(project, root, job, all_jobs, timed=None):
             serve.board.free_ram_pct()  # as ram_room does for each held launch
+            while hooks:
+                hooks.pop()()
             result = next(answers)
             if result == "started":
                 serve.board._READINGS.cache.clear()  # what board.spawn does once it starts a session
             return result
 
+        real_run, me = serve.board.subprocess.run, threading.get_ident()
+
         def memory_pressure(*a, **k):
+            # subprocess.run is patched process-wide: a leftover thread of an earlier test is passed through, not counted.
+            if threading.get_ident() != me or a[0] != ["/usr/bin/memory_pressure"]:
+                return real_run(*a, **k)
             reads.append(a[0])
             return mock.Mock(stdout="System-wide memory free percentage: 40%")
         with mock.patch.dict(serve.os.environ, env, clear=True), \
@@ -523,7 +531,16 @@ class PlayQueueTickMachineReadingsTest(unittest.TestCase):
         return reads, outside
 
     def test_three_held_launches_read_free_ram_once(self):
-        reads, _ = self.run_pass(["waits", "waits", "waits"])
+        got = []
+
+        def other_thread():  # a straggler of an earlier test, calling the patched subprocess.run mid-pass
+            t = threading.Thread(target=lambda: got.append(serve.board.subprocess.run(["/usr/bin/memory_pressure"])))
+            t.start()
+            t.join(60)
+        # Stands in for the real subprocess.run, so the other thread's call never reads this Mac.
+        with mock.patch.object(serve.board.subprocess, "run", return_value="passed through"):
+            reads, _ = self.run_pass(["waits", "waits", "waits"], during=other_thread)
+        self.assertEqual(got, ["passed through"])
         self.assertEqual(reads, [["/usr/bin/memory_pressure"]] * 2)  # one in the pass, one for the call after it
 
     def test_a_start_between_two_launches_reads_again(self):

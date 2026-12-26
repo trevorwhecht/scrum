@@ -41,7 +41,14 @@ if any("estimating" in a for a in sys.argv):
     if not (os.environ.get("STUB_LOCAL_FAILS") and os.environ.get("ANTHROPIC_BASE_URL")):
         print("Looking around...\n{\"points\": 5, \"why\": \"several files\"}")
 else:
-    import time; time.sleep(1.5)  # a job run stays "running" long enough to test double clicks
+    import time
+    hold = os.environ.get("STUB_HOLD")
+    if hold:  # job 3260: stay running until the test removes the hold file; give up after 180 s
+        end = time.time() + 180
+        while os.path.exists(hold) and time.time() < end:
+            time.sleep(0.05)
+    else:
+        time.sleep(1.5)  # a job run stays "running" long enough to test double clicks
 '''
 
 BUILDER = "---\nname: scrum-builder\ndescription: Builds: the spec.\ntools: Read, Bash\nmodel: opus\n---\n\nBody <b>here</b>.\n"
@@ -2565,6 +2572,16 @@ class ServeTest(unittest.TestCase):
         job_id = self.serve.board.cmd_new(self.root, "refunds")
         self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{job_id}/approve", {})[0], 409)  # stage is spec
         self.serve.board.cmd_set(self.root, job_id, ["stage=needs-human", "reason=Hard stop: schema — prisma/schema.prisma"], internal=True)
+        hold = Path(self.tmp.name) / f"hold-{job_id}"
+        hold.touch()
+
+        def release():
+            hold.unlink(missing_ok=True)
+            self.assertTrue(self.wait_for(lambda: not self.serve.running("repo", job_id), 60))
+        self.addCleanup(release)
+        env = mock.patch.dict(os.environ, STUB_HOLD=str(hold))
+        env.start()
+        self.addCleanup(env.stop)
         self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{job_id}/approve", {"migrated": True})[0], 202)
         self.assertTrue(self.wait_for(lambda: any(f"/trevskills-scrum approve {job_id}" in a and "migrate" in a
                                                   for c in self.calls() for a in c)))
@@ -22064,7 +22081,7 @@ class HandStartHoldTest(unittest.TestCase):
         self.assertTrue(job["play_queued_manual"])
         self.assertIn("hot_mac", (self.root / "jobs" / job_id / "queue-gates.txt").read_text().split())
         self.assertIn(f"spawn held: repo/{job_id} start: job {job_id} queued, not started on this Mac: CPU load 400%", err)
-        time.sleep(0.2)
+        self.assertNotIn(f"repo/{job_id}", self.serve.RUNS)
         self.assertFalse(self.stub_log.exists(), "the stub claude never ran")
 
     def test_run_now_on_hot_mac_queues(self):
@@ -22102,10 +22119,8 @@ class HandStartHoldTest(unittest.TestCase):
         self.assertIsNone(self.serve.RESUME_ROOM, "outside a tick the hand pass leaves no budget behind")
         with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="1"):
             self.assertEqual(self.serve.hand_queue_tick(), {"repo"})
-            deadline = time.monotonic() + 60  # job 1328: wait on the stub log, never a fixed sleep or a short bound
-            while time.monotonic() < deadline and not (self.stub_log.exists() and self.stub_log.read_text()):
-                time.sleep(0.05)
-        self.assertIn(f"/trevskills-scrum start {job_id}", self.stub_log.read_text())
+            log = self.stub_prompts(job_id)
+        self.assertIn(f"/trevskills-scrum start {job_id}", log)
         self.assertNotIn("queued_launch", self.job(job_id))
 
     def paused_spec_job(self, **extra):
@@ -22118,12 +22133,15 @@ class HandStartHoldTest(unittest.TestCase):
                 self.serve.board.find(b, job_id).update(extra)
         return job_id
 
-    def stub_prompts(self, job_id):
-        for _ in range(100):
-            if self.stub_log.exists() and job_id in self.stub_log.read_text():
-                break
+    def stub_prompts(self, job_id, action="start"):
+        """The stub log once it holds `/trevskills-scrum <action> <job id>`, or what it holds after 60 s (job 1328:
+        wait on the stub log, never a fixed sleep or a short bound)."""
+        want, deadline = f"/trevskills-scrum {action} {job_id}", time.monotonic() + 60
+        while True:
+            log = self.stub_log.read_text() if self.stub_log.exists() else ""
+            if want in log or time.monotonic() >= deadline:
+                return log
             time.sleep(0.05)
-        return self.stub_log.read_text()
 
     def test_play_on_paused_never_started_job_on_hot_mac_queues(self):
         job_id = self.paused_spec_job()
@@ -22164,7 +22182,7 @@ class HandStartHoldTest(unittest.TestCase):
         job_id = self.paused_spec_job(runlog="runs/old.log")
         code, out, _ = self.post(f"/jobs/{job_id}/resume", {"manual": True})
         self.assertEqual(code, 202)
-        self.assertIn(f'"/trevskills-scrum resume {job_id}"', self.stub_prompts(job_id))
+        self.assertIn(f'"/trevskills-scrum resume {job_id}"', self.stub_prompts(job_id, "resume"))
         self.assertNotIn("queued_launch", self.job(job_id))
 
     def test_play_on_paused_never_started_shop_job_keeps_resume_path(self):
