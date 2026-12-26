@@ -21393,6 +21393,16 @@ class MigrationOrderTest(ScratchBoardCase):
         self.assertEqual(outside.read_text(), "20290101000000_mine")
 
 
+    def test_fix_reports_a_failed_commit(self):
+        wt = self.make()
+        hook = wt / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        out = self.run_order(fix=True)
+        self.assertEqual(out["ok"], False)
+        self.assertIn("git commit", out["why"])
+
+
 class DevMigrationStateTest(unittest.TestCase):
     """board.dev_migration_state reads _prisma_migrations on dev with one read-only DO block."""
 
