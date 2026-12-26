@@ -214,6 +214,17 @@ class SplitTest(Base):
         self.job("1-a", ago=1, wait=3 * DAY, run=1)
         self.assertEqual(self.table(self.report(split=self.day(2)))["build", "jobs"], ("1", "-"))
 
+    def test_job_without_feature_md(self):
+        self.job("1-a", ago=1)
+        folder = self.tmp / "alpha" / "scrum" / "jobs" / "1-a"
+        (folder / "feature.md").unlink()
+        (folder / "spec.md").write_text("Play music\n")
+        self.assertEqual(self.table(self.report(split=self.day(2)))["build", "jobs"], ("-", "1"))
+        out = self.report()
+        self.assertIn("split none", out.splitlines()[0])
+        self.assertEqual(self.table(out)["build", "jobs"], ("1", "-"))
+        self.assertEqual(out.splitlines()[-2:], ["Costliest for the least work:", "  none"])
+
     def test_split_uses_local_dates_across_daylight_saving(self):
         with mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
             tzset = getattr(time, "tzset", lambda: None)  # this Python build may lack tzset

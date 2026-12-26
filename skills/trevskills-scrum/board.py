@@ -5442,15 +5442,14 @@ def _split_date(split: str | None, boards):
                 text = (scrum / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            if header_in(text, "Size", task_size.SIZES) and (day := _job_date(scrum, job_id, job)):
-                dates.append(day)
+            if header_in(text, "Size", task_size.SIZES):
+                dates.append(_job_date(scrum, job_id, job))
     return min(dates, default=None)
 
 
 def _job_date(scrum, job_id, job):
-    """The local date of the job's feature.md mtime, else of its updatedAt; None with neither."""
-    at = _mtime(scrum / "jobs" / job_id / "feature.md") or _epoch(job.get("updatedAt"))
-    return date.fromtimestamp(at) if at else None
+    """The local date of the job's feature.md mtime, else of its updatedAt; every caller's job has one."""
+    return date.fromtimestamp(_mtime(scrum / "jobs" / job_id / "feature.md") or _epoch(job.get("updatedAt")))
 
 
 def _file_direct_script(root, kind, n, run, tokens) -> str:
@@ -5474,7 +5473,7 @@ def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, 
     since = now - SIZE_REPORT_DAYS * 86400
     boards = _size_report_boards()
     cut = _split_date(split, boards)
-    later = lambda day: cut is not None and day is not None and day >= cut
+    later = lambda day: cut is not None and day >= cut
     costs = cost_by_job(transcript_tokens(since, now))
     rows = []  # (size, after the split?, wait secs, run secs, tokens)
     candidates = []  # (task type, run secs, tokens) of the quick and build jobs with no PR that no script matches
