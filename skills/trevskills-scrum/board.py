@@ -4620,7 +4620,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
         hits["fable_misuse"] += [job_id for line in fable if simple and line.split("\t")[2:3] == ["fable"]]
         job = board.get(job_id, {})
         if job.get("stage") == "done" and (str(job.get("reason") or "").startswith("merged, not live")
-                                          or job.get("lane") not in ("simple", "runall", "bigboy", "edit") and not no_pr_job(job) and not job.get("pr")
+                                          or job.get("lane") not in ("simple", "runall", "bigboy", "edit") and not no_pr_job(job, root) and not job.get("pr")
                                           and not (folder / "verified.md").is_file()):
             m = re.search(r"/pull/(\d+)/?$", str(job.get("pr") or ""))
             if m and m[1] in on_main():  # main holds the PR: a stale reason must not flag it
@@ -8716,7 +8716,7 @@ MACHINE_WAIT = "waiting: "  # a running parent whose next claim waits on free RA
 OVERLAP_WAIT = MACHINE_WAIT + "files overlap "  # its waiting children share Likely files with another tree's live job
 
 
-def resume_first(jobs: list[dict]) -> int:
+def resume_first(jobs: list[dict], root=None) -> int:
     """How many jobs on this board Trevor paused (not done or aborted), plus the unpaused stalled ones, either shape
     (not simple-in-checkout). A stalled child whose parent is on the board but paused or not running is skipped:
     auto_resume leaves it alone. Since job 751 they no longer hold new claims (cmd_ready checks their Likely files)."""
@@ -8727,7 +8727,7 @@ def resume_first(jobs: list[dict]) -> int:
         return bool(p) and (bool(p.get("paused")) or p.get("stage") != "running")
 
     return sum(bool(j.get("paused")) and j.get("stage") not in ("done", "aborted")
-               or stalled(j) and not simple_in_checkout(j) and not no_pr_job(j) and not parent_idle(j) for j in jobs)
+               or stalled(j) and not simple_in_checkout(j) and not no_pr_job(j, root) and not parent_idle(j) for j in jobs)
 
 
 # The Claude accounts automated sessions may run on, in order: (name, config dir, reserve) where reserve is
@@ -14134,12 +14134,12 @@ WAIT_CLAIM_SECS = 900  # job 1939: a hand start queued longer than this (since p
 FINISH_FIRST = "finishing work in flight first"  # finish_first's reason prefix; serve.py held_gate's finish_first token
 
 
-def resume_waits(job: dict, by_id: dict) -> bool:
+def resume_waits(job: dict, by_id: dict, root=None) -> bool:
     """A stalled job serve.py auto_resume restarts once the machine lets it: stalled in its own WATCHED stage (never
     needs-human, never paused: job 751), not simple-in-checkout, not parked for cool down or GitHub billing, with no
     parent or a running, unpaused Run-all/BigBoy parent."""
     reason = str(job.get("reason") or "")
-    if not stalled(job) or job.get("stage") == "needs-human" or simple_in_checkout(job) or no_pr_job(job) \
+    if not stalled(job) or job.get("stage") == "needs-human" or simple_in_checkout(job) or no_pr_job(job, root) \
             or reason.startswith((STALL + COOLDOWN_PARK, STALL + CI_BILLING_WAIT)):
         return False
     p = by_id.get(job.get("parent")) if job.get("parent") else None
@@ -14200,7 +14200,7 @@ def solo_hold(root=None, jobs=None, waiting=True, read=read_board) -> str | None
                     and j.get("stage") not in ("needs-human", "done", "aborted") and not j.get("paused") \
                     and at is not None and time.time() - at <= SOLO_RUN_MAX_S and (not stalled(j) or solo):
                 return f"{name}/{j.get('id')} runs alone"
-            if waiting and first_wait is None and solo and not j.get("soloRun") and stalled(j) and resume_waits(j, by_id):
+            if waiting and first_wait is None and solo and not j.get("soloRun") and stalled(j) and resume_waits(j, by_id, scrum):
                 first_wait = f"{name}/{j.get('id')} waits for a solo run"
     return first_wait
 
@@ -14246,7 +14246,7 @@ def finish_first(root=None, jobs=None) -> str | None:
             if hand is None and hand_queued(scrum, j) \
                     and not ((at := _epoch(j.get("play_queued"))) is not None and time.time() - at > WAIT_CLAIM_SECS):
                 hand = f"{FINISH_FIRST}: {name}/{j.get('id')} hand start is queued"
-            if resume_waits(j, by_id):
+            if resume_waits(j, by_id, scrum):
                 waiting.append((scrum, name, j))
     if hand:  # after every board's queue waits, before the resume waits
         return hand
@@ -14642,7 +14642,7 @@ def cmd_watchdog(root, alive=None, exits=None, hold=None):
             # limitResetAt: serve.py holds the job until its usage limit resets, then auto_resume restarts it.
             # play_queued: serve.py's own CPU/RAM launch gate holds the launch: waiting, not stalled.
             stale = [j for j in board["jobs"] if j.get("stage") in WATCHED and not j.get("waiting") and not queue_waiting(j)
-                     and not j.get("paused") and not simple_in_checkout(j) and not no_pr_job(j) and not j.get("limitResetAt") and not j.get("play_queued")
+                     and not j.get("paused") and not simple_in_checkout(j) and not no_pr_job(j, root) and not j.get("limitResetAt") and not j.get("play_queued")
                      and not j.get("stalled") and stalled_since(j, cutoff)]
             # job 1498: a net for a job that sat DEAD_HOURS with no update under any skip reason above
             dead_cutoff = datetime.now(timezone.utc) - timedelta(hours=DEAD_HOURS)
