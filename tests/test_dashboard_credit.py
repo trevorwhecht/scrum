@@ -213,17 +213,29 @@ class FreeResetLineTest(unittest.TestCase):
     def test_plain_line_with_the_needed_rate(self):
         # NOW is Fri Dec 4 2026 12:00 UTC; Dec 10 2:00 PM is 6 days 2 hours (6.0833 days) away; (98 - 6) / 6.0833 = 15.1
         html = self.lines_for(6, 6 * 86400 + 2 * 3600)
-        self.assertIn('<span class="frl"><span class="rd">Free reset · click by Thu Dec 10 2:00 PM · 6% used · '
+        self.assertIn('<span class="frl"><span class="rd">Free reset · expires Thu Dec 10 2:00 PM · 6% used · '
                       'needs ~15%/day to reach 98%</span></span>', html)
         self.assertNotIn("Click Reset", html)
 
-    def test_warning_line_at_95_percent_or_3_hours_left(self):
-        link = ('<span class="frl low"><a href="https://claude.ai/settings/usage" target="_blank" rel="noopener">'
-                'Click Reset for free now</a></span>')
-        self.assertIn(link, self.lines_for(95, 5 * 86400))
-        self.assertIn(link, self.lines_for(10, 3 * 3600))
-        self.assertNotIn("Click Reset", self.lines_for(94, 3 * 3600 + 60))
+    def test_no_click_prompt_at_95_percent_or_3_hours_left(self):
+        line = lambda text: f'<span class="frl"><span class="rd">{text}</span></span>'
+        # NOW is Fri Dec 4 2026 12:00 UTC
+        cases = [(95, 5 * 86400, "Free reset · expires Wed Dec 9 12:00 PM · 95% used"),
+                 (100, 5 * 86400, "Free reset · expires Wed Dec 9 12:00 PM · 100% used"),
+                 (10, 3 * 3600, "Free reset · expires Fri Dec 4 3:00 PM · 10% used"),
+                 # (98 - 94) / (10860 / 86400) = 31.8
+                 (94, 3 * 3600 + 60, "Free reset · expires Fri Dec 4 3:01 PM · 94% used · needs ~32%/day to reach 98%"),
+                 (None, 5 * 86400, "Free reset · expires Wed Dec 9 12:00 PM"),
+                 (None, 3600, "Free reset · expires Fri Dec 4 1:00 PM")]
+        for used, left, text in cases:
+            html = self.lines_for(used, left)
+            self.assertIn(line(text), html)
+            for gone in ("Click Reset", "claude.ai", "frl low"):
+                self.assertNotIn(gone, html)
         self.assertNotIn("frl", self.lines_for(50, -5), "an entry already past draws nothing")
+
+    def test_line_stays_muted_inside_an_amber_or_red_account(self):
+        self.assertIn("#meters .frl .rd,#meters .pcl .rd{color:var(--muted)}", DASHBOARD.read_text())
 
 
 PACE_HINT = ("The first number is the share of this account's week already gone, so the percent it needs to have "
@@ -273,7 +285,7 @@ class PaceLineTest(unittest.TestCase):
         self.assertRegex(html, r'^<span class="acct ok"><span class="bar" style="--pct:18;--cap:97"></span> <span class="rd">owa 18%</span>'
                                r'<span class="crl">.*API 32% · \$135\.20 left · expires Dec 13</span></span>'
                                r'<span class="pcl" [^>]*><span class="rd">needs 94% by now · 9 h left</span></span>'
-                               r'<span class="frl"><span class="rd">Free reset · click by Thu Dec 10 12:00 PM · ')
+                               r'<span class="frl"><span class="rd">Free reset · expires Thu Dec 10 12:00 PM · ')
 
     def test_line_never_changes_the_bar_percent_or_reset(self):
         acct = {"resets_at": NOW + 9 * 3600 + 1800}
