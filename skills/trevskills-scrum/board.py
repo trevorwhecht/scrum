@@ -141,6 +141,10 @@
   board.py dev-clear <id>          stop every server listening from inside the job worktree, its -base sibling or
                                    /tmp/scrum-base-<id>, even once the worktree is removed (TERM, up to 5 s, then
                                    KILL), print {"killed": [pids]}
+  board.py review-clean <id>       after the reviewers finish: git-restore the job worktree's tsconfig.json when its only
+                                   change adds .next- include entries, remove untracked root .next-* folders no process
+                                   uses, print {"restored","removed","kept"}; exit 1 naming any other uncommitted file
+                                   (left alone)
   board.py digest-due              print {"due","undigested","questionsGrowth","reason"}: done jobs in no digests/*/jobs.txt
                                    and questions.log lines since the last digest's questions.lines; due at 10+ jobs ("10
                                    done"), 15+ lines ("questions"), or 3+ jobs and a bad windows/ scorecard (wasted >20%,
@@ -15584,6 +15588,56 @@ def stop_worktree_servers(repo: Path, wt: str | None, listening=None, wait: floa
     return term_kill(pids, wait)
 
 
+NEXT_DIR_RE = re.compile(r"^\.next-[^/]+$")
+
+
+def _tsconfig_only_next_includes(wt: Path) -> bool:
+    """True when `git diff` of tsconfig.json adds only .next- include entries (a comma moved onto the line above one
+    counts as that line unchanged) and removes nothing else."""
+    out = _git(wt, "diff", "-U0", "--", "tsconfig.json").decode(errors="replace")
+    add = [l[1:] for l in out.splitlines() if l.startswith("+") and not l.startswith("+++")]
+    rem = [l[1:] for l in out.splitlines() if l.startswith("-") and not l.startswith("---")]
+    bare = lambda l: l.strip().rstrip(",")
+    rem_set, add_set = {bare(l) for l in rem}, {bare(l) for l in add}
+    return bool(add) and all(".next-" in l or bare(l) in rem_set for l in add) and all(bare(l) in add_set for l in rem)
+
+
+def _dir_in_use(path: Path) -> bool:
+    """True when a running process has a file open under path (lsof); an lsof that cannot run counts as in use."""
+    try:
+        r = subprocess.run(["lsof", "-t", "+D", str(path)], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(r.stdout.strip())
+
+
+def cmd_review_clean(wt, in_use=None) -> dict:
+    """Review's clean-up once every reviewer finished (lanes/review.md): a reviewer's dev server leaves a tsconfig.json
+    include edit and .next-* folders in the job worktree. Restores tsconfig.json only when its diff adds nothing but
+    .next- include entries; removes untracked .next-* folders at the worktree root that no process uses; every other
+    uncommitted file is left alone and listed under "kept"."""
+    in_use = _dir_in_use if in_use is None else in_use
+    res = {"restored": [], "removed": [], "kept": []}
+    if not wt or not Path(wt).is_dir():
+        return res
+    wt = Path(wt)
+    status = _git(wt, "status", "--porcelain").decode(errors="replace").splitlines()
+    for line in status:
+        code, name = line[:2], line[3:].strip('"')
+        if name == "tsconfig.json" and code.strip() == "M" and _tsconfig_only_next_includes(wt):
+            _git(wt, "restore", "--", "tsconfig.json")
+            res["restored"].append(name)
+        elif code == "??" and NEXT_DIR_RE.match(name.rstrip("/")) and (wt / name).is_dir() and not (wt / name).is_symlink():
+            if in_use(wt / name):
+                res["kept"].append(name + " (in use)")
+            else:
+                shutil.rmtree(wt / name)
+                res["removed"].append(name)
+        else:
+            res["kept"].append(name)
+    return res
+
+
 NPM_INSTALL_RE = re.compile(r"^npm (ci|install)( |$)")
 NODE_CACHE_KEEP = 2
 SHELL_OP_RE = re.compile(r"&&|\|\||[;|]")
@@ -15977,6 +16031,7 @@ def main(argv=None):
     ab.add_argument("--reason")
     sub.add_parser("artifacts").add_argument("id")
     sub.add_parser("dev-clear").add_argument("id")
+    sub.add_parser("review-clean").add_argument("id")
     sub.add_parser("db-up").add_argument("--env", required=True)
     sub.add_parser("digest-due")
     sub.add_parser("digest-start")
@@ -16203,6 +16258,12 @@ def main(argv=None):
     elif a.cmd == "dev-clear":
         wt = find(read_board(a.dir), a.id).get("worktree")
         print(json.dumps({"killed": stop_worktree_servers(Path(a.dir).resolve().parent, wt, wait=5, job_id=a.id)}))
+    elif a.cmd == "review-clean":
+        res = cmd_review_clean(find(read_board(a.dir), a.id).get("worktree"))
+        print(json.dumps(res))
+        if res["kept"]:
+            print("review-clean: uncommitted, left alone: " + ", ".join(res["kept"]), file=sys.stderr)
+            return 1
     elif a.cmd == "digest-due":
         print(json.dumps(cmd_digest_due(a.dir)))
     elif a.cmd == "digest-start":
