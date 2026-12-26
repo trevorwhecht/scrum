@@ -5961,6 +5961,29 @@ class ServeTest(unittest.TestCase):
                          {"routed-active": True, "routed-done": True, "routed-aborted": True, "plain-done": False, "plain": False})
         self.assertTrue(all(isinstance(j["routed"], bool) for j in data["jobs"]))
 
+    def test_routed_flag_is_kept_and_rechecked_after_60s_job_3270(self):
+        """An unfinished job's routing.log is stat-ed once a minute while absent and never again once seen."""
+        s = self.serve
+        job_id = self.serve.board.cmd_new(self.root, "recheck")
+        self.serve.board.cmd_set(self.root, job_id, ["stage=build"])
+        log = self.root / "jobs" / job_id / "routing.log"
+        now = [5000.0]
+
+        def routed():
+            return next(j for j in s.board_with_activity(self.root, "repo")["jobs"] if j["id"] == job_id)["routed"]
+        with mock.patch.object(s.time, "monotonic", side_effect=lambda: now[0]):
+            self.assertFalse(routed())
+            log.write_text("{}\n")
+            now[0] += 59
+            with mock.patch.object(s.Path, "is_file", side_effect=AssertionError("no routing.log check within 60 s")):
+                self.assertFalse(s.routed_flag(self.root, job_id))
+            now[0] += 2
+            self.assertTrue(routed())
+            log.unlink()
+            now[0] += 600
+            with mock.patch.object(s.Path, "is_file", side_effect=AssertionError("a true flag is kept")):
+                self.assertTrue(s.routed_flag(self.root, job_id))
+
     def test_terminal_sessions_silence_notifier(self):
         argvs = []
         with mock.patch.object(self.serve, "run_terminal", lambda tries: argvs.append(tries[0][0]) or (200, {"message": "ok"})):
@@ -16781,8 +16804,8 @@ class HandQueueTickSlowStepTest(unittest.TestCase):
         s, now = serve, [1000.0]
         job = {"id": "001-hq", "stage": "build", "play_queued": "2026-12-11T01:00:00"}
 
-        def launch(*a, **kw):
-            now[0] += launch_secs
+        def launch(project, root, job, jobs, timed):  # job 3270: its inner calls go through the pass's timer
+            timed("launch_queued.spawn", lambda: now.__setitem__(0, now[0] + launch_secs))
             return "started"
         with mock.patch.object(s.board, "projects", return_value={"hq": Path("/nonexistent/hq")}), \
                 mock.patch.object(s.board, "read_board", return_value={"jobs": [job]}), \
@@ -16799,7 +16822,7 @@ class HandQueueTickSlowStepTest(unittest.TestCase):
     def test_slow_launch_logs_slow_step(self):
         got, slow = self.run_tick(41.0)
         self.assertEqual(got, {"hq"})
-        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="hand_queue_tick", call="launch_queued",
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="hand_queue_tick", call="launch_queued.spawn",
                                           project="hq", secs=41, n=1, total=41)])
 
     def test_fast_pass_logs_nothing(self):

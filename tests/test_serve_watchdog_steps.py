@@ -381,6 +381,60 @@ class AutoContinueSlowCallTest(unittest.TestCase):
                                          project="app", secs=31, n=1, total=31)
 
 
+class HandQueueAndAutoResumeSlowCallTest(unittest.TestCase):
+    """Job 3270: hand_queue_tick names launch_queued's slow inner call, and auto_resume names its own slow inner call."""
+
+    def test_hand_queue_names_the_inner_launch_queued_call(self):
+        now = [1000.0]
+        job = {"id": "7", "stage": "waiting"}
+
+        def launch_queued(project, root, j, jobs, timed=None):
+            timed("shop_may_send", lambda: now.__setitem__(0, now[0] + 40.0))
+            return "started"
+        with mock.patch.object(serve.board, "projects", return_value={"app": Path("/tmp/scrum-3270/app")}), \
+                mock.patch.object(serve.board, "read_board", return_value={"jobs": [job]}), \
+                mock.patch.object(serve.board, "hand_queued", return_value=True), \
+                mock.patch.object(serve.board, "now_task", return_value=False), \
+                mock.patch.object(serve.board, "machine_ok", return_value=None), \
+                mock.patch.object(serve, "solo_only", return_value=False), \
+                mock.patch.object(serve, "claim_cause"), \
+                mock.patch.object(serve, "launch_queued", side_effect=launch_queued), \
+                mock.patch.object(serve.board, "log_process") as log, \
+                mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0]):
+            self.assertEqual(serve.hand_queue_tick.__wrapped__(), {"app"})
+        log.assert_called_once_with("Watchdog", "slow step", step="hand_queue_tick", call="shop_may_send",
+                                    project="app", secs=40, n=1, total=40)
+
+    def test_auto_resume_names_its_slow_inner_call(self):
+        now = [1000.0]
+        job = {"id": "9", "stage": "build", "reason": "stalled: x", "updatedAt": "t"}
+
+        def slow_resume(*a, **kw):
+            now[0] += 45.0
+            return True
+        no, yes = mock.Mock(return_value=None), mock.Mock(return_value=True)
+        serve_patches = {"resume_job": slow_resume, "resume_refusal": no, "take_room": yes, "login_marker_clear": no,
+                         "billing_release": mock.Mock(return_value={}), "claim_cause": no, "running": mock.Mock(return_value=False),
+                         "billing_in": mock.Mock(return_value=False), "run_log_tail": mock.Mock(return_value=("", 0)),
+                         "limit_reset": mock.Mock(return_value=(False, 0, False)), "denied_stop": mock.Mock(return_value=False),
+                         "net_error": mock.Mock(return_value=False), "stall_spent": mock.Mock(return_value=False),
+                         "stall_mark": no}
+        board_patches = {"stalled": yes, "no_pr_job": mock.Mock(return_value=False), "simple_in_checkout": mock.Mock(return_value=False),
+                         "approved_stall": mock.Mock(return_value=False), "quiet_to_solo": no,
+                         "stall_stage": mock.Mock(return_value="build")}
+        with contextlib.ExitStack() as stack:
+            for name, fake in serve_patches.items():
+                stack.enter_context(mock.patch.object(serve, name, fake))
+            for name, fake in board_patches.items():
+                stack.enter_context(mock.patch.object(serve.board, name, fake))
+            stack.enter_context(mock.patch.dict(serve.AUTO_RESUME, clear=True))
+            log = stack.enter_context(mock.patch.object(serve.board, "log_process"))
+            stack.enter_context(mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0]))
+            self.assertTrue(serve.auto_resume.__wrapped__("app", Path("/tmp/scrum-3270/root"), [job]))
+        log.assert_called_once_with("Watchdog", "slow step", step="auto_resume", call="resume_job",
+                                    project="app", secs=45, n=1, total=45)
+
+
 class IdleClaimHeavySlowCallTest(unittest.TestCase):
     """Job 2300: idle_claim's heavy filter times board.heavy_cap_reason, board.job_lane and heavy_held as their own
     calls, so a slow step names the slow one, not a lump called heavy_held. A fake clock advances by each call's cost."""
