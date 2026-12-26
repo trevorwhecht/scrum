@@ -4,6 +4,7 @@ Vector art made with the VectorCraft skill (`$HOME/.claude/skills/trevskills-vec
 
 1. **Folder.** The job's feature.md names the work file or folder. The job ledger is `$F/jobs/$ID/vector.md`. The kind's rules file is the skill's SKILL.md, read in full by every builder and reviewer.
    - **Bad folder:** when the work file or folder is missing or is not under `~/Developer/vid-img-editing/`, `~/Desktop/Mockups/` or `~/Desktop/ArtFiles/`, start nothing. Write the path and why to stop.md in the job folder, then run the shared step 4 ask (`BUILDER_BLOCKED`) and stop.
+   - **Boat art:** for any boat or sailboat art, builder and reviewer read `~/Developer/vid-img-editing/still/sailboats/notes.md` before the first line, and an art review made with `art-review-prompt.md` is not a PASS when `art-review-check.py` (in `$HOME/.claude/skills/trevskills-vectorcraft/`) exits 1.
 2. **Ledger.** `vector.md`, created on the first run: `# Vector ledger`, then `## Versions` (`- v<V>: <file's absolute path> — reviewer PASS | capped — Trevor: pending | notes | approved`), `## Reviews` (`- review-N.md: v<V> — RECUT | PASS`) and `## Trevor's notes` (`- <ISO time> (v<V>): <his note, word for word>`). Each note is also copied word for word into the skill's notes for the job. The next version is one more than the highest `v<V>` in the ledger. An `approve` means the newest version.
 3. **Build.** `B set $ID stage=build`. Spawn `edit-builder` and wait for it, with this prompt:
    ```
