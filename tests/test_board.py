@@ -23404,6 +23404,19 @@ class LegacyLilguyLaneTest(unittest.TestCase):
         self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "backlog item is 1 point")
         self.assertFalse((self.jd / "lilguy-fit.json").exists())
 
+    def test_shop_excluded_live_chat_job(self):
+        """Job 3290: an interview never goes to the shop or cloud, a quick job included, until its `## Q&A` is there."""
+        ask = "Ask Trevor each gap one at a time.\n"
+        self.feature(ask)
+        job = {"id": self.id}
+        with mock.patch.object(board, "quick_job", return_value=True):
+            self.assertTrue(board.shop_excluded(self.root, job, []))
+        with mock.patch.object(board, "shop_project_excluded", return_value=False):
+            self.assertEqual(board.main_only_reason(self.root, self.id), "it asks Trevor questions one at a time")
+        self.feature(ask + "\n## Q&A\n- Q: gap one\n  A: yes\n")
+        self.assertIsNone(board.shop_never(self.root, job, (self.jd / "feature.md").read_text()))
+        self.assertFalse(board.shop_excluded(self.root, job, []))
+
     def test_shop_excluded_reads_a_pinned_lilguy_header(self):
         self.feature("Tweak the label\nLane: lilguy\n\n## Notes\nbody\n")
         self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))

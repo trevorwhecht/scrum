@@ -8005,9 +8005,12 @@ def simple_item_held(now=None) -> bool:
 
 def shop_never(root, job: dict, feature: str) -> str | None:
     """Why shop_excluded always refuses the job, with no hold that can end: its feature.md text `feature` names a
-    digest's proposals.json, or it is a task job (job_lane task: the Lilguy lane, job 2976). None for neither."""
+    digest's proposals.json, it needs_live_chat (job 3290), or it is a task job (job_lane task: the Lilguy lane, job
+    2976). None for none of these."""
     if DIGEST_PROPOSALS_RE.search(feature):
         return "it expands a digest's proposals"
+    if needs_live_chat(feature):
+        return "it asks Trevor questions one at a time"
     return "task jobs run only here" if job_lane(root, job) == "task" else None
 
 
@@ -8057,8 +8060,8 @@ def main_only_reason(root, job_id: str) -> str | None:
 
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
-    """A job shop dispatch never takes: a feature.md naming a digest proposals.json, or a task job (job_lane task:
-    the Lilguy lane), always; or, unless it is a
+    """A job shop dispatch never takes: a feature.md naming a digest proposals.json or one that needs_live_chat, or
+    a task job (job_lane task: the Lilguy lane), always; or, unless it is a
     quick job (quick_job, job 3106), simple as the local
     simple route takes it (board lane, `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
