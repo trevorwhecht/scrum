@@ -12308,6 +12308,9 @@ def shop_limit_tick(value):
 
 
 MAC_LIMIT_AT = None  # job 3138: the time of mac_limit_tick's last step in this process (None: none since serve.py started)
+# job 3267: mac_limit_tick's last view of both limits, {name: {"limit", "ceiling", "running", "why", "since"}}, replaced
+# whole (never edited in place) for machine_status's poll; {} until the first tick of this process
+MAC_LIMIT_VIEW: dict = {}
 
 
 def mac_limit_reading(now=None) -> dict:
@@ -12327,19 +12330,22 @@ def mac_limit_tick():
     """Job 3138: one shoplimit.update_mac step for this Mac's two limits from mac_limit_reading, the live sessions
     (board.live_sessions) and the heavy jobs (board.heavy_counted over every registered board). The first step after
     serve.py starts, or after a gap over shoplimit.STALE_S (the Mac slept), restarts the room and tight runs. Writes
-    board.mac_limit_path() only on a change and prints one `mac limit: <name> <old or -> -> <new>: <why>` line per
-    start or move. A lower only refuses new starts (board.session_limit, board.heavy_limit): nothing running is
+    board.mac_limit_path() only on a change, leaves both limits in MAC_LIMIT_VIEW for machine_status and prints one
+    `mac limit: <name> <old or -> -> <new>: <why>` line per start or move. A lower only refuses new starts (board.session_limit, board.heavy_limit): nothing running is
     stopped. Under unittest it runs only with SCRUM_MAC_LIMIT set, so no test writes a file a later gate reads."""
-    global MAC_LIMIT_AT
+    global MAC_LIMIT_AT, MAC_LIMIT_VIEW
     if "unittest" in sys.modules and not os.environ.get("SCRUM_MAC_LIMIT"):
         return
     now = time.time()
     restart = MAC_LIMIT_AT is None or now - MAC_LIMIT_AT > shoplimit.STALE_S
     roots = list(board.projects().values())
     heavy = board.heavy_counted(roots[0] / "scrum")[1] if roots else 0
-    _, moves = shoplimit.update_mac(board.mac_limit_path(), mac_limit_reading(now), now,
-                                    {"sessions": board.live_sessions(), "heavy": heavy}, restart=restart)
+    running = {"sessions": board.live_sessions(), "heavy": heavy}
+    states, moves = shoplimit.update_mac(board.mac_limit_path(), mac_limit_reading(now), now, running, restart=restart)
     MAC_LIMIT_AT = now
+    MAC_LIMIT_VIEW = {name: {"limit": states[name]["limit"], "ceiling": spec["ceiling"], "running": running[name],
+                             "why": states[name].get("why"), "since": states[name].get("since")}
+                      for name, spec in shoplimit.mac_specs().items()}
     for name, old, new, why in moves:
         print(f"mac limit: {name} {'-' if old is None else old} -> {new}: {why}", flush=True)
 
@@ -12389,7 +12395,8 @@ def machine_status():
     ms each) so its verdict is exactly the gate's, whatever checks it grows. "history" and each shop entry's are
     machine_history's sparkline readings, and each shop entry's "cooldown" is that worker's own flag (job 1185); an
     entry gets "note" (SHOP_NOTES: its last failed or stashed dispatch) only when it has one, and "limit" (its adaptive job limit,
-    job 3098) only when its worker is in SHOP_LIMIT_VIEW, shop_limit_tick's last view (never read here). "eta_at", here and on each
+    job 3098) only when its worker is in SHOP_LIMIT_VIEW, shop_limit_tick's last view (never read here). "limits" (this
+    Mac's two, job 3267) is MAC_LIMIT_VIEW, mac_limit_tick's last view, absent before the first tick. "eta_at", here and on each
     shop entry, is cooldown_eta_tick's cached cool-down ETA (job 1994; never computed here), and each shop entry's
     "restart_waiting" is restart_blockers_cached(<its alias>) (job 2739: never a live restart_blockers call).
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
@@ -12399,6 +12406,7 @@ def machine_status():
     timed = request_timer("machine")
     now, ram, cpu = time.time(), r(timed("free_ram_pct", board.free_ram_pct)), r(timed("cpu_load_pct", board.cpu_load_pct))
     limits = SHOP_LIMIT_VIEW  # one tick's view for every entry; no file or board read on this poll
+    mac_limits = MAC_LIMIT_VIEW
     return restart_when_safe_overlay({"free_ram_pct": ram, "swap_pct": r(timed("swap_used_pct", board.swap_used_pct)),
             "free_disk_gb": r(timed("free_disk_gb", board.free_disk_gb, HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
@@ -12417,7 +12425,8 @@ def machine_status():
                       **({"limit": limits[s["name"]]} if s["name"] in limits else {})}
                      for s in timed("shop_stats", shop_stats)], "hogs": HOGS,
             "memory_holders": timed("memory_holders_cached", memory_holders_cached),
-            "ttd": timed("ttd_status", ttd_status), "credits": timed("credit_status", credit_status)})
+            "ttd": timed("ttd_status", ttd_status), "credits": timed("credit_status", credit_status),
+            **({"limits": mac_limits} if mac_limits else {})})
 
 
 def machine_usage(now):

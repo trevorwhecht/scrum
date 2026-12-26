@@ -29649,6 +29649,45 @@ class MacLimitTickTest(unittest.TestCase):
         env.start(); self.addCleanup(env.stop)
         at = mock.patch.object(serve, "MAC_LIMIT_AT", None)
         at.start(); self.addCleanup(at.stop)
+        view = mock.patch.object(serve, "MAC_LIMIT_VIEW", {}, create=True)
+        view.start(); self.addCleanup(view.stop)
+
+    def status(self):
+        s, b = self.serve, self.serve.board
+        with mock.patch.multiple(b, free_ram_pct=mock.DEFAULT, cpu_load_pct=mock.DEFAULT, swap_used_pct=mock.DEFAULT,
+                                 free_disk_gb=mock.DEFAULT, machine_ok=mock.DEFAULT, cooling_down=mock.DEFAULT,
+                                 live_sessions=mock.DEFAULT, cpu_busy_pct=mock.DEFAULT,
+                                 heavy_counted=mock.DEFAULT) as m, \
+                mock.patch.multiple(s, machine_usage=mock.DEFAULT, restart_blockers_cached=mock.DEFAULT,
+                                    memory_holders_cached=mock.DEFAULT, ttd_status=mock.DEFAULT,
+                                    credit_status=mock.DEFAULT), \
+                mock.patch.object(s, "shop_stats", return_value=[]), \
+                mock.patch.object(s, "restart_when_safe_overlay", side_effect=lambda v: v), \
+                mock.patch.object(s.shoplimit, "load", side_effect=AssertionError("mac-limit.json read on the poll")):
+            for k in ("free_ram_pct", "cpu_load_pct", "swap_used_pct", "free_disk_gb", "cpu_busy_pct"):
+                m[k].return_value = 50.0
+            m["live_sessions"].return_value = 1
+            out = s.machine_status()
+            m["heavy_counted"].assert_not_called()
+        return out
+
+    def test_machine_status_mac_limits(self):
+        """Job 3267: machine_status sends this Mac's two limits as mac_limit_tick last left them (the stored limit,
+        why and time, the ceiling, and the counts that tick passed on), reading no file or board; no key before the
+        first tick."""
+        self.assertNotIn("limits", self.status())
+        with mock.patch.object(self.serve.board, "projects", return_value={"p": self.tmp}), \
+                mock.patch.object(self.serve.board, "heavy_counted", return_value=([], 3)), \
+                mock.patch.object(self.serve.time, "time", return_value=2_000_000.0), \
+                mock.patch.object(self.serve.board, "live_sessions", return_value=9), \
+                mock.patch.dict(os.environ, SCRUM_FREE_RAM="60", SCRUM_CPU_LOAD_PCT="50", SCRUM_SWAP_PCT="1",
+                                SCRUM_VM_PRESSURE="1", SCRUM_SWAP_LOG=str(self.tmp / "swap.json")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.serve.mac_limit_tick()
+        self.path.write_text(json.dumps({"sessions": {"limit": 3}, "heavy": {"limit": 1}}))
+        self.assertEqual(self.status()["limits"], {
+            "sessions": {"limit": 14, "ceiling": 14, "running": 9, "why": "started at 14", "since": 2_000_000.0},
+            "heavy": {"limit": 2, "ceiling": 4, "running": 3, "why": "started at 2", "since": 2_000_000.0}})
 
     def reading(self, ram, cpu, swap, vm):
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM=str(ram), SCRUM_CPU_LOAD_PCT=str(cpu), SCRUM_SWAP_PCT=str(swap),
