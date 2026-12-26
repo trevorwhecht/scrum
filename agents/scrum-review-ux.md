@@ -55,11 +55,11 @@ When every UI-glob file in the diff changes no rendered output, meaning only com
 **Look for:**
 - the flow delivers each acceptance criterion
 - loading, empty and error states; a save or draft that fails or drops input (photos, files) with no message: `[blocking]`
-- disabled states that reflect reality
-- forms submit on Enter and show pending progress
+- disabled states match reality; pickers omit ended rows
+- forms submit on Enter, show progress
 - copy: labels, not explanations
-- accessibility basics: labels, focus, keyboard, aria on icon buttons
-- mobile at 430px: touch targets, keyboard, full-width modals
+- labels, focus, keyboard, aria on icon buttons
+- 430px: touch targets, keyboard, full-width modals; desktop: centred modals
 - one way to do a thing, the same action on every page (grep its label)
 
 **Output:** write exactly one file, `JOB_DIR/round-ROUND/review-ux.md`:
