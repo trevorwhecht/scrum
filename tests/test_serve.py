@@ -14415,7 +14415,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
             self.assertEqual(self.serve.held_by_cached(self.root, young, {}), "heavy_cap(1/2)")
 
     def test_held_by_stale_entry_reused_only_for_the_same_state(self):
-        """Job 3128: stale_ok reuses an entry of any age for an unchanged state; a changed state or no entry still reads."""
+        """Job 3128: stale_ok reuses an entry of any age for an unchanged state; a changed state still reads, no entry does not."""
         self.serve.HELD_BY_CACHE.clear()
         self.addCleanup(self.serve.HELD_BY_CACHE.clear)
         job = self._held_by_job("023-stale", "heavy_cap(1/2)")
@@ -14425,7 +14425,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
         new = self._held_by_job("024-new", "cpu_load(9)")
         with mock.patch.object(self.serve.time, "time", return_value=now + 600):
             self.assertEqual(self.serve.held_by_cached(self.root, job, {}, stale_ok=True), "heavy_cap(1/2)")
-            self.assertEqual(self.serve.held_by_cached(self.root, new, {}, stale_ok=True), "cpu_load(9)")
+            self.assertIsNone(self.serve.held_by_cached(self.root, new, {}, stale_ok=True))
             self.assertEqual(self.serve.held_by_cached(self.root, {**job, "paused": True}, {}, stale_ok=True), "heavy_cap(2/2)")
 
     def _held_by_build(self, held_by_secs):
@@ -14472,8 +14472,9 @@ class WatchdogIdleParentTest(unittest.TestCase):
                     mock.patch.object(s, "held_by", slow_held_by), \
                     mock.patch.object(s.time, "monotonic", side_effect=lambda: clock[0]), \
                     mock.patch.object(s.time, "time", return_value=at):
-                return [j["heldBy"] for j in s.board_with_activity(self.root, "repo")["jobs"]]
-        self.assertEqual(build(now), ["heavy_cap(1/2)", "heavy_cap(1/2)"])
+                return [j.get("heldBy") for j in s.board_with_activity(self.root, "repo")["jobs"]]
+        self.assertEqual(build(now), ["heavy_cap(1/2)", None])  # empty cache: a spent budget reads no further job
+        self.assertEqual(build(now + 1), ["heavy_cap(1/2)", "heavy_cap(1/2)"])  # the job with no entry goes first
         for jid in ("027-top", "028-low"):
             self._held_by_job(jid, "heavy_cap(2/2)")
         self.assertEqual(build(now + 20), ["heavy_cap(2/2)", "heavy_cap(1/2)"])  # one read spends the budget
@@ -28974,7 +28975,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
     def test_slow_held_by_shows_as_call_on_the_line(self):
         """Job 2543: board_with_activity times held_by, so a slow one is the call the slow request line names."""
         s = self.serve
-        job = {"id": "1", "stage": "build", "title": "T"}
+        job = {"id": "1", "stage": "waiting", "title": "T"}
         clock = [0.0]
 
         def slow_held_by(root, j, stage, memo=None):
@@ -29138,7 +29139,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.assertEqual(sorted(names), sorted([
             "job_costs", "activity", "activity", "checkout_alert", "mem_alert", "hog_alert",
             "e2e_full_record", "ui_sweep_record", "read_backlog", "claim_hold_text",
-            "cached_board"] + ["routing_log", "stored_runs_on", "resumable", "running", "waiting_on", "held_by", "cpu_held"] * 2))
+            "cached_board"] + ["routing_log", "stored_runs_on", "resumable", "running", "waiting_on", "cpu_held"] * 2))
         self.assertEqual({p for p, *_ in s.SLOW_CALLS.calls}, {"repo"})
 
     def test_machine_status_times_its_calls(self):

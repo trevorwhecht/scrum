@@ -480,7 +480,8 @@ def held_by_cached(root, job, stage, memo=None, stale_ok=False):
     held_by's stats of a waiting job's gate files and project.md read 2-4 s on billmeez). A result stands while the job's
     own state it reads (stage, depends_on and their stages, pause, play queue, overlap hold, setup) is unchanged; a job that
     is not waiting is not cached (held_by returns None for it with no file read). `stale_ok` (board_with_activity's build
-    has spent HELD_BY_BUDGET_SECS) reuses an entry for the same state of any age; a job with none still reads."""
+    has spent HELD_BY_BUDGET_SECS) reuses an entry for the same state of any age; a job with no entry is left unread (None)
+    for a later build, and one whose state changed still reads."""
     if job.get("stage") != "waiting":
         return held_by(root, job, stage, memo)
     deps = job.get("depends_on") or []
@@ -492,6 +493,8 @@ def held_by_cached(root, job, stage, memo=None, stale_ok=False):
         hit = jobs.get(job.get("id"))
         if hit and hit[1] == state and (stale_ok or 0 <= now - hit[0] < HELD_BY_TTL):
             return hit[2]
+    if stale_ok and not hit:
+        return None
     result = held_by(root, job, stage, memo)
     with HELD_BY_LOCK:
         jobs[job.get("id")] = (now, state, result)
@@ -13873,7 +13876,7 @@ def board_with_activity(root, project):
         read_at = {i: hit[0] for i, hit in HELD_BY_CACHE.get(str(root), {}).items()}
     with board.machine_readings():  # job 3116: every machine_ok key of this build's resume_gate calls reads ps, RAM and swap once
         held = {}  # {job id: held_by result}, read oldest entry first (none before any) so the budget reaches every job in turn
-        for job in sorted(data["jobs"], key=lambda j: read_at.get(j.get("id"), 0)):
+        for job in sorted((j for j in data["jobs"] if j.get("stage") == "waiting"), key=lambda j: read_at.get(j.get("id"), 0)):
             began = time.monotonic()
             held[job.get("id")] = timed("held_by", held_by_cached, root, job, stage, gate_memo, held_by_secs >= HELD_BY_BUDGET_SECS)
             held_by_secs += time.monotonic() - began
