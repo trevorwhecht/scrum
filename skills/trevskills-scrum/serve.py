@@ -1353,6 +1353,28 @@ def give_room():
         RESUME_ROOM += 1
 
 
+SOLO_WAIT_HOLD_S = 2 * 3600  # job 3315: a LOAD_SOLO_WAIT job waiting longer than this holds other automatic resumes
+
+
+def long_solo_waiter():
+    """(resolved scrum path, job id) of the first solo waiter whose soloSince is over SOLO_WAIT_HOLD_S old, else None
+    (job 3315). A waiter is stalled on LOAD_SOLO_WAIT with no soloRun, unpaused, and board.resume_waits."""
+    for repo in board.projects().values():
+        scrum = (repo / "scrum").resolve()
+        try:
+            jobs = cached_board(scrum)["jobs"]
+        except (SystemExit, OSError, ValueError, KeyError):
+            continue
+        by_id = {j.get("id"): j for j in jobs}
+        for j in jobs:
+            since = board._epoch(j.get("soloSince"))
+            if since and time.time() - since > SOLO_WAIT_HOLD_S and not j.get("soloRun") and not j.get("paused") \
+                    and board.stalled(j) and str(j.get("reason") or "").startswith(board.STALL + board.LOAD_SOLO_WAIT) \
+                    and board.resume_waits(j, by_id, scrum):
+                return (str(scrum), j["id"])
+    return None
+
+
 def resume_budget() -> int:
     """watchdog_tick's RESUME_ROOM: 0 while board.solo_hold(waiting=False) names a solo run holder (job 1361: every
     tick resume spends take_room, so none starts beside it), else board.ram_room(). A holder still stalled on its
@@ -1381,6 +1403,9 @@ def resume_budget() -> int:
                     return board.ram_room()
         SOLO_HOLDER = holder_id
         return 0
+    waiter = long_solo_waiter()
+    if waiter:
+        RESUME_ONLY = waiter  # job 3315: only the long waiter spends, so running sessions drain and its solo run starts
     return board.ram_room()
 
 
@@ -7187,7 +7212,8 @@ def auto_answer_candidate(job, now, project=None):
 
 
 AUTO_ANSWER_DENIED_PHRASES = ("denied by permission", "authorization denied", "tools absent", "allow local network",
-                              "privacy settings", "nodeviceconnectederror", "iphone not connected")
+                              "privacy settings", "nodeviceconnectederror", "iphone not connected", "privacy check",
+                              "privacy plugin", "cc-plugin-privacy")
 
 
 def denied_stop(root, job):
