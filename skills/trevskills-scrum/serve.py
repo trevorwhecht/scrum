@@ -3764,7 +3764,7 @@ def write_ui_sweep(root, rec):
   board._write_json(root / "ui-sweep.json", rec)
 
 
-def ui_sweep_hold(project, repo, root, now) -> str | None:
+def ui_sweep_hold(repo, root, now) -> str | None:
     """The name of the first gate that stops ui_sweep_tick starting a sweep (another sweep running, held_work with its
     project, the E2E queue, a solo hold, live sessions, a dirty tree, machine_ok, memory pressure), else None."""
     for name, other in board.projects().items():
@@ -3818,7 +3818,7 @@ def ui_sweep_tick(project, repo, root) -> None:
             or board.no_git(root):
         return
     now = time.time()
-    held = ui_sweep_hold(project, repo, root, now)
+    held = ui_sweep_hold(repo, root, now)
     if held:
         last = (ui_sweep_record(root) or {}).get("at") or 0
         if now - last > UI_SWEEP_HELD_AFTER and now - UI_SWEEP_HELD_AT.get(project, 0) >= 24 * 3600:
