@@ -6505,5 +6505,37 @@ class NoteTakerAgentTest(unittest.TestCase):
             self.assertIn(phrase, rule[:700])
 
 
+def running_out_clocks(source):
+    """Line numbers of `mock.patch.object(<module>.time, "monotonic", ...)` calls whose clock (third argument, `new=` or `side_effect=`) can run out."""
+    def runs_out(value):
+        if isinstance(value, (ast.List, ast.ListComp)):
+            return True
+        if isinstance(value, ast.Call) and getattr(value.func, "id", None) == "iter":
+            return True
+        return any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "next" for n in ast.walk(value))
+
+    return [call.lineno for call in ast.walk(ast.parse(source))
+            if isinstance(call, ast.Call) and ast.unparse(call.func).endswith("patch.object") and len(call.args) >= 2
+            and getattr(call.args[0], "attr", None) == "time" and getattr(call.args[1], "value", None) == "monotonic"
+            and any(runs_out(v) for v in call.args[2:3] + [k.value for k in call.keywords if k.arg in ("side_effect", "new")])]
+
+
+class SharedClockGuardTest(unittest.TestCase):
+    """`<module>.time` is the one shared time module: any other thread's clock read takes a tick from a list (jobs 3260, 3282)."""
+
+    def test_guard_finds_each_running_out_form(self):
+        for side_effect in ("lambda: next(ticks)", "iter([1, 2])", "[1, 2]"):
+            self.assertEqual(running_out_clocks(f'mock.patch.object(a.time, "monotonic", side_effect={side_effect})'), [1])
+        for patch in ('"monotonic", lambda: next(ticks)', '"monotonic", new=lambda: next(ticks)'):
+            self.assertEqual(running_out_clocks(f"mock.patch.object(a.time, {patch})"), [1])
+        self.assertEqual(running_out_clocks('mock.patch.object(a.time, "monotonic", side_effect=lambda: now[0])'), [])
+        self.assertEqual(running_out_clocks('mock.patch.object(a.time, "monotonic", lambda: now[0])'), [])
+
+    def test_no_test_swaps_the_shared_clock_for_ticks_that_run_out(self):
+        found = [f"{p.name}:{line}" for p in sorted(Path(__file__).parent.glob("*.py"))
+                 for line in running_out_clocks(p.read_text(encoding="utf-8"))]
+        self.assertEqual(found, [], "use a fake clock the mocked step advances")
+
+
 if __name__ == "__main__":
     unittest.main()
