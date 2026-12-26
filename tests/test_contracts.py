@@ -2075,6 +2075,9 @@ class Cross:
         manual = ("   - A criterion whose verify step says manual check, browser or DevTools is never human-only: "
                   "verify it yourself as the next bullet says; never leave it for Trevor, and never skip it "
                   "because reviewers, the approver or the e2e run check it later or because of time. "
+                  "Any run a verify step names (a before-edit measurement, a repeated run) is never skipped "
+                  "for time either: run it, in the background when long, and write NOT RUN only for a reason "
+                  "these rules allow. "
                   "A criterion whose verify step starts `rendered by reviewers` is the one exception: do not "
                   "walk it, and write `rendered by reviewers` for it in build.md, never `NOT RUN`.")
         siblings = ("   - When you add a field, setting, enum value or code, grep for every list that names one "
