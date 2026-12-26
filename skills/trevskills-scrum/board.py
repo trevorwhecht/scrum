@@ -282,7 +282,8 @@
                                    Jev's one cached sort (tag_kind); New job step 1d routes an ops kind to lanes/ops.md
   board.py fable-ok <id> <planner|spec-writer|builder>  print the Agent model override (fable) or none: the planner, or
                                    the spec-writer on lane standard (or unset), of a complex job (header `Complex: yes`
-                                   in feature.md, else spec.md; feature.md only for the spec-writer) gets Fable only while fable_state is ok; each such call
+                                   in feature.md, else spec.md; feature.md only for the spec-writer) gets Fable only while
+                                   fable_state is ok; each such call
                                    appends a line to jobs/<id>/fable.log
   board.py spec-models <id>...     run-all: print {"<id>": "<model>"|null} per child, the spec-writer Agent override: fable-ok's
                                    model when not none, else the jev-gate.py spec-model decision (the last one in the
