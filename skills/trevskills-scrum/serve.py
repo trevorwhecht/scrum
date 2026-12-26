@@ -46,6 +46,7 @@ import buildlock  # noqa: E402
 import cloud_runner  # noqa: E402
 import jev  # noqa: E402
 import limit_reset as limit_reset_driver  # noqa: E402  (serve.py has its own limit_reset function)
+import note_queue  # noqa: E402
 import render  # noqa: E402
 import replay  # noqa: E402
 import route  # noqa: E402
@@ -9107,7 +9108,8 @@ def watchdog_tick():
     Then report_hogs lists, never stops, each process outside the scrum over one core for 10+ minutes, for the meter.
     Then shop_reclaim_tick starts a thread that removes finished jobs' worktrees on each due shop Mac (hourly, or at once on a low disk reading).
     4. Window report: window_tick_bg starts one thread (none while the last still runs; job 2100) whose window_tick
-       scores every project's closed usage windows and starts an early digest on a bad one.
+       scores every project's closed usage windows and starts an early digest on a bad one. Then note_tick_bg starts one
+       thread (none while the last still runs; job 3037) whose note_tick files the notes he taught by phone.
     5. Weekly digest: weekly_tick, late in the 7d window while Fable has room.
     6. Pulse: pulse_loop runs pulse_tick on its own 60 s timer thread (job 1429, so a slow step here never delays its
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
@@ -9428,6 +9430,10 @@ def watchdog_tick():
         window_tick_bg()  # job 2100: on its own thread; none while the last still runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: window tick: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        note_tick_bg()  # job 3037: on its own thread; none while the last still runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: note taker: {e}", file=sys.stderr, flush=True)
     try:
         weekly_tick()
     except (Exception, SystemExit) as e:
@@ -9458,6 +9464,156 @@ def window_tick_bg() -> bool:
         finally:
             WINDOW_TICK_LOCK.release()
     return start_bg(WINDOW_TICK_LOCK, WINDOW_TICK_THREADS, "window-tick", run)
+
+
+NOTE_TICK_LOCK = threading.Lock()  # job 3037: held while note_tick_bg's thread runs note_tick; one at a time
+NOTE_TICK_THREADS: list[threading.Thread] = []  # note_tick_bg's threads still alive at the last start (tests join them)
+NOTE_PROCS: dict[str, subprocess.Popen] = {}  # batch id -> the note taker session this serve.py started for it
+NOTE_HOLD: dict[str, str] = {}  # {"why"}: the hold note_tick logged last, so one hold is logged once
+NOTE_SESSION_SECS = 1800  # a note taker session older than this is stopped and its notes queued again
+NOTE_START_SECS = 120  # a claimed batch with no recorded session is one whose start was cut short after this long
+NOTE_PROMPT = ("Read {agent} and follow it: you are that agent, and this is one batch. Batch file: {batch}. Open questions: {questions}. "
+               "Write your plan to {plan}, then run: python3 {cli} apply {plan}")
+
+
+def note_tick_bg() -> bool:
+    """Job 3037: run note_tick on one daemon thread, as window_tick_bg does, so its lock waits and board writes never hold
+    the watchdog. True when it started the thread; False at once while the last one runs. A failure prints
+    `watchdog: note taker: <e>`."""
+    if not NOTE_TICK_LOCK.acquire(blocking=False):
+        return False
+    tick = note_tick
+
+    def run():
+        try:
+            tick()
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: note taker: {e}", file=sys.stderr, flush=True)
+        finally:
+            NOTE_TICK_LOCK.release()
+    return start_bg(NOTE_TICK_LOCK, NOTE_TICK_THREADS, "note-tick", run)
+
+
+def pid_started(pid: int) -> str | None:
+    """The start time ps prints for a live process, "" when it is gone or a zombie, None when ps can't be read."""
+    try:
+        r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
+                           env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.stderr.strip():  # refused (a sandboxed call): unknown, never "gone"
+        return None
+    state, _, start = r.stdout.strip().partition(" ")
+    return "" if state.startswith("Z") else " ".join(start.split())
+
+
+def note_popen(argv, **kw) -> subprocess.Popen:
+    """The one place a note taker session starts (tests replace it)."""
+    if "unittest" in sys.modules:
+        raise OSError("no note taker session starts under unittest")
+    return subprocess.Popen(argv, **kw)
+
+
+def note_session_alive(batch: dict, now: float) -> bool:
+    """Whether the session that took a batch still runs. An unreadable process list counts as running, so no note is
+    filed twice on a guess."""
+    if proc := NOTE_PROCS.get(batch["id"]):
+        return proc.poll() is None
+    if not batch.get("pid"):
+        return now - batch["at"] < NOTE_START_SECS
+    started = pid_started(batch["pid"])
+    return started is None or (started != "" and started == batch.get("started"))
+
+
+def note_taker_room(root, now: float) -> tuple[str | None, str]:
+    """(account, "") to start a note taker session on, or (None, why not yet): the machine, then the account's room."""
+    if why := board.machine_ok(root, claim=True):
+        return None, why
+    account, allowance = board.pick_account(now)
+    if account is None:
+        return None, allowance.reason
+    if why := board.hard_stop(account, now):
+        return None, why
+    return account, ""
+
+
+def note_start(batch: dict, account: str) -> None:
+    """Start one headless haiku session (agents/scrum-note-taker.md) on a claimed batch, in a folder of its own: a
+    headless session can't write under ~/.claude, so its plan goes there and note_filing.py does every write."""
+    cwd = Path(tempfile.mkdtemp(prefix="scrum-notes-"))
+    cli = HERE / "note_filing.py"
+    folder = note_queue.notes_dir()
+    prompt = NOTE_PROMPT.format(agent=board.AGENTS_DIR / "scrum-note-taker.md", batch=folder / "batches" / f"{batch['id']}.json",
+                                questions=folder / "questions.json", plan=cwd / "plan.json", cli=cli)
+    argv = [CLAUDE, "-p", prompt, "--model", "haiku", "--tools", "Read,Grep,Glob,Write,Bash", "--permission-mode", "acceptEdits",
+            "--allowedTools", "Read", "Grep", "Glob", f"Bash(python3 {cli} apply:*)", *board.SLIM_FLAGS]
+    env = board.account_env(next(a for a in board.accounts() if a.name == account))
+    env["CLAUDE_NOTIFIER_DISABLE"] = "1"
+    try:
+        log = folder / "runs" / f"{batch['id']}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "w") as out:
+            proc = note_popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+    except BaseException:
+        shutil.rmtree(cwd, ignore_errors=True)
+        raise
+    NOTE_PROCS[batch["id"]] = proc
+    note_queue.set_session(batch["id"], pid=proc.pid, started=pid_started(proc.pid), cwd=str(cwd))
+
+
+def note_ended(batch: dict, now: float) -> None:
+    """A batch whose session is gone: finish a filing that was cut short, else queue its notes again."""
+    if batch["state"] == "filing":
+        import note_filing  # here, not at the top: it imports mcp_bridge
+        note_filing.finish(batch["id"])
+        board.log_process("Note taker", "finished", batch=batch["id"])
+    else:
+        board.log_process("Note taker", "requeued", batch=batch["id"], notes=note_queue.requeue(batch["id"], now))
+
+
+def note_tick(now: float | None = None) -> None:
+    """Job 3037: file the notes he taught by phone (take_note). One session at a time: while one runs nothing is claimed,
+    and a save he asks for then waits for it. A batch whose session is gone is finished or queued again. Then, when
+    note_queue.due names a reason and the machine and an account have room, claim the whole queue as one batch and start
+    its session. Under unittest it does nothing with SCRUM_NOTES_DIR unset, so no test files his real notes."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_NOTES_DIR"):
+        return
+    now = time.time() if now is None else now
+    running = False
+    for batch in note_queue.unfinished():
+        if note_session_alive(batch, now):
+            running = True
+            if batch.get("pid") and now - batch["at"] > NOTE_SESSION_SECS:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(batch["pid"], signal.SIGTERM)
+                board.log_process("Note taker", "stopped", batch=batch["id"], reason="ran past 30 min")
+            continue
+        note_ended(batch, now)
+    for key, proc in list(NOTE_PROCS.items()):
+        if proc.poll() is not None:  # reaped here, whatever came of its batch
+            del NOTE_PROCS[key]
+            if cwd := note_queue.read_batch(key).get("cwd"):
+                shutil.rmtree(cwd, ignore_errors=True)
+        else:
+            running = True
+    if running or not (why := note_queue.due(now)):
+        return
+    account, held = note_taker_room(HERE, now)
+    if account is None:
+        if NOTE_HOLD.get("why") != held:
+            NOTE_HOLD["why"] = held
+            board.log_process("Note taker", "held", reason=held)
+        return
+    NOTE_HOLD.clear()
+    batch = note_queue.claim()
+    if batch is None:
+        return
+    try:
+        note_start(batch, account)
+    except BaseException:
+        note_queue.requeue(batch["id"], now)
+        raise
+    board.log_process("Note taker", "started", batch=batch["id"], notes=len(batch["notes"]), why=why)
 
 
 def window_tick():

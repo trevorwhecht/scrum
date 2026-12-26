@@ -2993,6 +2993,7 @@ PROCESSES = (
     ("Watchdog", ("timed_step", "watchdog_loop", "login_session_tick"), ()),
     ("Held items", (), ("held.md",)),
     ("Vendor replies", ("reply_tick", "reply_tick_bg"), ("reply-hits.json",)),
+    ("Note taker", ("note_tick", "note_tick_bg"), ()),
     ("Manual checks", ("cmd_manual_add",), ("manual-checks.md",)),
 )
 

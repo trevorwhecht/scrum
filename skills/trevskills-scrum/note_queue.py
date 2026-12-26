@@ -8,6 +8,8 @@ State lives in ~/.claude/trevskills-scrum/notes/ (or SCRUM_NOTES_DIR):
   log.jsonl           one filed change a line: note text, file, before, after, action; an undo adds its own line
 Every read-then-write holds one fcntl lock (.lock in that folder), and each file is replaced whole.
 """
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import json
@@ -16,6 +18,11 @@ import re
 import secrets
 import time
 from pathlib import Path
+
+NOTE_BATCH_COUNT = 10  # this many queued notes are claimed at once
+NOTE_BATCH_CHARS = 1800  # or this many characters of them (scrum_add refuses text over 2,000)
+NOTE_QUIET_SECS = 900  # or once the newest is this old: he stopped talking
+NOTE_RETRY_MAX = 6 * 3600  # the longest wait before notes whose sessions keep dying are tried again
 
 
 def notes_dir() -> Path:
@@ -80,6 +87,33 @@ def enqueue(text: str, source: str = "phone") -> dict:
     return {"id": note["id"], "reply": "queued"}
 
 
+def request_save() -> None:
+    """Trevor said save: the next claim takes the queue without waiting. Kept while a session runs; dropped by due() when
+    nothing is queued."""
+    with locked():
+        write(notes_dir() / "save-request", f"{time.time()}\n")
+
+
+def due(now: float) -> str:
+    """Why the queue is claimed now, or "" when it still waits. There is no longest wait: only a save, the count, the
+    characters or the quiet time. Notes whose sessions keep dying hold it until their own wait ends, except for a save."""
+    with locked():
+        rows, save = _queue(), notes_dir() / "save-request"
+        if not rows:
+            save.unlink(missing_ok=True)
+            return ""
+        if save.exists():
+            return "save asked"
+    if any(r.get("hold", 0) > now for r in rows):
+        return ""
+    if len(rows) >= NOTE_BATCH_COUNT:
+        return f"{len(rows)} notes"
+    if (chars := sum(len(r["text"]) for r in rows)) >= NOTE_BATCH_CHARS:
+        return f"{chars} characters"
+    quiet = now - max(r["at"] for r in rows)
+    return f"quiet for {int(quiet // 60)} min" if quiet >= NOTE_QUIET_SECS else ""
+
+
 def _batch_path(batch_id: str) -> Path:
     if not re.fullmatch(r"[0-9a-z-]+", str(batch_id)):
         raise ValueError(f"no batch {batch_id!r}")
@@ -108,7 +142,40 @@ def claim() -> dict | None:
                  "state": "claimed", "notes": [{**r, "status": "open"} for r in rows]}
         _save_batch(batch)
         write_lines(notes_dir() / "queue.jsonl", [])
+        (notes_dir() / "save-request").unlink(missing_ok=True)
     return batch
+
+
+def unfinished() -> list[dict]:
+    """The batches a session holds (claimed) or left half filed (filing), oldest first."""
+    rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((notes_dir() / "batches").glob("*.json"))]
+    return [b for b in rows if b["state"] in ("claimed", "filing")]
+
+
+def set_session(batch_id: str, **fields) -> None:
+    """Store which process (pid, started, cwd) files this batch."""
+    with locked():
+        _save_batch({**read_batch(batch_id), **fields})
+
+
+def requeue(batch_id: str, now: float) -> int:
+    """Put the notes of a claimed batch whose session is gone back at the front of the queue, once; returns how many.
+    From the second time on they wait NOTE_QUIET_SECS longer each time. The queue is written before the batch, so a
+    crash between the two loses nothing, and a note already back is left as it is."""
+    with locked():
+        batch, rows = read_batch(batch_id), _queue()
+        if batch["state"] != "claimed":
+            return 0
+        ids, texts = {r["id"] for r in rows}, {same(r["text"]) for r in rows}
+        back = []
+        for n in batch["notes"]:
+            tries = n.get("tries", 0) + 1
+            if n["id"] not in ids and same(n["text"]) not in texts:
+                back.append({**{k: n[k] for k in ("id", "text", "source", "at")}, "tries": tries,
+                             "hold": now + min(NOTE_QUIET_SECS * (tries - 1), NOTE_RETRY_MAX)})
+        write_lines(notes_dir() / "queue.jsonl", [*back, *rows])
+        _save_batch({**batch, "state": "requeued"})
+    return len(back)
 
 
 def set_steps(batch_id: str, steps: list[dict], answers: list[str]) -> None:

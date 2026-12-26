@@ -17,6 +17,7 @@ import note_contradiction  # noqa: E402
 import note_filing  # noqa: E402
 import note_queue  # noqa: E402
 import notes  # noqa: E402
+import serve  # noqa: E402
 
 
 class NoteQueueCase(unittest.TestCase):
@@ -377,6 +378,263 @@ class FilingTest(FilingCase):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                 self.assertEqual(note_filing.main(["apply", str(plan)]), code)
             self.assertIn(say, out.getvalue())
+
+
+class NoteTickTest(FilingCase):
+    """serve.note_tick with the clock, the machine gate, the accounts and the session start all faked."""
+    NOW = 1_800_000_000.0
+
+    def setUp(self):
+        super().setUp()
+        self.started, self.alive, self.procs = [], {}, []
+        self.logged, self.hold = [], None
+
+        def popen(argv, **kw):
+            pid = 9000 + len(self.started)
+            self.started.append((argv, kw))
+            self.alive[pid] = "Sat Dec 26 10:00:00 2026"
+            proc = mock.Mock(pid=pid, poll=lambda: None if pid in self.alive else 0)
+            return proc
+        for p in (mock.patch.object(serve.board, "machine_ok", lambda *a, **k: self.hold),
+                  mock.patch.object(serve.board, "pick_account", lambda now: ("main", None)),
+                  mock.patch.object(serve.board, "hard_stop", lambda *a: None),
+                  mock.patch.object(serve.board, "log_process", lambda name, result, **f: self.logged.append((name, result, f))),
+                  mock.patch.object(serve, "pid_started", lambda pid: self.alive.get(pid, "")),
+                  mock.patch.object(serve, "note_popen", popen),
+                  mock.patch.object(serve.os, "killpg", lambda pid, sig: self.alive.pop(pid, None)),
+                  mock.patch.dict(serve.NOTE_PROCS, clear=True), mock.patch.dict(serve.NOTE_HOLD, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, *ages, text="note {}"):
+        """Queue one note per age in seconds, oldest first as given."""
+        for i, age in enumerate(ages):
+            with mock.patch.object(note_queue.time, "time", return_value=self.NOW - age):
+                note_queue.enqueue(text.format(i) if "{" in text else f"{text} {i}")
+
+    def tick(self, later=0):
+        self.ticks = getattr(self, "ticks", 0) + 1  # each tick a little later, so batches sort by when they were claimed
+        now = self.NOW + later + self.ticks / 1000
+        with mock.patch.object(note_queue.time, "time", return_value=now):
+            serve.note_tick(now)
+        return len(self.started)
+
+    def batches(self):
+        return sorted((json.loads(p.read_text()) for p in (self.dir / "batches").glob("*.json")), key=lambda b: b["at"])
+
+    def test_note_tick_waits_for_quiet(self):
+        self.assertEqual(self.tick(), 0)  # an empty queue starts nothing
+        self.put(90_000, 5_000, 899)
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(len(self.queued()), 3)
+        self.assertEqual(self.tick(later=1), 1)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual([n["text"] for n in self.batches()[0]["notes"]], ["note 0", "note 1", "note 2"])
+
+    def test_note_tick_save_request(self):
+        self.put(1)
+        self.assertEqual(self.tick(), 0)
+        note_queue.request_save()
+        self.assertEqual(self.tick(), 1)
+        self.put(0, text="later")
+        self.assertEqual(note_queue.due(self.NOW), "")  # the claim used the request up
+
+    def test_a_save_request_with_nothing_queued_is_dropped(self):
+        note_queue.request_save()
+        self.assertEqual(self.tick(), 0)
+        self.put(1)
+        self.assertEqual(self.tick(), 0)
+
+    def test_note_tick_ten_notes(self):
+        self.put(*[1] * 9)
+        self.assertEqual(self.tick(), 0)
+        self.put(1, text="tenth")
+        self.assertEqual(self.tick(), 1)
+
+    def test_note_tick_char_limit(self):
+        self.put(1, 1, text="x" * 897)  # two notes of 899 characters
+        self.assertEqual(self.tick(), 0)
+        self.put(1, text="")
+        self.assertEqual(sum(len(n["text"]) for n in self.queued()), 1799)
+        self.assertEqual(self.tick(), 0)
+        with mock.patch.object(note_queue.time, "time", return_value=self.NOW):
+            note_queue.enqueue("y")
+        self.assertEqual(self.tick(), 1)
+
+    def test_note_tick_one_session(self):
+        self.put(1000)
+        self.assertEqual(self.tick(), 1)
+        self.put(1, text="later")
+        note_queue.request_save()
+        self.assertEqual(self.tick(), 1)  # the first session still runs
+        self.assertEqual(len(self.queued()), 1)
+        self.apply_open()
+        self.alive.clear()
+        self.assertEqual(self.tick(), 2)  # the save he asked for meanwhile
+        self.assertEqual([n["text"] for n in self.batches()[-1]["notes"]], ["later 0"])
+
+    def apply_open(self):
+        """What the session does: a plan for its batch."""
+        self.b = next(b for b in self.batches() if b["state"] == "claimed")
+        return self.apply(*[[{"outcome": "unclear", "question": f"What is {n['text']}?"}] for n in self.b["notes"]])
+
+    def test_the_session_command(self):
+        self.put(1000)
+        self.tick()
+        argv, kw = self.started[0]
+        self.assertEqual(argv[1], "-p")
+        self.assertIn("agents/scrum-note-taker.md", argv[2])
+        self.assertIn(str(self.dir / "batches" / f"{self.batches()[0]['id']}.json"), argv[2])
+        self.assertIn("note_filing.py apply", argv[2])
+        self.assertEqual(argv[argv.index("--model") + 1], "haiku")
+        self.assertEqual(argv[-3:], ["--strict-mcp-config", "--settings", '{"disableAllHooks": true}'])
+        self.assertTrue(kw["start_new_session"])
+        self.assertEqual(kw["env"]["CLAUDE_NOTIFIER_DISABLE"], "1")
+
+    def test_dead_batch_requeued(self):
+        self.put(1000, 950)
+        self.tick()
+        self.alive.clear()  # the session died before it filed anything
+        self.assertEqual(self.tick(), 2)
+        first, second = self.batches()
+        self.assertEqual((first["state"], second["state"]), ("requeued", "claimed"))
+        self.assertEqual([n["text"] for n in second["notes"]], ["note 0", "note 1"])
+        self.assertEqual(self.tick(), 2)
+        with self.assertRaisesRegex(ValueError, "no plan to finish"):  # the dead session's late filing is refused
+            note_filing.apply({"batch": first["id"], "notes": []})
+
+    def test_a_batch_that_keeps_dying_waits_longer_each_time(self):
+        self.put(*[1000] * 10)
+        self.tick()
+        self.alive.clear()
+        self.assertEqual(self.tick(), 2)
+        self.alive.clear()
+        self.assertEqual(self.tick(), 2)
+        self.assertEqual(self.tick(later=899), 2)
+        self.assertEqual(self.tick(later=900), 3)
+        self.alive.clear()
+        self.assertEqual(self.tick(later=901), 3)
+        note_queue.request_save()  # his own word skips the wait
+        self.assertEqual(self.tick(later=902), 4)
+
+    def test_a_filing_cut_short_is_finished_by_the_tick(self):
+        self.put(1000)
+        self.tick()
+        with mock.patch.object(note_contradiction, "queue_question", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.apply_open()
+        self.assertEqual(self.batches()[0]["state"], "filing")
+        self.alive.clear()
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual(self.batches()[0]["state"], "filed")
+
+    def test_an_unclear_note_is_not_claimed_again(self):
+        self.put(1000)
+        self.tick()
+        self.apply_open()
+        self.alive.clear()
+        self.assertEqual(self.tick(later=5000), 1)
+        self.assertEqual((self.queued(), self.batches()[0]["notes"][0]["status"]), ([], "needs question"))
+
+    def test_a_reused_pid_is_not_the_session(self):
+        self.put(1000)
+        self.tick()
+        serve.NOTE_PROCS.clear()  # serve.py restarted
+        self.alive[9000] = "Sat Dec 26 11:11:11 2026"
+        self.assertEqual(self.tick(), 2)
+
+    def test_an_unreadable_process_list_starts_nothing(self):
+        self.put(1000)
+        self.tick()
+        serve.NOTE_PROCS.clear()  # serve.py restarted
+        with mock.patch.object(serve, "pid_started", lambda pid: None):
+            self.assertEqual(self.tick(), 1)
+        self.assertEqual(self.batches()[0]["state"], "claimed")
+
+    def test_a_claim_cut_short_before_its_session_starts_waits_two_minutes(self):
+        self.put(1000)
+        with mock.patch.object(note_queue.time, "time", return_value=self.NOW):
+            note_queue.claim()
+        self.assertEqual(self.tick(later=119), 0)
+        self.assertEqual(self.tick(later=121), 1)
+
+    def test_a_session_past_its_time_is_stopped(self):
+        self.put(1000)
+        self.tick()
+        self.assertEqual(self.tick(later=1799), 1)
+        self.assertEqual(self.tick(later=1801), 1)
+        self.assertEqual(self.alive, {})
+        self.assertEqual(self.tick(later=1802), 2)
+
+    def test_a_failed_start_puts_the_notes_back(self):
+        self.put(1000)
+        with mock.patch.object(serve, "note_popen", side_effect=OSError("no claude")), self.assertRaises(OSError):
+            self.tick()
+        self.assertEqual([n["text"] for n in self.queued()], ["note 0"])
+
+    def test_a_busy_machine_or_a_full_account_leaves_the_queue_alone(self):
+        self.put(1000)
+        self.hold = "free RAM 3% (< 10%)"
+        self.assertEqual((self.tick(), self.tick()), (0, 0))
+        self.hold = None
+        with mock.patch.object(serve.board, "pick_account", lambda now: (None, mock.Mock(reason="main limited until 12:00"))):
+            self.assertEqual(self.tick(), 0)
+        with mock.patch.object(serve.board, "hard_stop", lambda *a: "7d at 98%"):
+            self.assertEqual(self.tick(), 0)
+        self.assertEqual([r for _, r, _ in self.logged], ["held"] * 3)
+        self.assertEqual(len(self.queued()), 1)
+        self.assertEqual(self.tick(), 1)
+
+    def test_never_the_real_notes_folder(self):
+        self.put(1000)
+        with mock.patch.dict(os.environ):
+            del os.environ["SCRUM_NOTES_DIR"]
+            with mock.patch.object(note_queue, "due", side_effect=AssertionError("read the real queue")):
+                self.assertEqual(self.tick(), 0)
+
+    def test_note_tick_bg_runs_one_at_a_time(self):
+        go, ran = threading.Event(), []
+
+        def slow():
+            ran.append(1)
+            go.wait(30)
+            raise RuntimeError("boom")
+        err = io.StringIO()
+        with mock.patch.object(serve, "note_tick", slow), mock.patch("sys.stderr", err):
+            self.assertTrue(serve.note_tick_bg())
+            self.assertFalse(serve.note_tick_bg())
+            go.set()
+            for t in list(serve.NOTE_TICK_THREADS):
+                t.join(30)
+            self.assertTrue(serve.note_tick_bg())
+            for t in list(serve.NOTE_TICK_THREADS):
+                t.join(30)
+        self.assertEqual(len(ran), 2)
+        self.assertIn("watchdog: note taker: boom", err.getvalue())
+
+
+class SectionTest(unittest.TestCase):
+    def test_a_fenced_hash_is_no_heading(self):
+        lines = ["## Ink", "- red", "```", "# a comment", "```", "- blue", "", "## Mesh", "- 156"]
+        self.assertEqual(note_filing.section_of(lines, heading="Ink"), ("Ink", 5))
+        self.assertEqual(note_filing.section_of(lines, line="- blue"), ("Ink", 5))
+        self.assertEqual(note_filing.section_of(lines, heading="a comment"), ("", 0))
+
+
+class CutShortTest(FilingCase):
+    def test_a_pick_is_asked_once(self):
+        self.batch("blue ink takes 2 maybe")
+        with mock.patch.object(note_queue, "log_change", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.apply([self.clash(heavy=True)])
+        root = self.repo / "scrum"
+        board.cmd_abort(root, self.jobs()[0]["id"], requeue=False)  # he kept the old line before the filing was finished
+        note_filing.finish(self.b["id"])
+        self.assertEqual([j["stage"] for j in self.jobs()], ["aborted"])
+
+    def test_two_facts_never_change_one_line(self):
+        self.batch("red ink flashes 40 s", "red ink needs 156 mesh")
+        with self.assertRaisesRegex(ValueError, "one line that says both"):
+            self.apply([self.detail()], [self.detail("- Red ink: 2 passes, 156 mesh")])
+        self.assertEqual(self.jobs(), [])
 
 
 if __name__ == "__main__":
