@@ -5377,14 +5377,46 @@ def _median(values):
     return statistics.median(known) if known else None
 
 
+def _split_date(split: str | None, boards):
+    """The split date: split itself, else the date of the earliest job on any board whose feature.md has a `Size:`
+    header; None when there is neither."""
+    if split is not None:
+        try:
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", split):
+                return date.fromisoformat(split)
+        except ValueError:
+            pass
+        raise SystemExit(f"size-report: --split must be YYYY-MM-DD, got '{split}'")
+    import task_size
+    dates = []
+    for _, scrum, jobs in boards:
+        for job_id, job in jobs.items():
+            try:
+                text = (scrum / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if header_in(text, "Size", task_size.SIZES) and (day := _job_date(scrum, job_id, job)):
+                dates.append(day)
+    return min(dates, default=None)
+
+
+def _job_date(scrum, job_id, job):
+    """The local date of the job's feature.md mtime, else of its updatedAt; None with neither."""
+    at = _mtime(scrum / "jobs" / job_id / "feature.md") or _epoch(job.get("updatedAt"))
+    return date.fromtimestamp(at) if at else None
+
+
 def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, now: float | None = None) -> str:
     """The 30-day size report as plain text: per size (task_size.job_size) the done jobs of every registered project."""
     import task_size  # here, not at the top: task_size imports board
     now = time.time() if now is None else now
     since = now - SIZE_REPORT_DAYS * 86400
+    boards = _size_report_boards()
+    cut = _split_date(split, boards)
+    later = lambda day: cut is not None and day is not None and day >= cut
     costs = cost_by_job(transcript_tokens(since, now))
     rows = []  # (size, after the split?, wait secs, run secs, tokens)
-    for name, scrum, jobs in _size_report_boards():
+    for name, scrum, jobs in boards:
         stalls, waits, human, queue = _question_spans(scrum, jobs)
         for job_id, job in jobs.items():
             at = _epoch(job.get("updatedAt"))
@@ -5396,13 +5428,13 @@ def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, 
             wait = secs["queue"]
             run = None if secs["wall"] is None or wait is None else max(secs["wall"] - wait - (secs["human"] or 0), 0)
             tokens = costs.get(name, {}).get(job_id, (None, 0))[0]
-            rows.append((task_size.job_size(scrum, job_id), False, wait, run, tokens))
+            rows.append((task_size.job_size(scrum, job_id), later(_job_date(scrum, job_id, job)), wait, run, tokens))
         for line in _json_lines(scrum / "direct-runs.jsonl"):
             at, seconds = _epoch(line.get("at")), line.get("seconds")
             if line.get("ok") is False or at is None or at < since or not is_num(seconds):
                 continue
-            rows.append(("direct", False, 0, seconds, 0))
-    lines = [f"Job size report: since {date.fromtimestamp(since)}, split none"]
+            rows.append(("direct", later(date.fromtimestamp(at)), 0, seconds, 0))
+    lines = [f"Job size report: since {date.fromtimestamp(since)}, split {cut or 'none'}"]
     for size in task_size.SIZES:
         lines += ["", f"{size:<16}{'before':>12}{'after':>12}"]
         cols = [[r for r in rows if r[0] == size and r[1] is after] for after in (False, True)]

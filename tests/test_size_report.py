@@ -26,7 +26,7 @@ class Base(unittest.TestCase):
             os.environ.pop(name, None)
         os.environ["SCRUM_REGISTRY"] = str(self.tmp / "projects.json")
         os.environ["SCRUM_TRANSCRIPTS"] = str(self.tmp / "transcripts")
-        self.now = time.time()
+        self.now = int(time.time())  # run log names carry whole seconds
         self.boards = {}
         self.dir = self.tmp / "own" / "scrum"
         self.add_project("alpha")
@@ -43,7 +43,7 @@ class Base(unittest.TestCase):
     def iso(self, epoch):
         return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
 
-    def job(self, job_id, ask="Size: build\nThing", project="alpha", ago=1.0, wait=None, run=None, tokens=None, **entry):
+    def job(self, job_id, ask="Thing", project="alpha", ago=1.0, wait=None, run=None, tokens=None, **entry):
         """A done job ended `ago` days back; with wait and run (secs) its feature.md and start log say so."""
         scrum = self.tmp / project / "scrum"
         done = self.now - ago * DAY
@@ -137,7 +137,7 @@ class TimingTest(Base):
         self.job("1-a", wait=60, run=120, tokens=1000)
         self.job("2-b", wait=120, run=600, tokens=3000)
         self.job("3-c", wait=30, run=45, tokens=20000, ago=2)
-        self.job("4-h", "Size: quick\nx", wait=600, run=900)
+        self.job("4-h", "check x", wait=600, run=900)
         questions = self.tmp / "alpha" / "scrum" / "questions.log"
         done = self.now - DAY
         with questions.open("w") as f:  # asked for 300 s of the 900, inside 4-h
@@ -174,6 +174,52 @@ class TimingTest(Base):
         self.assertEqual(self.row(out, "direct", "median wait"), ("0s", "-"))
         self.assertEqual(self.row(out, "direct", "median run"), ("6s", "-"))
         self.assertEqual(self.row(out, "direct", "median tokens"), ("0", "-"))
+
+
+class SplitTest(Base):
+    def day(self, ago):
+        return datetime.fromtimestamp(self.now - ago * DAY).strftime("%Y-%m-%d")
+
+    def test_split_flag(self):
+        self.job("1-a", ago=10)
+        self.job("2-b", ago=3)
+        self.job("3-c", ago=1)
+        (self.tmp / "alpha" / "scrum" / "direct-runs.jsonl").write_text(
+            json.dumps({"at": self.iso(self.now - 3 * DAY), "seconds": 2, "ok": True}) + "\n")
+        out = self.report(split=self.day(3))
+        self.assertIn("split " + self.day(3), out.splitlines()[0])
+        self.assertEqual(self.table(out)["build", "jobs"], ("1", "2"))
+        self.assertEqual(self.table(out)["direct", "jobs"], ("-", "1"))
+
+    def test_split_default_earliest_size_header(self):
+        self.add_project("beta")
+        self.job("1-a", ago=10, ask="x")
+        self.job("2-b", ago=5, ask="Size: huge\nx")
+        self.job("3-c", ago=4, ask="Size: quick\nx", project="beta")
+        self.job("4-d", ago=2, ask="Size: quick\nx")
+        self.job("5-e", ago=6, ask="Size: build\nx", stage="aborted", project="beta")
+        out = self.report()
+        self.assertIn("split " + self.day(6), out.splitlines()[0])
+        self.assertEqual(self.table(out)["quick", "jobs"], ("-", "2"))
+
+    def test_split_date_is_feature_mtime_not_updated(self):
+        self.job("1-a", ago=1, wait=3 * DAY, run=1)
+        self.assertEqual(self.table(self.report(split=self.day(2)))["build", "jobs"], ("1", "-"))
+
+    def test_split_none_leaves_after_empty(self):
+        self.job("1-a", ask="x", wait=60, run=60, tokens=100)
+        out = self.report()
+        self.assertIn("split none", out.splitlines()[0])
+        t = self.table(out)
+        self.assertEqual([v[1] for v in t.values()], ["-"] * 12)
+        self.assertEqual(t["build", "jobs"], ("1", "-"))
+
+    def test_split_bad_date(self):
+        for bad in ("2026-13-01", "2026-1-5", "20260105", "soon", ""):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit) as e:
+                    self.report(split=bad)
+                self.assertEqual(str(e.exception), "size-report: --split must be YYYY-MM-DD, got " + repr(bad))
 
 
 if __name__ == "__main__":
