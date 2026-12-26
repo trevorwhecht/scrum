@@ -3308,7 +3308,8 @@ def write_processes(root, digest_id):
     cutoff, its process is the entry's name and its result a string; a run whose `repo` resolves to another checkout
     than root's parent is left out (no repo: every project's). Runs: the count by result (most first, ties by name),
     false alarms (a fail whose string head a later counted pass of the same process has), and the time from numeric
-    `secs` (whole minutes), then the PROCESSES_NEWEST newest lines, newest first. Files: a plain path is missing,
+    `secs` (whole minutes), then the PROCESSES_NEWEST newest lines, newest first, then for each result with none
+    among them its 3 slowest runs by `secs`. Files: a plain path is missing,
     changed since the last digest (mtime at or after the cutoff, or no cutoff) or unchanged; a glob lists its changed
     matches relative to root, sorted, PROCESSES_NEWEST at most."""
     since = _pulse_since(root, digest_id)
@@ -3338,7 +3339,12 @@ def write_processes(root, digest_id):
             if secs:
                 line += f" · time: {round(sum(secs) / 60)} min total, longest {round(max(secs) / 60)} min"
             out.append(line)
-            for l in reversed(mine[-PROCESSES_NEWEST:]):
+            newest = mine[-PROCESSES_NEWEST:]
+            slowest = []  # digest 044: a result with no newest line still shows its 3 slowest runs
+            for r in sorted(counts.keys() - {l["result"] for l in newest}):
+                slowest += sorted((l for l in mine if l["result"] == r and is_num(l.get("secs"))),
+                                  key=lambda l: -l["secs"])[:3]
+            for l in newest[::-1] + slowest:
                 rest = " ".join(f"{k}={show(v)}" for k, v in l.items() if k not in ("t", "process", "result"))
                 out.append(f"- {_iso(l['t'], 'minutes')} {l['result']}" + (f" {rest}" if rest else ""))
         else:
@@ -5077,7 +5083,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     for g, sp in real.items():
         sp = sorted(sp)
         others = [x for h, v in real.items() if h != g for x in v]
-        gaps = [(a[1], b[0]) for a, b in zip(sp, sp[1:]) if b[0] > a[1]
+        gaps = [(a[1], b[0]) for a, b in zip(sp, sp[1:]) if 0 < b[0] - a[1] <= 3600  # job 1814: hits days apart
                 and not any(c < b[0] and d > a[1] for c, d in others)]  # hits just over GATE_HELD_GAP_SECS apart (2387)
         if gaps:
             bridged[g] = gaps
