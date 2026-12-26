@@ -10631,6 +10631,16 @@ print("stub err", file=sys.stderr)
                          f"{os.cpu_count()} cores (> 300%); the shop Mac takes it when a worker has room, else it starts "
                          "here once this Mac's guard clears")
 
+    def test_spawn_pace_light_start_passes_cpu_load(self):
+        """Job 3173: a pace-light start is not held on CPU load; memory pressure still holds it."""
+        job_id = self.hot_job()
+        with mock.patch.dict(os.environ, SCRUM_VM_PRESSURE="2", SCRUM_FREE_RAM="30"), self.assertRaises(board.HeldStart):
+            board.spawn(self.root, job_id, "start", "/p start", pace_light=True)
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"):
+            proc, log = board.spawn(self.root, job_id, "start", "/p start", model="sonnet", pace_light=True)
+        proc.wait(timeout=self.WAIT_S)
+        self.assertTrue(log.endswith(f"-start-{job_id}.log"), log)
+
     def test_pin_main_only(self):
         """Job 3106: an untagged job naming a main-only term is stored as main; a tagged or headed one, and one naming
         no term, stay as they are."""
