@@ -3411,6 +3411,14 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.jobs()[1]["title"], "L" * 59 + "…")
         self.assertTrue((self.root / "backlog.md").read_text().startswith("# Backlog\n- [ ] Blocked {needs #aaaa}\n"))
 
+    def test_cloud_claim_skips_a_live_chat_item(self):
+        """Job 3290: an interview needs a chat, so its line stays open and the next item is claimed."""
+        ask = "Ask Trevor each gap one at a time"
+        self.cloud_backlog([(ask, ["a.py"]), ("Beta", ["a.py"])])
+        out = board.cmd_cloud_claim(self.root, 1)
+        self.assertEqual(out, {"claimed": [{"id": "001-beta", "feature": "Beta"}]})
+        self.assertEqual((self.root / "backlog.md").read_text(), f"# Backlog\n- [ ] {ask}\n- [x] Beta → 001-beta\n")
+
     def test_cloud_claim_skips_item_parked_on_human_setup(self):
         self.root.mkdir(parents=True)
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] Parked {setup: add the API key}\n- [ ] Free\n")
@@ -15770,6 +15778,30 @@ class SimpleFitTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("An 'Ask Trevor' line in feature.md stops the job\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
 
+    def test_needs_live_chat(self):
+        """Job 3290: an unanswered `Ask Trevor ... one at a time` request is a conversation, which needs a chat."""
+        line = ("Ask Trevor each OPEN: line in global/skills/trevskills-screenprint/onboarding.md one at a time, the ink "
+                "conflicts included, and replace each with his answer. (from 418-kind-ops-finalize-the-new-employee-onboa)")
+        for text in (line + "\n", "Fill the gaps. Ask Trevor each gap ONE AT A TIME.\n", "- Ask Trevor each gap One at a time\n"):
+            self.assertTrue(board.needs_live_chat(text), text)
+        for text in ("Ask Trevor which TTL to use.\n",
+                     line + "\n\n## Q&A\n- Q: the ink conflict\n  A: plastisol wins\n",
+                     'Evidence: job 422 says "Ask Trevor each OPEN: line in onboarding.md one at a time".\n',
+                     "Review the drafts one at a time.\n",
+                     "Ask Trevor which TTL to use.\nThen review the drafts one at a time.\n"):
+            self.assertFalse(board.needs_live_chat(text), text)
+
+    def test_simple_fit_flags_live_chat(self):
+        """Job 3290: an interview request never fits, whatever its points, Lane line or paths; a promoted job is not re-flagged."""
+        self.points(1)
+        ask = "Ask Trevor each gap one at a time.\n"
+        want = {"fit": False, "why": "feature.md asks Trevor questions one at a time", "live_chat": True}
+        for text in (ask, ask + "Lane: simple\n", ask + "Edit .claude/settings.json.\n"):
+            (self.jd / "feature.md").write_text(text)
+            self.assertEqual(self.fit(), want, text)
+        board.cmd_set(self.root, self.job, ["lane=fast"])
+        self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
+
     def test_spec_question_ask_parks_needs_human(self):
         board.cmd_set(self.root, self.job, ["stage=spec"])
         with mock.patch.object(board, "play"):  # the B ask command line, as lanes/stops.md Spec question runs it
@@ -23432,6 +23464,19 @@ class LegacyLilguyLaneTest(unittest.TestCase):
         self.assertEqual(old.stdout, new.stdout)
         self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "backlog item is 1 point")
         self.assertFalse((self.jd / "lilguy-fit.json").exists())
+
+    def test_shop_excluded_live_chat_job(self):
+        """Job 3290: an interview never goes to the shop or cloud, a quick job included, until its `## Q&A` is there."""
+        ask = "Ask Trevor each gap one at a time.\n"
+        self.feature(ask)
+        job = {"id": self.id}
+        with mock.patch.object(board, "quick_job", return_value=True):
+            self.assertTrue(board.shop_excluded(self.root, job, []))
+        with mock.patch.object(board, "shop_project_excluded", return_value=False):
+            self.assertEqual(board.main_only_reason(self.root, self.id), "it asks Trevor questions one at a time")
+        self.feature(ask + "\n## Q&A\n- Q: gap one\n  A: yes\n")
+        self.assertIsNone(board.shop_never(self.root, job, (self.jd / "feature.md").read_text()))
+        self.assertFalse(board.shop_excluded(self.root, job, []))
 
     def test_shop_excluded_reads_a_pinned_lilguy_header(self):
         self.feature("Tweak the label\nLane: lilguy\n\n## Notes\nbody\n")

@@ -1242,7 +1242,7 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     beyond reading its spec, it runs under the lock), pins `Lane: bigboy` (job 2486: header_in over feature_text(item
     text), else over its pre-written spec, as job_lane reads feature.md then spec.md; left for the local planner, it
     reserves no files and takes no cloudSpec slot) or `Lane: task` (job 2976: the Lilguy lane runs only on the main
-    Mac, reserving nothing), has no pre-written spec with readable Likely files,
+    Mac, reserving nothing), needs_live_chat (job 3290, reserving nothing), has no pre-written spec with readable Likely files,
     or shares a Likely file with an item claimed in this call or with a board job in stage cloud or build, or in stage spec
     carrying cloudClaim (claimed here, not yet moved to cloud). Such a job with no readable Likely files may touch
     anything, so it blocks every item, except (job 2131) a cloudSpec job (its spec is still being written in the cloud)
@@ -1280,6 +1280,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             text = spec.read_text(encoding="utf-8") if spec.is_file() else ""
             if (header_in(feature_text(item["text"]), "Lane", LANES) or header_in(text, "Lane", LANES)) in ("bigboy", "task"):
                 continue  # job 2486: no planner in the cloud; a local run claims it and splits it; job 2976: a task runs on the main Mac
+            if needs_live_chat(feature_text(item["text"])):  # job 3290: a cloud session has no chat
+                continue
             files = likely_files(text) if spec.is_file() else set()
             bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
             named = ({full_path(Path(root).parent, p, tracked) for p in prose_paths(item["text"]) if "/" in p}
@@ -7348,6 +7350,14 @@ def _request_text(feature_text: str) -> str:
     return re.sub(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", "", feature_text)
 
 
+def needs_live_chat(text: str) -> bool:
+    """Job 3290: True when `text` (a feature.md) has no `## Q&A` and an ASK_TREVOR_RE sentence is followed on its line by
+    `one at a time`: an interview, which only a session that can chat with Trevor can run."""
+    request = _request_text(text)
+    return not re.search(r"^## Q&A", text, re.M) and any(
+        re.search(r"one at a time", request[m.end():].split("\n", 1)[0], re.I) for m in ASK_TREVOR_RE.finditer(request))
+
+
 def _simple_tracked(repo: Path) -> list[str]:
     """The repo's `git ls-files` paths; empty when repo has no .git, git fails or times out (30 s)."""
     if not (repo / ".git").exists():
@@ -8015,9 +8025,12 @@ def simple_item_held(now=None) -> bool:
 
 def shop_never(root, job: dict, feature: str) -> str | None:
     """Why shop_excluded always refuses the job, with no hold that can end: its feature.md text `feature` names a
-    digest's proposals.json, or it is a task job (job_lane task: the Lilguy lane, job 2976). None for neither."""
+    digest's proposals.json, it needs_live_chat (job 3290), or it is a task job (job_lane task: the Lilguy lane, job
+    2976). None for none of these."""
     if DIGEST_PROPOSALS_RE.search(feature):
         return "it expands a digest's proposals"
+    if needs_live_chat(feature):
+        return "it asks Trevor questions one at a time"
     return "task jobs run only here" if job_lane(root, job) == "task" else None
 
 
@@ -8067,8 +8080,8 @@ def main_only_reason(root, job_id: str) -> str | None:
 
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
-    """A job shop dispatch never takes: a feature.md naming a digest proposals.json, or a task job (job_lane task:
-    the Lilguy lane), always; or, unless it is a
+    """A job shop dispatch never takes: a feature.md naming a digest proposals.json or one that needs_live_chat, or
+    a task job (job_lane task: the Lilguy lane), always; or, unless it is a
     quick job (quick_job, job 3106), simple as the local
     simple route takes it (board lane, `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
@@ -8164,8 +8177,9 @@ def _job_points(root, job_id: str, items=None) -> int | None:
 
 
 def _simple_verdict(root, job_id: str) -> dict:
-    """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md or spec.md names a
-    repo-relative `.claude/` path (CLAUDE_DIR_RE) or an is_outside_claude_path file, nor one whose feature.md asks Trevor a question (ASK_TREVOR_RE)
+    """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md needs_live_chat (adds
+    "live_chat": True), nor one whose feature.md or spec.md names a repo-relative `.claude/` path (CLAUDE_DIR_RE),
+    nor one whose feature.md names an is_outside_claude_path file or asks Trevor a question (ASK_TREVOR_RE)
     with no `## Q&A`; then a feature.md header `Lane:` line decides (simple
     fits, any other lane doesn't); then a request starting `Critical:` refuses; then a SIMPLE_HARD_STOP_RE word in feature.md, or a simple_estimate over
     SIMPLE_MAX_LINES / SIMPLE_MAX_FILES, refuses; else fit when tiny by 1 backlog point, by Jev, by naming a file, by 2
@@ -8176,10 +8190,12 @@ def _simple_verdict(root, job_id: str) -> dict:
         return {"fit": False, "why": f"already on {lane} lane"}
     folder = Path(root) / "jobs" / job_id
     feature = folder / "feature.md"
+    raw_feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
+    if needs_live_chat(raw_feature):  # job 3290: New job parks it for a Terminal window before any agent
+        return {"fit": False, "why": "feature.md asks Trevor questions one at a time", "live_chat": True}
     for f in (feature, folder / "spec.md"):
         if f.is_file() and CLAUDE_DIR_RE.search(f.read_text(encoding="utf-8", errors="replace")):
             return {"fit": False, "why": "names a .claude/ path"}
-    raw_feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
     text = _request_text(raw_feature)
     if names_outside_claude_path(text, Path(root).resolve().parent):
         return {"fit": False, "why": "names a ~/.claude file outside the repo"}

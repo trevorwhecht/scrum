@@ -1551,9 +1551,9 @@ class ShopTickTest(unittest.TestCase):
         terms = mock.patch.object(self.board, "main_only_terms", return_value=[])  # the real notes list `Kind: ops-data` as main-only
         terms.start()
         self.addCleanup(terms.stop)
-        root = self.project("mm", self.runall({"id": "043-a", "feature": "Kind: ops-data\nTidy the vendor sheet\n"}))
+        self.project("mm", self.runall({"id": "043-a", "feature": "Kind: ops-data\nTidy the vendor sheet\n"}))
         self.assertEqual(self.tick(), self.started("043-a"))
-        root = self.project("mm", self.runall({"id": "044-b", "feature": "Fix the board layout\n"}))
+        self.project("mm", self.runall({"id": "044-b", "feature": "Fix the board layout\n"}))
         self.assertEqual(self.tick(), self.started("044-b"))
 
     def test_stale_tunnel_gate_names_reason(self):
@@ -2980,7 +2980,7 @@ class ShopTickTest(unittest.TestCase):
         for why in ("abort", "brought home"):
             with self.subTest(why):
                 self.serve.CLOUD_LAST.clear()
-                path = self.seed_limit("mac2", 3)
+                self.seed_limit("mac2", 3)
                 root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa",
                                            "worker": "mac2"}])
                 self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
@@ -3416,7 +3416,8 @@ class ShopTickTest(unittest.TestCase):
     def test_new_work_skips_items_the_shop_never_takes(self):
         root = self.project("mm", [], AUTO)
         skipped = ["Lane: simple, fix the typo {p:5}", "Apply scrum/digests/012/proposals.json {p:5}",
-                   "Tiny spec fix {p:5}", "Fix the mac thing. Runs on: main. {p:5}"]
+                   "Tiny spec fix {p:5}", "Fix the mac thing. Runs on: main. {p:5}",
+                   "Ask Trevor each gap one at a time {p:5}"]
         self.backlog(root, *skipped, "Fix the gadget {p:3}",
                      specs={"Tiny spec fix": "# Spec\nLane: simple\n\n## Likely files\n- `src/z.py`\n"})
         self.assertEqual(self.tick(), (True, "shop: mm: 001-fix-the-gadget: started on shopmac (pid 4242, account owa)\n", ""))

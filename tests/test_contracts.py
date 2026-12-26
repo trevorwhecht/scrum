@@ -3123,6 +3123,17 @@ class Cross:
         step3 = newjob[newjob.index("3. **Spec:**"):ask]
         self.assertIn("no `Hard stops:` line, and no `Ask Trevor` sentence, spawn no spec writer:", step3)
 
+    def test_live_chat_job_parks_before_the_spec(self):
+        """Job 3290: a one-at-a-time interview parks for a Terminal window; SPEC_QUESTION keeps auto-answer off it."""
+        newjob = self.lane("newjob")
+        step3 = newjob[newjob.index("3. **Spec:**"):newjob.index("3b. **Ask Trevor:**")]
+        for phrase in ("`live_chat: true`, spawn no spec writer or builder (even with a pre-written spec.md)",
+                       "B ask $ID 'Before the spec: this job asks you questions one at a time, so it needs a live chat. "
+                       "Open it in a Terminal window?' --a \"Run it in a Terminal window=simple $ID\" "
+                       "--b \"Remove this job=abort $ID --cascade\" --title SPEC_QUESTION --recommend a "
+                       "'only a Terminal window can chat with you'` and stop"):
+            self.assertIn(phrase, step3, phrase)
+
     def test_spec_writer_documents_followup_mode(self):
         text = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
         for phrase in ("**Follow-up mode.**", "followups/", "Backlog: new", "Backlog: update", "Item:", "BACKLOG",
@@ -3959,7 +3970,7 @@ class Cross:
                 self.assertTrue(board.ASK_COMMAND_RE.fullmatch(command), f"{command!r} in {span}")
             if span.endswith("--title DATA_RUN"):  # Datafix ask: nothing has run, so it recommends no option (job 1702)
                 continue
-            self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
+            self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check'|a 'only a Terminal window can chat with you')$")
             self.assertEqual(span.count("--recommend"), 1, span)
         text = self.rules()
         self.assertIn("**Every stop is a closed question.** A job goes needs-human only through `B ask`", text)
@@ -3999,7 +4010,7 @@ class Cross:
             if span.endswith("--title DATA_RUN"):  # Datafix ask: no recommended option (job 1702)
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
-            self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check')$")
+            self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check'|a 'only a Terminal window can chat with you')$")
         self.assertEqual(len(board.STOP_TITLES), 30)
         self.assertIn("PICK", board.STOP_TITLES)
         self.assertIn("CONFIRM", board.STOP_TITLES)  # job 3087: one card per {confirm:} tag question
