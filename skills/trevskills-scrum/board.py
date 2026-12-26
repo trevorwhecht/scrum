@@ -11003,6 +11003,35 @@ def light_job(root, job: dict, project_light=None) -> bool:
         or _ask_only_ops_data(root, job)
 
 
+DOC_SUFFIXES = (".md", ".mdx", ".txt")  # files that are docs only: pace_light, and serve.cpu_exempt (job 1866)
+
+
+def pace_light(root, job: dict) -> bool:
+    """True when the job is token-heavy and CPU-light (job 3173): a light_job, an ops-content job (board `kind`, else
+    feature.md's `Kind:` line), one whose Likely files (child_files) are all DOC_SUFFIXES, one with a queued review or
+    approve launch, or one whose last `low-cpu` jev.log line says yes. No network call; False with no id or no folder,
+    and on any unreadable file."""
+    if not job.get("id") or not (Path(root) / "jobs" / str(job["id"])).is_dir():
+        return False
+    folder = Path(root) / "jobs" / str(job["id"])
+    try:
+        if light_job(root, job):
+            return True
+        feature = folder / "feature.md"
+        kind = job.get("kind") or (ops_kind(feature.read_text(encoding="utf-8", errors="replace"))
+                                   if feature.is_file() else None)
+        if kind == "ops-content":
+            return True
+        files = child_files(Path(root) / "jobs", str(job["id"]))
+        if files and all(f.lower().endswith(DOC_SUFFIXES) for f in files):
+            return True
+        if (job.get("queued_launch") or {}).get("stage") in ("review", "approve"):
+            return True
+        return low_cpu_answer(root, str(job["id"])) is True
+    except (OSError, ValueError, SystemExit):
+        return False
+
+
 HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac.
 #                   Job 3138: the start and no-file value of heavy_limit, which serve.py's mac_limit_tick moves
 HEAVY_PER_MAC_MAX = 4  # job 3138: the highest heavy_limit climbs to (the shop's most, shop.AUTO_CEILING // 2)

@@ -303,19 +303,16 @@ def net_down():
     return down
 
 
-DOC_SUFFIXES = (".md", ".mdx", ".txt")  # a fast job whose Likely files all end so is docs only (job 1866)
-
-
 def cpu_exempt(root, job):
     """A fast or debug job (board.job_lane) whose Likely files (board.child_files) are all tests or exactly one file,
-    or a fast job whose Likely files all end in DOC_SUFFIXES (job 1866), while board.live_sessions() is under
+    or a fast job whose Likely files all end in board.DOC_SUFFIXES (job 1866), while board.live_sessions() is under
     board.session_limit() (job 3138: this Mac's adaptive limit): small enough that spawn's CPU launch gate and
     cpu_queue wait let it through (idle_claim's machine_ok gate does not). The RAM gate still holds it."""
     lane = board.job_lane(root, job)
     if lane not in ("fast", "debug"):
         return False
     files = board.child_files(Path(root) / "jobs", job["id"])
-    docs = lane == "fast" and all(f.lower().endswith(DOC_SUFFIXES) for f in files)
+    docs = lane == "fast" and all(f.lower().endswith(board.DOC_SUFFIXES) for f in files)
     return bool(files) and (len(files) == 1 or docs or all(map(board.is_test_path, files))) \
         and board.live_sessions() < board.session_limit()
 
