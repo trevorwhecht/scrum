@@ -23350,6 +23350,11 @@ class TaskLaneTest(unittest.TestCase):
         self.assertIsNone(board.merge_refusal(job))
         self.assertFalse(board.simple_in_checkout(job))
         self.assertEqual(board.merge_refusal({"id": self.id, "lane": "fast"}), board.NO_PR_REFUSAL)
+        stuck = {"id": self.id, "stage": "spec", "stalled": "2026-01-01T00:00:00Z"}  # job 3265: callers pass root too
+        self.assertTrue(board.resume_waits(stuck, {}))
+        self.assertFalse(board.resume_waits(stuck, {}, self.root))
+        self.assertEqual(board.resume_first([stuck]), 1)
+        self.assertEqual(board.resume_first([stuck], self.root), 0)
 
     def test_set_lane_task_and_done_without_pr(self):
         board.cmd_set(self.root, self.id, ["lane=task"])
