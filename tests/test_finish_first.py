@@ -18,6 +18,7 @@ os.environ["SCRUM_CPU_LOAD_PCT"] = "1"
 os.environ["SCRUM_NET_UP"] = "1"  # the network lookup passes unless a test says so; no test resolves api.anthropic.com
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
 os.environ["SCRUM_SWAP_LOG"] = os.path.join(tempfile.mkdtemp(), "swap.json")
+os.environ["SCRUM_HELD_INLINE"] = "1"  # note_held writes in line, as tests/test_serve.py sets
 os.environ["SCRUM_PS"] = os.devnull
 os.environ["SCRUM_IDLE_CLEANUP"] = "0"
 os.environ.setdefault("SCRUM_PULSE", os.path.join(tempfile.mkdtemp(), "pulse.log"))
