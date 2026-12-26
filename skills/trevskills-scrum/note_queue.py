@@ -242,7 +242,7 @@ def undo(change_id, log_path=None) -> dict:
             raise ValueError(f"no change {change_id!r} in the log")
         if any(r.get("undo") == change_id for r in rows):
             raise ValueError("that change was already undone")
-        if row["action"] not in ("saved", "updated") or not row["after"]:
+        if row["action"] == "already had it" or not row["after"]:
             raise ValueError("that note changed nothing, so there is nothing to undo")
         found = swap_line(Path(row["file"]), row["after"], row["before"])
         if found != 1:

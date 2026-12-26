@@ -410,8 +410,14 @@ def write(path, text):
         raise ToolError(f"could not write {shown(path)} ({e.__class__.__name__}); ask again to finish the save")
 
 
+def same_subject(title, description, name, other_title, other_description):
+    """Whether a new note's title or description matches another note's (mcp_bridge.matches)."""
+    return (mcp_bridge.matches(title, f"{other_title} {name}")
+            or mcp_bridge.matches(description, f"{other_description} {other_title}"))
+
+
 def same_topic(folder, idx, title, description):
-    """The memory notes in `folder` whose title or description matches the new note's (mcp_bridge.matches)."""
+    """The memory notes in `folder` whose title or description matches the new note's (same_subject)."""
     titles = dict((m.group(2), m.group(1)) for m in re.finditer(r"^\s*[-*]\s*\[([^\]]*)\]\(([^)]+)\)", idx, re.M))
     out = []
     for f in claude_map.entries(folder):
@@ -419,7 +425,7 @@ def same_topic(folder, idx, title, description):
             continue
         fm = claude_map.frontmatter(claude_map.read(f) or "")
         t, d = titles.get(f.name, ""), fm.get("description", "")
-        if mcp_bridge.matches(title, f"{t} {fm.get('name') or f.stem}") or mcp_bridge.matches(description, f"{d} {t}"):
+        if same_subject(title, description, fm.get("name") or f.stem, t, d):
             out.append({"name": f.stem, "path": shown(f), "title": t, "description": d})
     return out
 
@@ -435,8 +441,9 @@ def locked(folder):
         os.close(fd)
 
 
-def save(name, fact, title="", description="", type="", replace="", force=False):  # noqa: A002 - the tool's field name
-    """Save `fact` as the memory note `name` in the home memory folder and list it in MEMORY.md; returns the reply."""
+def save(name, fact, title="", description="", type="", replace="", force=False, dry=False):  # noqa: A002 - the tool's field name
+    """Save `fact` as the memory note `name` in the home memory folder and list it in MEMORY.md; returns the reply.
+    `dry` runs every refusal and writes nothing (note_filing.py checks a whole plan before its first write)."""
     if not isinstance(name, str) or not NAME.fullmatch(name) or name == "memory":
         raise ToolError("name takes 1 to 80 of a-z, 0-9, _ and -, and is never memory")
     fact = fact.strip() if isinstance(fact, str) else ""
@@ -477,6 +484,8 @@ def save(name, fact, title="", description="", type="", replace="", force=False)
         else:
             entry = r"(?:^|\n\n)(?:\d{4}-\d{2}-\d{2}: )?" + re.escape(fact) + r"(?=\n\n|\n*\Z)"  # a whole entry, not a substring
             text = old if re.search(entry, old) else old.rstrip("\n") + f"\n\n{today()}: {fact}\n"
+        if dry:
+            return ""
         listed = f"]({name}.md)" in idx
         if text == old and listed:
             return f"Nothing changed: this fact is already saved in {shown(note)}."

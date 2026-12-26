@@ -6466,7 +6466,8 @@ class NoteTakerAgentTest(unittest.TestCase):
         clash = section("When it contradicts")
         for phrase in ("never keep both lines", "never pick silently", "`--title PICK`", "Keep the old line", "Use the new line",
                        "Remove this job", "how a job is printed, priced, ordered or promised to a customer, or what an app does",
-                       "`corrected`", "`newer_value`", "`old_source`", "`if_old`", "`if_new`", "`recommended`"):
+                       "`corrected`", "`newer_value`", "never when he is unsure",
+                       "`old_source`", "`if_old`", "`if_new`", "`recommended`"):
             self.assertIn(phrase, clash)
         homes = section("Find the one home")
         for phrase in ("`~/.claude/scrum-map.md`", "One home per fact", "point to it", "Never claude.ai memory",

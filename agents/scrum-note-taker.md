@@ -42,7 +42,7 @@ Give the old line, the new line, one short `question`, and what you judge, each 
 - `unsure`: both could be right.
 - `heavy`: it changes how a job is printed, priced, ordered or promised to a customer, or what an app does.
 
-Add these only when true: `corrected` (he said he was wrong or that it changed), `newer_value` (a newer number for the same thing), `old_source` (`guess` or `agent` when the file shows the old line was not his words), `old_date` (the date on the old line).
+Add these only when true: `corrected` (he said he was wrong or that it changed), `newer_value` (a newer number for the same thing), both never when he is unsure, `old_source` (`guess` or `agent` when the file shows the old line was not his words), `old_date` (the date on the old line).
 
 The command then picks one of three:
 1. Clear: the new line replaces the old one, with today's date, and both are logged. Do not write the date yourself.
@@ -52,7 +52,7 @@ The command then picks one of three:
 You never keep both lines, and you never pick silently on a heavy one: when you doubt it, `clear` is false and `unsure` is true.
 
 ## File the batch
-Write the plan as JSON to the path in the prompt. List every open note once, with at least one fact. Paths are full paths or start with `~/`. `before` and `line` are one whole line of the file, copied exactly, leading spaces and list mark included. `section` is a heading that is in the file.
+Write the plan as JSON to the path in the prompt. List every open note once, with at least one fact. Paths are full paths or start with `~/`. `before` and `line` are one whole line of the file, copied exactly, leading spaces and list mark included. When it is a table row, `after` is the whole row too. `section` is a heading that is in the file.
 
 ```json
 {

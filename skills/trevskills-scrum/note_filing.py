@@ -11,10 +11,11 @@ The plan is {"batch": id, "notes": [{"note": id, "facts": [fact, ...]}], "answer
    "recommended"}                                      and, when true, corrected, newer_value, old_source, old_date
   {"outcome": "unclear", "question"}
 
-The whole plan is checked first, and a bad one changes nothing. Then a fact in the home memory folder is saved at once
-(notes.save, as memory_save does); every fact in a repo goes into one knowledge save job for that project and batch; a
-heavy clash he must settle gets a job of its own; an unclear note stays open with its question. What is left to do is
-stored in the batch before any of it is done, so finish() completes a filing that was cut short, and never does a step twice.
+The whole plan is checked first, and a bad one changes nothing. Then a fact in the home memory folder is saved at once (a
+new note through notes.save, as memory_save does; a note that exists, line by line); every fact in a repo goes into one
+knowledge save job for that project and batch; a heavy clash he must settle gets a job of its own; an unclear note stays
+open with its question. What is left to do is stored in the batch before any of it is done, so finish() completes a filing
+that was cut short, and never does a step twice.
 """
 import argparse
 import hashlib
@@ -87,7 +88,7 @@ def check_fact(fact: dict, note: dict, today: str) -> dict:
     if outcome == "already":
         return {**step, "do": "already", "after": step["before"]}
     after = step["after"]
-    if not after.strip() or "\n" in after:
+    if "\n" in after or not note_contradiction.split_line(after)[1]:
         raise ValueError("after is one line")
     if notes.redact(after) != after:
         raise ValueError("after looks like it holds a secret")
@@ -116,9 +117,14 @@ def check_fact(fact: dict, note: dict, today: str) -> dict:
     if project:
         name, count = section_of(lines, heading=step["section"] if outcome == "new" else "", line=step["before"])
         return {**step, "do": "job", "section": name, "lines": count}
-    if fresh and not all(words(fact, k).strip() for k in ("title", "description", "type")):
-        raise ValueError("a new memory note needs title, description and type")
-    return {**step, "do": "memory", **{k: words(fact, k) for k in ("title", "description", "type")}}
+    about = {k: words(fact, k) for k in ("title", "description", "type")}
+    if fresh:
+        step["after"] = after.strip()
+    elif outcome == "new":
+        mark, said = note_contradiction.split_line(after)
+        step["after"] = f"{mark}{today}: {said}"
+    save_note({**step, **about}, dry=True)
+    return {**step, "do": "memory", "fresh": fresh, **about}
 
 
 def check(plan: dict, batch: dict, today: str) -> list[dict]:
@@ -141,6 +147,9 @@ def check(plan: dict, batch: dict, today: str) -> list[dict]:
                 if step["do"] != "ask" and any(all(s[k] == step[k] for k in ("do", "file", "before", "after"))
                                                and s["note"] != note["id"] for s in steps):
                     step |= {"do": "already", "before": step["after"]}  # an earlier note of the batch files it
+                if step.get("fresh") and any(s.get("fresh") and s["file"] != step["file"] and notes.same_subject(
+                        step["title"], step["description"], Path(s["file"]).stem, s["title"], s["description"]) for s in steps):
+                    raise ValueError("an earlier fact makes a memory note on the same topic; give both facts that file")
                 if step["do"] in ("job", "memory"):
                     said = note_queue.same(note_contradiction.split_line(step["after"])[1])
                     if said in homes:
@@ -160,25 +169,38 @@ def check(plan: dict, batch: dict, today: str) -> list[dict]:
 
 
 def log(batch: dict, step: dict, action: str) -> None:
-    after = "" if action == "needs question" else step["after"]
+    """Log one step. A pick keeps its new line, so undo works once that line is in the file; a question has none yet."""
+    after = "" if step["do"] == "ask" else step["after"]
     note_queue.log_change(batch["id"], step["file"], step["before"], after, action, note=step["note"], change_id=step["id"])
 
 
-def save_memory(batch: dict, step: dict) -> None:
-    """Save one fact with notes.save and log the line it left in the note."""
-    path = Path(step["file"])
-    was = path.read_text(encoding="utf-8").split("\n") if path.exists() else []
+def save_note(step: dict, dry: bool = False) -> None:
+    """notes.save for a step's line, its refusals raised as ValueError; dry only looks for them."""
     try:
-        out = notes.save(path.stem, step["after"], title=step["title"], description=step["description"], type=step["type"],
-                         replace=step["before"])
+        out = notes.save(Path(step["file"]).stem, step["after"], title=step["title"], description=step["description"],
+                         type=step["type"], dry=dry)
     except notes.ToolError as e:
-        raise ValueError(f"note {step['note']}: {e}") from None
+        raise ValueError(str(e)) from None
     if isinstance(out, dict):
-        raise ValueError(f"note {step['note']}: a memory note on this topic exists, so add to it: "
-                         + ", ".join(str(m) for m in out["matches"]))
-    said = note_contradiction.split_line(step["after"])[1]
-    line = next((x for x in path.read_text(encoding="utf-8").split("\n") if x not in was and x.endswith(said)), step["after"])
-    log(batch, {**step, "after": line}, "updated" if step["before"] else "saved")
+        raise ValueError("a memory note on this topic exists, so add to it: " + ", ".join(m["path"] for m in out["matches"]))
+
+
+def save_memory(batch: dict, step: dict) -> None:
+    """Save one fact in its home memory note and log it. notes.save makes a new note; a note that exists is changed by
+    whole lines, since notes.save's replace also matches inside a longer line."""
+    path, line = Path(step["file"]), step["after"]
+    if not path.exists():
+        save_note(step)
+    else:
+        with notes.locked(path.parent):
+            if not step["before"]:
+                text = path.read_text(encoding="utf-8").rstrip("\n")
+                mark = note_contradiction.split_line(line)[0]
+                joins = mark and note_contradiction.split_line(text.split("\n")[-1])[0] == mark  # the list goes on
+                note_queue.write(path, text + ("\n" if joins else "\n\n") + line + "\n")
+            elif (found := note_queue.swap_line(path, step["before"], line)) != 1:
+                raise ValueError(f"note {step['note']}: the line {step['before']!r} is now in the file {found} times")
+    log(batch, step, "updated" if step["before"] else "saved")
 
 
 def job_for(root: Path, title: str, feature: str) -> str:

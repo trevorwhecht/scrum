@@ -109,6 +109,29 @@ class NoteContradictionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "recommended is a or b"):
             nc.pick_text("x", "2026-11-02", "y", "x", "y", "c")
 
+    def test_the_date_goes_behind_the_row_heading_or_list_mark(self):
+        for old, new, want in (
+            ("| Red | 230 |", "| Red | 240 |", "| 2026-12-26: Red | 240 |"),
+            ("| 2026-11-02: Red | 230 |", "| Red | 240 |", "| 2026-12-26: Red | 240 |"),
+            ("### Cure at 320 F", "### Cure at 330 F", "### 2026-12-26: Cure at 330 F"),
+            ("  - Cure at 320 F", "Cure at 330 F", "  - 2026-12-26: Cure at 330 F"),
+            ("2. Cure at 320 F", "2. Cure at 330 F", "2. 2026-12-26: Cure at 330 F"),
+            ("Cure at 320 F", "#10 envelopes cure at 330 F", "2026-12-26: #10 envelopes cure at 330 F"),
+        ):
+            with self.subTest(old):
+                self.doc.write_text(f"top\n{old}\nend\n")
+                change = nc.apply_replace(self.doc, old, new, TODAY, self.log)
+                self.assertEqual(self.doc.read_text(), f"top\n{want}\nend\n")
+                self.assertEqual(nc.apply_replace(self.doc, old, new, "2026-12-27", self.log), change)
+                nc.undo_last(self.log)
+                self.assertEqual(self.doc.read_text(), f"top\n{old}\nend\n")
+
+    def test_a_table_row_is_replaced_by_a_whole_row(self):
+        self.doc.write_text("| Red | 230 |\n")
+        with self.assertRaisesRegex(ValueError, "whole row"):
+            nc.apply_replace(self.doc, "| Red | 230 |", "Red is 240", TODAY, self.log)
+        self.assertEqual(self.doc.read_text(), "| Red | 230 |\n")
+
     def test_heavy_but_clear_replaces(self):
         got = nc.classify("Rush orders cost 25% more", "Rush orders cost 30% more", clear=True, heavy=True, unsure=False)
         self.assertEqual(got["outcome"], "replace")

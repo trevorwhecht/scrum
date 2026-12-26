@@ -28,12 +28,13 @@ sys.path.insert(0, str(HERE))
 import note_queue  # noqa: E402
 
 OLD_SOURCES = ("trevor", "guess", "agent")
-LEAD = re.compile(r"^(\s*(?:(?:[-*+]|\d+[.)])(?:\s+|$))?)(?:\d{4}-\d{2}-\d{2}: )?(.*)$")  # list marker, date, words
+# list mark, heading mark or a table row's first bar; date; words
+LEAD = re.compile(r"^(\s*(?:(?:[-*+]|\d+[.)]|#{1,6})(?:\s+|$)|\|\s*)?)(?:\d{4}-\d{2}-\d{2}: )?(.*)$")
 QUESTION_WORDS = 40  # board.py ask refuses a longer one
 
 
 def split_line(line: str) -> tuple[str, str]:
-    """(list marker, words) of a note line, its date left out."""
+    """(list mark, heading mark or first table bar, words) of a note line, its date left out."""
     m = LEAD.match(line.rstrip())
     return m[1], m[2].strip()
 
@@ -56,7 +57,8 @@ def classify(old, new, *, clear, heavy, unsure, old_source="trevor", corrected=F
 
 
 def dated(old_line: str, new_line: str, today: str) -> str:
-    """The new line's words, dated, behind the old line's list marker."""
+    """The new line's words, dated, behind the old line's mark, so a list stays a list, a heading a heading and a table
+    row a row."""
     if "\n" in new_line.strip():
         raise ValueError("the new line must be one line")
     words = split_line(new_line)[1]
@@ -64,7 +66,10 @@ def dated(old_line: str, new_line: str, today: str) -> str:
         raise ValueError("the new line is empty")
     if words == split_line(old_line)[1]:
         raise ValueError("the new line is the same as the old one")
-    return f"{split_line(old_line)[0]}{today}: {words}"
+    lead = split_line(old_line)[0]
+    if "|" in lead and new_line.count("|") != old_line.count("|"):
+        raise ValueError("the old line is a table row, so the new line is the whole row, with as many cells")
+    return f"{lead}{today}: {words}"
 
 
 def apply_replace(path, old_line, new_line, today, log_path) -> str:

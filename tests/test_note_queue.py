@@ -1,5 +1,6 @@
 """note_queue.py (job 3037): the phone notes queue, its batches, filing, log and undo, and serve.py's note_tick."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -276,6 +277,85 @@ class FilingTest(FilingCase):
         self.assertEqual(self.fact_file.read_text().rstrip("\n"),
                          "---\nname: hats\ndescription: Hats\n---\n\n- Hats go out Friday")
 
+    def memory_fact(self, outcome, after, **more):
+        return {"outcome": outcome, "file": str(self.fact_file), "after": after, **more}
+
+    def test_a_memory_line_that_starts_another_is_changed_alone(self):
+        self.fact_file.write_text("- Red ink: 2 passes\n- Red ink: 2 passes on black\n  - Blue ink: 1 pass on white\n")
+        self.batch("hats need a jig", "red flashes 40 s", "blue is 1 pass on anything")
+        self.apply([self.memory_fact("new", "- Hats need a jig")],
+                   [self.memory_fact("detail", "- Red ink: 2 passes, 40 s flash", before="- Red ink: 2 passes")],
+                   [self.memory_fact("detail", "  - Blue ink: 1 pass", before="  - Blue ink: 1 pass on white")])
+        self.assertEqual(self.fact_file.read_text(), "- Red ink: 2 passes, 40 s flash\n- Red ink: 2 passes on black\n"
+                                                     "  - Blue ink: 1 pass\n\n- 2026-12-26: Hats need a jig\n")
+        self.assertEqual(note_queue.read_batch(self.b["id"])["state"], "filed")
+        self.assertEqual([r["after"] for r in self.log()],
+                         ["- 2026-12-26: Hats need a jig", "- Red ink: 2 passes, 40 s flash", "  - Blue ink: 1 pass"])
+
+    def test_a_memory_line_is_changed_under_the_memory_folders_lock(self):
+        """memory_save from the phone never writes between the read and the write of a line."""
+        self.batch("hats by noon", "hats need a jig")
+        real, tried = note_queue.write, []
+
+        def write(path, text):
+            if path.name == "hats.md":
+                fd = os.open(self.memory, os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    tried.append("free")
+                except BlockingIOError:
+                    tried.append("held")
+                finally:
+                    os.close(fd)
+            real(path, text)
+        with mock.patch.object(note_queue, "write", write):
+            self.apply([self.memory_fact("detail", "- Hats go out by noon", before="- Hats go out Friday")],
+                       [self.memory_fact("new", "- Hats need a jig")])
+        self.assertEqual(tried, ["held", "held"])
+
+    def test_a_memory_line_changed_since_the_check_is_not_logged(self):
+        self.batch("hats by noon")
+        real = note_filing.check
+
+        def check(*a):
+            steps = real(*a)
+            self.fact_file.write_text("- Hats go out Monday\n")  # memory_save got there first
+            return steps
+        with mock.patch.object(note_filing, "check", check), self.assertRaisesRegex(ValueError, "in the file 0 times"):
+            self.apply([self.memory_fact("detail", "- Hats go out by noon", before="- Hats go out Friday")])
+        self.assertEqual((self.fact_file.read_text(), self.log()), ("- Hats go out Monday\n", []))
+
+    def test_a_memory_list_fact_keeps_its_mark_and_is_known_again(self):
+        self.batch("white dries 40 s", "black dries 50 s")
+        self.apply([self.memory_fact("new", "- White dries 40 s")], [self.memory_fact("new", "- Black dries 50 s")])
+        want = ("---\nname: hats\ndescription: Hats\n---\n\n- Hats go out Friday\n- 2026-12-26: White dries 40 s\n"
+                "- 2026-12-26: Black dries 50 s\n")
+        self.assertEqual(self.fact_file.read_text(), want)
+        self.batch("white dries 40 s")
+        with self.assertRaisesRegex(ValueError, "already there"):
+            self.apply([self.memory_fact("new", "- White dries 40 s")])
+        self.assertEqual(self.fact_file.read_text(), want)
+
+    def test_a_memory_refusal_comes_before_the_first_write(self):
+        self.batch("hats by noon", "another")
+        first = self.memory_fact("detail", "- Hats go out by noon", before="- Hats go out Friday")
+        fresh = {"outcome": "new", "file": str(self.memory / "socks.md"), "after": "Socks use the small platen", "title": "Socks",
+                 "description": "Platen for socks", "type": "project"}
+        before = {p.name: p.read_bytes() for p in self.memory.iterdir()}
+        for why, second in {
+            "on this topic exists": [{**fresh, "title": "Hats"}],
+            "on the same topic": [fresh, {**fresh, "file": str(self.memory / "sock-press.md"), "after": "Press socks at 300 F"}],
+            "type is one of": [{**fresh, "type": "shop"}],
+            "name takes": [{**fresh, "file": str(self.memory / "Big Socks.md")}],
+            "fact is 1 to 4000": [self.memory_fact("new", "x" * 3995)],
+            "name takes 1 to 80": [{**fresh, "file": str(self.memory / "MEMORY.md")}],
+        }.items():
+            with self.subTest(why):
+                with self.assertRaisesRegex(ValueError, why):
+                    self.apply([first], second)
+                self.assertEqual({p.name: p.read_bytes() for p in self.memory.iterdir()}, before)
+        self.assertEqual((self.log(), self.status()), ([], ["open", "open"]))
+
     def test_a_new_memory_note_is_listed_in_the_index(self):
         self.batch("socks print on the small platen")
         new = {"outcome": "new", "file": str(self.memory / "socks.md"), "after": "Socks print on the small platen"}
@@ -294,6 +374,7 @@ class FilingTest(FilingCase):
         bad = {
             "is not in the file": {**self.detail(), "before": "- Green ink"},
             "one line": self.detail("a\nb"),
+            "after is one": self.new("- "),
             "no registered project": {**self.new(), "file": str(stray)},
             "no such file": {**self.new(), "file": str(self.repo / "gone.md")},
             "no section": self.new(section="Dryer"),
@@ -343,7 +424,8 @@ class FilingTest(FilingCase):
         self.batch("blue ink takes 2 maybe")
         self.apply([self.clash()])
         self.assertEqual((self.jobs(), self.status()), ([], ["needs question"]))
-        q = note_contradiction.next_question(note_contradiction.questions_path())
+        self.assertEqual([(r["action"], r["after"]) for r in self.log()], [("needs question", "")])  # nothing to undo
+        q =note_contradiction.next_question(note_contradiction.questions_path())
         self.assertEqual((q["old"], q["new"], q["question"]),
                          ("- Blue ink: 1 pass", "Blue ink: 2 passes", "Is blue ink 1 pass or 2?"))
 
@@ -367,6 +449,12 @@ class FilingTest(FilingCase):
         self.assertEqual([r["action"] for r in self.log()], ["needs question", "updated"])
         note_filing.finish(self.b["id"])
         self.assertEqual(len(self.jobs()), 2)
+        with self.assertRaisesRegex(ValueError, "no longer holds"):  # he has not picked the new line
+            note_queue.undo(self.log()[0]["id"])
+        was = self.doc.read_text()
+        self.doc.write_text(was.replace("- Blue ink: 1 pass", "- 2026-12-26: Blue ink: 2 passes"))  # his pick, merged
+        note_queue.undo(self.log()[0]["id"])
+        self.assertEqual(self.doc.read_text(), was)
 
     def test_a_heavy_unsure_clash_in_home_memory_asks(self):
         self.batch("hats go out Thursday")
@@ -633,6 +721,33 @@ class NoteTickTest(FilingCase):
         self.assertEqual([r for _, r, _ in self.logged], ["held"] * 3)
         self.assertEqual(len(self.queued()), 1)
         self.assertEqual(self.tick(), 1)
+
+    def test_the_session_and_its_limit_follow_the_picked_account(self):
+        """Either account can file a batch: its own login folder, and its own hard stop."""
+        second = self.tmp / "claude-owa"
+        second.mkdir()
+        asked, full = [], [False]
+
+        def hard_stop(account, now):
+            asked.append(account)
+            return f"{account} 7d at 98%" if full[0] else None
+        env = {"SCRUM_ACCOUNTS": json.dumps([["main", str(self.tmp / "claude"), None], ["owa", str(second), None]]),
+               "CLAUDE_CONFIG_DIR": "/elsewhere"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(serve.board, "hard_stop", hard_stop):
+            for name, folder in (("owa", str(second)), ("main", None)):
+                with self.subTest(name), mock.patch.object(serve.board, "pick_account", lambda now, name=name: (name, None)):
+                    self.alive.clear()
+                    asked.clear()
+                    before = len(self.started)
+                    self.put(1000, text=name)
+                    full[0] = True
+                    self.assertEqual(self.tick(), before)
+                    self.assertEqual(self.logged[-1], ("Note taker", "held", {"reason": f"{name} 7d at 98%"}))
+                    full[0] = False
+                    self.assertEqual(self.tick(), before + 1)
+                    self.assertEqual(self.started[-1][1]["env"].get("CLAUDE_CONFIG_DIR"), folder)
+                    self.assertEqual(asked, [name, name])
+                    self.apply_open()
 
     def test_never_the_real_notes_folder(self):
         self.put(1000)
