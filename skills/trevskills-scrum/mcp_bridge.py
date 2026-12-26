@@ -386,7 +386,12 @@ def t_backlog_edit(a):
     body = {"op": "edit", "id": a["id"], "text": a["text"]}
     if a.get("points") is not None:
         body["points"] = a["points"]
-    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog", body))
+    reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog", body))
+    if not isinstance(reply, list):
+        return reply
+    out = {"edited": True, "id": a["id"]}  # job 3277: the list is the whole backlog, millions of characters
+    item = next((i for i in reply if isinstance(i, dict) and i.get("id") == a["id"]), None)
+    return out if item is None else {**out, "text": item.get("text"), "points": item.get("points")}
 
 
 NOT_STARTED = "queued, not started"  # serve.py's held text for a queued start with no gate noted
@@ -747,9 +752,14 @@ def matches(query, text):
 
 def open_work(project, query, skip=None):
     """The open jobs and backlog items of `project` that look like `query`, leaving out job id `skip` (a job being replaced)."""
+    import board  # beside this file
+    stored = board.clean(query, board.ITEM_MAX)  # job 3277: a job title is cut to 60 characters, too short for matches
+    cut = {board.short_title(t).lower() for t in (stored, f"Lane: task. {stored}")}
     out = []
     for j in jobs_of(project):
-        if j.get("stage") not in ("done", "aborted") and j.get("id") != skip and matches(query, j.get("title", "")):
+        title = j.get("title", "")
+        if j.get("stage") not in ("done", "aborted") and j.get("id") != skip and (
+                matches(query, title) or str(title).lower() in cut):
             out.append({"project": project, "kind": "job", **brief(j)})
     status, items = call_dashboard("GET", f"/api/p/{p(project)}/backlog")
     for i in items if status < 400 and isinstance(items, list) else []:
@@ -1967,6 +1977,8 @@ def _log_call(name, args, result, started, began, outcome):
     """The one log line of a call_tool call: names, outcome, time and reply length only, never text."""
     try:
         a = dict(args) if isinstance(args, dict) else {}
+        group = isinstance(name, str) and name in TOOL_GROUPS
+        called = a.pop("action", None) if group else name  # job 3277: taken out first, as params may hold its own action
         params = a.get("params")
         if isinstance(params, str):
             try:
@@ -1975,8 +1987,6 @@ def _log_call(name, args, result, started, began, outcome):
                 params = None
         if isinstance(params, dict):
             a.update(params)
-        group = isinstance(name, str) and name in TOOL_GROUPS
-        called = a.get("action") if group else name
         action = called if isinstance(called, str) and called in TOOLS else "unknown"
         tool = name if isinstance(name, str) and (name in TOOLS or group) else "unknown"
         text = ""
