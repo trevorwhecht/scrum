@@ -14,7 +14,8 @@ answers sonnet (job 2542: a run-all child with a pre-written spec.md skipped ste
 header left it on Opus with no Jev call). Any error or an opus answer leaves the call alone.
 
 Job 3257: a `scrum-builder` call whose `model` names Opus follows the same decision as a model-less one (messageManager
-job 497, a shop job, passed `model: opus` with no decision run).
+job 497, a shop job, passed `model: opus` with no decision run). A job whose jev.log has a `promote` line keeps its
+builder on Opus, with or without an explicit `model`.
 
 Job 1933: a model-less `scrum-spec-writer` call (the orchestrator skipped New job step 3's spec-model decision) gets
 `model: sonnet` when jev.log's last `spec-model` line says sonnet, or, with no such line, when
@@ -50,8 +51,8 @@ MODEL_STEP = {"scrum-builder": "model", "scrum-spec-writer": "spec-model"}  # su
 def sonnet_override(tool_input, step):
     """The updatedInput for a call whose job's jev `step` says sonnet, else None."""
     job = job_dir(tool_input)
-    if job is None:
-        return None
+    if job is None or step == "model" and last_decision(job, "promote") is not None:
+        return None  # a promoted builder was put on Opus on purpose (lanes/merge.md Sonnet promotion)
     last = last_decision(job, step)
     if last is None:
         gate = os.path.join(os.path.dirname(os.path.realpath(__file__)), "jev-gate.py")

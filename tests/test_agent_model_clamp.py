@@ -152,6 +152,19 @@ class AgentModelClampTest(unittest.TestCase):
                 fields = (d / "jev.log").read_text().splitlines()[-1].split("\t")
                 self.assertEqual((fields[1], fields[4]), ("model", "sonnet"))
 
+    def test_promoted_builder_is_never_clamped(self):
+        d = self.job(feature="Complex: no\nx\n",
+                     log="t\tmodel\tq\traw\tsonnet\t1\nt\tpromote\t-\tchanges round 1\topus\t0.0\n")
+        for model in ("opus", None):
+            with self.subTest(model=model):
+                self.assert_untouched(self.builder_event(d, model))
+
+    def test_builder_fable_and_cheaper_models_are_untouched(self):
+        d = self.job(feature="Complex: no\nx\n## Goal\n")
+        for model in ("fable", "sonnet", "haiku"):
+            with self.subTest(model=model):
+                self.assert_untouched(self.builder_event(d, model))
+
     # Job 1933: a model-less spec-writer call follows its job's spec-model decision.
     def spec_writer(self, prompt):
         stdin = json.dumps({"tool_name": "Agent", "tool_input": {"subagent_type": "scrum-spec-writer",
