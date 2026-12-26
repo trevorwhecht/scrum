@@ -10835,14 +10835,15 @@ def idle_hold_release(held) -> bool:
     return True
 
 
-def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
+def machine_ok(path, manual=False, claim=False, own_load=False, cool=True, pace_light=False):
     """None when the machine has room for new work, else why not: cool-down (only for an automatic start of new or
     not-yet-started work, claim=True, and skipped for Trevor's manual clicks and with cool=False, the cloud runner's
     claim: serve.offload_tick), then free RAM, then the kernel memory
     pressure level (vm_pressure_reason: 4 and 3 refuse, 2 past its limits), then swap, then free
     disk, then CPU busy, then CPU load (the 5-minute load average over the cores; both CPU checks also skipped for
     manual clicks; CPU load also skipped with own_load, a resume whose own idle session is already in it: resume_gate),
-    then the session ceiling (session_limit(): this Mac's adaptive limit, MAX_SESSIONS at most; job 3138).
+    then the session ceiling (session_limit(): this Mac's adaptive limit, MAX_SESSIONS at most; job 3138). pace_light
+    (behind-pace light work, pace_light(), job 3173) skips the CPU busy and CPU load checks only.
     Gates new claims, resumes and auto-continue starts only; a running job's heavy steps wait on heavy_hold instead.
     An unknown reading passes."""
     if claim and not manual and cool and cooling_down():
@@ -10860,10 +10861,10 @@ def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
     disk = free_disk_gb(path)
     if disk is not None and disk < MIN_FREE_DISK_GB:
         return f"free disk {disk:.1f} GB (< {MIN_FREE_DISK_GB} GB)"
-    cpu = None if manual else cpu_busy_pct()
+    cpu = None if manual or pace_light else cpu_busy_pct()
     if cpu is not None and cpu > MAX_CPU_BUSY_PCT:
         return f"CPU busy {cpu:.0f}% (> {MAX_CPU_BUSY_PCT}%)"
-    load = None if manual or own_load else cpu_load_pct()
+    load = None if manual or own_load or pace_light else cpu_load_pct()
     if load is not None and load > MAX_CPU_LOAD_PCT:
         return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
     live, ceiling = live_sessions(), session_limit()
