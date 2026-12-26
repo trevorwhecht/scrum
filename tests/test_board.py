@@ -21215,7 +21215,7 @@ class OwnedDevDriftAskTest(ScratchBoardCase):
         self.assertIn("1_a 020-open", why)
 
     def test_unowned_folder_asks(self):
-        self.parked([self.row("1_a", "020-open"), self.row("2_b", None)])
+        self.parked([self.row("1_a", "020-open"), self.row("2_b", None)], parent="090-other")
 
     def test_empty_list_asks(self):
         self.parked([])
