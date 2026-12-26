@@ -13857,19 +13857,22 @@ def headless_caller_pid():
 
 
 def cmd_claude_paths(root, job_id: str) -> dict:
-    """{"paths", "headless"}: spec.md's `## Likely files` backticked paths that is_claude_path or
-    is_outside_claude_path keeps, in file order, [] for a missing spec or section; headless from caller_headless (lanes/newjob.md step 3c)."""
+    """{"paths", "headless"}: spec.md's terminal_paths, [] for a missing spec; headless from caller_headless
+    (lanes/newjob.md step 3c)."""
     try:
         text = (Path(root) / "jobs" / check_id(job_id) / "spec.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
-    return {"paths": terminal_paths(root, likely_backticked(text)), "headless": caller_headless()}
+    return {"paths": terminal_paths(root, text), "headless": caller_headless()}
 
 
-def terminal_paths(root, likely: list[str]) -> list[str]:
-    """The Likely files only a Terminal window can edit."""
+def terminal_paths(root, spec: str) -> list[str]:
+    """The `## Likely files` paths only a Terminal window can edit, in file order. A spec with no such section (the fast
+    lane's `cp feature.md spec.md`) gives the home ~/.claude files its text names instead."""
     repo = Path(root).resolve().parent
-    return [p for p in likely if is_claude_path(p) or is_outside_claude_path(p, repo)]
+    if md_section(spec, "Likely files") is None:
+        return [p for p in dict.fromkeys(HOME_CLAUDE_RE.findall(spec)) if is_outside_claude_path(p, repo)]
+    return [p for p in likely_backticked(spec) if is_claude_path(p) or is_outside_claude_path(p, repo)]
 
 
 def likely_backticked(spec: str) -> list[str]:
@@ -13896,14 +13899,15 @@ TERMINAL_BATCH_QUESTION = ("project .claude edits: Claude Code refuses hooks and
                            "approve each in a Terminal window.")
 TERMINAL_BATCH_INTRO = ("Lane: simple\nComplex: no\n\n# Terminal batch: project .claude edits\n\n"
                         "Headless jobs moved these project `.claude/` edits here, because Claude Code refuses hooks and settings files in a "
-                        "session that runs on its own. Make every edit below in this repo as one change.\n"
-                        "A `~/.claude/` path is outside this repo: edit that file in place, never in the worktree. When the repo "
-                        "itself then has no change to merge, run `board.py abort <this job> --reason 'looks already fixed: "
-                        "<the files> edited in place'`.\n")
+                        "session that runs on its own. Make every edit below in this repo as one change.\n")
+# Opens each batch section that names an is_outside_claude_path file, so a batch already open gets it too.
+OUTSIDE_CLAUDE_NOTE = ("A `~/.claude/` path is outside this repo: edit that file in place, never in the worktree. When the repo "
+                       "itself then has no change to merge, run `board.py abort <this job> --reason 'looks already fixed: "
+                       "<the files> edited in place'`.\n\n")
 
 
 def claude_split(root, job, only_paths=None) -> tuple[str, list[str], bool]:
-    """(spec text, its .claude/ Likely files, only): only is True when every backticked Likely file is one. Raises
+    """(spec text, its terminal_paths, only): only is True when every backticked Likely file is one. Raises
     SystemExit, before any write, for the batch job itself or a spec naming no .claude/ path."""
     if job.get("title") == TERMINAL_BATCH_TITLE:
         raise SystemExit(f"job {job['id']} is the Terminal batch; run it in a Terminal window")
@@ -13911,13 +13915,12 @@ def claude_split(root, job, only_paths=None) -> tuple[str, list[str], bool]:
         spec = (Path(root) / "jobs" / job["id"] / "spec.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         spec = ""
-    likely = likely_backticked(spec)
-    paths = only_paths or terminal_paths(root, likely)
+    paths = only_paths or terminal_paths(root, spec)
     if only_paths:
         return spec, paths, False
     if not paths:
         raise SystemExit(f"job {job['id']} names no project .claude/ path")
-    return spec, paths, len(paths) == len(likely)
+    return spec, paths, len(paths) == len(likely_backticked(spec))
 
 
 def open_batch(board):
@@ -13977,8 +13980,9 @@ def claude_batch(root, board, job, only_paths=None, edits_body="") -> tuple[dict
                         if CLAUDE_DIR_RE.search(l) or any(p in l for p in paths)]
             body = "\n".join([f"- `{p}`" for p in paths] + (["", "Criteria that name them:", *criteria] if criteria else [])
                              + ["", f"Read `{(Path(root) / 'jobs' / job_id / 'spec.md').resolve()}` for the full requirements."])
+        note = OUTSIDE_CLAUDE_NOTE if any(is_outside_claude_path(p, Path(root).resolve().parent) for p in paths) else ""
         with open(feature_path, "a", encoding="utf-8") as f:
-            f.write(f"\n## From {job_id}: {job.get('title', job_id)}\n{body}\n")
+            f.write(f"\n## From {job_id}: {job.get('title', job_id)}\n{note}{body}\n")
     marker = (f"\n## Moved to Terminal batch\nBatch job: `{bid}`. Paths: {', '.join(f'`{p}`' for p in paths)}.\n"
               "This job's diff makes none of those edits. A criterion only they meet is met by the batch job.\n")
     with open(Path(root) / "jobs" / job_id / "spec.md", "a", encoding="utf-8") as f:
