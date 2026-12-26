@@ -18118,6 +18118,23 @@ class ProcessHealthTest(unittest.TestCase):
         self.digest("001", "101-a")
         self.assertEqual(self.run_health("001")["metrics"]["resume_abort_stops"]["value"], 2)
 
+        # a previous ask that was never a stop does not suppress the next one
+        self.put("jobs/106-f/run.log", "Not logged in \u00b7 Please run /login\n")
+        spent = {"job": "106-f", "kind": "ask", "question": "auto-resume spent in build: retry?",
+                 "runlog": "jobs/106-f/run.log"}
+        self.lines("questions.log", [ask("101-a") | {"auto": True}, ask("101-a"),
+                                     spent, {k: v for k, v in spent.items() if k != "runlog"}])
+        for job in ("101-a", "106-f"):
+            self.digest("001", job)
+            self.assertEqual(self.run_health("001")["metrics"]["stops_per_job"]["value"], 1, job)
+
+        # the first copy was counted by digest 001: its repeat adds nothing to digest 002
+        self.digest("001", "101-a")
+        self.digest("002", "101-a")
+        self.lines("questions.log", [ask("101-a") | {"date": "2020-01-01T00:00:00+00:00"},
+                                     ask("101-a") | {"date": "2099-01-01T00:00:00+00:00"}])
+        self.assertEqual(self.run_health("002")["metrics"]["stops_per_job"]["value"], 0)
+
     def test_process_health_auto_stalls_own_line(self):
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))
         self.digest("001", "101-a", "102-b")

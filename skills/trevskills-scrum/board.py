@@ -4528,7 +4528,6 @@ def cmd_process_health(root, digest_id: str) -> dict:
         if DIGEST_RE.fullmatch(p.name) and int(p.name) < int(digest_id) and (p / "jobs.txt").is_file():
             seen.update((p / "jobs.txt").read_text(errors="replace").split())
     qlines, open_ask, answered = list(_json_lines(root / "questions.log")), {}, set()
-    asked = {}  # job -> (stopTitle, question) of its last ask with no pick since
     for i, q in enumerate(qlines):  # an ask whose next pick line the auto answer made: cleared without Trevor
         if "pick" in q:
             if q.get("by") == "auto-answer" and q.get("job") in open_ask:
@@ -4536,14 +4535,26 @@ def cmd_process_health(root, digest_id: str) -> dict:
             open_ask.pop(q.get("job"), None)
         elif q.get("kind") == "ask":
             open_ask[q.get("job")] = i
+    def spent_signed_out(q):
+        return q.get("kind") == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") \
+            and _spent_signed_out(root, q.get("job"), q.get("runlog"))
+
     first_ask = {}  # job -> index of its first ask line in the whole log, skipped lines included
+    asked, repeats = {}, set()  # an ask repeating the job's previous one with no pick between, skipped lines included
     for i, q in enumerate(qlines):
-        if q.get("kind") == "ask" or q.get("kind") is None and "question" in q:
-            first_ask.setdefault(q.get("job"), i)
-    for i, q in enumerate(qlines):
-        job, kind = q.get("job"), q.get("kind")
+        job = q.get("job")
+        is_ask = q.get("kind") == "ask" or q.get("kind") is None and "question" in q
+        if is_ask:
+            first_ask.setdefault(job, i)
         if "pick" in q:
             asked.pop(job, None)
+        elif is_ask and q.get("auto") is not True and not spent_signed_out(q):  # neither was ever a stop
+            ask = (q.get("stopTitle"), q.get("question"))
+            if asked.get(job) == ask:
+                repeats.add(i)
+            asked[job] = ask
+    for i, q in enumerate(qlines):
+        job, kind = q.get("job"), q.get("kind")
         if i in answered:
             continue
         if since is not None and str(job) in seen and (at := _epoch(q.get("date"))) is not None and at <= since:
@@ -4556,7 +4567,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         if kind == "machine":
             continue  # every machine wait clears on its own (serve.py, cmd_ready), like an auto line
-        if kind == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") and _spent_signed_out(root, job, q.get("runlog")):
+        if spent_signed_out(q):
             continue  # job 2793: a sign-out clears with a login, not a decision, like a machine wait
         first = first_ask.get(job) == i and kind in (None, "ask")
         planned = False  # a For later job's first ask, approve/abort only: the planned approval, no stop
@@ -4572,11 +4583,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
             except OSError:
                 request = ""
             planned = any(not m[1] for m in HEALTH_PLANNED_STOP_RE.finditer(request))
-        repeat = False  # the same ask again with no pick between is the same stop
-        if "pick" not in q and (kind == "ask" or kind is None and "question" in q):
-            repeat = asked.get(job) == (ask := (q.get("stopTitle"), q.get("question")))
-            asked[job] = ask
-        if not planned and not repeat and not (kind == "stall" == last.get(job)):
+        if not planned and i not in repeats and not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
         if HEALTH_WAITING_RE.search(str(q.get("reason") or q.get("question") or "")):
