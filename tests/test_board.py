@@ -18865,10 +18865,12 @@ class ProcessHealthTest(unittest.TestCase):
                 self.assertEqual("runlog" in line, given is not None)
 
     def stops_flag(self, stops):
-        """stops_per_job's (value, flag) in digest 002 for `stops` stopped jobs out of 3, after a 0.01 previous."""
+        """stops_per_job's (value, flag) in digest 002 after 0.01, for `stops` stalled jobs of 3, or one ask per id."""
         ids = ("101-a", "102-b", "103-c")
         self.board(*[(i, "done", "standard", None, "merged") for i in ids])
-        self.lines("questions.log", [{"job": i, "kind": "stall", "reason": "stalled in build"} for i in ids[:stops]])
+        self.lines("questions.log", [{"job": i, "kind": "stall", "reason": "stalled in build"} for i in ids[:stops]]
+                   if isinstance(stops, int) else [{"job": i, "kind": "ask", "question": f"q{n}?"}
+                                                   for n, i in enumerate(stops)])
         self.digest("001", *ids)
         self.put("digests/001/health.json", json.dumps({"digest": "001", "previous": None, "metrics": {
             "stops_per_job": {"value": 0.01}}}))
@@ -18878,6 +18880,9 @@ class ProcessHealthTest(unittest.TestCase):
 
     def test_stops_per_job_one_stop_is_not_worse(self):
         self.assertEqual(self.stops_flag(1), (0.33, None))
+
+    def test_stops_per_job_one_job_stopped_twice_is_not_worse(self):
+        self.assertEqual(self.stops_flag(["101-a", "101-a"]), (0.67, None))
 
     def test_stops_per_job_two_stops_are_worse(self):
         self.assertEqual(self.stops_flag(2), (0.67, "worse"))
