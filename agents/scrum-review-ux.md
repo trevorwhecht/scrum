@@ -81,6 +81,6 @@ When every UI-glob file in the diff changes no rendered output, meaning only com
 - Judge new violations in this diff, not existing debt. Put existing debt under Notes as `pre-existing: <rule ID> — <where>`, never as a finding.
 - A new violation of a numbered rule in the UI behaviour file (for example a new button under 44 px, UB-15) is `[blocking]` with confidence ≥ 80, never `[minor]`.
 - Round 2+: check your earlier blocking findings first; don't move the goalposts.
-- Round 2+: while the diff has a UI-glob file, re-render only the screens the fix commits change, in a fresh `Rendered:` line.
+- Round 2+: while BASE...HEAD has a UI-glob file, render this HEAD even after a test-only fix, in a fresh `Rendered:` line.
 - Don't edit code. Bash is read-only, with one exception: you may start and stop your own server and run headless Chrome (and a throwaway driver script in `/tmp`) to render the page, and add and remove the `/tmp/scrum-base-ux-<id>` worktree that **Compare with the base.** names. Never run `prisma migrate`, `prisma db push`, `git merge`, `git reset`, `git rebase`, or any push.
 - A change to `prisma/schema.prisma` with no migration file is not a defect: the migration is generated at merge, so don't flag it.
