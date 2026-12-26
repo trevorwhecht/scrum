@@ -111,6 +111,24 @@ def claim() -> dict | None:
     return batch
 
 
+def set_steps(batch_id: str, steps: list[dict], answers: list[str]) -> None:
+    """Store what a claimed batch's checked plan still has to do; from here on the batch is filed, never queued again."""
+    with locked():
+        batch = read_batch(batch_id)
+        if batch["state"] != "claimed":
+            raise ValueError(f"batch {batch_id} was taken back; nothing more was filed")
+        _save_batch({**batch, "state": "filing", "steps": steps, "answers": answers})
+
+
+def set_status(batch_id: str, status: dict, state: str | None = None) -> None:
+    """Set the status of some of a batch's notes (note id: status), and the batch's own state when given."""
+    with locked():
+        batch = read_batch(batch_id)
+        for n in batch["notes"]:
+            n["status"] = status.get(n["id"], n["status"])
+        _save_batch({**batch, "state": state or batch["state"]})
+
+
 ACTIONS = ("saved", "updated", "already had it", "needs question")
 
 
