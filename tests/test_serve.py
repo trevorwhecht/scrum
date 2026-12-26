@@ -14728,20 +14728,23 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.assertEqual(self.current_gates("003-third")["finish_first"]["text"], "finish 009-x first")
 
     def test_note_held_slow_writes_do_not_hold_up_the_sweep(self):
-        """Job 3266: 300 held children with a slow note_queue_gate return at once; the writer makes every write after."""
+        """Job 3266: note_held for 300 children returns while the first write is still stuck; the writer makes every write after."""
         self.waiting_pair()
         ids = [f"{i:03d}-kid" for i in range(300)]
-        done = []
+        done, release, sweep = [], threading.Event(), threading.current_thread()
 
         def slow(root, job_id, gate, reason=None, name="queue-gates.txt", at=None):
-            time.sleep(0.02)  # 300 of these in line take 6 s
+            if threading.current_thread() is not sweep:  # a write made on the sweep lands at once and fails the assert below
+                release.wait(60)
             done.append((job_id, at))
         with mock.patch.dict(os.environ, {"SCRUM_HELD_INLINE": "0"}), \
                 mock.patch.object(self.serve.time, "time", return_value=5000.0), \
                 mock.patch.object(self.board, "note_queue_gate", side_effect=slow):
-            started = time.monotonic()
-            self.serve.note_held(self.root, "finish_first", ids, "finish 009-x first")
-            self.assertLess(time.monotonic() - started, 2)
+            try:
+                self.serve.note_held(self.root, "finish_first", ids, "finish 009-x first")
+                self.assertEqual(done, [], "note_held returned before any write was made")
+            finally:
+                release.set()
             self.assertTrue(self.serve.flush_held_writes())
         self.assertEqual(sorted(done), [(i, 5000.0) for i in ids], "every write lands, stamped with the time it was seen")
 
