@@ -21322,7 +21322,7 @@ class MigrationOrderTest(ScratchBoardCase):
         self.assertEqual(self.run_order(), {"ok": True})
 
     def test_fix_keeps_branch_folder_order(self):
-        wt = self.make(added=("20290101000000_one", "20300101000000_two"))
+        self.make(added=("20290101000000_one", "20300101000000_two"))
         out = self.run_order(fix=True)
         self.assertEqual(out["renamed"], {"20290101000000_one": "20300101000001_one", "20300101000000_two": "20300101000002_two"})
 
@@ -21372,7 +21372,7 @@ class MigrationOrderTest(ScratchBoardCase):
 
 
     def test_folder_already_on_base_passes(self):
-        wt = self.make()
+        self.make()
         self.commit(self.root / "other", {"prisma/migrations/20290101000000_mine/migration.sql": "SELECT 2;\n"})
         self.git(self.root / "other", "push", "-q", "origin", "HEAD:main")
         self.assertEqual(self.run_order(), {"ok": True})
