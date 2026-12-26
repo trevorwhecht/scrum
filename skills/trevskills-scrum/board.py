@@ -8127,6 +8127,37 @@ def jev_ops_kind(text: str, log_path: Path) -> str | None:
     return decision if decision in ("ops-data", "ops-content") else None
 
 
+def low_cpu_answer(root, job_id: str) -> bool | None:
+    """The last `low-cpu` line in the job's jev.log as True (yes) or False, None with no such line yet; False with no
+    job folder, so such a job is never asked."""
+    folder = Path(root) / "jobs" / job_id
+    if not folder.is_dir():
+        return False
+    try:
+        lines = (folder / "jev.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for fields in reversed([line.split("\t") for line in lines]):
+        if len(fields) > 4 and fields[1] == "low-cpu":
+            return fields[4] == "yes"
+    return None
+
+
+def tag_low_cpu(root, job_id: str) -> bool:
+    """True when Jev says the job only reads or writes documents (jev-gate.py low-cpu over job_text), logged to the job's
+    jev.log, which answers every later call with no new one (job 3173). Any Jev or read error is False; never raises on
+    one. A network call: never under the board lock or serve.LAUNCH_LOCK."""
+    cached = low_cpu_answer(root, job_id)
+    if cached is not None:
+        return cached
+    try:
+        gate = jev_gate()
+        return gate.run("low-cpu", lambda asked: gate.low_cpu(job_text(root, job_id), asked),
+                        Path(root) / "jobs" / job_id / "jev.log") == "yes"
+    except (Exception, SystemExit):
+        return False
+
+
 def tag_kind(root, job_id: str) -> str | None:
     """The job's ops kind (`ops-data` or `ops-content`), else None (a code job). A feature.md `Kind:` line wins with no
     Jev call and is stored on the board job when it differs: an ops line returns it; an edit-* or knowledge line returns
@@ -9763,6 +9794,24 @@ def primary_account(now):
     return min(accounts(), key=at).name  # min keeps the first of equal keys
 
 
+def pace_behind(now) -> bool:
+    """True while the primary account's week is PACE_LEAD_PCT points or more ahead of its used % (job 3173): its
+    usage.json is at most USAGE_STALE_SECS old, its seven_day window has a numeric used_percentage and a resets_at after
+    `now`, and it is not limited. Anything missing or malformed is False."""
+    primary = primary_account(now)
+    if limited_until(primary, now):
+        return False
+    usage = read_usage(primary) or {}
+    at, limits = usage.get("written_at"), usage.get("rate_limits")
+    if not is_num(at) or now - at > USAGE_STALE_SECS or not isinstance(limits, dict):
+        return False
+    w = limits.get("seven_day")
+    if not (isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at"))
+            and w["resets_at"] > now):
+        return False
+    return elapsed_pct("seven_day", w["resets_at"], now) - w["used_percentage"] >= PACE_LEAD_PCT
+
+
 def account_reserve(acc, now):
     """The (5h, 7d) reserve that holds the account now: PRIMARY_RESERVE's (None when unlisted) for primary_account,
     else acc.reserve."""
@@ -10817,14 +10866,15 @@ def idle_hold_release(held) -> bool:
     return True
 
 
-def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
+def machine_ok(path, manual=False, claim=False, own_load=False, cool=True, pace_light=False):
     """None when the machine has room for new work, else why not: cool-down (only for an automatic start of new or
     not-yet-started work, claim=True, and skipped for Trevor's manual clicks and with cool=False, the cloud runner's
     claim: serve.offload_tick), then free RAM, then the kernel memory
     pressure level (vm_pressure_reason: 4 and 3 refuse, 2 past its limits), then swap, then free
     disk, then CPU busy, then CPU load (the 5-minute load average over the cores; both CPU checks also skipped for
     manual clicks; CPU load also skipped with own_load, a resume whose own idle session is already in it: resume_gate),
-    then the session ceiling (session_limit(): this Mac's adaptive limit, MAX_SESSIONS at most; job 3138).
+    then the session ceiling (session_limit(): this Mac's adaptive limit, MAX_SESSIONS at most; job 3138). pace_light
+    (behind-pace light work, pace_light(), job 3173) skips the CPU busy and CPU load checks only.
     Gates new claims, resumes and auto-continue starts only; a running job's heavy steps wait on heavy_hold instead.
     An unknown reading passes."""
     if claim and not manual and cool and cooling_down():
@@ -10842,10 +10892,10 @@ def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
     disk = free_disk_gb(path)
     if disk is not None and disk < MIN_FREE_DISK_GB:
         return f"free disk {disk:.1f} GB (< {MIN_FREE_DISK_GB} GB)"
-    cpu = None if manual else cpu_busy_pct()
+    cpu = None if manual or pace_light else cpu_busy_pct()
     if cpu is not None and cpu > MAX_CPU_BUSY_PCT:
         return f"CPU busy {cpu:.0f}% (> {MAX_CPU_BUSY_PCT}%)"
-    load = None if manual or own_load else cpu_load_pct()
+    load = None if manual or own_load or pace_light else cpu_load_pct()
     if load is not None and load > MAX_CPU_LOAD_PCT:
         return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
     live, ceiling = live_sessions(), session_limit()
@@ -10951,6 +11001,35 @@ def light_job(root, job: dict, project_light=None) -> bool:
     `project_light` (a caller's one _project_light(root) read, job 3186) skips that project.md read."""
     return job_lane(root, job) in LIGHT_LANES or (_project_light(root) if project_light is None else project_light) \
         or _ask_only_ops_data(root, job)
+
+
+DOC_SUFFIXES = (".md", ".mdx", ".txt")  # files that are docs only: pace_light, and serve.cpu_exempt (job 1866)
+
+
+def pace_light(root, job: dict) -> bool:
+    """True when the job is token-heavy and CPU-light (job 3173): a light_job, an ops-content job (board `kind`, else
+    feature.md's `Kind:` line), one whose Likely files (child_files) are all DOC_SUFFIXES, one with a queued review or
+    approve launch, or one whose last `low-cpu` jev.log line says yes. No network call; False with no id or no folder,
+    and on any unreadable file."""
+    if not job.get("id") or not (Path(root) / "jobs" / str(job["id"])).is_dir():
+        return False
+    folder = Path(root) / "jobs" / str(job["id"])
+    try:
+        if light_job(root, job):
+            return True
+        feature = folder / "feature.md"
+        kind = job.get("kind") or (ops_kind(feature.read_text(encoding="utf-8", errors="replace"))
+                                   if feature.is_file() else None)
+        if kind == "ops-content":
+            return True
+        files = child_files(Path(root) / "jobs", str(job["id"]))
+        if files and all(f.lower().endswith(DOC_SUFFIXES) for f in files):
+            return True
+        if (job.get("queued_launch") or {}).get("stage") in ("review", "approve"):
+            return True
+        return low_cpu_answer(root, str(job["id"])) is True
+    except (OSError, ValueError, SystemExit):
+        return False
 
 
 HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac.
@@ -11488,7 +11567,7 @@ def untimed(_name, fn, *args, **kw):
 
 
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,
-              specs_done=False, timed=None):
+              specs_done=False, timed=None, pace_light=False):
     """Claim (stage -> spec) every waiting child that may start now, under the lock, so no child starts twice.
     While child_specs_pending(parent) (BigBoy step 2 writing the child specs, job 1275) it claims nothing and leaves
     the parent, as for a paused one; `specs_done` (step 3's `ready --specs-done`, never serve.py) first drops the mark.
@@ -11563,7 +11642,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                                            and reason.startswith((WAITING_ON, MACHINE_WAIT))))
         go = not held and (parent["stage"] == "running" or legacy)
         # checked once: a machine-wide state, so it gates the whole call
-        machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True)  # a shop claim runs off this Mac
+        machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True,
+                                                    **({"pace_light": True} if pace_light and only else {}))  # a shop claim runs off this Mac
         light_hold, lights = None, set()  # job 3171: a finish_first hold that only these light children pass
         if go and not shop and not manual and not machine:  # job 971: work in flight finishes before new claims
             machine = timed("cmd_ready.finish_first", finish_first, root, board["jobs"]) or False
@@ -16943,7 +17023,8 @@ UNUSED_TOOLS = ("ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents")
 
 def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags=("--permission-mode", "acceptEdits"),
           model: str | None = None, account: str | None = None, nice: int = SESSION_NICE,
-          caller: int | None = None, hot_hold: bool = True, now_task: bool = False) -> tuple[subprocess.Popen, str]:
+          caller: int | None = None, hot_hold: bool = True, now_task: bool = False,
+          pace_light: bool = False) -> tuple[subprocess.Popen, str]:
     """Start `claude -p <prompt> <flags>` in the repo, detached, logging to scrum/runs/, and set the job's runlog and account.
     A job on the board whose session reads alive (session_alive_fn, ps unreadable counting as alive) launches nothing:
     LiveSession (a SystemExit) names it. `caller` (`B spawn`'s caller_claude_pid) is left out of that scan, so the job's
@@ -16984,7 +17065,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         pid = job.get("pid") if job.get("pid") != caller else None  # the caller's own pid is not the live one
         raise LiveSession(f"job {job_id} already has a live session (pid {pid or 'unknown'})")
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") \
-            and (why := hand_hold(root, now_task=now_task) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
+            and (why := hand_hold(root, now_task=now_task or pace_light) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
         then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else
                 "the shop Mac takes it when a worker has room, else it starts here once this Mac's guard clears")

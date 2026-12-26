@@ -19,6 +19,8 @@ One page on where automated scrum work gets its tokens, what holds it back, and 
 - **`FINAL_HOUR_SECS = 3600`**: in the last hour before an account's 7d reset (or free-reset expiry), neither the hard stop nor a 7d reserve holds it; only a used-up window (100%) does, so the last quota is spent rather than lost.
 - Any window at 100% always holds the account (job 1216): Claude would refuse the session.
 
+Behind pace (job 3173): while the primary account is `PACE_LEAD_PCT` points or more behind the week gone (`board.pace_behind`, from a fresh usage.json), pace-light work (`board.pace_light`: a light job, an ops-content job, one whose Likely files are all `.md`, `.mdx` or `.txt`, a queued review or approve launch, or a job Jev's `low-cpu` step says yes to) starts first, its `Complex: yes` jobs before the rest, and past the CPU busy and CPU load gates only; RAM, memory pressure, swap, disk and the session ceiling still hold it.
+
 ## The 5h pace (the backup account, or a lone one)
 
 `usage_allowance` gives how many live headless sessions automated claims may run:

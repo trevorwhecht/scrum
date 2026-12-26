@@ -1209,6 +1209,33 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(add(first)[1], 0)
         self.assertEqual(add(second)[1], 1)
 
+        for lead in ("Lane: task. {for-later} ", "Lane: simple \u2014 knowledge save. "):  # job 3302
+            with self.subTest(lead=lead):
+                import board  # mcp_bridge put its folder on sys.path
+                job(board.short_title(lead + long))
+                self.assertEqual(add(long, lane="lilguy")[1], 0)
+
+    def test_two_identical_adds_at_once_add_once(self):
+        """Job 3302: the duplicate check and the add are one step."""
+        items = []
+
+        def fake(method, path, body=None):
+            if method == "POST":
+                items.append({"id": "n1", "text": body["text"]})
+                return 200, list(items)
+            seen = list(items)
+            time.sleep(0.05)  # the check-to-add gap two simultaneous calls would both sit in
+            return 200, seen
+        with unittest.mock.patch.object(mcp_bridge, "jobs_of", lambda _p: []), \
+                unittest.mock.patch.object(mcp_bridge, "call_dashboard", fake):
+            args = {"project": "vanguard", "text": "add a dark mode toggle", "urgency": "later"}
+            threads = [threading.Thread(target=mcp_bridge.t_add, args=(args,)) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(len(items), 1)
+
     def test_add_refuses_duplicates_unless_forced(self):
         out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"])
         self.assertFalse(out["added"])

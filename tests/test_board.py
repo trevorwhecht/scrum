@@ -10631,6 +10631,16 @@ print("stub err", file=sys.stderr)
                          f"{os.cpu_count()} cores (> 300%); the shop Mac takes it when a worker has room, else it starts "
                          "here once this Mac's guard clears")
 
+    def test_spawn_pace_light_start_passes_cpu_load(self):
+        """Job 3173: a pace-light start is not held on CPU load; memory pressure still holds it."""
+        job_id = self.hot_job()
+        with mock.patch.dict(os.environ, SCRUM_VM_PRESSURE="2", SCRUM_FREE_RAM="30"), self.assertRaises(board.HeldStart):
+            board.spawn(self.root, job_id, "start", "/p start", pace_light=True)
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"):
+            proc, log = board.spawn(self.root, job_id, "start", "/p start", model="sonnet", pace_light=True)
+        proc.wait(timeout=self.WAIT_S)
+        self.assertTrue(log.endswith(f"-start-{job_id}.log"), log)
+
     def test_pin_main_only(self):
         """Job 3106: an untagged job naming a main-only term is stored as main; a tagged or headed one, and one naming
         no term, stay as they are."""
@@ -19523,6 +19533,173 @@ class HeldWindowsTest(unittest.TestCase):
                                "seven_day": {"used_percentage": 99}}, "written_at": USAGE_NOW}
         self.assertEqual(board.held_windows(bad, USAGE_NOW), [])
         self.assertEqual(board.held_windows({"rate_limits": {"five_hour": "x"}}, USAGE_NOW), [])
+
+
+class PaceBehindTest(unittest.TestCase):
+    """Job 3173: board.pace_behind reads the primary account's seven_day pace only."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.dirs = {n: Path(t.name) / n for n in ("main", "owa")}
+        for d in self.dirs.values():
+            d.mkdir()
+        env = mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([[n, str(d), None] for n, d in self.dirs.items()]),
+                              SCRUM_FREE_RESETS=str(Path(t.name) / "free-resets.json"))
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("SCRUM_USAGE", None)  # patch.dict restores it
+        self.now = 1_800_000_000
+        self.week = 7 * 24 * 3600
+
+    def write(self, account, used, left, age=0, window=None):
+        """A usage.json whose seven_day window has `left` seconds to go (half a week: 50% elapsed)."""
+        w = {"used_percentage": used, "resets_at": self.now + left} if window is None else window
+        (self.dirs[account] / "usage.json").write_text(
+            json.dumps({"written_at": None if age is None else self.now - age, "rate_limits": {"seven_day": w}}))
+
+    def test_cases(self):
+        half = self.week // 2  # 50% elapsed
+        for name, args, want in (
+                ("lead 15.0", dict(used=35.0, left=half), True),
+                ("lead 14.9", dict(used=35.1, left=half), False),
+                ("on pace", dict(used=50, left=half), False),
+                ("ahead of pace", dict(used=80, left=half), False),
+                ("stale", dict(used=0, left=half, age=301), False),
+                ("no window", dict(used=0, left=half, window={}), False),
+                ("malformed", dict(used=0, left=half, window={"used_percentage": "x", "resets_at": "y"}), False),
+                ("not a dict", dict(used=0, left=half, window=[1]), False),
+                ("used not a number", dict(used="x", left=half), False),
+                ("no used", dict(used=None, left=half), False),
+                ("reset not a number", dict(used=0, left=half, window={"used_percentage": 0, "resets_at": "y"}), False),
+                ("no written_at", dict(used=0, left=half, age=None), False),
+                ("reset past", dict(used=0, left=-1), False)):
+            with self.subTest(name):
+                self.write("main", **args)
+                self.assertIs(board.pace_behind(self.now), want)
+
+    def test_missing_file(self):
+        self.assertIs(board.pace_behind(self.now), False)
+        (self.dirs["main"] / "usage.json").write_text(json.dumps({"written_at": self.now, "rate_limits": []}))
+        self.assertIs(board.pace_behind(self.now), False)
+
+    def test_limited_primary(self):
+        self.write("main", used=0, left=self.week // 2)
+        (self.dirs["main"] / "limit_until").write_text(str(self.now + 100))
+        self.assertIs(board.pace_behind(self.now), False)
+        (self.dirs["main"] / "limit_until").write_text(str(self.now - 100))
+        self.assertIs(board.pace_behind(self.now), True)
+
+    def test_reads_primary_only(self):
+        self.write("main", used=50, left=self.week // 2)  # soonest reset: primary, on pace
+        self.write("owa", used=2, left=self.week * 3 // 5)  # later reset, 38 points behind
+        self.assertEqual(board.primary_account(self.now), "main")
+        self.assertIs(board.pace_behind(self.now), False)
+
+
+class PaceLightTest(unittest.TestCase):
+    """Job 3173: board.pace_light, the token-heavy low-CPU work."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root = Path(t.name) / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+
+    def job(self, job_id, feature="# x\n", likely=None, log=None, **fields):
+        d = self.root / "jobs" / job_id
+        d.mkdir()
+        (d / "feature.md").write_text(feature)
+        if likely:
+            (d / "spec.md").write_text("# x\n## Likely files\n" + "".join(f"- `{p}`\n" for p in likely))
+        if log:
+            (d / "jev.log").write_text("".join(f"t\tlow-cpu\tq\traw\t{v}\t0.10\n" for v in log))
+        return {"id": job_id, "stage": "waiting", **fields}
+
+    def test_rules(self):
+        cases = {
+            "light lane": (self.job("001-a", lane="fast", likely=["src/a.py"]), True),
+            "ops-content board kind": (self.job("002-a", kind="ops-content"), True),
+            "ops-content feature line": (self.job("003-a", "# x\nKind: ops-content\n"), True),
+            "docs only": (self.job("004-a", likely=["docs/research/a.md", "b.txt", "c.MDX"]), True),
+            "queued review": (self.job("005-a", likely=["src/a.py"], queued_launch={"stage": "review"}), True),
+            "queued approve": (self.job("006-a", queued_launch={"stage": "approve"}), True),
+            "jev yes": (self.job("007-a", log=["no", "yes"]), True),
+            "jev last no": (self.job("008-a", log=["yes", "no"]), False),
+            "code waiting": (self.job("009-a", likely=["src/a.py"], lane="standard"), False),
+            "code spec": (self.job("010-a", likely=["src/a.py"], lane="standard", stage="spec"), False),
+            "code build": (self.job("011-a", likely=["src/a.py"], lane="standard", stage="build",
+                                    queued_launch={"stage": "build"}), False),
+            "mixed files": (self.job("012-a", likely=["docs/a.md", "src/a.py"]), False),
+            "no files": (self.job("013-a"), False),
+            "no folder": ({"id": "999-gone", "lane": "fast"}, False),
+            "no id": ({"lane": "fast"}, False),
+        }
+        for name, (job, want) in cases.items():
+            with self.subTest(name):
+                self.assertIs(board.pace_light(self.root, job), want)
+
+    def test_unreadable_is_false(self):
+        job = self.job("001-a", likely=["a.md"])
+        with mock.patch.object(board, "child_files", side_effect=OSError("denied")):
+            self.assertIs(board.pace_light(self.root, job), False)
+
+    def ask(self):
+        return lambda state, qs, timeout=None, key=None: {q: {"type": "noul", "noul": 0.9} for q in qs}
+
+    def test_tag_low_cpu_asks_once(self):
+        self.job("001-a", "# Audit\nAudit the pricing pages.\n")
+        gate = board.jev_gate()
+        with mock.patch.object(board, "jev_gate", return_value=gate), \
+                mock.patch.object(gate.jev, "ask", side_effect=self.ask()) as sent, \
+                mock.patch.dict(os.environ, TYPESAFE_API_KEY="k"):
+            self.assertIs(board.tag_low_cpu(self.root, "001-a"), True)
+            self.assertIs(board.tag_low_cpu(self.root, "001-a"), True)
+        self.assertEqual(sent.call_count, 1)
+        self.assertIs(board.low_cpu_answer(self.root, "001-a"), True)
+
+    def test_tag_low_cpu_error_answers_no(self):
+        self.job("001-a", "# Audit\nAudit the pricing pages.\n")
+        self.assertIsNone(board.low_cpu_answer(self.root, "001-a"))
+        gate = board.jev_gate()
+        with mock.patch.object(board, "jev_gate", return_value=gate), \
+                mock.patch.object(gate.jev, "ask", side_effect=RuntimeError("boom")):
+            self.assertIs(board.tag_low_cpu(self.root, "001-a"), False)
+        with mock.patch.object(board, "jev_gate", side_effect=ImportError("gone")):
+            self.job("002-a")
+            self.assertIs(board.tag_low_cpu(self.root, "002-a"), False)
+
+    def test_low_cpu_answer_without_folder_is_false(self):
+        self.assertIs(board.low_cpu_answer(self.root, "999-gone"), False)
+
+
+class PaceLightMachineTest(unittest.TestCase):
+    """Job 3173: machine_ok(pace_light=True) skips the two CPU checks and nothing else."""
+
+    def test_machine_ok_pace_light_skips_cpu_only(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ps = Path(tmp) / "ps.txt"
+        ps.write_text("claude -p /trevskills-scrum start 1-a --model sonnet\n" * 14)
+        flag = Path(tmp) / "cooldown"
+        flag.write_text("")
+        cpu = {"SCRUM_CPU_BUSY_PCT": "95", "SCRUM_CPU_LOAD_PCT": "400"}
+        for name, value in cpu.items():
+            with self.subTest(name), mock.patch.dict(os.environ, {name: value}):
+                self.assertTrue(board.machine_ok(tmp).startswith("CPU "))
+                self.assertIsNone(board.machine_ok(tmp, pace_light=True))
+        for name, env, kw, starts in (
+                ("ram", {"SCRUM_FREE_RAM": "14"}, {}, "free RAM 14%"),
+                ("pressure", {"SCRUM_VM_PRESSURE": "4"}, {}, "memory pressure"),
+                ("swap", {"SCRUM_SWAP_PCT": "30", "SCRUM_FREE_RAM": "30"}, {}, "swap"),
+                ("disk", {"SCRUM_FREE_DISK_GB": "6.2"}, {}, "free disk 6.2 GB"),
+                ("sessions", {"SCRUM_PS": str(ps)}, {}, "14 sessions running"),
+                ("cool down", {"SCRUM_COOLDOWN": str(flag)}, {"claim": True}, "cooling")):
+            with self.subTest(name), mock.patch.dict(os.environ, env):
+                base = board.machine_ok(tmp, **kw)
+                self.assertIn(starts, base)
+                with mock.patch.dict(os.environ, cpu):
+                    self.assertEqual(board.machine_ok(tmp, pace_light=True, **kw), base)
 
 
 class UsageAllowanceTest(unittest.TestCase):

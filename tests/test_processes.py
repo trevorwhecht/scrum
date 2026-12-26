@@ -312,7 +312,7 @@ class ProcessesDigestTest(unittest.TestCase):
 
 
 IGNORED_CALLS = {"live_sessions", "machine_ok", "projects", "ram_room", "session_alive_fn", "board_busy",
-                 "launched_since", "once", "run_exits", "running"}  # watchdog_tick helpers, no process of their own
+                 "launched_since", "once", "run_exits", "running", "zero_room"}  # watchdog_tick helpers, no process of their own
 EXEMPT_FILES = {"jobs", "board.json", "project.md", "digests", "backlog.md", ".board.lock", "backlog-specs",
                 "backlog-sources.done", "runs", ".claude", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md",
                 "backlog-spool.jsonl", "attachments"}  # backlog-spool.jsonl: serve.py's async backlog-add queue, backlog.md plumbing
