@@ -16676,6 +16676,25 @@ class IdleClaimTest(unittest.TestCase):
             got, spawn = self.claim()
         self.assertEqual(self.started(spawn), [("003-docs", "start", True)])
 
+    def test_idle_claim_behind_pace_cpu_first_head_still_leads(self):
+        """Behind pace the cpu_first head still takes the pick when both are code, both are pace-light, or Trevor
+        queued it by hand."""
+        launch = {"action": "start", "prompt": "p", "stage": "spec"}
+        for name, kids, head, hand in (("both code", {"002-code": ["c.py"], "003-code": ["d.py", "e.py"]}, "003-code", False),
+                                       ("both light", {"002-docs": ["a.md"], "003-docs": ["b.md", "d.md"]}, "003-docs", False),
+                                       ("hand queued", {"002-docs": ["a.md"]}, "005-hand", True)):
+            with self.subTest(name):
+                extra = ({"id": "005-hand", "stage": "spec", "play_queued": self.board.now(), "queued_launch": launch,
+                          "started_by": "hand"},) if hand else ()
+                self.write(*extra, kids=kids)
+                if hand:
+                    self.files("005-hand", ["z.py"])
+                self.pace(cpu="1")
+                self.serve.IDLE_SINCE.clear()
+                with mock.patch.object(self.serve, "cpu_first", return_value=("ic", head)):
+                    got, spawn = self.claim()
+                self.assertEqual([c.args[2] for c in spawn.call_args_list], [head])
+
     def test_play_queue_tick_behind_pace_starts_light_first(self):
         s = self.serve
         launch = {"action": "start", "prompt": "p", "stage": "spec"}
@@ -16746,9 +16765,11 @@ class IdleClaimTest(unittest.TestCase):
     def test_idle_claim_on_pace_holds_light_at_cpu(self):
         self.mixed()
         self.pace(behind=False)
-        got, spawn = self.claim()
+        with mock.patch.object(self.serve, "ask_low_cpu") as ask:
+            got, spawn = self.claim()
         self.assertEqual((got, spawn.call_args_list, self.stage("002-code"), self.stage("003-docs")),
                          (False, [], "waiting", "waiting"))
+        self.assertEqual(ask.call_count, 0)
 
     def test_idle_claim_behind_pace_keeps_memory_disk_and_session_limits(self):
         limits = (("free RAM", {"env": {"SCRUM_FREE_RAM": "14"}}),
@@ -16842,7 +16863,8 @@ class IdleClaimTest(unittest.TestCase):
         self.assertEqual((got, spawn.call_args_list, self.stage("004-docs")), (False, [], "waiting"))
 
     def test_idle_claim_behind_pace_asks_low_cpu_for_one_unknown_job_off_the_tick(self):
-        self.write(kids={"002-code": ["c.py"], "003-docs": ["a.md"], "004-code": ["d.py"]})
+        self.write(kids={"001-said": ["b.py"], "002-code": ["c.py"], "003-docs": ["a.md"], "004-code": ["d.py"]})
+        (self.root / "jobs" / "001-said" / "jev.log").write_text("t\tlow-cpu\tq\traw\tno\t0.10\n")
         self.pace()
         asked, done = [], threading.Event()
 
@@ -16855,6 +16877,46 @@ class IdleClaimTest(unittest.TestCase):
             self.assertTrue(done.wait(30))
             for t in list(self.serve.LOW_CPU_THREADS): t.join(30)
         self.assertEqual(asked, [("002-code", False)])
+
+    def test_ask_low_cpu_runs_one_call_at_a_time(self):
+        asked, started, release = [], threading.Event(), threading.Event()
+
+        def ask(root, job_id):
+            asked.append(job_id)
+            started.set()
+            release.wait(30)
+        with mock.patch.object(self.board, "tag_low_cpu", side_effect=ask):
+            self.serve.ask_low_cpu(self.root, "001-a")
+            self.assertTrue(started.wait(30))
+            self.serve.ask_low_cpu(self.root, "002-b")
+            release.set()
+            for t in list(self.serve.LOW_CPU_THREADS): t.join(30)
+        self.assertEqual(asked, ["001-a"])
+
+    def test_idle_claim_on_a_cpu_refused_budget_keeps_the_ram_limit(self):
+        """The CPU dropped since the tick's refusal: its saved budget still starts nothing with no RAM room."""
+        self.write(kids={"003-docs": ["a.md"]})
+        self.pace(cpu="1")
+        self.tick_budget(1, "CPU load 400% of 8 cores (> 300%)")
+        with mock.patch.object(self.board, "ram_room", return_value=0):
+            got, spawn = self.claim()
+        self.assertEqual((got, spawn.call_args_list, self.stage("003-docs")), (False, [], "waiting"))
+
+    def test_resume_refusal_on_cpu_keeps_the_pace_light_budget(self):
+        self.tick_budget(2, "")
+        self.serve.RESUME_ROOM, self.serve.CPU_ROOM = 2, None
+        self.addCleanup(setattr, self.serve, "MACHINE_WHY", None)
+        with mock.patch.object(self.board, "resume_gate", return_value="CPU load 400% of 8 cores (> 300%)"):
+            self.serve.resume_refusal("ic", self.root, {"id": "001-a", "stage": "build"})
+        self.assertEqual((self.serve.RESUME_ROOM, self.serve.CPU_ROOM), (0, 2))
+
+    def test_cmd_ready_takes_pace_light_only_for_one_named_child(self):
+        self.write(kids={"003-docs": ["a.md"]})
+        self.pace()
+        got = self.board.cmd_ready(self.root, "001-par", pace_light=True)["ready"]
+        self.assertEqual((got, self.stage("003-docs")), ([], "waiting"))
+        got = self.board.cmd_ready(self.root, "001-par", only="003-docs", pace_light=True)["ready"]
+        self.assertEqual((got, self.stage("003-docs")), (["003-docs"], "spec"))
 
     def test_spawn_pace_light_passes_every_cpu_gate(self):
         self.write(kids={"003-docs": ["a.md"]})

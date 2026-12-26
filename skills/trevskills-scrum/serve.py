@@ -2041,14 +2041,13 @@ def idle_claim(project, root, jobs) -> bool:
             IDLE_SINCE.pop(project, None)
             return False
         if refused := timed("machine_ok", board.machine_ok, root, claim=True):
-            gate = held_gate(refused)
-            if not (light and gate in CPU_GATES
-                    and not timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True)):
+            # pace_light skips the CPU checks only, so this passes just when CPU alone refused
+            if not light or timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True):
                 IDLE_SINCE.pop(project, None)
                 return False
             for j in held:
                 if j["id"] not in light:
-                    timed("cpu_hot_note", board.note_queue_gate, root, j["id"], gate, reason=refused)
+                    timed("cpu_hot_note", board.note_queue_gate, root, j["id"], held_gate(refused), reason=refused)
             held, past_cpu = [j for j in held if j["id"] in light], True
         now = time.time()
         since = IDLE_SINCE.setdefault(project, now)
