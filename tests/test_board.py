@@ -19551,7 +19551,7 @@ class PaceBehindTest(unittest.TestCase):
         """A usage.json whose seven_day window has `left` seconds to go (half a week: 50% elapsed)."""
         w = {"used_percentage": used, "resets_at": self.now + left} if window is None else window
         (self.dirs[account] / "usage.json").write_text(
-            json.dumps({"written_at": self.now - age, "rate_limits": {"seven_day": w}}))
+            json.dumps({"written_at": None if age is None else self.now - age, "rate_limits": {"seven_day": w}}))
 
     def test_cases(self):
         half = self.week // 2  # 50% elapsed
@@ -19564,6 +19564,10 @@ class PaceBehindTest(unittest.TestCase):
                 ("no window", dict(used=0, left=half, window={}), False),
                 ("malformed", dict(used=0, left=half, window={"used_percentage": "x", "resets_at": "y"}), False),
                 ("not a dict", dict(used=0, left=half, window=[1]), False),
+                ("used not a number", dict(used="x", left=half), False),
+                ("no used", dict(used=None, left=half), False),
+                ("reset not a number", dict(used=0, left=half, window={"used_percentage": 0, "resets_at": "y"}), False),
+                ("no written_at", dict(used=0, left=half, age=None), False),
                 ("reset past", dict(used=0, left=-1), False)):
             with self.subTest(name):
                 self.write("main", **args)
