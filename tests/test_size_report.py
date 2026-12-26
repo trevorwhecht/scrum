@@ -216,8 +216,9 @@ class SplitTest(Base):
 
     def test_split_uses_local_dates_across_daylight_saving(self):
         with mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
-            time.tzset()
-            self.addCleanup(time.tzset)
+            tzset = getattr(time, "tzset", lambda: None)  # this Python build may lack tzset
+            tzset()
+            self.addCleanup(tzset)
             for split, before, after in (("2026-03-08", (2026, 3, 7, 23, 30), (2026, 3, 8, 23, 30)),
                                          ("2026-11-01", (2026, 10, 31, 23, 30), (2026, 11, 1, 23, 30))):
                 with self.subTest(split=split):
@@ -226,7 +227,7 @@ class SplitTest(Base):
                     (self.tmp / "alpha" / "scrum" / "direct-runs.jsonl").write_text(
                         "".join(json.dumps({"at": a, "seconds": 1, "ok": True}) + "\n" for a in at))
                     self.assertEqual(self.table(self.report(split=split))["direct", "jobs"], ("1", "1"))
-        time.tzset()
+        tzset()
 
     def test_split_none_leaves_after_empty(self):
         self.job("1-a", ask="x", wait=60, run=60, tokens=100)
