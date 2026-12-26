@@ -269,6 +269,91 @@ class FinishFirst(unittest.TestCase):
             self.other_jobs(self.live_idle())
             self.assertIsNone(board.finish_first(self.root), "a resume that passes holds no claim")
 
+    # --- (e) the time limit and light claims (job 3171) ---
+    NOW = 1_800_000_000.0
+
+    def stamp(self, ago):
+        return datetime.fromtimestamp(self.NOW - ago, timezone.utc).isoformat()
+
+    def clock(self):
+        return mock.patch.object(board.time, "time", return_value=self.NOW)
+
+    def own_jobs(self, *jobs):
+        (self.root / "board.json").write_text(json.dumps({"jobs": list(jobs)}))
+
+    def test_flight_wait_secs_and_unreadable_time_still_holds(self):
+        with self.clock():
+            self.assertEqual(board.flight_wait_secs({"updatedAt": self.stamp(120)}), 120)
+            self.assertEqual(board.flight_wait_secs({"updatedAt": self.stamp(120), "play_queued": self.stamp(900)}), 900)
+            self.assertEqual(board.flight_wait_secs({"updatedAt": self.stamp(900), "play_queued": self.stamp(120)}), 900)
+            self.assertEqual(board.flight_wait_secs({"play_queued": self.stamp(30)}), 30)
+            self.assertIsNone(board.flight_wait_secs({}))
+            self.assertIsNone(board.flight_wait_secs({"updatedAt": "junk", "play_queued": None}))
+            queued = {"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue (lock busy)"}
+            self.other_jobs(dict(queued, updatedAt="junk"))
+            self.assertEqual(board.finish_first(self.root), HOLD_E2E)
+            self.assertEqual(board.finish_first(), HOLD_E2E)
+            self.other_jobs(dict(queued, updatedAt=self.stamp(601)))
+            self.assertIsNone(board.finish_first(), "no root: every board is another project")
+
+    def test_old_queue_wait_holds_only_its_own_project(self):
+        waits = (("E2E", "check", False, "waiting: E2E queue (lock busy)"),
+                 ("Check", "check", False, "waiting: Check queue"),
+                 ("Build", "check", False, "waiting: Build queue"),
+                 ("E2E", "build", True, "stalled: waiting on the E2E queue"),
+                 ("Check", "check", True, "stalled: waiting on the Check queue"))
+        with self.clock():
+            for queue, stage, stalled, reason in waits:
+                with self.subTest(queue=queue, reason=reason):
+                    job = {"id": "050-queued", "stage": stage, "stalled": stalled, "reason": reason}
+                    self.other_jobs(dict(job, updatedAt=self.stamp(599)))
+                    self.assertEqual(board.finish_first(self.root),
+                                     f"finishing work in flight first: other/050-queued waits on the {queue} queue")
+                    self.other_jobs(dict(job, updatedAt=self.stamp(601)))
+                    self.assertIsNone(board.finish_first(self.root))
+                    self.other_jobs()
+                    self.own_jobs(dict(job, updatedAt=self.stamp(601)))
+                    self.assertEqual(board.finish_first(self.root),
+                                     f"finishing work in flight first: repo/050-queued waits on the {queue} queue")
+                    self.own_jobs()
+
+    def test_old_resume_wait_holds_only_its_own_project(self):
+        job = {"id": "060-stall", "stage": "build", "stalled": True, "reason": "stalled: x"}
+        with self.clock(), mock.patch.object(board, "resume_gate", return_value="free RAM 10%") as gate:
+            self.other_jobs(dict(job, updatedAt=self.stamp(599)))
+            self.assertEqual(board.finish_first(self.root),
+                             "finishing work in flight first: other/060-stall waits to resume (free RAM 10%)")
+            gate.reset_mock()
+            self.other_jobs(dict(job, updatedAt=self.stamp(601)))
+            self.assertIsNone(board.finish_first(self.root))
+            gate.assert_not_called()
+            self.other_jobs()
+            self.own_jobs(dict(job, updatedAt=self.stamp(601)))
+            self.assertEqual(board.finish_first(self.root),
+                             "finishing work in flight first: repo/060-stall waits to resume (free RAM 10%)")
+
+    def test_light_claim_passes_queue_and_resume_waits_only(self):
+        queued = {"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue (lock busy)"}
+        stall = {"id": "060-stall", "stage": "build", "stalled": True, "reason": "stalled: x"}
+        with self.clock(), mock.patch.object(board, "resume_gate", return_value="free RAM 10%"):
+            for ago in (10, 601):
+                for where in (self.other_jobs, self.own_jobs):
+                    for job in (queued, stall):
+                        with self.subTest(ago=ago, where=where.__name__, job=job["id"]):
+                            self.other_jobs()
+                            self.own_jobs()
+                            where(dict(job, updatedAt=self.stamp(ago)))
+                            self.assertIsNone(board.finish_first(self.root, light=True))
+            self.own_jobs()
+            self.other_jobs(dict(queued, updatedAt=self.stamp(10)),
+                            {"id": "070-hand", "stage": "spec", "play_queued": self.stamp(10), "started_by": "hand",
+                             "queued_launch": {"action": "start", "prompt": "p", "stage": "spec"}})
+            self.assertEqual(board.finish_first(self.root, light=True),
+                             "finishing work in flight first: other/070-hand hand start is queued")
+            self.other_jobs({"id": "090-solo", "stage": "build", "soloRun": "build", "soloAt": self.stamp(10)})
+            self.assertEqual(board.finish_first(self.root, light=True),
+                             "finishing work in flight first: other/090-solo runs alone")
+
     # --- serve.py claim paths ---
     def test_held_gate_token(self):
         self.assertEqual(serve.held_gate(HOLD_E2E), "finish_first")

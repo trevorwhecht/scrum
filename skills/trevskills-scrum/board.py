@@ -14558,6 +14558,7 @@ def queue_waiting(job: dict) -> bool:
 
 WAIT_CLAIM_SECS = 900  # job 1939: a hand start queued longer than this (since play_queued) no longer holds finish_first
 FINISH_FIRST = "finishing work in flight first"  # finish_first's reason prefix; serve.py held_gate's finish_first token
+FLIGHT_HOLD_SECS = 600  # job 3171: a queue or resume wait older than this no longer holds another project's claims
 
 
 def resume_waits(job: dict, by_id: dict, root=None) -> bool:
@@ -14643,6 +14644,12 @@ def hand_queued(root, job: dict) -> bool:
         and stored_runs_on(root, job) != "shop"
 
 
+def flight_wait_secs(job: dict) -> float | None:
+    """Seconds since job's updatedAt, or since play_queued when that is older; None when neither parses."""
+    since = [t for t in (_epoch(job.get("updatedAt")), _epoch(job.get("play_queued"))) if t is not None]
+    return time.time() - min(since) if since else None
+
+
 def finish_first(root=None, jobs=None) -> str | None:
     """Why no automatic new claim (backlog next, a Run-all or BigBoy child, auto-continue, wake) may start in any
     project now, or None (job 971: finish the task at hand first). Read across root's board (`jobs` when given: the
@@ -14656,6 +14663,9 @@ def finish_first(root=None, jobs=None) -> str | None:
         return f"{FINISH_FIRST}: {solo}"
     here = Path(root).resolve() if root else None
     waiting, hand = [], None
+
+    def flight_holds(scrum, job):  # job 3171: another project's wait stops holding once it is over FLIGHT_HOLD_SECS old
+        return scrum == here or (age := flight_wait_secs(job)) is None or age <= FLIGHT_HOLD_SECS
     for scrum in dict.fromkeys(([here] if here else []) + [(p / "scrum").resolve() for p in projects().values()]):
         try:
             js = jobs if jobs is not None and scrum == here else read_board(scrum)["jobs"]
@@ -14664,8 +14674,8 @@ def finish_first(root=None, jobs=None) -> str | None:
         name, by_id = scrum.parent.name, {j.get("id"): j for j in js}
         for j in js:
             reason = str(j.get("reason") or "")
-            if queue_waiting(j) or stalled(j) and j.get("stage") != "needs-human" \
-                    and reason.startswith((STALL + E2E_WAIT_REASON, STALL + CHECK_WAIT_REASON)):
+            if (queue_waiting(j) or stalled(j) and j.get("stage") != "needs-human"
+                    and reason.startswith((STALL + E2E_WAIT_REASON, STALL + CHECK_WAIT_REASON))) and flight_holds(scrum, j):
                 queue = "E2E" if reason.startswith((E2E_QUEUE_WAIT, STALL + E2E_WAIT_REASON)) \
                     else "Build" if reason.startswith(BUILD_QUEUE_WAIT) else "Check"
                 return f"{FINISH_FIRST}: {name}/{j.get('id')} waits on the {queue} queue"
