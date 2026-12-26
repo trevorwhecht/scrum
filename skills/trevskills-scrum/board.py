@@ -4359,6 +4359,7 @@ HEALTH_LIMITS = {"stops_per_job": 0.5, "resume_abort_stops": 0, "waiting_on_job_
 HEALTH_UNUSED_PCT = 15  # a window left more than this % unused at reset
 HEALTH_EARLY_90_SHARE = 0.2  # a window that reached 90% more than this share of its span before reset burned too early
 HEALTH_WAITING_RE = re.compile(r"(?i)blocked on sibling|waiting (?:on|for) (?:job |another job|\d{3})")
+HEALTH_PLANNED_STOP_RE = re.compile(r"(?i)(\b(?:never|not)\s+)?stop\s+at\s+needs-human")  # group 1: the words forbid it
 HEALTH_UNREADABLE_RE = re.compile(r"[\w.-]*/[\w.-]+\.[A-Za-z]{1,5}\b|\brule \d+\b", re.I)
 
 
@@ -4493,7 +4494,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
     board.json; a window counts only in the first digest, across projects, that flags it (windows_flagged_path); each carries the previous digest's value and a flag ("worse", "over twice" or null). A missing or
     broken input counts 0. auto_stalls ({"value", "jobs"}, no limit or flag) counts the auto stall lines of those jobs.
     A For later job's first ask, when it offers only approve and abort, is its planned approval: no stops_per_job hit.
-    A job's first ask titled DIGEST is planned too: no stops_per_job hit.
+    A job's first ask titled DIGEST is planned too, as is one titled PICK or PRODUCT_QUESTION when its feature.md says
+    "stop at needs-human" (not right after "never" or "not"): no stops_per_job hit.
     A macOS permission ask (MAC_PERMISSION), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
@@ -4560,6 +4562,12 @@ def cmd_process_health(root, digest_id: str) -> dict:
                 and all(c.startswith(("approve ", "abort ")) for c in cmds) \
                 and header_value(root / "jobs" / str(job) / "feature.md", "For later", ("yes",)) == "yes"
         planned = planned or first and q.get("stopTitle") == "DIGEST"  # a digest proposal's question is its point
+        if not planned and first and q.get("stopTitle") in ("PICK", "PRODUCT_QUESTION"):  # the request planned this ask
+            try:
+                request = (root / "jobs" / str(job) / "feature.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                request = ""
+            planned = any(not m[1] for m in HEALTH_PLANNED_STOP_RE.finditer(request))
         if not planned and not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind

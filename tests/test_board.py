@@ -18077,6 +18077,24 @@ class ProcessHealthTest(unittest.TestCase):
             {"job": "102-b", "kind": "ask", "question": "The edit failed, retry?", "stopTitle": "DIGEST"}])
         m = self.run_health("001")["metrics"]["stops_per_job"]
         self.assertEqual((m["value"], m["jobs"]), (0.5, ["102-b"]))
+        planned = {"201-pick": "PICK", "202-product": "PRODUCT_QUESTION", "203-wrapped": "PICK"}
+        counted = {"301-later": "PICK", "302-blocked": "BUILDER_BLOCKED", "303-nofile": "PICK",
+                   "304-nowords": "PRODUCT_QUESTION", "305-never": "PICK", "306-not": "PRODUCT_QUESTION"}
+        ids = (*planned, *counted)
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("002", *ids)
+        for job, text in (("201-pick", "Build options, then Stop At Needs-Human.\n"),
+                          ("202-product", "## Notes\nNever merge alone; stop at needs-human with the hosts.\n"),
+                          ("203-wrapped", "Never stop at needs-human for CI. For the layout, stop at needs-human.\n"),
+                          ("301-later", "stop at needs-human\n"), ("302-blocked", "stop at needs-human\n"),
+                          ("304-nowords", "stop and ask\n"), ("305-never", "NEVER stop at needs-human.\n"),
+                          ("306-not", "Do not\nstop at needs-human.\n")):
+            self.put(f"jobs/{job}/feature.md", text)
+        rows = [{"job": j, "kind": "ask", "question": "Which one?", "stopTitle": t} for j, t in (planned | counted).items()]
+        self.lines("questions.log", rows + [{"job": "301-later", "pick": "A"},
+                   {"job": "301-later", "kind": "ask", "question": "Which colour?", "stopTitle": "PICK"}])
+        got = self.run_health("002")["metrics"]["stops_per_job"]["jobs"]
+        self.assertEqual(got, ["302-blocked", "303-nofile", "304-nowords", "305-never", "306-not", "301-later"])
 
     def test_process_health_auto_stalls_own_line(self):
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))
