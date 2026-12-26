@@ -154,9 +154,13 @@ class RunTest(unittest.TestCase):
                 browser_env.run(self.test, "node", "S", {})
 
     def test_spent_time_adds_up_per_module(self):
-        clock = iter([10.0, 40.0, 100.0, 105.0])
-        with mock.patch.object(browser_env.time, "monotonic", lambda: next(clock)), \
-                mock.patch.object(browser_env.subprocess, "run", return_value=self.done('{}\n')):
+        now, took = [10.0], [30.0, 5.0]
+
+        def run(*_, **__):
+            now[0] += took.pop(0)
+            return self.done('{}\n')
+        with mock.patch.object(browser_env.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(browser_env.subprocess, "run", side_effect=run):
             browser_env.run(self.test, "node", "S", {})
             browser_env.run(self.test, "node", "S", {})
         self.assertEqual(browser_env.SPENT[FakeTest.__module__], 35.0)

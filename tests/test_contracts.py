@@ -6506,7 +6506,7 @@ class NoteTakerAgentTest(unittest.TestCase):
 
 
 def running_out_clocks(source):
-    """Line numbers of `mock.patch.object(<module>.time, "monotonic", side_effect=...)` calls whose clock can run out."""
+    """Line numbers of `mock.patch.object(<module>.time, "monotonic", ...)` calls whose clock (third argument, `new=` or `side_effect=`) can run out."""
     def runs_out(value):
         if isinstance(value, (ast.List, ast.ListComp)):
             return True
@@ -6517,7 +6517,7 @@ def running_out_clocks(source):
     return [call.lineno for call in ast.walk(ast.parse(source))
             if isinstance(call, ast.Call) and ast.unparse(call.func).endswith("patch.object") and len(call.args) >= 2
             and getattr(call.args[0], "attr", None) == "time" and getattr(call.args[1], "value", None) == "monotonic"
-            and any(k.arg == "side_effect" and runs_out(k.value) for k in call.keywords)]
+            and any(runs_out(v) for v in call.args[2:3] + [k.value for k in call.keywords if k.arg in ("side_effect", "new")])]
 
 
 class SharedClockGuardTest(unittest.TestCase):
@@ -6526,7 +6526,10 @@ class SharedClockGuardTest(unittest.TestCase):
     def test_guard_finds_each_running_out_form(self):
         for side_effect in ("lambda: next(ticks)", "iter([1, 2])", "[1, 2]"):
             self.assertEqual(running_out_clocks(f'mock.patch.object(a.time, "monotonic", side_effect={side_effect})'), [1])
+        for patch in ('"monotonic", lambda: next(ticks)', '"monotonic", new=lambda: next(ticks)'):
+            self.assertEqual(running_out_clocks(f"mock.patch.object(a.time, {patch})"), [1])
         self.assertEqual(running_out_clocks('mock.patch.object(a.time, "monotonic", side_effect=lambda: now[0])'), [])
+        self.assertEqual(running_out_clocks('mock.patch.object(a.time, "monotonic", lambda: now[0])'), [])
 
     def test_no_test_swaps_the_shared_clock_for_ticks_that_run_out(self):
         found = [f"{p.name}:{line}" for p in sorted(Path(__file__).parent.glob("*.py"))
