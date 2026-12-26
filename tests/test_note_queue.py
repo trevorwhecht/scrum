@@ -511,6 +511,22 @@ class NoteTickTest(FilingCase):
         with self.assertRaisesRegex(ValueError, "no plan to finish"):  # the dead session's late filing is refused
             note_filing.apply({"batch": first["id"], "notes": []})
 
+    def test_a_requeue_logs_why_the_session_ended(self):
+        self.put(1000)
+        self.tick()
+        run = self.dir / "runs" / f"{self.batches()[0]['id']}.log"
+        run.write_text("Warning: something\n\nNot logged in - Please run /login" + "x" * 300 + "\n\n")
+        self.alive.clear()
+        self.tick()
+        run.unlink()
+        [entry] = [f for _, result, f in self.logged if result == "requeued"]
+        self.assertEqual((entry["notes"], entry["why"]), (1, "Not logged in - Please run /login" + "x" * 167))
+        second = self.batches()[1]["id"]
+        (self.dir / "runs" / f"{second}.log").unlink()  # no log left: the notes still go back
+        self.alive.clear()
+        self.tick()
+        self.assertEqual([f["why"] for _, result, f in self.logged if result == "requeued"][1], "its log is empty")
+
     def test_a_batch_that_keeps_dying_waits_longer_each_time(self):
         self.put(*[1000] * 10)
         self.tick()

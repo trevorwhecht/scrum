@@ -9568,7 +9568,12 @@ def note_ended(batch: dict, now: float) -> None:
         note_filing.recover(batch["id"])
         board.log_process("Note taker", "finished", batch=batch["id"])
     else:
-        board.log_process("Note taker", "requeued", batch=batch["id"], notes=note_queue.requeue(batch["id"], now))
+        try:
+            said = (note_queue.notes_dir() / "runs" / f"{batch['id']}.log").read_text(errors="replace").split("\n")
+        except OSError:
+            said = []
+        why = next((ln.strip()[:200] for ln in reversed(said) if ln.strip()), "its log is empty")
+        board.log_process("Note taker", "requeued", batch=batch["id"], notes=note_queue.requeue(batch["id"], now), why=why)
 
 
 def note_tick(now: float | None = None) -> None:
