@@ -4015,8 +4015,8 @@ def auto_resume(project, root, jobs):
     A check job held on a queue (board.queue_waiting: not stalled) is resumed as soon as its lock is free (queue_free:
     e2e.lock, check.lock, or build.lock for a Build-queue wait), whatever else sits in check, under the same one-per-tick
     E2E cap and one-per-call Check and Build caps, spending no try and never parked as spent. A job waiting for a solo
-    run (board.LOAD_SOLO_WAIT) resumes only when board.live_sessions() is 0, no full E2E runs (E2E_FULL) and nothing
-    refuses it; board.mark_solo_run reserves the Mac for it first (board.solo_hold), and no other job resumes after it
+    run (board.LOAD_SOLO_WAIT) resumes only when board.live_sessions() is 0 (at most 1 once its soloSince is over
+    board.SOLO_ALONE_MAX_S old), no full E2E runs (E2E_FULL) and nothing refuses it; board.mark_solo_run reserves the Mac for it first (board.solo_hold), and no other job resumes after it
     in this call (noted solo_run), nor, inside a tick, in any later project (RESUME_ROOM = 0). A check that failed at
     load5 over cores (board.QUIET_CHECK_WAIT, job 1536) re-runs, spending no try, once board.cpu_load_pct() is at
     most 100, or board.live_sessions() is 0 and the load is at most 200 (job 1696: load left by dead sessions held it
@@ -4182,7 +4182,9 @@ def auto_resume_pass(project, root, jobs, timed):
                 timed("resume_job", resume_job, project, root, job, jobs, note=LOAD_BLOCK_NOTE if job.get("lane") == "debug" and job["stage"] == "build" else LOAD_WAIT_NOTE)
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.LOAD_SOLO_WAIT):  # no try spent, never spent
-            if board.live_sessions() == 0 and not E2E_FULL["running"] and refused(job) is None and room(job):
+            since = board._epoch(job.get("soloSince"))
+            others = 1 if since and now - since > board.SOLO_ALONE_MAX_S else 0  # job 3281: a long wait stops needing an empty Mac
+            if board.live_sessions() <= others and not E2E_FULL["running"] and refused(job) is None and room(job):
                 busy = True
                 board.mark_solo_run(root, job["id"])  # before the launch, so every claim path already sees the hold
                 timed("resume_job", resume_job, project, root, job, jobs, note=LOAD_BLOCK_NOTE if job.get("lane") == "debug" and job["stage"] == "build" else LOAD_WAIT_NOTE)
