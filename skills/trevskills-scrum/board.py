@@ -1213,23 +1213,29 @@ def claim_item(lines, item, job_id):
 
 def cmd_next(root, index=None, shop=None):
     """Claim the highest-priority open backlog item (or item `index`) as a new job, under the lock, so no two sessions share one.
-    Cool-down refuses the automatic claim (no index), and so does finish_first; an explicit index is Trevor's Run now
+    Cool-down refuses the automatic claim (no index), and so does finish_first, except that a hold finish_first(light=True)
+    does not repeat (job 3171) still claims the first line that is not heavy_job; an explicit index is Trevor's Run now
     and still claims. `shop` (serve.py's shop_tick, a claim for the shop Mac) is a predicate the automatic pick must
     also pass; neither cool-down nor finish_first refuses it (the shop runs on its own CPU and e2e.lock), and the job is started_by shop.
     Without `shop` and index, while heavy_cap_reason(root) holds, a heavy line (heavy_job) is skipped for the shop Mac (job 1314)."""
     if index is None and shop is None and cooling_down():
         raise SystemExit(COOLING_CLAIM)
-    if index is None and shop is None and (hold := finish_first(root)):
-        raise SystemExit(f"{hold}: no new backlog claim. It claims again once that job moves on.")
+    hold = index is None and shop is None and finish_first(root)
+    refusal = f"{hold}: no new backlog claim. It claims again once that job moves on."
+    if hold and finish_first(root, light=True):
+        raise SystemExit(refusal)
     with locked_board(root) as board:
         lines, items = read_backlog(root)
-        capped = index is None and shop is None and heavy_cap_reason(root)  # job 1314: heavy lines wait for the shop Mac
+        # job 1314: heavy lines wait for the shop Mac; job 3171: a hold that passes light claims skips them too
+        capped = index is None and shop is None and (hold or heavy_cap_reason(root))
         if index is None:
             item = next((i for i in sorted(items, key=priority_key) if not i["done"] and not i["setup"] and not flag_item(i["text"])
                          and auto_claim_ok(root, i["text"])
                          and not waiting_on(i, items, board) and not origin_open(i, board)
                          and (shop is None or shop(i)) and not (capped and heavy_job(root, i))), None)
             if item is None:
+                if hold:
+                    raise SystemExit(refusal)
                 return {"id": None, "feature": None}
         else:
             item = pick(items, index)
@@ -11439,7 +11445,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     one only by shared Likely files or unreadable ones (slot_conflict, both sides parallel), never by parallel=no; one
     with no spec.md uses holder_files and holds nothing when that is empty. An overlap gate names the file (overlap_gate).
     Paused or stalled work never holds a claim otherwise (job 751). Cool-down holds every claim (Run-all and
-    BigBoy alike) unless `manual` (Trevor's Setup done or Play), and so does finish_first, held like a machine wait; a parent whose children all finished still reports
+    BigBoy alike) unless `manual` (Trevor's Setup done or Play), and so does finish_first, held like a machine wait, except
+    that a hold finish_first(light=True) does not repeat (job 3171) still claims the light_job children whose depends_on
+    are met (`held` keeps naming it; with none claimed the parent waits as for any hold); a parent whose children all finished still reports
     all_merged, so its final review runs. A child held on an overlap gets `overlap_hold` {ids, text, since} (the card's
     "Waiting on" line; `since` is set once and a hold past OVERLAP_HOLD_MAX_S is released); a claim or a depends_on wait drops it.
     `only` (serve.py's idle_claim) claims that one waiting child or nothing, as a parallel child checked only against
@@ -11502,8 +11510,15 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         go = not held and (parent["stage"] == "running" or legacy)
         # checked once: a machine-wide state, so it gates the whole call
         machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True)  # a shop claim runs off this Mac
+        light_hold, lights = None, set()  # job 3171: a finish_first hold that only these light children pass
         if go and not shop and not manual and not machine:  # job 971: work in flight finishes before new claims
             machine = timed("cmd_ready.finish_first", finish_first, root, board["jobs"]) or False
+            if machine and not timed("cmd_ready.finish_first", finish_first, root, board["jobs"], light=True):
+                lights = {k["id"] for k in kids if k["stage"] == "waiting" and k.get("setup") != "pending"
+                          and not k.get("wake") and not k.get("paused")
+                          and all(d in met for d in k.get("depends_on") or []) and light_job(root, k)}
+                if lights:
+                    light_hold, machine = machine, False
         cap = None  # the usage ladder's slots left this call; None = no taper
         if go and not machine:
             n_live = live_sessions()
@@ -11561,6 +11576,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         for k in sorted(kids, key=lambda j: not critical(j)) if go and not machine else []:
             if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or k.get("paused") \
                     or only and k["id"] != only or shop and k["id"] != shop:  # a held (replaced) child is never claimed
+                continue
+            if light_hold and k["id"] not in lights:
                 continue
             if hold := k.get("overlap_hold"):  # a pass that skips the overlap check below (no room, heavy cap) must not keep finished holders
                 live = [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]
@@ -11664,9 +11681,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         new = parent["stage"], parent.get("reason")
         if (only or shop or ram_full) and not ready:  # an idle or shop claim that claimed nothing leaves the parent as it was
             pass
-        elif machine:  # wait for RAM, disk or usage; never needs-human, and a legacy parent keeps its reason to re-evaluate
+        elif machine or light_hold and not ready:  # wait for RAM, disk or usage; never needs-human, and a legacy parent keeps its reason to re-evaluate
             if parent["stage"] == "running" and finished < len(kids):
-                new = "running", MACHINE_WAIT + machine
+                new = "running", MACHINE_WAIT + (machine or light_hold)
         elif blocked and (ready or busy or left or heavy_left or finished == len(kids)):
             new = "running", None
         elif not ready and not busy and finished < len(kids) and go:
@@ -11706,7 +11723,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             if new[0] == "needs-human":
                 parent["stopTitle"] = "BIGBOY_BLOCKED"
         out = {"ready": ready, "merged": merged, "total": len(kids), "in_progress": len(busy),
-               "all_merged": finished == len(kids), "held": machine or ("ram_room" if ram_full else None),
+               "all_merged": finished == len(kids), "held": machine or light_hold or ("ram_room" if ram_full else None),
                **({"left": shop_left} if shop_left else {}), **({"heavy": heavy_left} if heavy_left else {})}  # `left`: waiting children kept for the shop (serve.py start_ready notes it; `heavy`: those held at the heavy cap)
     if was != "needs-human" and parent["stage"] == "needs-human":
         play(sound("needs-human"))

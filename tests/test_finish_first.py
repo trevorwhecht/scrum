@@ -355,6 +355,58 @@ class FinishFirst(unittest.TestCase):
             self.assertEqual(board.finish_first(self.root, light=True),
                              "finishing work in flight first: other/090-solo runs alone")
 
+    def test_cmd_next_claims_a_light_line_past_the_hold(self):
+        (self.root / "backlog.md").write_text("- [ ] [8] Heavy one\n- [ ] [1] Light one\n")
+        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue (lock busy)"})
+        self.assertEqual(board.cmd_next(self.root)["feature"], "Light one")
+        left = (self.root / "backlog.md").read_text()
+        self.assertIn("- [ ] [8] Heavy one\n", left)
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_next(self.root)
+        self.assertEqual(str(e.exception), HOLD_E2E + ": no new backlog claim. It claims again once that job moves on.")
+        self.assertEqual((self.root / "backlog.md").read_text(), left)
+        (self.root / "backlog.md").write_text("- [ ] [1] Light two\n")
+        self.other_jobs({"id": "090-solo", "stage": "build", "soloRun": "build", "soloAt": board.now()})
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_next(self.root)
+        self.assertIn("other/090-solo runs alone", str(e.exception), "a solo run holds light lines too")
+
+    def lane(self, job_id, lane):
+        with board.locked_board(self.root) as b:
+            board.find(b, job_id)["lane"] = lane
+
+    @mock.patch.object(board, "MAX_YOUNG_SESSIONS", 4)  # a heavy start counts 2 young
+    def test_cmd_ready_starts_only_light_children_past_the_hold(self):
+        parent, (a, b) = self.runall()
+        self.lane(b, "fast")
+        self.other_jobs({"id": "090-solo", "stage": "build", "soloRun": "build", "soloAt": board.now()})
+        self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [], "a solo run holds light children too")
+        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue (lock busy)"})
+        out = board.cmd_ready(self.root, parent)
+        self.assertEqual((out["ready"], out["held"]), ([b], HOLD_E2E))
+        jobs = self.jobs()
+        self.assertEqual((jobs[a]["stage"], jobs[b]["stage"]), ("waiting", "spec"))
+        self.assertEqual((jobs[parent]["stage"], jobs[parent]["reason"]), ("running", None))
+        out = board.cmd_ready(self.root, parent)
+        self.assertEqual((out["ready"], out["held"]), ([], HOLD_E2E))
+        self.assertEqual(self.jobs()[parent]["reason"], "waiting: " + HOLD_E2E, "no light child left: as before")
+
+    def test_cmd_ready_light_child_that_cannot_start_is_no_candidate(self):
+        parent, (a, b) = self.runall()
+        self.lane(b, "fast")
+        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue (lock busy)"})
+        for name, extra in (("depends_on", {"depends_on": [a]}), ("setup", {"setup": "pending"}),
+                            ("wake", {"wake": True}), ("paused", {"paused": True})):
+            with self.subTest(name), mock.patch.object(board, "ram_room", return_value=0):
+                with board.locked_board(self.root) as bd:
+                    for key in ("setup", "wake", "paused"):
+                        board.find(bd, b).pop(key, None)
+                    board.find(bd, b).update({"depends_on": [], **extra})
+                    board.find(bd, parent)["reason"] = None
+                out = board.cmd_ready(self.root, parent)
+                self.assertEqual((out["ready"], out["held"]), ([], HOLD_E2E))
+                self.assertEqual(self.jobs()[parent]["reason"], "waiting: " + HOLD_E2E, "as with no light child")
+
     # --- serve.py claim paths ---
     def test_held_gate_token(self):
         self.assertEqual(serve.held_gate(HOLD_E2E), "finish_first")
