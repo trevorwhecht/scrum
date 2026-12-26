@@ -201,6 +201,14 @@ class ProcessesDigestTest(unittest.TestCase):
         self.assertIn("freed removed=11\n", sec)
         self.assertNotIn("removed=1\n", sec)
 
+    def test_slowest_runs_of_a_result_with_no_newest_line(self):
+        line = lambda t, result, secs: {"t": S + t, "process": "Disk reclaim", "result": result, "secs": secs}
+        self.write_log(*(line(i, "fail", s) for i, s in enumerate((50, 900, None, 700, 800, 60))),
+                       line(6, "freed", 5000), *(line(7 + i, "freed", 1) for i in range(10)))
+        sec = self.section(self.processes(), "Disk reclaim")
+        listed = [l.split(" ", 2)[2] for l in sec.splitlines() if l.startswith("- ") and "secs=" in l]
+        self.assertEqual(listed, ["freed secs=1"] * 10 + ["fail secs=900", "fail secs=800", "fail secs=700"])
+
     def test_other_repo_lines_left_out(self):
         other = Path(self.tmp.name) / "lib"
         other.mkdir()
