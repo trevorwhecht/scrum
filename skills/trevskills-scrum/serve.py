@@ -1774,7 +1774,7 @@ def play_queue_tick(project, root, jobs) -> bool:
         # now tasks first (they skip the CPU gates), then cpu_held, so the order agrees with cpu_first(): spawn holds every other start while it waits
         behind = board.pace_behind(time.time())
         order = sorted((j for j in jobs if j.get("play_queued")),
-                       key=lambda j: (not queued_now(root, j), not cpu_held(root, j), *held_order(root, j, behind=behind)))
+                       key=lambda j: (not queued_now(root, j), not cpu_held(root, j), *held_order(root, j, **({"behind": True} if behind else {}))))
         for n, job in enumerate(order):
             beside_solo = solo_only(root, job["id"])
             if beside_solo and not queued_now(root, job):
