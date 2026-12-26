@@ -15770,6 +15770,19 @@ class SimpleFitTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("An 'Ask Trevor' line in feature.md stops the job\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
 
+    def test_needs_live_chat(self):
+        """Job 3290: an unanswered `Ask Trevor ... one at a time` request is a conversation, which needs a chat."""
+        line = ("Ask Trevor each OPEN: line in global/skills/trevskills-screenprint/onboarding.md one at a time, the ink "
+                "conflicts included, and replace each with his answer. (from 418-kind-ops-finalize-the-new-employee-onboa)")
+        for text in (line + "\n", "Fill the gaps. Ask Trevor each gap ONE AT A TIME.\n", "- Ask Trevor each gap One at a time\n"):
+            self.assertTrue(board.needs_live_chat(text), text)
+        for text in ("Ask Trevor which TTL to use.\n",
+                     line + "\n\n## Q&A\n- Q: the ink conflict\n  A: plastisol wins\n",
+                     'Evidence: job 422 says "Ask Trevor each OPEN: line in onboarding.md one at a time".\n',
+                     "Review the drafts one at a time.\n",
+                     "Ask Trevor which TTL to use.\nThen review the drafts one at a time.\n"):
+            self.assertFalse(board.needs_live_chat(text), text)
+
     def test_spec_question_ask_parks_needs_human(self):
         board.cmd_set(self.root, self.job, ["stage=spec"])
         with mock.patch.object(board, "play"):  # the B ask command line, as lanes/stops.md Spec question runs it

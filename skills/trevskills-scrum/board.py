@@ -7332,6 +7332,14 @@ def _request_text(feature_text: str) -> str:
     return re.sub(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", "", feature_text)
 
 
+def needs_live_chat(text: str) -> bool:
+    """Job 3290: True when `text` (a feature.md) has no `## Q&A` and an ASK_TREVOR_RE sentence is followed on its line by
+    `one at a time`: an interview, which only a session that can chat with Trevor can run."""
+    request = _request_text(text)
+    return not re.search(r"^## Q&A", text, re.M) and any(
+        re.search(r"one at a time", request[m.end():].split("\n", 1)[0], re.I) for m in ASK_TREVOR_RE.finditer(request))
+
+
 def _simple_tracked(repo: Path) -> list[str]:
     """The repo's `git ls-files` paths; empty when repo has no .git, git fails or times out (30 s)."""
     if not (repo / ".git").exists():
