@@ -225,7 +225,7 @@
                                    none and quotes a text or dollar amount it changes from that 1-10 repo files hold) with no
                                    hard-stop word in feature.md and an estimate (10 lines per named path) within 30
                                    lines, 10 files (SKILL.md New job step 3's Simple scrum route)
-  board.py claude-paths <id>       print {"paths","headless"}: the project .claude/ files spec.md's Likely files name, and
+  board.py claude-paths <id>       print {"paths","headless"}: the Terminal-only .claude files spec.md's Likely files name, and
                                    whether this session is unattended (claude -p, or no claude ancestor found)
                                    (lanes/newjob.md step 3c)
   board.py claude-batch <id>       print {"batch","only","created"}: move the job's project .claude/ edits into the open
@@ -7322,6 +7322,22 @@ SIMPLE_PATH_RE = re.compile(r"[\w./~$-]+\.(?:py|md|html|js|ts|tsx|json|css|sh|ya
 # A repo-relative .claude/ path (not ~/.claude, $HOME/.claude, an absolute path or a job worktree): Claude Code refuses
 # edits there in an unattended session, so such a job never takes the unattended Simple scrum route.
 CLAUDE_DIR_RE = re.compile(r"(?<![\w~/.$}])\.claude/(?!worktrees/)")
+# A home ~/.claude script, hook or settings file (job 3289).
+HOME_CLAUDE_RE = re.compile(r"(?:~|\$HOME|/Users/[\w.-]+)/\.claude/(?:scripts/|hooks/|settings)[\w./-]*\w")
+
+
+def is_outside_claude_path(path: str, repo) -> bool:
+    """True for a home HOME_CLAUDE_RE file that resolves outside repo. A headless session's edit of one is refused
+    (messageManager job 525: a symlink "outside the allowed working directories"), so it takes the Terminal batch."""
+    if not HOME_CLAUDE_RE.fullmatch(path):
+        return False
+    full = os.path.expanduser(path.replace("$HOME", "~", 1))
+    return (full.startswith(os.path.expanduser("~/.claude/"))
+            and not os.path.realpath(full).startswith(os.path.realpath(repo) + os.sep))
+
+
+def names_outside_claude_path(text: str, repo) -> bool:
+    return any(is_outside_claude_path(p, repo) for p in HOME_CLAUDE_RE.findall(text))
 # A feature.md sentence that asks Trevor a question before the spec (job 2494); a quote of the phrase does not match.
 ASK_TREVOR_RE = re.compile(r"(?:^[ \t]*(?:[-*][ \t]+)?|[.!?]\s+)Ask Trevor\b", re.M)
 
@@ -7419,7 +7435,8 @@ def copy_literal_files(literals: list[str], root) -> int | None:
 
 def _simple_refuses(folder: Path) -> bool:
     """True when cmd_simple_fit would refuse the job by text: feature.md or spec.md names a repo-relative `.claude/`
-    path, or feature.md holds a SIMPLE_HARD_STOP_RE word. Missing files count as no match."""
+    path, or feature.md names an is_outside_claude_path file or holds a SIMPLE_HARD_STOP_RE word. Missing files count
+    as no match."""
     def read(name):
         try:
             return (folder / name).read_text(encoding="utf-8", errors="replace")
@@ -7427,6 +7444,7 @@ def _simple_refuses(folder: Path) -> bool:
             return ""
     feature = read("feature.md")
     return bool(CLAUDE_DIR_RE.search(feature) or CLAUDE_DIR_RE.search(read("spec.md"))
+                or names_outside_claude_path(_request_text(feature), folder.resolve().parents[2])
                 or SIMPLE_HARD_STOP_RE.search(_request_text(feature)))
 
 
@@ -8147,7 +8165,7 @@ def _job_points(root, job_id: str, items=None) -> int | None:
 
 def _simple_verdict(root, job_id: str) -> dict:
     """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md or spec.md names a
-    repo-relative `.claude/` path (CLAUDE_DIR_RE), nor one whose feature.md asks Trevor a question (ASK_TREVOR_RE)
+    repo-relative `.claude/` path (CLAUDE_DIR_RE) or an is_outside_claude_path file, nor one whose feature.md asks Trevor a question (ASK_TREVOR_RE)
     with no `## Q&A`; then a feature.md header `Lane:` line decides (simple
     fits, any other lane doesn't); then a request starting `Critical:` refuses; then a SIMPLE_HARD_STOP_RE word in feature.md, or a simple_estimate over
     SIMPLE_MAX_LINES / SIMPLE_MAX_FILES, refuses; else fit when tiny by 1 backlog point, by Jev, by naming a file, by 2
@@ -8163,6 +8181,8 @@ def _simple_verdict(root, job_id: str) -> dict:
             return {"fit": False, "why": "names a .claude/ path"}
     raw_feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
     text = _request_text(raw_feature)
+    if names_outside_claude_path(text, Path(root).resolve().parent):
+        return {"fit": False, "why": "names a ~/.claude file outside the repo"}
     if ASK_TREVOR_RE.search(text) and not re.search(r"^## Q&A", raw_feature, re.M):  # Simple scrum has no spec step to stop at
         return {"fit": False, "why": "feature.md asks Trevor a question first"}
     if pinned := header_value(feature, "Lane", LANES):
@@ -13837,13 +13857,19 @@ def headless_caller_pid():
 
 
 def cmd_claude_paths(root, job_id: str) -> dict:
-    """{"paths", "headless"}: spec.md's `## Likely files` backticked paths under `.claude/` that is_claude_path keeps,
-    in file order, [] for a missing spec or section; headless from caller_headless (lanes/newjob.md step 3c)."""
+    """{"paths", "headless"}: spec.md's `## Likely files` backticked paths that is_claude_path or
+    is_outside_claude_path keeps, in file order, [] for a missing spec or section; headless from caller_headless (lanes/newjob.md step 3c)."""
     try:
         text = (Path(root) / "jobs" / check_id(job_id) / "spec.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
-    return {"paths": [p for p in likely_backticked(text) if is_claude_path(p)], "headless": caller_headless()}
+    return {"paths": terminal_paths(root, likely_backticked(text)), "headless": caller_headless()}
+
+
+def terminal_paths(root, likely: list[str]) -> list[str]:
+    """The Likely files only a Terminal window can edit."""
+    repo = Path(root).resolve().parent
+    return [p for p in likely if is_claude_path(p) or is_outside_claude_path(p, repo)]
 
 
 def likely_backticked(spec: str) -> list[str]:
@@ -13870,7 +13896,10 @@ TERMINAL_BATCH_QUESTION = ("project .claude edits: Claude Code refuses hooks and
                            "approve each in a Terminal window.")
 TERMINAL_BATCH_INTRO = ("Lane: simple\nComplex: no\n\n# Terminal batch: project .claude edits\n\n"
                         "Headless jobs moved these project `.claude/` edits here, because Claude Code refuses hooks and settings files in a "
-                        "session that runs on its own. Make every edit below in this repo as one change.\n")
+                        "session that runs on its own. Make every edit below in this repo as one change.\n"
+                        "A `~/.claude/` path is outside this repo: edit that file in place, never in the worktree. When the repo "
+                        "itself then has no change to merge, run `board.py abort <this job> --reason 'looks already fixed: "
+                        "<the files> edited in place'`.\n")
 
 
 def claude_split(root, job, only_paths=None) -> tuple[str, list[str], bool]:
@@ -13883,7 +13912,7 @@ def claude_split(root, job, only_paths=None) -> tuple[str, list[str], bool]:
     except OSError:
         spec = ""
     likely = likely_backticked(spec)
-    paths = only_paths or [p for p in likely if is_claude_path(p)]
+    paths = only_paths or terminal_paths(root, likely)
     if only_paths:
         return spec, paths, False
     if not paths:
@@ -13945,7 +13974,7 @@ def claude_batch(root, board, job, only_paths=None, edits_body="") -> tuple[dict
         body = (edits_body if only_paths else "") or (md_section(spec, "Claude edits") or "").strip() or edits_body
         if not body:
             criteria = [l.strip() for l in (md_section(spec, "Acceptance criteria") or "").splitlines()
-                        if CLAUDE_DIR_RE.search(l)]
+                        if CLAUDE_DIR_RE.search(l) or any(p in l for p in paths)]
             body = "\n".join([f"- `{p}`" for p in paths] + (["", "Criteria that name them:", *criteria] if criteria else [])
                              + ["", f"Read `{(Path(root) / 'jobs' / job_id / 'spec.md').resolve()}` for the full requirements."])
         with open(feature_path, "a", encoding="utf-8") as f:
