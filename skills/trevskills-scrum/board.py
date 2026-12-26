@@ -1213,23 +1213,29 @@ def claim_item(lines, item, job_id):
 
 def cmd_next(root, index=None, shop=None):
     """Claim the highest-priority open backlog item (or item `index`) as a new job, under the lock, so no two sessions share one.
-    Cool-down refuses the automatic claim (no index), and so does finish_first; an explicit index is Trevor's Run now
+    Cool-down refuses the automatic claim (no index), and so does finish_first, except that a hold finish_first(light=True)
+    does not repeat (job 3171) still claims the first line that is not heavy_job; an explicit index is Trevor's Run now
     and still claims. `shop` (serve.py's shop_tick, a claim for the shop Mac) is a predicate the automatic pick must
     also pass; neither cool-down nor finish_first refuses it (the shop runs on its own CPU and e2e.lock), and the job is started_by shop.
     Without `shop` and index, while heavy_cap_reason(root) holds, a heavy line (heavy_job) is skipped for the shop Mac (job 1314)."""
     if index is None and shop is None and cooling_down():
         raise SystemExit(COOLING_CLAIM)
-    if index is None and shop is None and (hold := finish_first(root)):
-        raise SystemExit(f"{hold}: no new backlog claim. It claims again once that job moves on.")
+    hold = index is None and shop is None and finish_first(root)
+    refusal = f"{hold}: no new backlog claim. It claims again once that job moves on."
+    if hold and finish_first(root, light=True):
+        raise SystemExit(refusal)
     with locked_board(root) as board:
         lines, items = read_backlog(root)
-        capped = index is None and shop is None and heavy_cap_reason(root)  # job 1314: heavy lines wait for the shop Mac
+        # job 1314: heavy lines wait for the shop Mac; job 3171: a hold that passes light claims skips them too
+        capped = index is None and shop is None and (hold or heavy_cap_reason(root))
         if index is None:
             item = next((i for i in sorted(items, key=priority_key) if not i["done"] and not i["setup"] and not flag_item(i["text"])
                          and auto_claim_ok(root, i["text"])
                          and not waiting_on(i, items, board) and not origin_open(i, board)
                          and (shop is None or shop(i)) and not (capped and heavy_job(root, i))), None)
             if item is None:
+                if hold:
+                    raise SystemExit(refusal)
                 return {"id": None, "feature": None}
         else:
             item = pick(items, index)
@@ -11439,7 +11445,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     one only by shared Likely files or unreadable ones (slot_conflict, both sides parallel), never by parallel=no; one
     with no spec.md uses holder_files and holds nothing when that is empty. An overlap gate names the file (overlap_gate).
     Paused or stalled work never holds a claim otherwise (job 751). Cool-down holds every claim (Run-all and
-    BigBoy alike) unless `manual` (Trevor's Setup done or Play), and so does finish_first, held like a machine wait; a parent whose children all finished still reports
+    BigBoy alike) unless `manual` (Trevor's Setup done or Play), and so does finish_first, held like a machine wait, except
+    that a hold finish_first(light=True) does not repeat (job 3171) still claims the light_job children whose depends_on
+    are met (`held` keeps naming it; with none claimed the parent waits as for any hold); a parent whose children all finished still reports
     all_merged, so its final review runs. A child held on an overlap gets `overlap_hold` {ids, text, since} (the card's
     "Waiting on" line; `since` is set once and a hold past OVERLAP_HOLD_MAX_S is released); a claim or a depends_on wait drops it.
     `only` (serve.py's idle_claim) claims that one waiting child or nothing, as a parallel child checked only against
@@ -11502,8 +11510,15 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         go = not held and (parent["stage"] == "running" or legacy)
         # checked once: a machine-wide state, so it gates the whole call
         machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True)  # a shop claim runs off this Mac
+        light_hold, lights = None, set()  # job 3171: a finish_first hold that only these light children pass
         if go and not shop and not manual and not machine:  # job 971: work in flight finishes before new claims
             machine = timed("cmd_ready.finish_first", finish_first, root, board["jobs"]) or False
+            if machine and not timed("cmd_ready.finish_first", finish_first, root, board["jobs"], light=True):
+                lights = {k["id"] for k in kids if k["stage"] == "waiting" and k.get("setup") != "pending"
+                          and not k.get("wake") and not k.get("paused")
+                          and all(d in met for d in k.get("depends_on") or []) and light_job(root, k)}
+                if lights:
+                    light_hold, machine = machine, False
         cap = None  # the usage ladder's slots left this call; None = no taper
         if go and not machine:
             n_live = live_sessions()
@@ -11561,6 +11576,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         for k in sorted(kids, key=lambda j: not critical(j)) if go and not machine else []:
             if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or k.get("paused") \
                     or only and k["id"] != only or shop and k["id"] != shop:  # a held (replaced) child is never claimed
+                continue
+            if light_hold and k["id"] not in lights:
                 continue
             if hold := k.get("overlap_hold"):  # a pass that skips the overlap check below (no room, heavy cap) must not keep finished holders
                 live = [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]
@@ -11664,9 +11681,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         new = parent["stage"], parent.get("reason")
         if (only or shop or ram_full) and not ready:  # an idle or shop claim that claimed nothing leaves the parent as it was
             pass
-        elif machine:  # wait for RAM, disk or usage; never needs-human, and a legacy parent keeps its reason to re-evaluate
+        elif machine or light_hold and not ready:  # wait for RAM, disk or usage; never needs-human, and a legacy parent keeps its reason to re-evaluate
             if parent["stage"] == "running" and finished < len(kids):
-                new = "running", MACHINE_WAIT + machine
+                new = "running", MACHINE_WAIT + (machine or light_hold)
         elif blocked and (ready or busy or left or heavy_left or finished == len(kids)):
             new = "running", None
         elif not ready and not busy and finished < len(kids) and go:
@@ -11706,7 +11723,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             if new[0] == "needs-human":
                 parent["stopTitle"] = "BIGBOY_BLOCKED"
         out = {"ready": ready, "merged": merged, "total": len(kids), "in_progress": len(busy),
-               "all_merged": finished == len(kids), "held": machine or ("ram_room" if ram_full else None),
+               "all_merged": finished == len(kids), "held": machine or light_hold or ("ram_room" if ram_full else None),
                **({"left": shop_left} if shop_left else {}), **({"heavy": heavy_left} if heavy_left else {})}  # `left`: waiting children kept for the shop (serve.py start_ready notes it; `heavy`: those held at the heavy cap)
     if was != "needs-human" and parent["stage"] == "needs-human":
         play(sound("needs-human"))
@@ -14558,6 +14575,7 @@ def queue_waiting(job: dict) -> bool:
 
 WAIT_CLAIM_SECS = 900  # job 1939: a hand start queued longer than this (since play_queued) no longer holds finish_first
 FINISH_FIRST = "finishing work in flight first"  # finish_first's reason prefix; serve.py held_gate's finish_first token
+FLIGHT_HOLD_SECS = 600  # job 3171: a queue or resume wait older than this no longer holds another project's claims
 
 
 def resume_waits(job: dict, by_id: dict, root=None) -> bool:
@@ -14643,19 +14661,31 @@ def hand_queued(root, job: dict) -> bool:
         and stored_runs_on(root, job) != "shop"
 
 
-def finish_first(root=None, jobs=None) -> str | None:
-    """Why no automatic new claim (backlog next, a Run-all or BigBoy child, auto-continue, wake) may start in any
-    project now, or None (job 971: finish the task at hand first). Read across root's board (`jobs` when given: the
+def flight_wait_secs(job: dict) -> float | None:
+    """Seconds since job's updatedAt, or since play_queued when that is older; None when neither parses."""
+    since = [t for t in (_epoch(job.get("updatedAt")), _epoch(job.get("play_queued"))) if t is not None]
+    return time.time() - min(since) if since else None
+
+
+def finish_first(root=None, jobs=None, light=False) -> str | None:
+    """Why no automatic new claim (backlog next, a Run-all or BigBoy child, auto-continue, wake) may start now, or None
+    (job 971: finish the task at hand first). Read across root's board (`jobs` when given: the
     caller's locked copy) and every registered project's: a job held on the E2E, Check or Build queue (queue_waiting, or
     stalled on E2E_WAIT_REASON or CHECK_WAIT_REASON), else a hand-queued start still waiting (hand_queued, job 1454; not one queued over WAIT_CLAIM_SECS, job 1939),
     else a stalled job auto_resume restarts (resume_waits) that waits
     on the machine gate: spawn's gate queued its resume (queued_launch), or resume_gate refuses it. Paused and
     needs-human jobs never hold it (job 751); Trevor's clicks (Play, Resume, Run now) never ask it. Before those checks, a
-    solo run in flight or a job waiting for one (solo_hold, job 1361) holds it too."""
+    solo run in flight or a job waiting for one (solo_hold, job 1361) holds it too.
+    Job 3171: a queue or resume wait on another project's board (every board with no `root`) stops holding once its
+    flight_wait_secs is over FLIGHT_HOLD_SECS (an unreadable time still holds), and neither holds a `light` claim
+    (light_job) on any board. The solo and hand-queued-start holds apply to every claim."""
     if solo := solo_hold(root, jobs):
         return f"{FINISH_FIRST}: {solo}"
     here = Path(root).resolve() if root else None
     waiting, hand = [], None
+
+    def flight_holds(scrum, job):  # job 3171: another project's wait stops holding once it is over FLIGHT_HOLD_SECS old
+        return not light and (scrum == here or (age := flight_wait_secs(job)) is None or age <= FLIGHT_HOLD_SECS)
     for scrum in dict.fromkeys(([here] if here else []) + [(p / "scrum").resolve() for p in projects().values()]):
         try:
             js = jobs if jobs is not None and scrum == here else read_board(scrum)["jobs"]
@@ -14664,15 +14694,15 @@ def finish_first(root=None, jobs=None) -> str | None:
         name, by_id = scrum.parent.name, {j.get("id"): j for j in js}
         for j in js:
             reason = str(j.get("reason") or "")
-            if queue_waiting(j) or stalled(j) and j.get("stage") != "needs-human" \
-                    and reason.startswith((STALL + E2E_WAIT_REASON, STALL + CHECK_WAIT_REASON)):
+            if (queue_waiting(j) or stalled(j) and j.get("stage") != "needs-human"
+                    and reason.startswith((STALL + E2E_WAIT_REASON, STALL + CHECK_WAIT_REASON))) and flight_holds(scrum, j):
                 queue = "E2E" if reason.startswith((E2E_QUEUE_WAIT, STALL + E2E_WAIT_REASON)) \
                     else "Build" if reason.startswith(BUILD_QUEUE_WAIT) else "Check"
                 return f"{FINISH_FIRST}: {name}/{j.get('id')} waits on the {queue} queue"
             if hand is None and hand_queued(scrum, j) \
                     and not ((at := _epoch(j.get("play_queued"))) is not None and time.time() - at > WAIT_CLAIM_SECS):
                 hand = f"{FINISH_FIRST}: {name}/{j.get('id')} hand start is queued"
-            if resume_waits(j, by_id, scrum):
+            if resume_waits(j, by_id, scrum) and flight_holds(scrum, j):
                 waiting.append((scrum, name, j))
     if hand:  # after every board's queue waits, before the resume waits
         return hand

@@ -297,7 +297,7 @@ class LaunchCpuGate(ServeBase):
             out, spawn = self.launch(400, "2-a", lambda: s.play_queue_tick("a", root_a, jobs))
         spawn.assert_not_called()  # both wait behind b's leader
         self.assertEqual(scans.call_count, 1)
-        self.assertEqual(ff.call_count, 1)
+        self.assertEqual(ff.call_count, 2)  # job 3171: once per (project, light) pair
 
     def test_cpu_first_runs_alone_gate_counts_only_while_holder_holds(self):
         """Job 2207: a fresh runs_alone:<id> line keeps a CPU-held job from leading only while a solo run holds."""
@@ -428,15 +428,21 @@ class LaunchCpuGate(ServeBase):
         self.assertEqual(ff.call_count, 1)
 
     def test_cpu_first_finish_first_only_for_waiting_child(self):
-        """Job 1499: finish_first is never asked when no waiting child is a candidate, and once per project otherwise."""
-        self.cpu_held_job("Cpu held only", "fast", "2020-01-01T00:00:00+00:00")
+        """Job 1499: finish_first is never asked when no waiting child is a candidate. Job 3171: else once per
+        (project, light), and only a hold at the child's own weight skips it."""
+        held = self.cpu_held_job("Cpu held only", "fast", "2020-01-01T00:00:00+00:00")
         with mock.patch.object(self.serve.board, "finish_first", return_value=None) as ff:
             self.assertIsNotNone(self.cpu_first_here())
         self.assertEqual(ff.call_count, 0)
-        self.waiting_child_with_gate("vm_pressure(70%)", 0)
+        self.edit_job(held, stage="aborted")  # a queued launch would lead any waiting child
+        light = self.waiting_child_with_gate("vm_pressure(70%)", 0)
         self.waiting_child_with_gate("swap(30%)", 0)
+        with mock.patch.object(self.serve.board, "finish_first",
+                               side_effect=lambda root, light=False: None if light else "finish first: x") as ff:
+            self.assertEqual(tuple(self.cpu_first_here()), ("repo", light))
+        self.assertEqual([c.kwargs for c in ff.call_args_list], [{"light": True}])
         with mock.patch.object(self.serve.board, "finish_first", return_value="finish first: x") as ff:
-            self.assertIsNotNone(self.cpu_first_here())
+            self.assertIsNone(self.cpu_first_here())
         self.assertEqual(ff.call_count, 1)
 
     def ram_blocked_setup(self):
