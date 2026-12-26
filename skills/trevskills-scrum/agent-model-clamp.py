@@ -20,7 +20,10 @@ builder on Opus, with or without an explicit `model`.
 Job 1933: a model-less `scrum-spec-writer` call (the orchestrator skipped New job step 3's spec-model decision) gets
 `model: sonnet` when jev.log's last `spec-model` line says sonnet, or, with no such line, when
 `jev-gate.py spec-model <JOB_DIR>` (30 s timeout, appends its own jev.log line) answers sonnet. An error, a timeout or
-an opus answer leaves the call alone."""
+an opus answer leaves the call alone.
+
+Job 3300: a `scrum-spec-writer` call whose `model` names Opus follows that same decision (messageManager job 497's spec
+writer passed it with no decision run)."""
 import json, os, re, subprocess, sys
 from pathlib import Path
 
@@ -65,8 +68,8 @@ def clamp(event):
     """The hook output for one PreToolUse event, or None to leave the call alone."""
     tool_input = event["tool_input"]
     kind, model = tool_input.get("subagent_type"), tool_input.get("model")
-    opus_builder = kind == "scrum-builder" and isinstance(model, str) and "opus" in model.lower()
-    if event.get("tool_name") in ("Agent", "Task") and kind in MODEL_STEP and (not model or opus_builder):
+    opus = isinstance(model, str) and "opus" in model.lower()
+    if event.get("tool_name") in ("Agent", "Task") and kind in MODEL_STEP and (not model or opus):
         new = sonnet_override(tool_input, MODEL_STEP[kind])
         return new and {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                                "updatedInput": new}}
