@@ -73,10 +73,14 @@ class AgentModelClampTest(unittest.TestCase):
             (d / "jev.log").write_text(log)
         return d
 
+    def builder_event(self, d, model=None, tool="Agent"):
+        tool_input = {"subagent_type": "scrum-builder", "description": "Build", "prompt": f"JOB_DIR={d}\nBuild it."}
+        if model is not None:
+            tool_input["model"] = model
+        return json.dumps({"tool_name": tool, "tool_input": tool_input})
+
     def builder(self, d):
-        stdin = json.dumps({"tool_name": "Agent", "tool_input": {
-            "subagent_type": "scrum-builder", "description": "Build", "prompt": f"JOB_DIR={d}\nBuild it."}})
-        out = self.run_hook(stdin)
+        out = self.run_hook(self.builder_event(d))
         self.assertEqual((out.returncode, out.stderr), (0, ""))
         return json.loads(out.stdout)["hookSpecificOutput"]["updatedInput"].get("model") if out.stdout else None
 
@@ -116,14 +120,37 @@ class AgentModelClampTest(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][2:], ["model", str(d)])
             self.assertEqual(new and new["model"], model)
 
+    def test_builder_explicit_opus_left_alone(self):
+        for feature, log in (("Complex: no\nx\n", "t\tmodel\tq\traw\topus\t1\n"),
+                             ("", "")):  # an empty feature.md makes the gate answer opus without a Jev call
+            with self.subTest(feature=feature, log=log):
+                self.assert_untouched(self.builder_event(self.job(feature=feature, log=log), "opus"))
+        for prompt in ("no job dir here", "JOB_DIR=/nonexistent/zzz"):
+            with self.subTest(prompt=prompt):
+                self.assert_untouched(json.dumps({"tool_name": "Agent", "tool_input": {
+                    "subagent_type": "scrum-builder", "model": "opus", "prompt": prompt}}))
+
     def test_builder_with_model_or_bad_job_dir_is_untouched(self):
         d = self.job(feature="Complex: no\n")
-        stdin = json.dumps({"tool_name": "Agent", "tool_input": {
-            "subagent_type": "scrum-builder", "model": "opus", "prompt": f"JOB_DIR={d}"}})
-        self.assert_untouched(stdin)
+        self.assert_untouched(self.builder_event(d, "sonnet"))
         for prompt in ("no job dir here", "JOB_DIR=/nonexistent/zzz"):
             self.assert_untouched(json.dumps({"tool_name": "Agent", "tool_input": {
                 "subagent_type": "scrum-builder", "prompt": prompt}}))
+
+    # Job 3257: an explicit Opus builder follows the same Model decision.
+    def test_builder_explicit_opus_follows_the_model_decision(self):
+        for model, tool, feature, log in (("opus", "Agent", "Complex: yes\nx\n", "t\tmodel\tq\traw\tsonnet\t1\n"),
+                                          ("claude-opus-4-6", "Task", "Complex: no\nx\n## Goal\n", "")):
+            with self.subTest(model=model, tool=tool):
+                d = self.job(feature=feature, log=log)
+                out = self.run_hook(self.builder_event(d, model, tool))
+                self.assertEqual((out.returncode, out.stderr), (0, ""))
+                self.assertEqual(json.loads(out.stdout or "null"), {"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "allow",
+                    "updatedInput": {"subagent_type": "scrum-builder", "description": "Build",
+                                     "prompt": f"JOB_DIR={d}\nBuild it.", "model": "sonnet"}}})
+                fields = (d / "jev.log").read_text().splitlines()[-1].split("\t")
+                self.assertEqual((fields[1], fields[4]), ("model", "sonnet"))
 
     # Job 1933: a model-less spec-writer call follows its job's spec-model decision.
     def spec_writer(self, prompt):
