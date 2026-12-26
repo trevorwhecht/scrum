@@ -18093,8 +18093,30 @@ class ProcessHealthTest(unittest.TestCase):
         rows = [{"job": j, "kind": "ask", "question": "Which one?", "stopTitle": t} for j, t in (planned | counted).items()]
         self.lines("questions.log", rows + [{"job": "301-later", "pick": "A"},
                    {"job": "301-later", "kind": "ask", "question": "Which colour?", "stopTitle": "PICK"}])
-        got = self.run_health("002")["metrics"]["stops_per_job"]["jobs"]
-        self.assertEqual(got, ["302-blocked", "303-nofile", "304-nowords", "305-never", "306-not", "301-later"])
+        got = self.run_health("002")["metrics"]["stops_per_job"]
+        self.assertEqual(got["jobs"], ["301-later", "302-blocked", "303-nofile", "304-nowords", "305-never", "306-not"])
+        self.assertEqual(got["value"], 0.67)  # one stop each for those six of the nine: 301-later's first ask is planned
+
+    def test_process_health_repeated_ask_once(self):
+        ids = ("101-a", "102-b", "103-c", "104-d", "105-e")
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        ask = lambda job, title="BLOCKED", question="Go on?": {"job": job, "kind": "ask", "question": question, "stopTitle": title,
+                                                              "options": [{"command": f"resume {job}"}, {"command": f"abort {job}"}]}
+        self.lines("questions.log", [
+            ask("101-a"), {"job": "101-a", "kind": "stall", "reason": "stalled: no update", "auto": True},
+            {"job": "102-b", "pick": "Go on"}, ask("101-a"),
+            ask("102-b"), {"job": "102-b", "pick": "Go on"}, ask("102-b"),
+            ask("103-c"), ask("103-c", title="PICK"),
+            ask("104-d"), ask("104-d", question="And now?"),
+            ask("105-e", title=None), ask("105-e", title=None)])
+        counts = {}
+        for job in ids:  # one job per digest run, so value is that job's own stop count
+            self.digest("001", job)
+            counts[job] = self.run_health("001")["metrics"]["stops_per_job"]["value"]
+        self.assertEqual(counts, {"101-a": 1, "102-b": 2, "103-c": 2, "104-d": 2, "105-e": 1})
+        self.digest("001", "101-a")
+        self.assertEqual(self.run_health("001")["metrics"]["resume_abort_stops"]["value"], 2)
 
     def test_process_health_auto_stalls_own_line(self):
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))

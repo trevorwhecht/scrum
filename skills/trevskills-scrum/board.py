@@ -4496,6 +4496,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
     A For later job's first ask, when it offers only approve and abort, is its planned approval: no stops_per_job hit.
     A job's first ask titled DIGEST is planned too, as is one titled PICK or PRODUCT_QUESTION when its feature.md says
     "stop at needs-human" (not right after "never" or "not"): no stops_per_job hit.
+    An ask repeating the job's previous stopTitle and question with no pick between adds no second stops_per_job hit.
     A macOS permission ask (MAC_PERMISSION), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
@@ -4527,6 +4528,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
         if DIGEST_RE.fullmatch(p.name) and int(p.name) < int(digest_id) and (p / "jobs.txt").is_file():
             seen.update((p / "jobs.txt").read_text(errors="replace").split())
     qlines, open_ask, answered = list(_json_lines(root / "questions.log")), {}, set()
+    asked = {}  # job -> (stopTitle, question) of its last ask with no pick since
     for i, q in enumerate(qlines):  # an ask whose next pick line the auto answer made: cleared without Trevor
         if "pick" in q:
             if q.get("by") == "auto-answer" and q.get("job") in open_ask:
@@ -4540,6 +4542,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
             first_ask.setdefault(q.get("job"), i)
     for i, q in enumerate(qlines):
         job, kind = q.get("job"), q.get("kind")
+        if "pick" in q:
+            asked.pop(job, None)
         if i in answered:
             continue
         if since is not None and str(job) in seen and (at := _epoch(q.get("date"))) is not None and at <= since:
@@ -4568,7 +4572,11 @@ def cmd_process_health(root, digest_id: str) -> dict:
             except OSError:
                 request = ""
             planned = any(not m[1] for m in HEALTH_PLANNED_STOP_RE.finditer(request))
-        if not planned and not (kind == "stall" == last.get(job)):
+        repeat = False  # the same ask again with no pick between is the same stop
+        if "pick" not in q and (kind == "ask" or kind is None and "question" in q):
+            repeat = asked.get(job) == (ask := (q.get("stopTitle"), q.get("question")))
+            asked[job] = ask
+        if not planned and not repeat and not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
         if HEALTH_WAITING_RE.search(str(q.get("reason") or q.get("question") or "")):
