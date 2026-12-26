@@ -16149,6 +16149,12 @@ class SimpleFitTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("mergeLeads in src/services/leadService.ts deletes rows by cascade\n")
         self.assertIs(self.fit()["fit"], True)
 
+    def test_simple_fit_home_claude_script_fails(self):
+        self.points(1)
+        (self.jd / "feature.md").write_text("Strip the waiter from `~/.claude/scripts/imsg-send-at.sh`.\n")
+        self.assertEqual(self.fit(), {"fit": False, "why": "names a ~/.claude file outside the repo"})
+        self.assertIs(board._simple_refuses(self.jd), True)
+
     def test_simple_fit_claude_path_fails(self):
         self.points(1)
         for text in ("Edit `.claude/skills/scrum-code-map/SKILL.md`", ".claude/settings.json gets a line"):
@@ -16433,6 +16439,32 @@ class ClaudePathsTest(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue()),
                          {"paths": [".claude/hooks/c.sh"], "headless": True})
 
+    def test_lists_home_claude_files_outside_the_repo(self):
+        self.spec.write_text("## Likely files\n- `~/.claude/scripts/imsg-send-at.sh`\n- `~/.claude/scrum-map.md`\n")
+        self.assertEqual(self.paths(), ["~/.claude/scripts/imsg-send-at.sh"])
+        self.assertIs(board.claude_split(self.root, {"id": self.job, "title": "x"})[2], False)
+
+    def test_home_claude_file_inside_the_repo_is_not_outside(self):
+        repo = Path(self.tmp.name).resolve()
+        (repo / "home" / ".claude").mkdir(parents=True)
+        (repo / "scripts").mkdir()
+        (repo / "home" / ".claude" / "scripts").symlink_to(repo / "scripts")
+        with mock.patch.dict(os.environ, {"HOME": str(repo / "home")}):
+            self.assertIs(board.is_outside_claude_path("~/.claude/scripts/a.sh", repo), False)
+            self.assertIs(board.is_outside_claude_path("$HOME/.claude/scripts/a.sh", repo / "other"), True)
+            self.assertIs(board.is_outside_claude_path("~/.claude/hooks/x.sh", repo / "other"), True)
+            self.assertIs(board.is_outside_claude_path("~/.claude/settings.json", repo / "other"), True)
+            self.assertIs(board.is_outside_claude_path("/Users/otheruser/.claude/scripts/a.sh", repo), False)
+
+    def test_spec_copied_from_feature_lists_home_claude_files(self):
+        # The fast lane's `cp feature.md spec.md` leaves no Likely files section.
+        self.spec.write_text("Lane: fast\nStrip the waiter from ~/.claude/scripts/imsg-send-at.sh; "
+                             "`~/.claude/scripts/imsg-send-at.sh` and /Users/otheruser/.claude/scripts/b.sh stay.\n"
+                             "Hard stops: none\n")
+        self.assertEqual(self.paths(), ["~/.claude/scripts/imsg-send-at.sh"])
+        self.spec.write_text("Run ~/.claude/scripts/imsg-send-at.sh after.\n## Likely files\n- `src/a.py`\n")
+        self.assertEqual(self.paths(), [])
+
     def test_ignores_worktrees_and_other_sections(self):
         self.spec.write_text("## Scope\n- `.claude/skills/x/SKILL.md`\n## Likely files\n- `.claude/worktrees/scrum-1/a.py`\n"
                              "- `~/.claude/scrum-map.md`\n- `skills/.claude/x`\n- .claude/no-backticks.md\n"
@@ -16562,6 +16594,27 @@ class ClaudeBatchTest(unittest.TestCase):
         self.assertIn(f"## From {self.job}: Edit a skill\n", feature)
         self.assertIn(f"## From {other}: Another skill edit\n- `.claude/hooks/x.md`: say Y\n", feature)
         self.assertEqual([j["title"] for j in board.read_board(self.root)["jobs"]].count(board.TERMINAL_BATCH_TITLE), 1)
+
+    def test_spec_copied_from_feature_moves_home_claude_file(self):
+        self.spec.write_text("Lane: fast\nStrip the waiter from ~/.claude/scripts/imsg-send-at.sh.\nHard stops: none\n")
+        out = self.batch()
+        self.assertEqual((out["only"], out["created"]), (False, True))
+        self.assertIn(f"## From {self.job}: Edit a skill\n", self.feature(out["batch"]))
+        self.assertIn("\n- `~/.claude/scripts/imsg-send-at.sh`\n", self.feature(out["batch"]))
+        self.assertIn("Paths: `~/.claude/scripts/imsg-send-at.sh`.", self.spec.read_text())
+        self.assertEqual(self.batch(), {"batch": out["batch"], "only": False, "created": False})
+
+    def test_home_claude_file_appended_to_open_batch_says_edit_in_place(self):
+        bid = self.batch()["batch"]
+        self.assertNotIn("edit that file in place", self.feature(bid))
+        other = board.cmd_new(self.root, "Home script edit")
+        (self.root / "jobs" / other / "spec.md").write_text(
+            "# B\n## Likely files\n- `~/.claude/scripts/a.sh`\n## Claude edits\n- `~/.claude/scripts/a.sh`: say Y\n")
+        self.assertEqual(self.batch(other), {"batch": bid, "only": True, "created": False})
+        section = self.feature(bid).split(f"## From {other}: Home script edit\n")[1]
+        self.assertIn("edit that file in place, never in the worktree", section)
+        self.assertIn("looks already fixed: <the files> edited in place", section)
+        self.assertIn("- `~/.claude/scripts/a.sh`: say Y\n", section)
 
     def test_only_when_all_likely_files_are_claude(self):
         self.spec.write_text("# A\n## Likely files\n- `.claude/hooks/c.md`\n- `.claude/hooks/b.md`: x\n")
