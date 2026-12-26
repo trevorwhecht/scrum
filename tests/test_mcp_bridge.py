@@ -98,6 +98,11 @@ def by_action(tools):
                                           "additionalProperties": False}}
             for e in json.loads(mcp_bridge.t_actions({}))}
 
+# the test client's deadline for one bridge reply: longer than the bridge's own BOARDS_WAIT, so a loaded full run
+# waits for the reply instead of raising TimeoutError
+REPLY_DEADLINE = 30
+
+
 class FakeDashboard(BaseHTTPRequestHandler):
     seen = []
     hang = threading.Event()
@@ -180,7 +185,7 @@ class BridgeTest(unittest.TestCase):
         req = urllib.request.Request(self.base + (path or f"/mcp/{self.secret}"), data=json.dumps(msg).encode(),
                                      method="POST", headers={"Content-Type": "application/json", **(headers or {})})
         try:
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with urllib.request.urlopen(req, timeout=REPLY_DEADLINE) as r:
                 raw = r.read()
                 return r.status, json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
@@ -2090,7 +2095,7 @@ class BridgeTest(unittest.TestCase):
     def raw_tool_list(self):
         msg = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode()
         req = urllib.request.Request(f"{self.base}/mcp/{self.secret}", data=msg, method="POST")
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with urllib.request.urlopen(req, timeout=REPLY_DEADLINE) as r:
             return r.read()
 
     def saved_reply(self):
