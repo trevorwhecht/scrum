@@ -2912,7 +2912,7 @@ class SessionsTest(unittest.TestCase):
             self.assertIn("never how to build it", rule(n))
             self.assertIn("what already exists", rule(n))
         r18 = rule(18)
-        for phrase in ("While he is printing", "finishes the run or says save", "28 note jobs"):
+        for phrase in ("never holding them for later", "finishes the run"):  # job 3114: take_note queues each note
             self.assertIn(phrase, r18)
         names = having("little guy")
         self.assertIn('"Scrum task" means only the full pipeline', names)
