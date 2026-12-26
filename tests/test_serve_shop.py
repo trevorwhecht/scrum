@@ -1551,7 +1551,7 @@ class ShopTickTest(unittest.TestCase):
         terms = mock.patch.object(self.board, "main_only_terms", return_value=[])  # the real notes list `Kind: ops-data` as main-only
         terms.start()
         self.addCleanup(terms.stop)
-        root = self.project("mm", self.runall({"id": "043-a", "feature": "Kind: ops-data\nTidy the vendor sheet\n"}))
+        self.project("mm", self.runall({"id": "043-a", "feature": "Kind: ops-data\nTidy the vendor sheet\n"}))
         self.assertEqual(self.tick(), self.started("043-a"))
         self.project("mm", self.runall({"id": "044-b", "feature": "Fix the board layout\n"}))
         self.assertEqual(self.tick(), self.started("044-b"))
