@@ -33,10 +33,8 @@ def check_growth(root, rel, path):
     try:
         r = subprocess.run(["git", "-C", root, "cat-file", "-s", "origin/main:" + rel.replace(os.sep, "/")],
                            capture_output=True, text=True, timeout=30)
-        if r.returncode:
-            return
         before, after = int(r.stdout), os.path.getsize(path)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):  # a failed cat-file prints nothing: int("") raises
         return
     import board, serve  # here, not at the top: the hook runs on every edit in every project
     if not serve.prompt_growth_refused(before, after):

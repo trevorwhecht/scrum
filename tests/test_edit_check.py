@@ -97,6 +97,10 @@ class EditCheckHookTest(unittest.TestCase):
         job = self.tmp / "main" / "scrum" / "jobs" / "7-x"
         self.write(job / "feature.md", f"# T\nPrompt growth: {rel} - chat asked\n")
         self.assertSilentPass(self.run_hook(md))
+        other = root.rename(root.with_name("other-7-x"))  # not a job worktree: job 7-x's waiver is not its own
+        result = self.run_hook(other / rel)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Trim 400 bytes", result.stderr)
 
     def test_unreadable_input_exits_0(self):
         for stdin in ("", "{not json", "[1]", '{"tool_input": {}}', '{"tool_input": {"file_path": 3}}'):
