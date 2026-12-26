@@ -284,5 +284,81 @@ class TypeTest(Base):
             "job board changes: 1 job, median run 10s, median tokens 20"])
 
 
+class BacklogTest(Base):
+    MUSIC = ("Direct script for music: 1 quick or build asks in 30 days with no repo diff, median run 2m, "
+             "median tokens 1,500; add a script and a direct-tasks.json entry in skills/trevskills-scrum/")
+
+    def items(self):
+        return board.backlog_items(self.dir)
+
+    def music(self, job_id="1-a"):
+        self.job(job_id, "Put some music on in the shop please thanks", wait=60, run=120, tokens=1500)
+
+    def filed(self):
+        return self.report(file_backlog=True).splitlines()[-1]
+
+    def test_dedupe_same_type_twice(self):
+        self.music()
+        first = self.filed()
+        [item] = self.items()
+        self.assertEqual(item["text"], self.MUSIC)
+        self.assertEqual(first, "music: #" + item["id"] + " added")
+        self.assertEqual(self.filed(), "music: #" + item["id"] + " already on the backlog")
+        self.assertEqual(len(self.items()), 1)
+
+    def test_dedupe_two_types(self):
+        self.music()
+        self.job("2-b", "Make the gang sheet")
+        out = self.report(file_backlog=True).splitlines()
+        self.assertEqual(len(self.items()), 2)
+        self.assertEqual([line.split(":")[0] for line in out[-2:]], ["music", "film and print files"])
+        self.assertTrue(all(line.endswith(" added") for line in out[-2:]))
+        self.assertIn("median run -, median tokens -; add", self.items()[1]["text"])
+
+    def test_dedupe_changed_counts(self):
+        self.music()
+        self.filed()
+        self.music("2-b")
+        self.assertIn(" already on the backlog", self.filed())
+        self.assertEqual([i["text"] for i in self.items()], [self.MUSIC])
+
+    def test_dedupe_claimed_and_ticked_items(self):
+        self.music()
+        self.dir.mkdir(parents=True)
+        path = self.dir / "backlog.md"
+        for line in ("- [x] Direct script for music: old {#abcd} \u2192 900-job", "- [x] Direct script for music: old {#abcd}",
+                     "- [ ] Direct script for music: old {#abcd}"):
+            with self.subTest(line=line):
+                path.write_text("# Backlog\n" + line + "\n")
+                self.assertEqual(self.filed(), "music: #abcd already on the backlog")
+                self.assertEqual(path.read_text(), "# Backlog\n" + line + "\n")
+
+    def test_unless_any_writes_nothing(self):
+        board.backlog_op(self.dir, "add", text="Direct script for music: one")
+        before = (self.dir / "backlog.md").read_text()
+        self.assertIsNone(board.backlog_op(self.dir, "add", text="two", unless_any="for music:"))
+        self.assertEqual((self.dir / "backlog.md").read_text(), before)
+
+    def test_cli_files_the_backlog(self):
+        self.music()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            board.main(["--dir", str(self.dir), "size-report", "--file-backlog"])
+        self.assertIn(" added", out.getvalue())
+        self.assertEqual(len(self.items()), 1)
+
+
+class WorkerTest(Base):
+    def test_file_backlog_refused_on_worker(self):
+        self.job("1-a", "Play music")
+        for name, value in (("SCRUM_SHOP", "1"), ("CLAUDE_CODE_REMOTE", "true"), ("SCRUM_API_WORKER", "1")):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: value}):
+                with self.assertRaises(SystemExit) as e:
+                    self.report(file_backlog=True)
+                self.assertEqual(str(e.exception), "size-report: --file-backlog runs only on the main Mac")
+                self.assertFalse(self.dir.exists())
+                self.assertIn("median tokens", self.report())
+
+
 if __name__ == "__main__":
     unittest.main()

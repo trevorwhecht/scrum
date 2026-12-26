@@ -909,9 +909,11 @@ def check_item_length(text):
 
 
 def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None, to=None, priority=None, top=False,
-               by=None, critical=False, unless_open=None, id=None, later_of=None):
+               by=None, critical=False, unless_open=None, id=None, later_of=None,
+               unless_any: str | None = None):
     """add / edit / delete / move / setup-done / priority one backlog item under the board lock. Returns the new item list.
     add with unless_open writes nothing and returns None when an open item's text contains it.
+    add with unless_any does the same when any item's text contains it, open, claimed or ticked.
     add also writes nothing and returns None when an open or claimed item holds its text up to ` (from <job id>)`.
     add of a `fails on main` item writes nothing and returns None when an open or in-flight claimed item names its first repo path beside `fails on` (held_main_red).
     add's setup ("step; step") parks the new item behind a Human setup checklist; setup-done removes that marker.
@@ -930,6 +932,8 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
                 raise SystemExit("backlog item text is empty")
             check_item_length(text)
             if unless_open and any(unless_open in i["text"] for i in items if not i["done"]):
+                return None
+            if unless_any and any(unless_any in i["text"] for i in items):
                 return None
             if held_from_prefix(items, text) or held_same_work(items, unmarked(text), board):  # never the twin's file names
                 return None
@@ -5449,6 +5453,18 @@ def _job_date(scrum, job_id, job):
     return date.fromtimestamp(at) if at else None
 
 
+def _file_direct_script(root, kind, n, run, tokens) -> str:
+    """One `Direct script for <kind>:` backlog item unless any line already holds it; `<kind>: #<id> added` or
+    `<kind>: #<id> already on the backlog`."""
+    key = f"Direct script for {kind}:"
+    items = backlog_op(root, "add", unless_any=key, text=(
+        f"{key} {n} quick or build asks in 30 days with no repo diff, median run {_size_duration(run)}, median tokens "
+        f"{_size_tokens(tokens)}; add a script and a direct-tasks.json entry in skills/trevskills-scrum/"))
+    state = "added" if items is not None else "already on the backlog"
+    item = next((i for i in (items or backlog_items(root)) if key in i["text"]), {})
+    return f"{kind}: #{item.get('id') or '-'} {state}"
+
+
 def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, now: float | None = None) -> str:
     """The 30-day size report as plain text: per size (task_size.job_size) the done jobs of every registered project."""
     import task_size  # here, not at the top: task_size imports board
@@ -5495,6 +5511,8 @@ def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, 
     lines += ["", "Costliest for the least work:"]
     lines += [f"  {kind}: {n} job{'' if n == 1 else 's'}, median run {_size_duration(run)}, "
               f"median tokens {_size_tokens(tokens)}" for kind, n, run, tokens in top] or ["  none"]
+    if file_backlog:
+        lines += [_file_direct_script(root, *entry) for entry in top]
     return "\n".join(lines)
 
 
