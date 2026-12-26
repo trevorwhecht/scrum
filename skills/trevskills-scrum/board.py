@@ -33,6 +33,12 @@
                                    scrum/<gone>:prisma/migrations/<folder>/down.sql when that branch has one (else null);
                                    "waits_on_me" is true when that job's depends_on chain reaches <id> (wait-on would refuse it);
                                    any error prints [] and exits non-zero (lanes/migrate.md Migrate step 2).
+  board.py migration-order <id> [--fix]
+                                   fetch origin; print {"ok": true}, or {"ok": false, "why", "stale", "newest"} and exit 1
+                                   when a prisma/migrations folder the branch adds does not sort after the newest one on
+                                   the base branch. --fix renames it (git mv), updates the branch's files and commits,
+                                   printing {"ok": true, "renamed"}; never when migrated.md, dev-migrated.md or
+                                   prod-migrate-started.md exists or dev's _prisma_migrations holds it or is unreadable
   board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
                                    attachments/stray-<time>-<id>.patch (`-2`, `-3` when taken), undo it there and backlog a --top simple item to
                                    apply it; print CLEAN, WAIT <file> (edited within 30 min), HEALED <patch> <item id>
@@ -12088,6 +12094,33 @@ def main_head(root, job=None, fetch=False):
         return ""
 
 
+def _owned_dev_drift(root, job_id):
+    """Why a DATABASE_CHANGE ask is refused (billmeez jobs 704, 768): every migration folder dev holds that the job lacks
+    belongs to an open job, so wait-on or accept-drift settles it. None asks as before: a folder with no owner, an empty
+    list, a failed dev-orphans run, an owner that is the job's parent (wait-on refuses it) or, when every owner waits on
+    this job, folders drift-accepted.md already lists (the stop left is something else)."""
+    try:
+        orphans = cmd_dev_orphans(root, job_id)
+        if not all(o["job"] for o in orphans):  # an empty list passes here and is caught by the all() below
+            return None
+        others = list(dict.fromkeys(o["job"] for o in orphans if not o["waits_on_me"]))
+        if others:
+            if worktree_job(root, job_id).get("parent") in others:
+                return None
+            return ("dev only differs by open jobs' migrations: do not ask. Run "
+                    f'`B wait-on {job_id} {" ".join(others)} --then "approve {job_id}"`')
+        accepted = Path(root) / "jobs" / job_id / "drift-accepted.md"
+        listed = {l.split()[0] for l in accepted.read_text(errors="replace").splitlines() if l.strip()} \
+            if accepted.exists() else set()
+        if all(o["folder"] in listed for o in orphans):
+            return None
+        lines = "; ".join(f'{o["folder"]} {o["job"]}' for o in orphans)
+        return (f"every job owning dev's extra migrations waits on this one: do not ask. Append `{lines}` (one per line) "
+                f"to jobs/{job_id}/drift-accepted.md and re-run Migrate with accept-drift (lanes/migrate.md dev waits on me)")
+    except (SystemExit, ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
 def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title):
     """Park the job at needs-human with a closed question: options are 2-3 "label=command" strings, keyed a, b, c in
     order. recommend is an optional (key, why) naming the option the agent advises. Returns the stored option dicts.
@@ -12123,6 +12156,8 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
     if title == "DATABASE_CHANGE" and _behind_main_prisma(root, job_id):
         raise SystemExit("this job is behind main with a prisma diff: do not ask. Append `Auto-rework: behind main` to "
                          "rework.md, merge origin/<default> per Conflicts sub-steps 1-4, go to the Check gate (no `B ask`)")
+    if title == "DATABASE_CHANGE" and (why := _owned_dev_drift(root, job_id)):
+        raise SystemExit(why)
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
         if title == "EDIT_APPROVE" and job.get("lane") == "edit":  # job 2581: Trevor needs a page, a View app or a picture to judge from
@@ -12411,6 +12446,110 @@ def cmd_dev_orphans(root, job_id) -> list:
         out.append({"folder": f, "job": owner, "gone": gone, "down": down,
                     "waits_on_me": owner is not None and _waits_on(jobs, owner, job_id)})
     return out
+
+
+def dev_migration_state(wt, folders, timeout=120) -> str:
+    """"free" when the dev _prisma_migrations table holds none of folders, "held" when it holds one, "unreadable" when it
+    cannot be asked. One read-only DO block through `prisma db execute` with the env migrate_status_text uses."""
+    if not all(re.fullmatch(r"[\w-]+", f) for f in folders):
+        return "unreadable"
+    names = ", ".join(f"'{f}'" for f in folders)
+    sql = ('DO $$ BEGIN IF EXISTS (SELECT 1 FROM "_prisma_migrations" WHERE migration_name IN (' + names + ')) '
+           "THEN RAISE EXCEPTION 'scrum_migration_held'; END IF; END $$;\n")
+    env = ["npx", "dotenv", "-e", ".env.local", "--"] if (Path(wt) / ".env.local").exists() else []
+    try:
+        r = subprocess.run(env + ["npx", "prisma", "db", "execute", "--stdin", "--schema", "prisma/schema.prisma"],
+                           cwd=wt, input=sql, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return "unreadable"
+    if r.returncode == 0:
+        return "free"
+    return "held" if "scrum_migration_held" in (r.stdout or "") + (r.stderr or "") else "unreadable"
+
+
+APPLIED_MARKERS = ("migrated.md", "dev-migrated.md", "prod-migrate-started.md")
+
+
+def cmd_migration_order(root, job_id, fix=False) -> dict:
+    """{"ok": true} when every prisma/migrations folder the branch adds sorts after the newest one on the base branch at
+    origin (fetched first), else {"ok": false, "why", "stale", "newest"} (jobs 703, 1059, 1760). With fix, the stale
+    folders, and any added one a rename would otherwise jump past, take the next free timestamps with git mv, the files
+    the branch changed take the new names, and it is committed: {"ok": true, "renamed": {old: new}}. It never renames a
+    folder that may be applied: an APPLIED_MARKERS file in the job folder, or dev holding it or being unreadable."""
+    job = worktree_job(root, job_id)
+    wt = Path(job["worktree"])
+
+    def fail(why, **more):
+        return {"ok": False, "why": why, **more}
+
+    def names(*args):
+        return [p for p in _git(wt, *args).decode(errors="replace").split("\0") if p]
+
+    try:
+        if not names("ls-files", "-z", "--", "prisma/migrations"):
+            return {"ok": True}
+        ref = job["base"]
+        if not ref.startswith("origin/"):
+            branch = base_branch(root)
+            ref = f"origin/{branch}" if branch else default_head(wt)[0]
+        if not ref.startswith("origin/"):
+            return fail("no base branch at origin to compare with")
+        try:
+            _git(wt, "fetch", "-q", "origin")
+        except (ValueError, subprocess.SubprocessError) as e:
+            return fail(f"git fetch origin failed: {e}")
+        on_base = {p.split("/")[2] for p in names("ls-tree", "-d", "-z", "--name-only", ref, "--", "prisma/migrations/")}
+        added = sorted({p.split("/")[2] for p in names("diff", "--diff-filter=A", "--name-only", "-z", f"{ref}...HEAD",
+                                                      "--", "prisma/migrations")
+                        if re.fullmatch(r"prisma/migrations/[^/]+/migration\.sql", p)} - on_base)
+        newest = max(on_base, default="")
+        stale = [f for f in added if f <= newest]
+        if not stale:
+            return {"ok": True}
+        found = {"stale": stale, "newest": newest}
+        why = f"{', '.join(stale)} does not sort after {newest} on {ref}"
+        if not fix:
+            return fail(why, **found)
+        marker = next((m for m in APPLIED_MARKERS if (Path(root) / "jobs" / job_id / m).exists()), None)
+        if marker:
+            return fail(f"{why}; not renamed: {marker} says it may be applied", **found)
+        renamed, prev = {}, newest
+        for f in added:
+            if f > prev:
+                prev = f
+                continue
+            now_at = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+            after = datetime.strptime(prev[:14], "%Y%m%d%H%M%S") + timedelta(seconds=1)
+            prev = renamed[f] = max(now_at, after).strftime("%Y%m%d%H%M%S") + f[14:]
+        state = dev_migration_state(wt, list(renamed))
+        if state != "free":
+            held = "the dev database holds it" if state == "held" else "cannot read the dev _prisma_migrations table"
+            return fail(f"{why}; not renamed: {held}", **found)
+        if _git(wt, "status", "--porcelain", "--untracked-files=no").strip():
+            return fail(f"{why}; not renamed: the worktree has uncommitted changes", **found)
+        changed = names("diff", "--name-only", "-z", "--diff-filter=d", f"{ref}...HEAD")
+        for old, new in renamed.items():
+            _git(wt, "mv", "--", f"prisma/migrations/{old}", f"prisma/migrations/{new}")
+        pattern = re.compile("|".join(map(re.escape, renamed)).encode())
+        touched = []
+        for path in changed:
+            parts = path.split("/")
+            if parts[:2] == ["prisma", "migrations"] and len(parts) > 3 and parts[2] in renamed:
+                parts[2] = renamed[parts[2]]
+            file = wt.joinpath(*parts)
+            if file.is_symlink() or not file.is_file():
+                continue
+            data = file.read_bytes()
+            out = pattern.sub(lambda m: renamed[m[0].decode()].encode(), data)
+            if out != data:
+                file.write_bytes(out)
+                touched.append("/".join(parts))
+        if touched:
+            _git(wt, "add", "--", *touched)
+        _git(wt, "commit", "-q", "-m", f"Rename migration folders to sort after {ref}")
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        return fail(str(e))
+    return {"ok": True, "renamed": renamed}
 
 
 def cmd_wait_until(root, job_id, when) -> dict:
@@ -15761,6 +15900,9 @@ def main(argv=None):
     wo.add_argument("blocker", nargs="+")
     wo.add_argument("--then")
     sub.add_parser("dev-orphans").add_argument("id")
+    mo = sub.add_parser("migration-order")
+    mo.add_argument("id")
+    mo.add_argument("--fix", action="store_true")
     sub.add_parser("unblock-log").add_argument("id")
     ac = sub.add_parser("approval-check")
     ac.add_argument("id")
@@ -15987,6 +16129,11 @@ def main(argv=None):
         print(json.dumps(cmd_wait_until(a.dir, a.id, a.when)))
     elif a.cmd == "wait-on":
         print(json.dumps(cmd_wait_on(a.dir, a.id, a.blocker if len(a.blocker) > 1 else a.blocker[0], a.then)))
+    elif a.cmd == "migration-order":
+        out = cmd_migration_order(a.dir, a.id, a.fix)
+        print(json.dumps(out))
+        if not out["ok"]:
+            sys.exit(1)
     elif a.cmd == "dev-orphans":
         try:
             print(json.dumps(cmd_dev_orphans(a.dir, a.id)))

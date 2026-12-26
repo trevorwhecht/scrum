@@ -6312,6 +6312,15 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "still writes `migrated.md`", "a stale one counting for nothing"):
             self.assertIn(phrase, line)
 
+    # --- job 3269: a stale migration folder is caught before Dev migrate ---
+    def test_migration_order_runs_in_check_and_behind_main(self):
+        step2 = next(l for l in self.lane("newjob").splitlines() if l.startswith("2. **Runtime files**"))
+        self.assertIn("run `B migration-order $ID --fix` before anything below", step2)
+        self.assertIn("`CHECK: FAIL` only when no earlier round's check.md has a `Migration order:` line", step2)
+        self.assertLess(step2.index("B migration-order"), step2.index("**Dev migrate (Check gate)**"))
+        stop = next(l for l in self.lane("migrate").splitlines() if l.startswith("2. On a stop"))
+        self.assertIn("(never rebase), run `B migration-order $ID --fix`", stop)
+
     # --- job 832: Dev migrate never writes the prod marker ---
     def test_dev_migrate_never_writes_migrated_md(self):
         dev = self.lane("migrate").split("## Dev migrate (Check gate)")[1]
