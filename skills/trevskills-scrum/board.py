@@ -8127,6 +8127,37 @@ def jev_ops_kind(text: str, log_path: Path) -> str | None:
     return decision if decision in ("ops-data", "ops-content") else None
 
 
+def low_cpu_answer(root, job_id: str) -> bool | None:
+    """The last `low-cpu` line in the job's jev.log as True (yes) or False, None with no such line yet; False with no
+    job folder, so such a job is never asked."""
+    folder = Path(root) / "jobs" / job_id
+    if not folder.is_dir():
+        return False
+    try:
+        lines = (folder / "jev.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for fields in reversed([line.split("\t") for line in lines]):
+        if len(fields) > 4 and fields[1] == "low-cpu":
+            return fields[4] == "yes"
+    return None
+
+
+def tag_low_cpu(root, job_id: str) -> bool:
+    """True when Jev says the job only reads or writes documents (jev-gate.py low-cpu over job_text), logged to the job's
+    jev.log, which answers every later call with no new one (job 3173). Any Jev or read error is False; never raises on
+    one. A network call: never under the board lock or serve.LAUNCH_LOCK."""
+    cached = low_cpu_answer(root, job_id)
+    if cached is not None:
+        return cached
+    try:
+        gate = jev_gate()
+        return gate.run("low-cpu", lambda asked: gate.low_cpu(job_text(root, job_id), asked),
+                        Path(root) / "jobs" / job_id / "jev.log") == "yes"
+    except (Exception, SystemExit):
+        return False
+
+
 def tag_kind(root, job_id: str) -> str | None:
     """The job's ops kind (`ops-data` or `ops-content`), else None (a code job). A feature.md `Kind:` line wins with no
     Jev call and is stored on the board job when it differs: an ops line returns it; an edit-* or knowledge line returns

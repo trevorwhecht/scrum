@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Jev decision for the pipeline. Never fails the caller: any error prints the step's fallback.
 
-usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick small-tweak size runs-on kind)
+usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick small-tweak size low-cpu runs-on kind)
 stdout is one line, the decision. Every run appends to <job-dir>/jev.log:
 timestamp, step, question, raw answer, decision, elapsed seconds (tab-separated).
 """
@@ -36,6 +36,8 @@ STEPS = {
                     "no"),  # prints yes or no; stdin unused, the newest `## ` section of <job-dir>/rework.md is the note
     "size": ("This request is a small one-off task that one short session can finish without changing code in a "
              "repository", 0.7, "build"),  # prints quick or build (task_size.py: an ask its plain rules could not sort)
+    "low-cpu": ("Does this job only read, audit, research, review or write documents, with no code build or test run",
+                0.7, "no"),  # prints yes or no (board.tag_low_cpu)
     # stdin: one block per job, split by a `---` line (job id, question, `label | command`, why); prints the ids answered below the cutoff (a no)
     "runs-on": ("Does building, testing or checking this job need any of these, which only this Mac has: {terms}? A job that only edits a skill, doc or test that names them does not.", (0.3, 0.7),
                 "unsure"),  # prints main, any or unsure (board.tag_runs_on falls back to the term list)
@@ -127,6 +129,17 @@ def size_ticket(text, asked):
     asked.append(q)
     v, raw = jev.noul(text.strip(), q, timeout=5)
     return q, raw, "quick" if v >= cut else "build"
+
+
+def low_cpu(text, asked):
+    """(question, raw answer, decision) for one job's feature.md plus spec.md: `yes` at the cutoff or more, else `no`;
+    `no` with no Jev call on empty text. 20 s timeout. board.tag_low_cpu calls this too."""
+    q, cut, _ = STEPS["low-cpu"]
+    if not text.strip():
+        return "-", "-", "no"
+    asked.append(q)
+    v, raw = jev.noul(text.strip(), q, timeout=20)
+    return q, raw, "yes" if v >= cut else "no"
 
 
 def runs_on(text, terms, asked):
@@ -232,6 +245,8 @@ def decide(step, job, asked):
     if step == "runs-on":
         return runs_on("\n\n".join(f.read_text() for f in (job / "feature.md", job / "spec.md") if f.is_file()),
                        board.main_only_terms(), asked)
+    if step == "low-cpu":
+        return low_cpu("\n\n".join(f.read_text() for f in (job / "feature.md", job / "spec.md") if f.is_file()), asked)
     if step == "kind":
         f = job / "feature.md"
         return kind_of(f.read_text() if f.is_file() else "", asked)
