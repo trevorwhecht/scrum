@@ -297,6 +297,7 @@ class Builder:
         for hub in HUBS:
             self.names.take(hub)
         self.items, self.broken, self.texts, self.notes = {}, {}, {}, {}
+        self.topics = set()  # real paths of the chat topic files the home CLAUDE.md index points to
         paths = [p for p in dict.fromkeys(board.read_registry())
                  if "\x00" not in p and os.path.isabs(os.path.expanduser(p))]
         self.projects = [Project(os.path.expanduser(p)) for p in paths]
@@ -411,6 +412,9 @@ class Builder:
         for f in found:
             if os.path.lexists(f):
                 self.reach(f, "instruction")
+        for f in entries(self.home_repo / "claude" / "topics"):
+            if f.suffix == ".md" and f.is_file() and (item := self.reach(f, "instruction")):
+                self.topics.add(item.real)
         for folder in skills:
             for e in entries(folder):
                 if (e / "SKILL.md").is_file() or (e.is_symlink() and not e.exists()):
@@ -534,15 +538,23 @@ class Builder:
     def render_instructions(self):
         for item in sorted(self.of_kind("instruction"), key=lambda i: i.note.casefold()):
             owner, label, _root = self.where(item.real)
-            self.note(item.note, f"Instruction file, in [[{owner}]]. Claude Code loads a CLAUDE.md or rules file for "
-                                 "sessions in its folder.")
+            topic = item.real in self.topics
+            if topic:
+                self.note(item.note, f"Chat topic file, in [[{owner}]]. A chat opens it when the home `CLAUDE.md` "
+                                     "index says.")
+            else:
+                self.note(item.note, f"Instruction file, in [[{owner}]]. Claude Code loads a CLAUDE.md or rules file "
+                                     "for sessions in its folder.")
             self.add(item.note, None, f"- Real path: {self.stat_line(item)}")
             if item.via:
                 self.add(item.note, None, f"- Reached from: {self.ways(item)}")
                 if any(w.startswith(("~/.claude/", "~/.claude-owa/")) for w in item.via):
                     self.add(item.note, None, "- Linked into [[claude home]], so every session loads it")
             section = "Above the repos (`~/Developer/repos`)" if label == "repos folder" else "Instructions"
-            self.add(owner, section, f"- [[{item.note}]]")
+            if topic:
+                self.add("home repo", "Chat topic files", f"- [[{item.note}]]")
+            else:
+                self.add(owner, section, f"- [[{item.note}]]")
         rules = self.home_repo / "claude" / "rules"
         for f in rule_files(rules):
             item = self.items.get(realpath(f))
@@ -935,7 +947,8 @@ class Builder:
                  "- Shop, pricing, business and code knowledge goes to the matching repo or skill `.md` (see "
                  "[[print and shop]] and [[skills]]): a chat queues it with `scrum_add` as `Lane: simple — knowledge "
                  "save`, and it is never hand edited in a scrum repo.",
-                 "- Rules go in CLAUDE.md, a rules file or a skill (see [[home repo]]).",
+                 "- Rules go in CLAUDE.md, a rules file or a skill (see [[home repo]]). A chat rule goes in its "
+                 "`claude/topics/` file.",
                  "- Secrets are never saved in any note or in chat memory: no password, key or token.",
                  "- claude.ai memory holds only what a chat needs to find things, as pointers to these places (the "
                  "phone connector, `notes_search`, this note), never the facts themselves.",

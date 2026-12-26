@@ -27,7 +27,7 @@ Find each name with `grep -n '<name>'`; never trust a line number. Every serve.p
   - settings or hooks target (`digest_denied`): `skipped`.
   - a git-ignored `.md` file under a registered repo's `scrum/` (`digest_scrum_target`: `repo_of`, then `git check-ignore`): `digest_write_in_place` (backed up by `ai_backup`, written in place; no job, no commit).
   - any other target inside a registered repo (`repo_of`): grouped per repo into `digest_apply`.
-  - any other target: `digest_write_global` (only an editable AI-Settings item, backed up by `ai_backup`, written in place).
+  - any other target: `digest_write_global` (only an editable AI-Settings item or a `~/Developer/home/claude/topics/*.md` file, both found by `editable_path`; backed up by `ai_backup`, written in place).
 - `digest_apply(root, digest_id, props, title, feature, mark_applied)`:
   - refuses the whole repo when `digest_apply_ready` gives a reason (not a checkout, detached HEAD, dirty outside scrum/, no tests/test_contracts.py);
   - fetches origin and queues everything when the fetch fails (`fetch failed: ...`) or local `<branch>` is ahead of origin;
