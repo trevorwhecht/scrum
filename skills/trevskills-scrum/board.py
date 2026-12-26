@@ -4720,7 +4720,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
         old = old if is_num(old) else None
         flag = None
         if value is not None and old is not None:
-            trend = value > old and (name != "stops_per_job" or len(hits[name]) >= 2)  # one stop is not a trend
+            trend = value > old and (name != "stops_per_job" or len(set(hits[name])) >= 2)  # one job's stops are not a trend
             flag = "worse" if trend else "over twice" if value > limit and old > limit else None
         metrics[name] = {"value": value, "previous": old, "limit": limit, "jobs": sorted(set(hits[name])), "flag": flag}
     metrics["test_waste_jobs"]["minutes"] = round(seconds / 60)
