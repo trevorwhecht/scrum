@@ -820,22 +820,17 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("take_note", mcp_bridge.TOOL_HINTS)
         rule = next(ln for ln in (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text().splitlines()
                     if ln.startswith("18. "))
-        self.assertIn("take_note holds them for you", rule)
+        for phrase in ("call take_note for each one as he says it", "never holding them for later",
+                       "save true when he says save", "A later correction goes to take_note too",
+                       "missing or failing", "never drop a detail"):
+            self.assertIn(phrase, rule)
+        # Job 3114: the note taker's queue replaced job 3083's hold-and-batch rule.
+        for phrase in ("in your head", "about 10 notes", "1,800 characters"):
+            self.assertNotIn(phrase, rule)
 
     def test_phone_rules_no_cannot_remove(self):
         text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
         self.assertNotIn("cannot be removed", text)
-
-    def test_phone_rules_note_batching(self):
-        """Job 3083: rule 18 says when to file held notes."""
-        text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
-        rule = next(l for l in text.splitlines() if l.startswith("18. "))
-        for phrase in ("leaving or going to bed", "about 10 notes", "1,800 characters",
-                       "two jobs", "never drop a detail", "read the held notes back against the chat",
-                       "489,360", "10 notes", "A later correction replaces the earlier note"):
-            self.assertIn(phrase, rule)
-        self.assertLess(len(text.splitlines()), 150)
-        self.assertEqual(text.count("keep them in your head"), 1)
 
     def test_phone_rules_notes_copy(self):
         """Job 3162: rule 58, under Who does what, says when a chat reads the GitHub copy of the notes."""
