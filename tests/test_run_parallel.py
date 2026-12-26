@@ -101,7 +101,6 @@ class RunParallelTest(unittest.TestCase):
         self.assertNotIn("b ran", r.stdout)
         self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 2 tests in "), r.stdout)
 
-    @unittest.skipIf(sys.version_info < (3, 12), "unittest --durations needs Python 3.12")
     def test_slowest_test_is_the_first_slow_line(self):
         mods = {"test_s": "import time, unittest\nclass S(unittest.TestCase):\n    def test_a(self): pass\n"
                           "    def test_b(self): pass\n    def test_sleep(self): time.sleep(0.3)\n"
@@ -109,8 +108,11 @@ class RunParallelTest(unittest.TestCase):
         r = self.run_on(mods, "-j", "2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         slow = re.findall(r"^slow: \d+\.\d+s (\S+)$", r.stdout, re.M)
-        self.assertEqual(slow[:2], ["test_s.S.test_sleep", "test_s.S.test_c"], r.stdout)
-        self.assertLess(r.stdout.rindex("shard "), r.stdout.index("slow: "), r.stdout)
+        if sys.version_info >= (3, 12):
+            self.assertEqual(slow[:2], ["test_s.S.test_sleep", "test_s.S.test_c"], r.stdout)
+            self.assertLess(r.stdout.rindex("shard "), r.stdout.index("slow: "), r.stdout)
+        else:  # unittest has no --durations there: the run still passes and prints no slow line
+            self.assertNotIn("slow:", r.stdout)
         self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 4 tests in "), r.stdout)
 
 
