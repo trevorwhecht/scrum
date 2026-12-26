@@ -16682,13 +16682,17 @@ class IdleClaimTest(unittest.TestCase):
         launch = {"action": "start", "prompt": "p", "stage": "spec"}
         for name, kids, head, hand in (("both code", {"002-code": ["c.py"], "003-code": ["d.py", "e.py"]}, "003-code", False),
                                        ("both light", {"002-docs": ["a.md"], "003-docs": ["b.md", "d.md"]}, "003-docs", False),
-                                       ("hand queued", {"002-docs": ["a.md"]}, "005-hand", True)):
+                                       ("hand queued", {}, "005-hand", True)):
             with self.subTest(name):
+                review = {"action": "review", "prompt": "p", "stage": "review"}
                 extra = ({"id": "005-hand", "stage": "spec", "play_queued": self.board.now(), "queued_launch": launch,
-                          "started_by": "hand"},) if hand else ()
+                          "started_by": "hand"},
+                         {"id": "006-review", "stage": "review", "play_queued": self.board.now(),
+                          "queued_launch": review}) if hand else ()
                 self.write(*extra, kids=kids)
                 if hand:
                     self.files("005-hand", ["z.py"])
+                    self.files("006-review", ["y.py"])
                 self.pace(cpu="1")
                 self.serve.IDLE_SINCE.clear()
                 with mock.patch.object(self.serve, "cpu_first", return_value=("ic", head)):
@@ -16759,6 +16763,9 @@ class IdleClaimTest(unittest.TestCase):
         self.write({"id": "005-q", "stage": "review", "play_queued": self.board.now(), "queued_launch": launch}, kids={})
         (self.root / "jobs" / "005-q").mkdir(exist_ok=True)
         self.pace(cpu="600")
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="14"):
+            got, spawn = self.claim()
+        self.assertEqual((got, spawn.call_args_list), (False, []))
         got, spawn = self.claim()
         self.assertEqual((got, spawn.call_args.args[2], spawn.call_args.kwargs.get("pace_light")), (True, "005-q", True))
 
