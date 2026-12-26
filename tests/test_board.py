@@ -18053,6 +18053,88 @@ class ProcessHealthTest(unittest.TestCase):
             {"id": "103-c", "lane": "fast", "added": 5, "files": 1}]}))
         self.assertEqual(self.run_health("001")["metrics"]["cheaper_lane_jobs"]["jobs"], ["102-b"])
 
+    def test_process_health_question_titles_not_resume_abort(self):
+        ids = ("101-a", "102-b", "103-c", "104-d")
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        titles = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", None)
+        self.lines("questions.log", [
+            {"job": j, "kind": "ask", "question": "Which one?", **({"stopTitle": t} if t else {}),
+             "options": [{"command": f"resume {j}"}, {"command": f"abort {j}"}]} for j, t in zip(ids, titles)])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual(m["resume_abort_stops"]["jobs"], ["104-d"])
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-a", "102-b", "103-c", "104-d"])
+
+    def test_process_health_planned_first_ask(self):
+        ids = ("101-a", "102-b")
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        self.lines("questions.log", [
+            {"job": "101-a", "kind": "ask", "question": "Apply the proposal?", "stopTitle": "DIGEST",
+             "options": [{"command": "resume 101-a"}]},
+            {"job": "102-b", "kind": "ask", "question": "Apply the proposal?", "stopTitle": "DIGEST"},
+            {"job": "102-b", "pick": "Apply"},
+            {"job": "102-b", "kind": "ask", "question": "The edit failed, retry?", "stopTitle": "DIGEST"}])
+        m = self.run_health("001")["metrics"]["stops_per_job"]
+        self.assertEqual((m["value"], m["jobs"]), (0.5, ["102-b"]))
+        planned = {"201-pick": "PICK", "202-product": "PRODUCT_QUESTION", "203-wrapped": "PICK"}
+        counted = {"301-later": "PICK", "302-blocked": "BUILDER_BLOCKED", "303-nofile": "PICK",
+                   "304-nowords": "PRODUCT_QUESTION", "305-never": "PICK", "306-not": "PRODUCT_QUESTION"}
+        ids = (*planned, *counted)
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("002", *ids)
+        for job, text in (("201-pick", "Build options, then Stop At Needs-Human.\n"),
+                          ("202-product", "## Notes\nNever merge alone; stop at needs-human with the hosts.\n"),
+                          ("203-wrapped", "Never stop at needs-human for CI. For the layout, stop at needs-human.\n"),
+                          ("301-later", "stop at needs-human\n"), ("302-blocked", "stop at needs-human\n"),
+                          ("304-nowords", "stop and ask\n"), ("305-never", "NEVER stop at needs-human.\n"),
+                          ("306-not", "Do not\nstop at needs-human.\n")):
+            self.put(f"jobs/{job}/feature.md", text)
+        rows = [{"job": j, "kind": "ask", "question": "Which one?", "stopTitle": t} for j, t in (planned | counted).items()]
+        self.lines("questions.log", rows + [{"job": "301-later", "pick": "A"},
+                   {"job": "301-later", "kind": "ask", "question": "Which colour?", "stopTitle": "PICK"}])
+        got = self.run_health("002")["metrics"]["stops_per_job"]
+        self.assertEqual(got["jobs"], ["301-later", "302-blocked", "303-nofile", "304-nowords", "305-never", "306-not"])
+        self.assertEqual(got["value"], 0.67)  # one stop each for those six of the nine: 301-later's first ask is planned
+
+    def test_process_health_repeated_ask_once(self):
+        ids = ("101-a", "102-b", "103-c", "104-d", "105-e")
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        ask = lambda job, title="BLOCKED", question="Go on?": {"job": job, "kind": "ask", "question": question, "stopTitle": title,
+                                                              "options": [{"command": f"resume {job}"}, {"command": f"abort {job}"}]}
+        self.lines("questions.log", [
+            ask("101-a"), {"job": "101-a", "kind": "stall", "reason": "stalled: no update", "auto": True},
+            {"job": "102-b", "pick": "Go on"}, ask("101-a"),
+            ask("102-b"), {"job": "102-b", "pick": "Go on"}, ask("102-b"),
+            ask("103-c"), ask("103-c", title="PICK"),
+            ask("104-d"), ask("104-d", question="And now?"),
+            ask("105-e", title=None), ask("105-e", title=None)])
+        counts = {}
+        for job in ids:  # one job per digest run, so value is that job's own stop count
+            self.digest("001", job)
+            counts[job] = self.run_health("001")["metrics"]["stops_per_job"]["value"]
+        self.assertEqual(counts, {"101-a": 1, "102-b": 2, "103-c": 2, "104-d": 2, "105-e": 1})
+        self.digest("001", "101-a")
+        self.assertEqual(self.run_health("001")["metrics"]["resume_abort_stops"]["value"], 2)
+
+        # a previous ask that was never a stop does not suppress the next one
+        self.put("jobs/106-f/run.log", "Not logged in \u00b7 Please run /login\n")
+        spent = {"job": "106-f", "kind": "ask", "question": "auto-resume spent in build: retry?",
+                 "runlog": "jobs/106-f/run.log"}
+        self.lines("questions.log", [ask("101-a") | {"auto": True}, ask("101-a"),
+                                     spent, {k: v for k, v in spent.items() if k != "runlog"}])
+        for job in ("101-a", "106-f"):
+            self.digest("001", job)
+            self.assertEqual(self.run_health("001")["metrics"]["stops_per_job"]["value"], 1, job)
+
+        # the first copy was counted by digest 001: its repeat adds nothing to digest 002
+        self.digest("001", "101-a")
+        self.digest("002", "101-a")
+        self.lines("questions.log", [ask("101-a") | {"date": "2020-01-01T00:00:00+00:00"},
+                                     ask("101-a") | {"date": "2099-01-01T00:00:00+00:00"}])
+        self.assertEqual(self.run_health("002")["metrics"]["stops_per_job"]["value"], 0)
+
     def test_process_health_auto_stalls_own_line(self):
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))
         self.digest("001", "101-a", "102-b")

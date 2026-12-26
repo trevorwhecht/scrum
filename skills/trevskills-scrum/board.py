@@ -4359,6 +4359,7 @@ HEALTH_LIMITS = {"stops_per_job": 0.5, "resume_abort_stops": 0, "waiting_on_job_
 HEALTH_UNUSED_PCT = 15  # a window left more than this % unused at reset
 HEALTH_EARLY_90_SHARE = 0.2  # a window that reached 90% more than this share of its span before reset burned too early
 HEALTH_WAITING_RE = re.compile(r"(?i)blocked on sibling|waiting (?:on|for) (?:job |another job|\d{3})")
+HEALTH_PLANNED_STOP_RE = re.compile(r"(?i)(\b(?:never|not)\s+)?stop\s+at\s+needs-human")  # group 1: the words forbid it
 HEALTH_UNREADABLE_RE = re.compile(r"[\w.-]*/[\w.-]+\.[A-Za-z]{1,5}\b|\brule \d+\b", re.I)
 
 
@@ -4374,6 +4375,7 @@ def resume_abort_only(commands):
 
 LOGIN_RE = re.compile(r"^\W*Not logged in\b[^\n]*Please run /login", re.I | re.M)  # copy of serve.py LOGIN_RE: a signed-out run log
 HEALTH_STOP_KINDS = ("ask", "stall", "machine", "refused", "bigboy")
+RESUME_ANSWER_TITLES = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK")  # job 2494: Answer=resume carries Trevor's typed answer
 HEALTH_TEST_ROLES = ("review-e2e", "review-ui", "review-ux")
 
 
@@ -4492,7 +4494,10 @@ def cmd_process_health(root, digest_id: str) -> dict:
     board.json; a window counts only in the first digest, across projects, that flags it (windows_flagged_path); each carries the previous digest's value and a flag ("worse", "over twice" or null). A missing or
     broken input counts 0. auto_stalls ({"value", "jobs"}, no limit or flag) counts the auto stall lines of those jobs.
     A For later job's first ask, when it offers only approve and abort, is its planned approval: no stops_per_job hit.
-    A macOS permission ask (MAC_PERMISSION) is no resume_abort_stops hit.
+    A job's first ask titled DIGEST is planned too, as is one titled PICK or PRODUCT_QUESTION when its feature.md says
+    "stop at needs-human" (not right after "never" or "not"): no stops_per_job hit.
+    An ask repeating the job's previous stopTitle and question with no pick between adds no second stops_per_job hit.
+    A macOS permission ask (MAC_PERMISSION), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
     root = Path(root)
@@ -4530,10 +4535,25 @@ def cmd_process_health(root, digest_id: str) -> dict:
             open_ask.pop(q.get("job"), None)
         elif q.get("kind") == "ask":
             open_ask[q.get("job")] = i
+
+    def spent_signed_out(q):
+        return q.get("kind") == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") \
+            and _spent_signed_out(root, q.get("job"), q.get("runlog"))
+
     first_ask = {}  # job -> index of its first ask line in the whole log, skipped lines included
+    asked, repeats = {}, set()  # an ask repeating the job's previous one with no pick between, skipped lines included
     for i, q in enumerate(qlines):
-        if q.get("kind") == "ask" or q.get("kind") is None and "question" in q:
-            first_ask.setdefault(q.get("job"), i)
+        job = q.get("job")
+        is_ask = q.get("kind") == "ask" or q.get("kind") is None and "question" in q
+        if is_ask:
+            first_ask.setdefault(job, i)
+        if "pick" in q:
+            asked.pop(job, None)
+        elif is_ask and q.get("auto") is not True and not spent_signed_out(q):  # neither was ever a stop
+            ask = (q.get("stopTitle"), q.get("question"))
+            if asked.get(job) == ask:
+                repeats.add(i)
+            asked[job] = ask
     for i, q in enumerate(qlines):
         job, kind = q.get("job"), q.get("kind")
         if i in answered:
@@ -4548,15 +4568,23 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         if kind == "machine":
             continue  # every machine wait clears on its own (serve.py, cmd_ready), like an auto line
-        if kind == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") and _spent_signed_out(root, job, q.get("runlog")):
+        if spent_signed_out(q):
             continue  # job 2793: a sign-out clears with a login, not a decision, like a machine wait
+        first = first_ask.get(job) == i and kind in (None, "ask")
         planned = False  # a For later job's first ask, approve/abort only: the planned approval, no stop
-        if first_ask.get(job) == i and kind in (None, "ask") and isinstance(q.get("options"), list):
+        if first and isinstance(q.get("options"), list):
             cmds = [str(o.get("command") or "") if isinstance(o, dict) else "" for o in q["options"]]
             planned = any(c.startswith("approve ") for c in cmds) and any(c.startswith("abort ") for c in cmds) \
                 and all(c.startswith(("approve ", "abort ")) for c in cmds) \
                 and header_value(root / "jobs" / str(job) / "feature.md", "For later", ("yes",)) == "yes"
-        if not planned and not (kind == "stall" == last.get(job)):
+        planned = planned or first and q.get("stopTitle") == "DIGEST"  # a digest proposal's question is its point
+        if not planned and first and q.get("stopTitle") in ("PICK", "PRODUCT_QUESTION"):  # the request planned this ask
+            try:
+                request = (root / "jobs" / str(job) / "feature.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                request = ""
+            planned = any(not m[1] for m in HEALTH_PLANNED_STOP_RE.finditer(request))
+        if not planned and i not in repeats and not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
         if HEALTH_WAITING_RE.search(str(q.get("reason") or q.get("question") or "")):
@@ -4565,7 +4593,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         opts = q.get("options") if isinstance(q.get("options"), list) else []
         question = str(q.get("question") or "")
-        if not question.startswith(("auto-resume spent in ", MAC_PERMISSION)) and \
+        if not question.startswith(("auto-resume spent in ", MAC_PERMISSION)) and q.get("stopTitle") not in RESUME_ANSWER_TITLES and \
                 resume_abort_only([str(o.get("command") or "") if isinstance(o, dict) else None for o in opts]):
             hits["resume_abort_stops"].append(job)  # serve.py SPENT: a retry-limit ask is a stop, not a resume/abort one; a macOS permission ask only a person at the Mac clears
         if unreadable_question(question):
@@ -15695,7 +15723,7 @@ def main(argv=None):
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
             or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) or q.startswith(MAC_PERMISSION) \
-            or a.title in ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK")  # job 2494: its Answer=resume carries Trevor's typed answer as the note
+            or a.title in RESUME_ANSWER_TITLES
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')
