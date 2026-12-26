@@ -652,7 +652,7 @@ class ClaudeMapTest(unittest.TestCase):
         note = n["what lives where"]
         self.assertEqual(claude_map.mcp_bridge.map_note("what lives where"), note)  # scrum_map with that note
         mine, botwork = note.split("## botwork", 1)
-        for phrase in ("Short facts and preferences go to a memory note", "`memory_save`",
+        for phrase in ("Short facts and preferences go to a memory note", "`memory_save`", "`take_note`",
                        "Shop, pricing, business and code knowledge goes to the matching repo or skill `.md`",
                        "`scrum_add` as `Lane: simple — knowledge save`", "never hand edited in a scrum repo",
                        "Rules go in CLAUDE.md, a rules file or a skill",

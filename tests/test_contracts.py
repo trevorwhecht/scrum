@@ -6457,7 +6457,7 @@ class NoteTakerAgentTest(unittest.TestCase):
         for name, phrases in {
             "Already there": ('"already"', "write nothing"),
             "More detail": ('"detail"', "edit that line in place", "never add a second line"),
-            "Contradicts": ('"contradiction"', "**When it contradicts**"),
+            "Contradicts": ('"contradiction"', "**When it contradicts**", "even when he is not sure himself"),
             "New": ('"new"', "one short line in the right section"),
             "Unclear": ('"unclear"', "never drop"),
         }.items():

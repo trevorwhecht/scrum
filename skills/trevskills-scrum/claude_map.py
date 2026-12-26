@@ -930,6 +930,8 @@ class Builder:
                  "- Short facts and preferences go to a memory note in the home repo's memory folder "
                  f"(`~/.claude/projects/{enc(self.home_repo)}/memory`, see [[memory]]); from an app chat, the "
                  "connector's `memory_save` writes it.",
+                 "- Things he teaches in a chat go one by one to the connector's `take_note`, in his words: "
+                 "`scrum-note-taker` files them together, each fact in its one file.",
                  "- Shop, pricing, business and code knowledge goes to the matching repo or skill `.md` (see "
                  "[[print and shop]] and [[skills]]): a chat queues it with `scrum_add` as `Lane: simple — knowledge "
                  "save`, and it is never hand edited in a scrum repo.",

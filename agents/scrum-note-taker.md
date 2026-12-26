@@ -32,7 +32,7 @@ One home per fact. A second place that needs it may only point to it (`see <file
 ## One outcome per fact
 - **Already there** → `"already"`: the file says this. Copy the line that says it, and write nothing.
 - **More detail** → `"detail"`: a line says it with less detail. Give that line and the fuller one: edit that line in place, never add a second line.
-- **Contradicts** → `"contradiction"`: a line says something else. See **When it contradicts**.
+- **Contradicts** → `"contradiction"`: a line says something else, even when he is not sure himself (then `unsure` is true, never `"unclear"`). See **When it contradicts**.
 - **New** → `"new"`: nothing says it. Add one short line in the right section, in the style of the lines around it.
 - **Unclear** → `"unclear"`: you can't tell what he meant or where it goes. Ask one short question he can answer by voice. The note is kept open: never drop one, and never guess.
 
