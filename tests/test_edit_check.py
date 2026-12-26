@@ -15,7 +15,7 @@ class EditCheckHookTest(unittest.TestCase):
 
     def repo(self, name, marker=True, git=".git dir"):
         root = self.tmp / name
-        root.mkdir()
+        root.mkdir(parents=True)
         if git == ".git dir":
             (root / ".git").mkdir()
         else:  # a linked worktree has a .git file
@@ -74,6 +74,33 @@ class EditCheckHookTest(unittest.TestCase):
             self.assertSilentPass(self.run_hook(self.write(root / rel, "x")))
         self.write(root / "tests" / "test_contracts.py", FAILING_CONTRACTS.replace("self.fail('pinned phrase gone')", "pass"))
         self.assertSilentPass(self.run_hook(root / "agents" / "scrum-builder.md"))
+
+    def test_prompt_file_over_cap_that_grew_fails(self):
+        root = self.repo("main/.claude/worktrees/scrum-7-x")
+        (root / ".git").rmdir()
+        self.write(root / "tests" / "test_contracts.py", FAILING_CONTRACTS.replace("self.fail('pinned phrase gone')", "pass"))
+        rel = "skills/trevskills-scrum/lanes/newjob.md"
+        md = self.write(root / rel, "x" * 27000)
+        git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "base"]):
+            subprocess.run(git + args, check=True, capture_output=True)
+        md.write_text("x" * 27400)
+        self.assertSilentPass(self.run_hook(md))  # no origin/main
+        subprocess.run(git + ["update-ref", "refs/remotes/origin/main", "HEAD"], check=True, capture_output=True)
+        result = self.run_hook(md)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        for part in ("27,000", "27,400", "Trim 400 bytes"):
+            self.assertIn(part, result.stderr)
+        md.write_text("x" * 26900)  # shrank
+        self.assertSilentPass(self.run_hook(md))
+        md.write_text("x" * 27400)
+        job = self.tmp / "main" / "scrum" / "jobs" / "7-x"
+        self.write(job / "feature.md", f"# T\nPrompt growth: {rel} - chat asked\n")
+        self.assertSilentPass(self.run_hook(md))
+        other = root.rename(root.with_name("other-7-x"))  # not a job worktree: job 7-x's waiver is not its own
+        result = self.run_hook(other / rel)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Trim 400 bytes", result.stderr)
 
     def test_unreadable_input_exits_0(self):
         for stdin in ("", "{not json", "[1]", '{"tool_input": {}}', '{"tool_input": {"file_path": 3}}'):

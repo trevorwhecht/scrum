@@ -11847,6 +11847,16 @@ def fast_sized_spec(d) -> bool:
 PROMPT_GLOBS = ("agents/*.md", "skills/trevskills-scrum/lanes/*.md", "skills/trevskills-scrum/SKILL.md")
 
 
+def prompt_growth_waived(job_dir, rel) -> bool:
+    """True when feature.md has a `Prompt growth: <rel> - <reason>` line above its first `## ` heading."""
+    try:
+        text = (Path(job_dir) / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    above = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+    return bool(re.search(rf"^Prompt growth:\s*{re.escape(rel)}\s*(?:\u2014|-)", above, re.M))
+
+
 def prompt_growth_refusal(job_dir, job) -> str | None:
     """Refusal text when the job's branch grows a prompt .md file past the size rule (serve.prompt_growth_refused), else
     None. A `Prompt growth: <file> - <reason>` line above feature.md's first `## ` heading passes that file. A job with no
@@ -11865,11 +11875,6 @@ def prompt_growth_refusal(job_dir, job) -> str | None:
     names = git("diff", "--name-only", "--no-renames", "--diff-filter=AM", f"{base}...HEAD")
     if names is None:
         return None
-    try:
-        text = (Path(job_dir) / "feature.md").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        text = ""
-    above = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
     for rel in names.split("\n"):
         if not rel or not any(fnmatch.fnmatchcase(rel, g) and rel.count('/') == g.count('/') for g in PROMPT_GLOBS):
             continue
@@ -11880,7 +11885,7 @@ def prompt_growth_refusal(job_dir, job) -> str | None:
         before, after = int(sb) if sb and sb.strip().isdigit() else 0, int(after)
         if not serve.prompt_growth_refused(before, after):
             continue
-        if re.search(rf"^Prompt growth:\s*{re.escape(rel)}\s*(?:\u2014|-)", above, re.M):
+        if prompt_growth_waived(job_dir, rel):
             continue
         return (f"not merging: {rel} grows the prompt ({before:,} bytes on {base}, {after:,} now; the cap is "
                 f"{serve.AGENT_FILE_CAP:,}): merge the new rule into the line it overlaps or cut the line it supersedes. "
