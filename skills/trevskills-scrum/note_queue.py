@@ -109,3 +109,59 @@ def claim() -> dict | None:
         _save_batch(batch)
         write_lines(notes_dir() / "queue.jsonl", [])
     return batch
+
+
+ACTIONS = ("saved", "updated", "already had it", "needs question")
+
+
+def _log(log: Path, row: dict) -> str:
+    """Add one change to the log and return its id; a change whose id is there already is not logged twice."""
+    rows = read_lines(log)
+    if not any(r.get("id") == row["id"] for r in rows):
+        write_lines(log, [*rows, {**row, "at": time.time()}])
+    return row["id"]
+
+
+def log_change(batch_id, file, before, after, action, *, note=None, change_id=None, log_path=None) -> str:
+    """Log one filed change and return its id. The note's text comes from the batch: note names which one, and with
+    none every note of the batch is given. log_path is another log file with the same rows (note_contradiction.py)."""
+    if action not in ACTIONS:
+        raise ValueError(f"action is one of {', '.join(ACTIONS)}")
+    log = Path(log_path) if log_path else notes_dir() / "log.jsonl"
+    with locked(log.parent):
+        notes = read_batch(batch_id)["notes"] if batch_id else []
+        return _log(log, {"id": change_id or secrets.token_hex(4), "batch": batch_id, "note": note,
+                          "text": "\n".join(n["text"] for n in notes if note in (None, n["id"])),
+                          "file": str(file), "before": before, "after": after, "action": action})
+
+
+def swap_line(path: Path, old: str, new: str) -> int:
+    """Replace the one line of a file that is old with new (removed when new is empty). Returns how many lines are
+    old; nothing is written unless that is 1."""
+    lines = path.read_text(encoding="utf-8").split("\n") if path.is_file() else []
+    at = [i for i, line in enumerate(lines) if line.rstrip() == old.rstrip()]
+    if len(at) == 1:
+        lines[at[0]:at[0] + 1] = [new] if new else []
+        write(path, "\n".join(lines))
+    return len(at)
+
+
+def undo(change_id, log_path=None) -> dict:
+    """Put a change's before line back, only when its file still holds the after line once. Raises ValueError with a
+    one-line reason, and changes nothing, otherwise. Returns the change."""
+    log = Path(log_path) if log_path else notes_dir() / "log.jsonl"
+    with locked(log.parent):
+        rows = read_lines(log)
+        row = next((r for r in rows if r.get("id") == change_id), None)
+        if row is None:
+            raise ValueError(f"no change {change_id!r} in the log")
+        if any(r.get("undo") == change_id for r in rows):
+            raise ValueError("that change was already undone")
+        if row["action"] not in ("saved", "updated") or not row["after"]:
+            raise ValueError("that note changed nothing, so there is nothing to undo")
+        found = swap_line(Path(row["file"]), row["after"], row["before"])
+        if found != 1:
+            raise ValueError(("the file no longer holds that line" if not found else f"the file holds that line {found} times")
+                             + "; nothing was changed")
+        write_lines(log, [*rows, {"undo": change_id, "at": time.time()}])
+    return row

@@ -84,5 +84,71 @@ class ClaimTest(NoteQueueCase):
         self.assertFalse((self.dir / "batches").exists())
 
 
+class UndoTest(NoteQueueCase):
+    def setUp(self):
+        super().setUp()
+        self.doc = self.tmp / "press.md"
+        self.doc.write_text("# Press\n- Red ink: 2 passes, 40 s flash\n- Blue ink: 1 pass\n")
+        note_queue.enqueue("red ink needs 2 passes with a 40 second flash")
+        self.batch = note_queue.claim()
+
+    def log(self):
+        return [json.loads(line) for line in (self.dir / "log.jsonl").read_text().splitlines()]
+
+    def updated(self):
+        return note_queue.log_change(self.batch["id"], str(self.doc), "- Red ink: 2 passes",
+                                     "- Red ink: 2 passes, 40 s flash", "updated")
+
+    def test_undo_restores_line(self):
+        change = self.updated()
+        note_queue.undo(change)
+        self.assertEqual(self.doc.read_text(), "# Press\n- Red ink: 2 passes\n- Blue ink: 1 pass\n")
+        row = self.log()[0]
+        self.assertEqual({k: row[k] for k in ("batch", "file", "before", "after", "action", "text")},
+                         {"batch": self.batch["id"], "file": str(self.doc), "before": "- Red ink: 2 passes",
+                          "after": "- Red ink: 2 passes, 40 s flash", "action": "updated",
+                          "text": "red ink needs 2 passes with a 40 second flash"})
+
+    def test_undo_of_a_new_line_removes_it(self):
+        change = note_queue.log_change(self.batch["id"], str(self.doc), "", "- Blue ink: 1 pass", "saved")
+        note_queue.undo(change)
+        self.assertEqual(self.doc.read_text(), "# Press\n- Red ink: 2 passes, 40 s flash\n")
+
+    def test_undo_refuses_when_file_moved(self):
+        change = self.updated()
+        text = "# Press\n- Red ink: 3 passes\n- Blue ink: 1 pass\n"
+        self.doc.write_text(text)
+        with self.assertRaisesRegex(ValueError, "^the file no longer holds that line; nothing was changed$"):
+            note_queue.undo(change)
+        self.assertEqual(self.doc.read_text(), text)
+
+    def test_undo_refuses_a_line_found_twice(self):
+        change = self.updated()
+        text = "- Red ink: 2 passes, 40 s flash\n" * 2
+        self.doc.write_text(text)
+        with self.assertRaisesRegex(ValueError, "holds that line 2 times"):
+            note_queue.undo(change)
+        self.assertEqual(self.doc.read_text(), text)
+
+    def test_undo_twice_refused(self):
+        change = self.updated()
+        note_queue.undo(change)
+        self.doc.write_text("- Red ink: 2 passes, 40 s flash\n")  # the line came back by hand: a second undo still refuses
+        with self.assertRaisesRegex(ValueError, "already undone"):
+            note_queue.undo(change)
+        self.assertEqual(self.doc.read_text(), "- Red ink: 2 passes, 40 s flash\n")
+
+    def test_undo_refuses_what_changed_nothing(self):
+        change = note_queue.log_change(self.batch["id"], str(self.doc), "- Blue ink: 1 pass", "- Blue ink: 1 pass", "already had it")
+        for ref, why in ((change, "changed nothing"), ("nope", "no change 'nope'")):
+            with self.assertRaisesRegex(ValueError, why):
+                note_queue.undo(ref)
+
+    def test_log_change_refuses_an_unknown_action(self):
+        with self.assertRaisesRegex(ValueError, "action is one of"):
+            note_queue.log_change(self.batch["id"], str(self.doc), "", "x", "wrote")
+        self.assertFalse((self.dir / "log.jsonl").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
