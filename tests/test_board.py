@@ -19958,15 +19958,17 @@ class FableTest(unittest.TestCase):
     def test_fable_ok_cli_gating(self):
         self.setup_jobs()
         self.write_usage(10, 10)
-        spec_fable = ("001-std", "002-empty", "003-standard", "010-small", "011-unlinked", "014-speconly")
+        spec_fable = ("001-std", "002-empty", "003-standard", "010-small", "011-unlinked")
         spec_none = ("004-fast", "005-debug", "006-lil", "007-cloud", "008-bigboy", "009-road", "012-simple",
-                     "013-noline", "015-below", "016-featureno", "017-weird", "099-gone")
+                     "013-noline", "014-speconly", "015-below", "016-featureno", "017-weird", "099-gone")
         for job_id in spec_fable:
             out = self.cli(job_id, "spec-writer")
             self.assertEqual((out.returncode, out.stdout), (0, "fable\n"), (job_id, out.stderr))
         for job_id in spec_none:
             out = self.cli(job_id, "spec-writer")
             self.assertEqual((out.returncode, out.stdout), (0, "none\n"), (job_id, out.stderr))
+        # spec.md is the file the spec writer is about to rewrite, so its `Complex: yes` does not count for that role
+        self.assertFalse((self.root / "jobs" / "014-speconly" / "fable.log").exists(), "not complex: no log (014-speconly)")
         for job_id in ("008-bigboy", "011-unlinked", "014-speconly", "004-fast"):
             self.assertEqual(self.cli(job_id, "planner").stdout, "fable\n", job_id)
         for job_id in ("012-simple", "013-noline", "015-below", "016-featureno", "017-weird", "099-gone"):
@@ -19983,6 +19985,7 @@ class FableTest(unittest.TestCase):
         self.assertEqual(self.cli("004-fast", "builder").stdout, "none\n", "weekly reset a day away: Opus")
         self.write_usage(10, 10, week_left=3600)
         self.assertEqual(self.cli("004-fast", "builder").stdout, "fable\n", "complex, any lane, reset within 12 h")
+        self.assertEqual(self.cli("014-speconly", "builder").stdout, "fable\n", "builder still reads spec.md")
         self.assertEqual(self.cli("012-simple", "builder").stdout, "none\n", "not complex")
         self.write_usage(10, 10, week_left=-3600)
         self.assertEqual(self.cli("004-fast", "builder").stdout, "none\n", "stale reset (a shop Mac): Opus")

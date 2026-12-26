@@ -282,8 +282,8 @@
                                    Jev's one cached sort (tag_kind); New job step 1d routes an ops kind to lanes/ops.md
   board.py fable-ok <id> <planner|spec-writer|builder>  print the Agent model override (fable) or none: the planner, or
                                    the spec-writer on lane standard (or unset), of a complex job (header `Complex: yes`
-                                   in feature.md, else spec.md) gets Fable only while fable_state is ok; each such call
-                                   appends a line to jobs/<id>/fable.log
+                                   in feature.md, else spec.md; feature.md only for the spec-writer) gets Fable only while
+                                   fable_state is ok; each such call appends a line to jobs/<id>/fable.log
   board.py spec-models <id>...     run-all: print {"<id>": "<model>"|null} per child, the spec-writer Agent override: fable-ok's
                                    model when not none, else the jev-gate.py spec-model decision (the last one in the
                                    child's jev.log, else a fresh run, 90 s each in parallel) when sonnet or opus, else null
@@ -15982,9 +15982,10 @@ def _spec_model_score(root: Path, job_id: str) -> float:
 
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     """fable-ok: FABLE_AGENT or "none" for a new planner, spec-writer or builder spawn (the builder on any lane, only
-    within FABLE_BUILDER_RESET_H of a known 7-day reset). Only a job_complex job on the board is
-    eligible, and its spec-writer only when the board lane is missing, empty or standard and jev.log's spec-model score is
-    not under 0.5 (fully specified). An eligible call gets Fable
+    within FABLE_BUILDER_RESET_H of a known 7-day reset). Only a job on the board is eligible: for
+    planner and builder a job_complex one (feature.md's `Complex:`, else spec.md's); for spec-writer one whose feature.md
+    header says `Complex: yes` (spec.md is the file it is about to rewrite), and only when the board lane is missing, empty
+    or standard and jev.log's spec-model score is not under 0.5 (fully specified). An eligible call gets Fable
     only while fable_state is ok, and appends a tab-separated line to jobs/<id>/fable.log (skipped when that dir is
     missing); an ineligible one writes nothing."""
     if role not in ("planner", "spec-writer", "builder"):
@@ -15994,7 +15995,12 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
         lane = find(read_board(root), job_id).get("lane")
     except SystemExit:  # not on the board, or a broken board.json
         return "none"
-    if not job_complex(root, job_id) or role == "spec-writer" and lane not in (None, "", "standard"):
+    if role == "spec-writer":
+        eligible = lane in (None, "", "standard") and header_value(
+            Path(root) / "jobs" / job_id / "feature.md", "Complex", ("yes", "no")) == "yes"
+    else:
+        eligible = job_complex(root, job_id)
+    if not eligible:
         return "none"
     if role == "spec-writer" and _spec_model_score(root, job_id) < SPEC_FULLY_SPECIFIED_BELOW:
         return "none"  # the feature text already names the files and the fix: the Jev sonnet/opus pick writes the spec
