@@ -751,6 +751,72 @@ class BridgeTest(unittest.TestCase):
             self.assertTrue(self.call("scrum_backlog_edit", {"project": "vanguard", **args})["isError"])
         self.assertEqual(FakeDashboard.seen, [])
 
+    def notes_folder(self):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "notes"
+        patch = unittest.mock.patch.dict(os.environ, {"SCRUM_NOTES_DIR": str(folder)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        FakeDashboard.seen.clear()
+        return folder
+
+    def take(self, **args):
+        r = self.call("take_note", args)
+        return r["isError"], r["content"][0]["text"]
+
+    def test_take_note_queues_and_creates_no_job(self):
+        folder = self.notes_folder()
+        self.assertEqual(self.take(text="Red ink takes 2 passes, $22.50 a tub " + "x" * 500), (False, "queued"))
+        self.assertEqual(self.take(text="Blue ink too", save=True), (False, "queued, and saving now"))
+        rows = [json.loads(ln) for ln in (folder / "queue.jsonl").read_text().splitlines()]
+        self.assertEqual([r["text"] for r in rows], ["Red ink takes 2 passes, $22.50 a tub " + "x" * 500, "Blue ink too"])
+        self.assertEqual({r["source"] for r in rows}, {"phone"})
+        self.assertEqual(self.take(text="blue ink TOO"), (False, "already queued"))
+        self.assertTrue((folder / "save-request").exists())
+        self.assertEqual(FakeDashboard.seen, [])  # no board job, no backlog item
+
+    def test_take_note_empty_refused(self):
+        folder = self.notes_folder()
+        for args in ({}, {"text": ""}, {"text": " \n "}, {"text": "", "save": False}, {"text": ["x"]}, {"text": ["x"], "save": True},
+                     {"text": "x", "save": "yes"}):
+            with self.subTest(args):
+                self.assertTrue(self.take(**args)[0])
+        self.assertFalse(folder.exists())
+
+    def test_take_note_refuses_a_secret(self):
+        folder = self.notes_folder()
+        error, said = self.take(text="the wifi password: hunter22", save=True)
+        self.assertTrue(error)
+        self.assertNotIn("hunter22", said)
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.take(text="The key colour is black, 2 screens"), (False, "queued"))
+
+    def test_take_note_save_only(self):
+        folder = self.notes_folder()
+        self.assertEqual(self.take(save=True), (False, "saving what is queued now"))
+        self.assertFalse((folder / "queue.jsonl").exists())
+        self.assertTrue((folder / "save-request").exists())
+
+    def test_take_note_asks_the_oldest_question(self):
+        import note_contradiction
+        folder = self.notes_folder()
+        for new in ("Blue ink: 2 passes", "Red ink: 3 passes"):
+            note_contradiction.queue_question(folder / "questions.json", "old", new, f"Is it {new}?")
+        for args, first in (({"text": "Order more tape"}, "queued"), ({"save": True}, "saving what is queued now")):
+            self.assertEqual(self.take(**args), (False, first + "\nAsk Trevor: Is it Blue ink: 2 passes?"))
+        (folder / "questions.json").write_text("{")  # a question that can't be read never loses the note
+        self.assertEqual(self.take(text="Order more film"), (False, "queued"))
+
+    def test_take_note_schema_and_instructions(self):
+        handler, about, params, required, hint = mcp_bridge.TOOLS["take_note"]
+        self.assertEqual(({k: v["type"] for k, v in params.items()}, required, hint),
+                         ({"text": "string", "save": "boolean"}, [], mcp_bridge.RW))
+        self.assertIn("never a password or key", about)
+        self.assertIn("already answered in this chat", about)
+        self.assertIn("take_note", mcp_bridge.TOOL_HINTS)
+        rule = next(ln for ln in (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text().splitlines()
+                    if ln.startswith("18. "))
+        self.assertIn("take_note holds them for you", rule)
+
     def test_phone_rules_no_cannot_remove(self):
         text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
         self.assertNotIn("cannot be removed", text)
@@ -2262,7 +2328,7 @@ class BridgeTest(unittest.TestCase):
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
                        "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
                        "sessions_read", "sessions_search", "botwork_needs", "owa_orders", "photos_search", "photos_view"}
-    WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "send_me_text", "sonos_play",
+    WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "take_note", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send",

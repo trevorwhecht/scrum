@@ -199,6 +199,21 @@ class PulseLockTest(unittest.TestCase):
             for t in list(serve.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
         publish.assert_called_once_with({})
 
+    def test_watchdog_tick_runs_note_tick_bg_in_its_own_guard(self):
+        """Job 3037: the note taker's thread starts every tick, and a failed start never skips the weekly digest after it."""
+        with mock.patch.object(serve.board, "projects", return_value={}), \
+                mock.patch.multiple(serve, window_tick_bg=mock.DEFAULT, weekly_tick=mock.DEFAULT, cooldown_chime=mock.DEFAULT,
+                                    idle_cleanup=mock.DEFAULT, stop_leftovers=mock.DEFAULT, stop_two_sessions=mock.DEFAULT,
+                                    stop_same_tests=mock.DEFAULT, report_hogs=mock.DEFAULT, e2e_lock_reap=mock.DEFAULT, render_reap_tick=mock.DEFAULT,
+                                    write_shop_room=mock.DEFAULT, agent_links_tick=mock.DEFAULT, hot_stop_tick=mock.DEFAULT, e2e_runaway_tick=mock.DEFAULT,
+                                    hard_stop_tick=mock.DEFAULT, auto_continue_tick=mock.DEFAULT, publish_busy=mock.DEFAULT) as fakes, \
+                mock.patch.object(serve, "note_tick_bg", side_effect=RuntimeError("no thread")) as note, \
+                mock.patch.object(serve.board, "record_cpu_sample"), mock.patch("sys.stderr", new=io.StringIO()) as err:
+            serve.watchdog_tick()
+        note.assert_called_once_with()
+        self.assertIn("watchdog: note taker: no thread", err.getvalue())
+        self.assertEqual(fakes["weekly_tick"].call_count, 1)
+
     def test_claim_off_by_a_lower_ranked_project_never_holds_a_higher_ranked_one(self):
         """Job 2662: billmeez (rank 5) waiting turned the claim off; mygirlfriendsbox (rank 3) still sweeps with claim=True, billmeez with claim=False."""
         import tempfile
@@ -225,7 +240,7 @@ class PulseLockTest(unittest.TestCase):
                                     stop_same_tests=mock.DEFAULT, report_hogs=mock.DEFAULT, e2e_lock_reap=mock.DEFAULT, render_reap_tick=mock.DEFAULT,
                                     write_shop_room=mock.DEFAULT, agent_links_tick=mock.DEFAULT, hot_stop_tick=mock.DEFAULT, e2e_runaway_tick=mock.DEFAULT,
                                     hard_stop_tick=mock.DEFAULT, auto_continue_tick=mock.DEFAULT, cloud_tick_bg=mock.DEFAULT,
-                                    shop_tick_bg=mock.DEFAULT, offload_tick_bg=mock.DEFAULT, reply_tick_bg=mock.DEFAULT,
+                                    shop_tick_bg=mock.DEFAULT, offload_tick_bg=mock.DEFAULT, reply_tick_bg=mock.DEFAULT, note_tick_bg=mock.DEFAULT,
                                     prune_worktrees_bg=mock.DEFAULT, auto_answer_bg=mock.DEFAULT, slow_ticks_bg=mock.DEFAULT,
                                     publish_busy=mock.DEFAULT), \
                 mock.patch.object(serve.board, "record_cpu_sample"), mock.patch("sys.stderr", new=io.StringIO()):
@@ -682,7 +697,7 @@ class IdleClaimCpuFirstOncePerTickTest(unittest.TestCase):
                                     stop_same_tests=mock.DEFAULT, report_hogs=mock.DEFAULT, e2e_lock_reap=mock.DEFAULT, render_reap_tick=mock.DEFAULT,
                                     write_shop_room=mock.DEFAULT, agent_links_tick=mock.DEFAULT, hot_stop_tick=mock.DEFAULT, e2e_runaway_tick=mock.DEFAULT,
                                     hard_stop_tick=mock.DEFAULT, auto_continue_tick=mock.DEFAULT, cloud_tick_bg=mock.DEFAULT,
-                                    shop_tick_bg=mock.DEFAULT, offload_tick_bg=mock.DEFAULT, reply_tick_bg=mock.DEFAULT,
+                                    shop_tick_bg=mock.DEFAULT, offload_tick_bg=mock.DEFAULT, reply_tick_bg=mock.DEFAULT, note_tick_bg=mock.DEFAULT,
                                     prune_worktrees_bg=mock.DEFAULT, auto_answer_bg=mock.DEFAULT, slow_ticks_bg=mock.DEFAULT,
                                     publish_busy=mock.DEFAULT), \
                 mock.patch.object(serve.board, "record_cpu_sample"), mock.patch("sys.stderr", new=io.StringIO()):

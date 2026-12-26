@@ -9,6 +9,7 @@ AGENTS = {
     "scrum-digest-reader": "sonnet", "scrum-digester": "opus", "scrum-triager": "opus",
     "scrum-planner": "opus", "scrum-tracker": "sonnet", "scrum-bigboy-reviewer": "opus",
     "scrum-review-e2e": "sonnet", "scrum-unblocker": "opus",
+    "scrum-note-taker": "haiku",  # job 3037: files the notes take_note queued
     "edit-builder": "opus", "edit-reviewer": "opus", "edit-logger": "sonnet",  # job 1362: the edit project's agents
 }
 DASHBOARD = ROOT / "skills" / "trevskills-scrum" / "dashboard.html"
@@ -6443,6 +6444,66 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
     def test_raise_red_runs_after_follow_ups_in_both_lanes(self):
         for name in ("cloud.md", "review.md"):
             self.assertIn("`B raise-red $ID`", (SKILL_DIR / "lanes" / name).read_text(), name)
+
+
+class NoteTakerAgentTest(unittest.TestCase):
+    """Job 3037: the agent that files the notes Trevor teaches by phone."""
+
+    def test_note_taker_agent_rules(self):
+        text = (ROOT / "agents" / "scrum-note-taker.md").read_text()
+
+        def section(name):
+            return text.split(f"\n## {name}\n", 1)[1].split("\n## ", 1)[0]
+
+        outcomes = {ln.split("**")[1]: ln for ln in section("One outcome per fact").splitlines() if ln.startswith("- **")}
+        self.assertEqual(sorted(outcomes), ["Already there", "Contradicts", "More detail", "New", "Unclear"])
+        for name, phrases in {
+            "Already there": ('"already"', "write nothing"),
+            "More detail": ('"detail"', "edit that line in place", "never add a second line"),
+            "Contradicts": ('"contradiction"', "**When it contradicts**", "even when he is not sure himself"),
+            "New": ('"new"', "one short line in the right section"),
+            "Unclear": ('"unclear"', "never drop"),
+        }.items():
+            for phrase in phrases:
+                self.assertIn(phrase, outcomes[name], name)
+        clash = section("When it contradicts")
+        for phrase in ("never keep both lines", "never pick silently", "`--title PICK`", "Keep the old line", "Use the new line",
+                       "Remove this job", "how a job is printed, priced, ordered or promised to a customer, or what an app does",
+                       "`corrected`", "`newer_value`", "never when he is unsure",
+                       "`old_source`", "`if_old`", "`if_new`", "`recommended`"):
+            self.assertIn(phrase, clash)
+        homes = section("Find the one home")
+        for phrase in ("`~/.claude/scrum-map.md`", "One home per fact", "point to it", "Never claude.ai memory",
+                       "Never a password, key or token"):
+            self.assertIn(phrase, homes)
+        self.assertIn("Guess nothing", section("Say what he meant"))
+        filing = section("File the batch")
+        for phrase in ("one knowledge save job per project per batch, never one per note", "past 40 lines",
+                       "before and after in build.md"):
+            self.assertIn(phrase, filing)
+
+    def test_note_taker_plan_fields_are_the_ones_note_filing_reads(self):
+        """The example plan in the agent file is accepted by note_filing.py word for word."""
+        text = (ROOT / "agents" / "scrum-note-taker.md").read_text()
+        plan = json.loads(text.split("```json\n", 1)[1].split("\n```", 1)[0])
+        self.assertEqual(sorted(plan), ["answers", "batch", "notes"])
+        facts = {f["outcome"]: sorted(f) for n in plan["notes"] for f in n["facts"]}
+        self.assertEqual(facts, {
+            "already": ["file", "line", "outcome"],
+            "detail": ["after", "before", "file", "outcome"],
+            "new": ["after", "file", "outcome", "section"],
+            "contradiction": ["after", "before", "clear", "file", "heavy", "outcome", "question", "unsure"],
+            "unclear": ["outcome", "question"],
+        })
+
+    def test_simple_lane_takes_a_note_batch(self):
+        """A note taker job lists several facts and its clash check is done, so step 2 asks nothing about it again."""
+        step = (SKILL_DIR / "lanes" / "simple.md").read_text().split("2. **Build.**", 1)[1].split("3. **Check.**", 1)[0]
+        rule = step[step.index("`Filed by scrum-note-taker`"):]
+        for phrase in ("several facts", "make exactly those edits", "ask no `MD_CONTRADICTION`", "Use the new line",
+                       "`B set --unpause $ID stage=spec reason=`"):
+            self.assertIn(phrase, rule[:700])
+
 
 if __name__ == "__main__":
     unittest.main()
