@@ -2106,11 +2106,10 @@ class Cross:
                 "shared component, never in one caller's slot content. Leave one out only when feature.md quotes Trevor "
                 "saying that page should differ, and quote it in build.md.")
         walk = ("   - A walkthrough or live check whose record (a customer, a vendor, a product) is missing from "
-                "the dev DB creates it first; never use a stand-in or skip the live check. A state the check needs "
-                "(a flag, a status, a confirmed measurement) that is missing is set on the dev DB through the app; "
-                "never fake it by rewriting a response in the browser and never work around it with other data. "
-                "When the app offers no way to set the state, the criterion's build.md line ends `not done, see "
-                "Diverged`, with a `## Diverged` line naming the state.")
+                "the dev DB creates it first; never use a stand-in or skip the live check. A missing state it needs "
+                "(a flag, a status, a confirmed measurement) is set on the dev DB through the app, never faked by "
+                "rewriting a response in the browser or worked around with other data; when the app cannot set it, "
+                "the criterion's build.md line ends `not done, see Diverged` with a `## Diverged` line naming the state.")
         self.assertIn(e2e + "\n" + walk + "\n", text)
         for line in (rmw, e2e, manual, siblings, stop_trust):
             self.assertEqual(text.count(line), 1, line)
