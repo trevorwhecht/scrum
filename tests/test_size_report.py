@@ -129,5 +129,52 @@ class ScopeTest(Base):
         self.assertIn("median tokens", out.getvalue())
 
 
+class TimingTest(Base):
+    def row(self, out, size, name):
+        return self.table(out)[size, name]
+
+    def test_medians_from_timing_row(self):
+        self.job("1-a", wait=60, run=120, tokens=1000)
+        self.job("2-b", wait=120, run=600, tokens=3000)
+        self.job("3-c", wait=30, run=45, tokens=20000, ago=2)
+        self.job("4-h", "Size: quick\nx", wait=600, run=900)
+        questions = self.tmp / "alpha" / "scrum" / "questions.log"
+        done = self.now - DAY
+        with questions.open("w") as f:  # asked for 300 s of the 900, inside 4-h
+            f.write(json.dumps({"date": self.iso(done - 400), "job": "4-h", "options": []}) + "\n")
+            f.write(json.dumps({"date": self.iso(done - 100), "job": "4-h", "kind": "answer"}) + "\n")
+        out = self.report()
+        self.assertEqual(self.row(out, "build", "median wait"), ("1m", "-"))
+        self.assertEqual(self.row(out, "build", "median run"), ("2m", "-"))
+        self.assertEqual(self.row(out, "build", "median tokens"), ("3,000", "-"))
+        self.assertEqual(self.row(out, "quick", "median wait"), ("10m", "-"))
+        self.assertEqual(self.row(out, "quick", "median run"), ("10m", "-"))
+
+    def test_unknown_values_are_not_zero(self):
+        self.job("1-a", wait=50, run=40, tokens=500)
+        self.job("2-b")  # no start log: no wait, no run time; no transcript rows
+        out = self.report()
+        self.assertEqual(self.row(out, "build", "jobs"), ("2", "-"))
+        self.assertEqual(self.row(out, "build", "median wait"), ("50s", "-"))
+        self.assertEqual(self.row(out, "build", "median run"), ("40s", "-"))
+        self.assertEqual(self.row(out, "build", "median tokens"), ("500", "-"))
+        self.assertEqual(self.row(out, "quick", "median wait"), ("-", "-"))
+
+    def test_direct_runs(self):
+        lines = [{"at": self.iso(self.now - DAY), "entry": "e", "seconds": 4, "ok": True},
+                 {"at": self.iso(self.now - DAY), "entry": "e", "seconds": 8, "ok": True},
+                 {"at": self.iso(self.now - DAY), "entry": "e", "seconds": 900, "ok": False},
+                 {"at": self.iso(self.now - 40 * DAY), "entry": "e", "seconds": 900, "ok": True},
+                 {"entry": "e", "seconds": 900, "ok": True},
+                 {"at": self.iso(self.now - DAY), "entry": "e", "ok": True}]
+        (self.tmp / "alpha" / "scrum" / "direct-runs.jsonl").write_text(
+            "".join(json.dumps(x) + "\n" for x in lines) + "not json\n")
+        out = self.report()
+        self.assertEqual(self.row(out, "direct", "jobs"), ("2", "-"))
+        self.assertEqual(self.row(out, "direct", "median wait"), ("0s", "-"))
+        self.assertEqual(self.row(out, "direct", "median run"), ("6s", "-"))
+        self.assertEqual(self.row(out, "direct", "median tokens"), ("0", "-"))
+
+
 if __name__ == "__main__":
     unittest.main()

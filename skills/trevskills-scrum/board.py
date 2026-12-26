@@ -4895,7 +4895,7 @@ def _unnamed_clue(pieces, covered):
     return f" (longest {hm(best[0])}-{hm(best[1])})" if best else ""
 
 
-def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=(), autooff=(), heldgates=None):
+def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=(), autooff=(), heldgates=None, secs: dict | None = None):
     """(row cells, wall secs, rounds, no-change rounds, E2E lock waits, stall secs to resume) for one claimed job. The no-change cell is the count and the later round of each
     equal pair, e.g. `2 (rounds 2,3)`. Created is feature.md's
     mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop or API run (board `worker`/`shop`/`runner` api) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a simple job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
@@ -4919,7 +4919,10 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     1m or more (jobs 1568, 1587), then ` (longest HH:MM-HH:MM)`: the longest Queue stretch no gate, depends_on, sleep, setup or human wait covers (_unnamed_clue, job 1993).
     by_id (write_timing's {id: board job}): when every depends_on blocker is on it at stage done (_deps_done_at), the
     Queue cell is `<total> (<after> after depends_on)`, <after> being the part of each Queue piece (feature.md to the
-    claim, each dep-waits.txt span, spec.md to round 1's start) after the latest blocker's updatedAt."""
+    claim, each dep-waits.txt span, spec.md to round 1's start) after the latest blocker's updatedAt.
+    secs, when given, gets "wall", "queue" and "human" (the Wall, Queue and summed Human wait cells in seconds, None
+    when unknown)."""
+    out = secs  # the gate code below reuses the name secs
     folder = Path(root) / "jobs" / job_id
     created = _mtime(folder / "feature.md") or _mtime(folder / "spec.md")
     done, spec_at = _epoch(job.get("updatedAt")), _mtime(folder / "spec.md")
@@ -5166,6 +5169,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     if queue is not None and (blocked := _deps_done_at(job, by_id)) is not None:  # the part after the planned wait
         after = min(sum(max(b - max(a, blocked), 0) for a, b in pieces), queue)
         queue_cell += f" ({_mins(after)} after depends_on)"
+    if out is not None:
+        out.update(wall=wall, queue=queue, human=sum(hwaits) if hwaits else None)
     spec_cell = _mins(spec) + (f" (asleep {_mins(spec_sleep)})" if spec_sleep > 0 and _mins(spec_sleep) != "0m" else "")
     cells = [job_id, _mins(wall), spec_cell, queue_cell, gate_cell, str(len(rounds)), paused + ", ".join(times) or "-",
              ", ".join(map(_mins, hwaits)) or "-", f"{len(same)} (rounds {','.join(map(str, same))})" if same else "0", str(waits), ", ".join(stall_cell) or "0",
@@ -5246,15 +5251,9 @@ def oom_lines(root, digest_id):
     return lines
 
 
-def write_timing(root, digest_id, jobs):
-    """digests/<NNN>/timing.md: one row per claimed job (wall, spec, queue (with the part after a done depends_on
-    blocker's updatedAt: _timing_row's by_id is this board), queue gate = queue-gates.txt (every gate with its held minutes, 0m with none, longest first), rounds, round times, no-change rounds = a
-    head.txt equal to the previous round's, E2E lock waits = `exit 124` in check.md plus queue-wait lines, questions.log stall lines, each as
-    its minutes to the next run log),
-    totals, every job on every registered board (and this one) now stalled or held (queue_waiting) on the E2E queue, per claimed
-    job its ram-holds.txt lines (serve.py note_ram_hold): hold count, free RAM range and session range, and last
-    `## Out of memory`: oom_lines, or None."""
-    board = {j["id"]: j for j in read_board(root)["jobs"]}
+def _question_spans(root, board: dict) -> tuple[dict, dict, dict, dict]:
+    """(stalls, waits, human, queue) by job id from questions.log, for _timing_row; board ({id: board job}) says which
+    unanswered asks are still open."""
     stalls, waits, human, queue = {}, {}, {}, {}
     log, now = list(_json_lines(Path(root) / "questions.log")), time.time()
     for n, q in enumerate(log):  # needs-human spans: as the usage-window "needs-human time" loop
@@ -5276,6 +5275,19 @@ def write_timing(root, digest_id, jobs):
             stalls.setdefault(q["job"], []).append(at)
         if q.get("kind") == "queue-wait" and at and isinstance(q.get("job"), str):
             queue.setdefault(q["job"], []).append(at)
+    return stalls, waits, human, queue
+
+
+def write_timing(root, digest_id, jobs):
+    """digests/<NNN>/timing.md: one row per claimed job (wall, spec, queue (with the part after a done depends_on
+    blocker's updatedAt: _timing_row's by_id is this board), queue gate = queue-gates.txt (every gate with its held minutes, 0m with none, longest first), rounds, round times, no-change rounds = a
+    head.txt equal to the previous round's, E2E lock waits = `exit 124` in check.md plus queue-wait lines, questions.log stall lines, each as
+    its minutes to the next run log),
+    totals, every job on every registered board (and this one) now stalled or held (queue_waiting) on the E2E queue, per claimed
+    job its ram-holds.txt lines (serve.py note_ram_hold): hold count, free RAM range and session range, and last
+    `## Out of memory`: oom_lines, or None."""
+    board = {j["id"]: j for j in read_board(root)["jobs"]}
+    stalls, waits, human, queue = _question_spans(root, board)
     ticks = sorted(l["t"] for l in _json_lines(pulse_path()) if is_num(l.get("t")))  # read once: a gap over ASLEEP_GAP_S is the Mac asleep
     gaps = [(a, b) for a, b in zip(ticks, ticks[1:]) if b - a > ASLEEP_GAP_S]
     project = Path(root).resolve().parent.name  # the key pulse.log's projects dict uses (as `scrum.parent.name` below)
@@ -5351,25 +5363,53 @@ def _size_report_boards():
     return out
 
 
+def _size_duration(secs) -> str:
+    return "-" if secs is None else f"{round(secs)}s" if round(secs) < 60 else _mins(secs)
+
+
+def _size_tokens(n) -> str:
+    return "-" if n is None else f"{round(n):,}"
+
+
+def _median(values):
+    """The median of the known values; None when there are none."""
+    known = [v for v in values if v is not None]
+    return statistics.median(known) if known else None
+
+
 def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, now: float | None = None) -> str:
     """The 30-day size report as plain text: per size (task_size.job_size) the done jobs of every registered project."""
     import task_size  # here, not at the top: task_size imports board
     now = time.time() if now is None else now
     since = now - SIZE_REPORT_DAYS * 86400
+    costs = cost_by_job(transcript_tokens(since, now))
     rows = []  # (size, after the split?, wait secs, run secs, tokens)
     for name, scrum, jobs in _size_report_boards():
+        stalls, waits, human, queue = _question_spans(scrum, jobs)
         for job_id, job in jobs.items():
             at = _epoch(job.get("updatedAt"))
             if job.get("stage") != "done" or job.get("lane") in SIZE_REPORT_SKIP_LANES or at is None or at < since:
                 continue
-            rows.append((task_size.job_size(scrum, job_id), False, None, None, None))
+            secs = {}
+            _timing_row(scrum, job_id, job, stalls, waits.get(job_id, ()), human.get(job_id, ()), queue.get(job_id, ()),
+                        jobs, secs=secs)
+            wait = secs["queue"]
+            run = None if secs["wall"] is None or wait is None else max(secs["wall"] - wait - (secs["human"] or 0), 0)
+            tokens = costs.get(name, {}).get(job_id, (None, 0))[0]
+            rows.append((task_size.job_size(scrum, job_id), False, wait, run, tokens))
+        for line in _json_lines(scrum / "direct-runs.jsonl"):
+            at, seconds = _epoch(line.get("at")), line.get("seconds")
+            if line.get("ok") is False or at is None or at < since or not is_num(seconds):
+                continue
+            rows.append(("direct", False, 0, seconds, 0))
     lines = [f"Job size report: since {date.fromtimestamp(since)}, split none"]
     for size in task_size.SIZES:
         lines += ["", f"{size:<16}{'before':>12}{'after':>12}"]
         cols = [[r for r in rows if r[0] == size and r[1] is after] for after in (False, True)]
         lines.append(f"  {'jobs':<14}" + "".join(f"{len(c) or '-':>12}" for c in cols))
-        for label in ("median wait", "median run", "median tokens"):
-            lines.append(f"  {label:<14}{'-':>12}{'-':>12}")
+        for label, at, show in (("median wait", 2, _size_duration), ("median run", 3, _size_duration),
+                                ("median tokens", 4, _size_tokens)):
+            lines.append(f"  {label:<14}" + "".join(f"{show(_median([r[at] for r in c])):>12}" for c in cols))
     return "\n".join(lines)
 
 
