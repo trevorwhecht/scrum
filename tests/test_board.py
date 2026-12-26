@@ -15783,6 +15783,17 @@ class SimpleFitTest(unittest.TestCase):
                      "Ask Trevor which TTL to use.\nThen review the drafts one at a time.\n"):
             self.assertFalse(board.needs_live_chat(text), text)
 
+    def test_simple_fit_flags_live_chat(self):
+        """Job 3290: an interview request never fits, whatever its points, Lane line or paths; a promoted job is not re-flagged."""
+        self.points(1)
+        ask = "Ask Trevor each gap one at a time.\n"
+        want = {"fit": False, "why": "feature.md asks Trevor questions one at a time", "live_chat": True}
+        for text in (ask, ask + "Lane: simple\n", ask + "Edit .claude/settings.json.\n"):
+            (self.jd / "feature.md").write_text(text)
+            self.assertEqual(self.fit(), want, text)
+        board.cmd_set(self.root, self.job, ["lane=fast"])
+        self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
+
     def test_spec_question_ask_parks_needs_human(self):
         board.cmd_set(self.root, self.job, ["stage=spec"])
         with mock.patch.object(board, "play"):  # the B ask command line, as lanes/stops.md Spec question runs it

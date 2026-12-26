@@ -8154,7 +8154,8 @@ def _job_points(root, job_id: str, items=None) -> int | None:
 
 
 def _simple_verdict(root, job_id: str) -> dict:
-    """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md or spec.md names a
+    """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md needs_live_chat (adds
+    "live_chat": True), nor one whose feature.md or spec.md names a
     repo-relative `.claude/` path (CLAUDE_DIR_RE), nor one whose feature.md asks Trevor a question (ASK_TREVOR_RE)
     with no `## Q&A`; then a feature.md header `Lane:` line decides (simple
     fits, any other lane doesn't); then a request starting `Critical:` refuses; then a SIMPLE_HARD_STOP_RE word in feature.md, or a simple_estimate over
@@ -8166,10 +8167,12 @@ def _simple_verdict(root, job_id: str) -> dict:
         return {"fit": False, "why": f"already on {lane} lane"}
     folder = Path(root) / "jobs" / job_id
     feature = folder / "feature.md"
+    raw_feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
+    if needs_live_chat(raw_feature):  # job 3290: New job parks it for a Terminal window before any agent
+        return {"fit": False, "why": "feature.md asks Trevor questions one at a time", "live_chat": True}
     for f in (feature, folder / "spec.md"):
         if f.is_file() and CLAUDE_DIR_RE.search(f.read_text(encoding="utf-8", errors="replace")):
             return {"fit": False, "why": "names a .claude/ path"}
-    raw_feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
     text = _request_text(raw_feature)
     if ASK_TREVOR_RE.search(text) and not re.search(r"^## Q&A", raw_feature, re.M):  # Simple scrum has no spec step to stop at
         return {"fit": False, "why": "feature.md asks Trevor a question first"}
