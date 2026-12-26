@@ -12481,13 +12481,102 @@ class ReviewPlanTest(unittest.TestCase):
         if wt_merge:
             self.git(self.wt, "merge", "-q", "--no-edit", "main")
 
-    def test_review_plan_behind_main_spawns_code_only(self):
+    def test_review_plan_behind_main_clean_merge_carries_code_forward(self):
         since = self.round_one(self.PASS_ALL)
         self.main_edit("other.py", "o = 1\n")
         out = board.cmd_review_plan(self.root, self.job, behind_main=True)
-        self.assertEqual(out, {"spawn": ["code"], "since": since})
-        for role in ("security", "ux", "ui"):
+        self.assertEqual(out, {"spawn": [], "since": since})
+        for role in ("security", "ux", "ui", "code"):
             self.assertEqual(self.read(2, role), self.CARRIED)
+
+    def job_round_one(self, files):
+        """main holds a 10-line src/c.py; round 1 passes a job commit editing it and adding `files` ({path: text})."""
+        lines = "".join(f"l{i} = {i}\n" for i in range(10))
+        self.main_edit("src/c.py", lines)
+        self.commit("src/c.py", lines.replace("l0 = 0", "l0 = 5"))
+        for rel, text in files.items():
+            self.commit(rel, text)
+        self.round_one(self.PASS_ALL)
+        return lines
+
+    def plan_behind_main(self):
+        return board.cmd_review_plan(self.root, self.job, behind_main=True)["spawn"]
+
+    def test_review_plan_behind_main_merge_elsewhere_in_job_file_carries_code_forward(self):
+        lines = self.job_round_one({})
+        self.main_edit("src/c.py", lines.replace("l9 = 9", "l9 = 99"))
+        self.assertEqual(self.plan_behind_main(), [])
+
+    def test_review_plan_behind_main_changed_job_line_spawns_code(self):
+        self.job_round_one({})
+        self.main_edit("other.py", "o = 1\n")
+        self.commit("src/a.py", "a = 3\n")  # the job's own line differs from what round 1 reviewed
+        self.assertEqual(self.plan_behind_main(), ["code"])
+
+    def test_review_plan_behind_main_changed_binary_job_file_spawns_code(self):
+        self.job_round_one({"logo.bin": "one\0"})
+        self.main_edit("other.py", "o = 1\n")
+        self.commit("logo.bin", "two\0")
+        self.assertEqual(self.plan_behind_main(), ["code"])
+
+    OLD_DIR, NEW_DIR = "prisma/migrations/20260101000000_add_x", "prisma/migrations/20260301000000_add_x"
+    ADD_SQL = 'ALTER TABLE "A" ADD COLUMN "x" TEXT;\n'
+
+    def rename_migration_case(self, sql):
+        """The job adds a migration (and a file naming its folder), round 1 passes it, then main is merged and the folder
+        is renamed to a newer timestamp, with `sql` as the renamed migration's text."""
+        self.job_round_one({f"{self.OLD_DIR}/migration.sql": self.ADD_SQL, "src/m.py": f'M = "{self.OLD_DIR}"\n'})
+        self.main_edit("prisma/migrations/20260201000000_main/migration.sql", 'CREATE TABLE "M" ();\n')
+        self.git(self.wt, "mv", self.OLD_DIR, self.NEW_DIR)
+        (self.wt / self.NEW_DIR / "migration.sql").write_text(sql)
+        (self.wt / "src" / "m.py").write_text(f'M = "{self.NEW_DIR}"\n')
+        self.git(self.wt, "commit", "-q", "-am", "rename migration")
+        return self.plan_behind_main()
+
+    def test_review_plan_behind_main_renamed_migration_folder_carries_code_forward(self):
+        self.assertEqual(self.rename_migration_case(self.ADD_SQL), ["security"])  # the security rule is unchanged
+        self.assertEqual(self.read(2, "code"), self.CARRIED)
+
+    def test_review_plan_behind_main_renamed_migration_with_new_sql_spawns_code(self):
+        self.assertEqual(self.rename_migration_case(self.ADD_SQL.replace("TEXT", "INTEGER")), ["security", "code"])
+
+    def rename_drop_case(self, sql):
+        self.job_round_one({f"{self.OLD_DIR}/migration.sql": sql})
+        self.main_edit("other.py", "o = 1\n")
+        self.assertEqual(self.plan_behind_main(), ["code"])
+
+    def test_review_plan_behind_main_rename_migration_spawns_code(self):
+        self.rename_drop_case('ALTER TABLE "A" RENAME COLUMN "x" TO "y";\n')
+
+    def test_review_plan_behind_main_drop_migration_spawns_code(self):
+        self.rename_drop_case('ALTER TABLE "A" drop column "x";\n')
+
+    def broken_git_case(self, arg):
+        """plan_behind_main on a clean merge, with every git call holding `arg` failing."""
+        self.job_round_one({f"{self.OLD_DIR}/migration.sql": self.ADD_SQL})
+        self.main_edit("other.py", "o = 1\n")
+        real = board._git
+
+        def broken(wt, *args):
+            if arg in args:
+                raise ValueError("git failed")
+            return real(wt, *args)
+
+        with mock.patch.object(board, "_git", broken):
+            self.assertEqual(self.plan_behind_main(), ["code"])
+
+    def test_review_plan_behind_main_unreadable_lines_spawn_code(self):
+        self.broken_git_case("-U0")
+
+    def test_review_plan_behind_main_unreadable_added_migrations_spawn_code(self):
+        self.broken_git_case("--diff-filter=A")
+
+    def test_review_plan_behind_main_unreadable_migration_sql_spawns_code(self):
+        self.broken_git_case("show")
+
+    def test_review_plan_incremental_renamed_migration_off_behind_main_is_full(self):
+        self.rename_migration_case(self.ADD_SQL)
+        self.assertIsNone(board.cmd_review_plan(self.root, self.job, incremental=True)["since"])
 
     def respawn_case(self, rel):
         lines = "".join(f"l{i} = {i}\n" for i in range(10))
@@ -12529,10 +12618,10 @@ class ReviewPlanTest(unittest.TestCase):
         since = self.round_one({"security": "PASS", "ux": "PASS", "ui": "CHANGES", "code": "PASS"})
         self.main_edit("other.py", "o = 1\n")
         out = board.cmd_review_plan(self.root, self.job, behind_main=True)
-        self.assertEqual(out, {"spawn": ["ui", "code"], "since": since})
+        self.assertEqual(out, {"spawn": ["ui"], "since": since})
         (self.rdir(1) / "decision.md").write_text("REWORK\nfix-now: security\n")
         out = board.cmd_review_plan(self.root, self.job, behind_main=True)
-        self.assertEqual(out["spawn"], ["security", "ui", "code"])
+        self.assertEqual(out["spawn"], ["security", "ui"])
 
     def test_review_plan_behind_main_inferred_from_rework_md_and_approve(self):
         since = self.round_one(self.PASS_ALL)
@@ -12540,7 +12629,7 @@ class ReviewPlanTest(unittest.TestCase):
         (self.root / "jobs" / self.job / "rework.md").write_text("Auto-rework: behind main\n")
         (self.rdir(1) / "decision.md").write_text("APPROVE\nok\n")
         out = board.cmd_review_plan(self.root, self.job)  # no --behind-main flag
-        self.assertEqual(out, {"spawn": ["code"], "since": since})
+        self.assertEqual(out, {"spawn": [], "since": since})
         with self.subTest("no APPROVE in round 1"):
             (self.rdir(1) / "decision.md").write_text("REWORK\n")
             self.assertIsNone(board.cmd_review_plan(self.root, self.job)["since"])
@@ -12554,7 +12643,7 @@ class ReviewPlanTest(unittest.TestCase):
         self.main_edit("other.py", "o = 1\n")
         r = run_board("--dir", str(self.root), "review-plan", self.job, "--behind-main")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"spawn": ["code"], "since": since})
+        self.assertEqual(json.loads(r.stdout), {"spawn": [], "since": since})
 
     def test_review_plan_full_fallback_without_prev_head(self):
         self.round_one(self.MIXED, head=False)
