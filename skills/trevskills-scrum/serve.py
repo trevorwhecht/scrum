@@ -526,10 +526,10 @@ def cpu_first():
     board, by held_order; None when none waits. A candidate the RAM gate refuses at its own share (spawn's ram_short test)
     is skipped, so it never holds the others. So is one whose fresh gate_heads include a head CPU room cannot clear
     (CPU_BLIND_HEADS: runs_alone, overlap:, depends_on:, hard_stop, claim_off: claims are off, job 2201; heavy_cap: this Mac's heavy cap, jobs 2251, 2252, 2255; now_task: another now task runs), as it could not start anyway. So is a waiting child (no queued_launch) while board.finish_first holds
-    its project (job 1499): idle_claim starts none then. finish_first is read at most once per call (job 2396; it scans every board), and only for
-    such a candidate. A runs_alone head counts only while board.solo_hold(waiting=False) names a holder (job 2207: after the
+    a claim of its weight (light=board.light_job, job 3171) in its project (job 1499): idle_claim starts none then. finish_first is read at
+    most once per (project, light) pair in a call (job 2396; it scans every board), and only for such a candidate. A runs_alone head counts only while board.solo_hold(waiting=False) names a holder (job 2207: after the
     solo run ends its entry stays fresh up to GATE_FRESH_SECS). spawn holds every other non-manual start while one waits."""
-    best, solo, fin = None, [], []  # solo: [board.solo_hold(waiting=False)], fin: [board.finish_first(root)], each read once on first need
+    best, solo, fin = None, [], {}  # solo: [board.solo_hold(waiting=False)], fin: (project, light) -> board.finish_first, each read once on first need
 
     def solo_held():
         solo or solo.append(board.solo_hold(waiting=False, read=cached_board))
@@ -555,8 +555,10 @@ def cpu_first():
                     and not any(g.startswith(CPU_BLIND_HEADS) and (not g.startswith("runs_alone") or solo_held())
                                 for g in gate_heads(root, job))):
                 if not job.get("queued_launch"):  # a waiting child: idle_claim starts none while finish_first holds
-                    fin.append(board.finish_first(root) or "") if not fin else None  # job 2396: one read per call, any project
-                    if fin[0]:
+                    weight = project, bool(light(job))
+                    if weight not in fin:  # job 2396: one read per project and weight
+                        fin[weight] = board.finish_first(root, light=weight[1])
+                    if fin[weight]:
                         continue
                 # job 2662: Trevor's own hand starts first (oldest first, job 1454), then project rank, then held_order
                 key = (-1, False, False, job.get("play_queued") or "") if board.hand_queued(root, job) else (rank, *held_order(root, job, light(job)))
@@ -1168,15 +1170,18 @@ def wake_waiting(project, root):
     a `wake` job, which is approved work in flight and only needs RAM room. A
     `wait-on --then` job comes back at needs-human ("retry") and gets an approve spawn instead, from the same room.
     CPU load over the launch limit (cpu_hot, read just before the claim) leaves every one waiting. board.finish_first
-    (work in flight waits on a queue or the machine) holds the plain waiting jobs as cool-down does. A heavy job
+    (work in flight waits on a queue or the machine) holds the plain waiting jobs as cool-down does, except a light_job
+    one when finish_first(light=True) does not hold (job 3171). A heavy job
     (board.heavy_job) stays waiting while board.heavy_cap_reason(root) holds (job 1314)."""
     if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return
     why = board.machine_ok(root, claim=True) or board.finish_first(root)
     cooling = why == board.COOLING or bool(why and why.startswith(board.FINISH_FIRST))
     cool_gate, cool_why = (held_gate(why), why) if cooling else (None, None)
-    if cooling:  # only a parked wake job passes; plain waiting jobs stay held (hold below)
-        why = board.machine_ok(root) or (None if any(j.get("wake") for j in filter(board.parked_waiting, board.read_board(root)["jobs"])) else why)
+    light_ok = cooling and why != board.COOLING and not board.finish_first(root, light=True)  # job 3171
+    passes = lambda j: j.get("wake") or light_ok and board.light_job(root, j)
+    if cooling:  # only a parked wake job (or a light one past finish_first) passes; the rest stay held (hold below)
+        why = board.machine_ok(root) or (None if any(map(passes, filter(board.parked_waiting, board.read_board(root)["jobs"]))) else why)
     if why:
         note_held(root, held_gate(why), ready_waiting(root), why)
         return
@@ -1198,7 +1203,7 @@ def wake_waiting(project, root):
     def hold(j):
         if j.get("wake"):
             return board.resume_blocker(root, j["id"], live_ids(project))
-        if cooling:
+        if cooling and not passes(j):
             held[j["id"]] = (cool_gate, cool_why)
         elif why_cap := board.heavy_cap_reason(root, j):  # job 1314: a heavy start at the cap waits
             held[j["id"]] = ("heavy_cap", why_cap)
@@ -1216,11 +1221,14 @@ def wake_waiting(project, root):
 def queue_ready_waiting(project, root):
     """Job 1428: a tick holding the claim (a queued launch waits on a slot) still queues each parentless plain waiting job whose
     depends_on are all done: stage -> spec, play_queued = its last blocker's updatedAt, queued_launch start, never manual, so
-    play_queue_tick's order decides and every start gate holds. Cool-down, finish_first, heavy_cap and `wake` jobs stay waiting.
+    play_queue_tick's order decides and every start gate holds. Cool-down, finish_first, heavy_cap and `wake` jobs stay waiting,
+    except that a light_job passes a finish_first hold that finish_first(light=True) does not repeat (job 3171).
     Returns the queued ids."""
     if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return []
-    if why := board.machine_ok(root, claim=True) or board.finish_first(root):  # job 3070 (onewitharts): a refusal named no gate for 4h07m
+    why = board.machine_ok(root, claim=True) or board.finish_first(root)
+    light_ok = bool(why) and why.startswith(board.FINISH_FIRST) and not board.finish_first(root, light=True)  # job 3171
+    if why and not light_ok:  # job 3070 (onewitharts): a refusal named no gate for 4h07m
         note_held(root, held_gate(why), ready_waiting(root), why)
         return []
     queued, capped = [], {}
@@ -1228,7 +1236,8 @@ def queue_ready_waiting(project, root):
         by_id = {j["id"]: j for j in b["jobs"]}
         for j in filter(board.parked_waiting, b["jobs"]):
             deps = [by_id.get(d) for d in j["depends_on"]]
-            if j.get("wake") or any(d is None or d["stage"] != "done" for d in deps):
+            if j.get("wake") or any(d is None or d["stage"] != "done" for d in deps) \
+                    or light_ok and not board.light_job(root, j):
                 continue
             if why_cap := board.heavy_cap_reason(root, j):
                 capped[j["id"]] = why_cap
@@ -1240,6 +1249,8 @@ def queue_ready_waiting(project, root):
             queued.append(j["id"])
     for job_id, text in capped.items():
         note_held(root, "heavy_cap", [job_id], text)
+    if light_ok:
+        note_held(root, held_gate(why), ready_waiting(root), why)
     return queued
 
 
@@ -1923,14 +1934,15 @@ def idle_claim(project, root, jobs) -> bool:
     session); a running job with unreadable files blocks all, and
     a held job with unreadable files goes only while nothing runs. A queued launch re-runs through spawn(idle=True);
     a waiting child is claimed by cmd_ready(only=) under the board lock, then spawned start; while board.finish_first
-    holds, only queued launches count as held work. CPU load over the launch
+    holds, only queued launches and, unless finish_first(light=True) holds too (job 3171), light_job waiting children
+    count as held work. CPU load over the launch
     limit (cpu_hot, re-read just before the claim; a manual queued launch skips it) claims nothing
     and keeps the pick held. A job tagged Runs on shop (board.stored_runs_on) is never held work here: shop_tick
     sends it. At this Mac's heavy cap (heavy_held, job 1314; its cap read and parent lanes are one pass, job 2227) a heavy start is not held work here either: it waits for
     the shop. Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
     (shop_may_send, job 1794).
     When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (held_work,
-    stored_runs_on, heavy_cap_reason, read_backlog, job_lane, heavy_held, shop_may_send, finish_first (each filter one call over its list), live_sessions,
+    stored_runs_on, heavy_cap_reason, read_backlog, job_lane, heavy_held, shop_may_send, finish_first, light_job (each filter one call over its list), live_sessions,
     machine_ok, launched_since, busy_files, child_files, overlap_note (job 2828: one call per held job, busy_blocker plus board.note_queue_gate), cpu_first,
     reserve_launch, cpu_hot, cpu_hot_note and take_room_note (job 2828: each board.note_queue_gate), take_room, spawn, cmd_ready, claim_cause, release_launch) is logged as a Watchdog
     `slow step` with step=idle_claim, its project and seconds (job 2155), as auto_continue_tick does.
@@ -1955,7 +1967,9 @@ def idle_claim(project, root, jobs) -> bool:
         # job 1794: a shop pass may be sending it, or sent it
         held = timed("shop_may_send", lambda: [j for j in held if not shop_may_send(project, j)])
         if any(not j.get("queued_launch") for j in held) and timed("finish_first", board.finish_first, root):
-            held = [j for j in held if j.get("queued_launch")]  # a queued launch is work in flight, a waiting child is new
+            # a queued launch is work in flight, a waiting child is new; job 3171: a light one passes all but solo and hand holds
+            light_ok = not timed("finish_first", board.finish_first, root, light=True)
+            held = timed("light_job", lambda: [j for j in held if j.get("queued_launch") or light_ok and board.light_job(root, j)])
         if not held or timed("live_sessions", board.live_sessions) >= board.session_limit() \
                 or timed("machine_ok", board.machine_ok, root, claim=True):
             IDLE_SINCE.pop(project, None)
@@ -6478,7 +6492,8 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     after = SWEEP_TURN.get(project)
     order = [j for j in jobs if j["id"] > after] + [j for j in jobs if j["id"] <= after] if after else jobs
     turns, skipped = [], []  # parents start_ready ran for this pass; parents the cap passed over
-    gate = once(lambda: timed("machine_ok", board.machine_ok, root, claim=True) or timed("finish_first", board.finish_first, root))
+    gate = once(lambda: timed("machine_ok", board.machine_ok, root, claim=True)
+                or timed("finish_first", board.finish_first, root, light=True))  # job 3171: cmd_ready drops the heavy children
 
     pass_jobs = [jobs]  # job 2468: the pass's board for every note_held's ready_waiting; None after a start_ready that started a child, so the next read is fresh
 
@@ -6487,18 +6502,23 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             pass_jobs[0] = timed("ready_waiting", lambda: board.read_board(root)["jobs"])
         return timed("ready_waiting", ready_waiting, root, pid, pass_jobs[0])
 
+    def light_waiting(p):  # job 3171: a waiting child a finish_first hold on heavy work may still let through
+        return any(by_id[k].get("stage") == "waiting" and timed("light_job", board.light_job, root, by_id[k])
+                   for k in p["children"] if k in by_id)
+
     pass_held = []  # the project-wide `held` reason of the first start_ready in this pass that returned one (job 2277)
     orphan_held = []  # job 2409: the child whose orphan spawn this pass returned None; later orphans wait for a later tick
 
     def ready(p, why, fresh):
         """start_ready, unless the fresh gate holds: then set the reason cmd_ready would set, only when it differs.
         A parent with no waiting child whose depends_on are all done (read from by_id) skips start_ready; once one
-        start_ready returns `held`, the pass's remaining parents note that hold on their ready waiting children instead."""
+        start_ready returns `held`, the pass's remaining parents note that hold on their ready waiting children instead. Job 3171: a finish_first
+        hold still calls start_ready for a parent with a light child, unless gate() holds."""
         if not fresh:
             if not any(by_id[k].get("stage") == "waiting" and all(by_id.get(d, {}).get("stage") == "done" for d in by_id[k].get("depends_on") or [])
                        for k in p["children"] if k in by_id):
                 return None
-            if pass_held:
+            if pass_held and not (pass_held[0].startswith(board.FINISH_FIRST) and light_waiting(p) and not gate()):
                 timed("note_held", note_held, root, held_token(pass_held[0]), waiting(p["id"]), pass_held[0], timed=timed)
                 return {"ready": [], "held": pass_held[0]}
             if len(turns) >= SWEEP_TURN_MAX:
@@ -6798,7 +6818,8 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
     auto-started run-all still running and a claimable backlog line, in rank order: board.projects() order, which the
     dashboard's Rank dialog sets. A live, paused or stalled tree never holds it (job 751): cmd_ready keeps the new
     children off their Likely files. board.machine_ok
-    (cool-down, RAM, disk, the session ceiling; claim=True), board.finish_first and board.pick_account's allowance are
+    (cool-down, RAM, disk, the session ceiling; claim=True), board.finish_first(light=True) (job 3171: next and ready
+    keep heavy work back) and board.pick_account's allowance are
     checked before each start; the first failure stops
     this tick's later starts, except a disk refusal (one volume): that project is skipped and the next is tried.
     A gate hold marks the project (SWEEP_HELD); once marked, no sweep starts until its claimable items differ from
@@ -6827,7 +6848,7 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                         note_hold(root, held_gate(refused), refused)
                         continue
                     # no room on this machine, or work in flight first
-                    if refused or (fin := timed("finish_first", board.finish_first, root)):
+                    if refused or (fin := timed("finish_first", board.finish_first, root, light=True)):  # job 3171
                         note_hold(root, held_gate(refused or fin), refused or fin)
                         SWEEP_HELD.add(project)
                         return

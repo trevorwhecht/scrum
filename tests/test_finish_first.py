@@ -407,6 +407,141 @@ class FinishFirst(unittest.TestCase):
                 self.assertEqual((out["ready"], out["held"]), ([], HOLD_E2E))
                 self.assertEqual(self.jobs()[parent]["reason"], "waiting: " + HOLD_E2E, "as with no light child")
 
+    def test_idle_claim_keeps_a_light_waiting_child(self):
+        parent, (a, b) = self.runall()
+        self.lane(b, "fast")
+        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue"})
+        jobs = list(self.jobs().values())
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn, \
+                mock.patch.object(serve, "launched_since", return_value=False), \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda j: False), \
+                mock.patch.object(serve, "IDLE_CLAIM_SECS", 0):
+            serve.IDLE_SINCE.pop("repo", None)
+            self.assertTrue(serve.idle_claim("repo", self.root, jobs))
+        self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [(b, "start")])
+        self.assertEqual((self.jobs()[a]["stage"], self.jobs()[b]["stage"]), ("waiting", "spec"))
+
+    def test_idle_claim_drops_a_light_waiting_child_during_a_solo_run(self):
+        parent, (a, b) = self.runall()
+        self.lane(b, "fast")
+        self.other_jobs({"id": "090-solo", "stage": "build", "soloRun": "build", "soloAt": board.now()})
+        with mock.patch.object(serve, "spawn") as spawn, mock.patch.object(serve, "launched_since", return_value=False), \
+                mock.patch.object(serve, "IDLE_CLAIM_SECS", 0), mock.patch.object(board, "cmd_ready") as ready:
+            serve.IDLE_SINCE.pop("repo", None)
+            self.assertFalse(serve.idle_claim("repo", self.root, list(self.jobs().values())))
+        ready.assert_not_called()
+        spawn.assert_not_called()
+
+    def parked(self):
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "001-first", "stage": "done", "updatedAt": board.now()},
+            {"id": "002-heavy", "stage": "waiting", "lane": "standard", "depends_on": ["001-first"]},
+            {"id": "003-light", "stage": "waiting", "lane": "fast", "depends_on": ["001-first"]}]}))
+        for job_id in ("002-heavy", "003-light"):
+            (self.root / "jobs" / job_id).mkdir()
+
+    def gates(self, job_id):
+        path = self.root / "jobs" / job_id / "queue-gates.txt"
+        return path.read_text() if path.exists() else ""
+
+    def test_wake_waiting_starts_a_light_job_past_the_hold(self):
+        self.parked()
+        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue"})
+        with mock.patch.object(serve, "spawn") as spawn, mock.patch.object(board, "ram_room", return_value=2):
+            serve.wake_waiting("repo", self.root)
+        self.assertEqual([c.args[2] for c in spawn.call_args_list], ["003-light"])
+        self.assertEqual(self.jobs()["002-heavy"]["stage"], "waiting")
+        self.assertEqual((self.gates("002-heavy"), self.gates("003-light")), ("finish_first\n", ""))
+
+    def test_wake_waiting_holds_a_light_job_during_a_solo_run(self):
+        self.parked()
+        self.other_jobs({"id": "090-solo", "stage": "build", "soloRun": "build", "soloAt": board.now()})
+        with mock.patch.object(serve, "spawn") as spawn, mock.patch.object(board, "ram_room", return_value=2):
+            serve.wake_waiting("repo", self.root)
+        spawn.assert_not_called()
+        self.assertEqual((self.gates("002-heavy"), self.gates("003-light")), ("finish_first\n",) * 2)
+
+    def test_queue_ready_waiting_queues_a_light_job_past_the_hold(self):
+        self.parked()
+        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue"})
+        self.assertEqual(serve.queue_ready_waiting("repo", self.root), ["003-light"])
+        self.assertEqual((self.jobs()["002-heavy"]["stage"], self.jobs()["003-light"]["stage"]), ("waiting", "spec"))
+        self.assertEqual((self.gates("002-heavy"), self.gates("003-light")), ("finish_first\n", ""))
+
+    def test_queue_ready_waiting_holds_a_light_job_during_a_solo_run(self):
+        self.parked()
+        self.other_jobs({"id": "090-solo", "stage": "build", "soloRun": "build", "soloAt": board.now()})
+        self.assertEqual(serve.queue_ready_waiting("repo", self.root), [])
+        self.assertEqual((self.gates("002-heavy"), self.gates("003-light")), ("finish_first\n",) * 2)
+
+    def test_cool_down_holds_a_light_job(self):
+        self.parked()
+        flag = self.root / "cooldown"
+        flag.write_text("")
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), mock.patch.object(serve, "spawn") as spawn, \
+                mock.patch.object(board, "ram_room", return_value=2):
+            serve.wake_waiting("repo", self.root)
+            self.assertEqual(serve.queue_ready_waiting("repo", self.root), [])
+        spawn.assert_not_called()
+        self.assertEqual({self.jobs()[k]["stage"] for k in ("002-heavy", "003-light")}, {"waiting"})
+
+    def test_auto_continue_tick_claims_a_light_line_past_the_hold(self):
+        (self.root / "project.md").write_text("- Auto continue: 1\n")
+        (self.root / "backlog.md").write_text("- [ ] [1] Light one\n")
+        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: Check queue"})
+        serve.SWEEP_SEEN.pop("repo", None)
+        serve.SWEEP_HELD.discard("repo")
+        with mock.patch.object(serve, "spawn") as spawn, mock.patch.object(serve, "running", return_value=False):
+            serve.auto_continue_tick({"repo": False, "other": False})
+        self.assertEqual([c.args[2] for c in spawn.call_args_list], ["run-all"])
+
+    def sweep_pass(self):
+        with mock.patch.object(serve, "spawn") as spawn, mock.patch.object(serve, "respawn_orphans", return_value=False), \
+                mock.patch.object(serve, "cpu_hot", return_value=False):
+            serve.SWEEP_TURN.pop("repo", None)
+            serve._sweep_parents("repo", self.root, list(self.jobs().values()), lambda: lambda j: False, True, None,
+                                 board.untimed)
+        return [c.args[2] for c in spawn.call_args_list]
+
+    @mock.patch.object(board, "MAX_YOUNG_SESSIONS", 4)  # a heavy start counts 2 young
+    def test_sweep_parents_starts_a_light_child_past_the_hold(self):
+        first, (a, b) = self.runall()
+        (self.root / "backlog.md").write_text("- [ ] item c\n- [ ] item d\n")
+        second = board.cmd_runall_start(self.root)
+        with board.locked_board(self.root) as bd:
+            board.find(bd, second["id"]).pop("childSpecs", None)
+        c, d = second["children"]
+        for i, k in enumerate((c, d)):
+            (self.root / "jobs" / k).mkdir(parents=True, exist_ok=True)
+            (self.root / "jobs" / k / "spec.md").write_text(f"# x\n## Likely files\n- `src/g{i}.py`: why\n")
+        self.lane(d, "fast")  # only the second parent has a light child
+        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue"})
+        self.assertEqual(self.sweep_pass(), [d], "the first parent's hold does not skip the second's light child")
+        self.assertEqual([self.jobs()[k]["stage"] for k in (a, b, c)], ["waiting"] * 3)
+        with board.locked_board(self.root) as bd:  # a parent already marked as waiting on the hold
+            board.find(bd, second["id"]).update(reason="waiting: " + HOLD_E2E)
+            board.find(bd, d).update(stage="waiting")
+        self.assertEqual(self.sweep_pass(), [d], "a stored hold reason is re-read as a light claim")
+
+    def two_light_parents(self):
+        first, (a, b) = self.runall()
+        (self.root / "backlog.md").write_text("- [ ] item c\n- [ ] item d\n")
+        second = board.cmd_runall_start(self.root)
+        with board.locked_board(self.root) as bd:
+            board.find(bd, second["id"]).pop("childSpecs", None)
+        for k in (a, b, *second["children"]):
+            self.lane(k, "fast")
+
+    def test_sweep_parents_reads_one_full_hold_per_pass(self):
+        self.two_light_parents()
+        for name, others, room in (("solo run", [{"id": "090-solo", "stage": "build", "soloRun": "build", "soloAt": board.now()}], 2),
+                                   ("ram room", [], 0)):
+            self.other_jobs(*others)
+            with self.subTest(name), mock.patch.object(board, "ram_room", return_value=room), \
+                    mock.patch.object(board, "cmd_ready", wraps=board.cmd_ready) as ready:
+                self.assertEqual(self.sweep_pass(), [])
+                self.assertEqual(ready.call_count, 1, "the second parent notes the first's hold")
+
     # --- serve.py claim paths ---
     def test_held_gate_token(self):
         self.assertEqual(serve.held_gate(HOLD_E2E), "finish_first")
@@ -426,10 +561,10 @@ class FinishFirst(unittest.TestCase):
             serve.wake_waiting("repo", self.root)
         self.assertEqual([c.args[2] for c in spawn.call_args_list], ["002-second"])
 
-    def test_auto_continue_tick_starts_nothing_while_queue_waits(self):
+    def test_auto_continue_tick_starts_nothing_during_a_solo_run(self):
         (self.root / "project.md").write_text("- Auto continue: 1\n")
         (self.root / "backlog.md").write_text("- [ ] Alpha\n")
-        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: Check queue"})
+        self.other_jobs({"id": "090-solo", "stage": "build", "soloRun": "build", "soloAt": board.now()})
         with mock.patch.object(serve, "spawn") as spawn, mock.patch.object(serve, "running", return_value=False):
             serve.auto_continue_tick({"repo": False, "other": False})
             spawn.assert_not_called()
