@@ -18053,6 +18053,18 @@ class ProcessHealthTest(unittest.TestCase):
             {"id": "103-c", "lane": "fast", "added": 5, "files": 1}]}))
         self.assertEqual(self.run_health("001")["metrics"]["cheaper_lane_jobs"]["jobs"], ["102-b"])
 
+    def test_process_health_question_titles_not_resume_abort(self):
+        ids = ("101-a", "102-b", "103-c", "104-d")
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        titles = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", None)
+        self.lines("questions.log", [
+            {"job": j, "kind": "ask", "question": "Which one?", **({"stopTitle": t} if t else {}),
+             "options": [{"command": f"resume {j}"}, {"command": f"abort {j}"}]} for j, t in zip(ids, titles)])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual(m["resume_abort_stops"]["jobs"], ["104-d"])
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-a", "102-b", "103-c", "104-d"])
+
     def test_process_health_auto_stalls_own_line(self):
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))
         self.digest("001", "101-a", "102-b")

@@ -4374,6 +4374,7 @@ def resume_abort_only(commands):
 
 LOGIN_RE = re.compile(r"^\W*Not logged in\b[^\n]*Please run /login", re.I | re.M)  # copy of serve.py LOGIN_RE: a signed-out run log
 HEALTH_STOP_KINDS = ("ask", "stall", "machine", "refused", "bigboy")
+RESUME_ANSWER_TITLES = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK")  # job 2494: Answer=resume carries Trevor's typed answer
 HEALTH_TEST_ROLES = ("review-e2e", "review-ui", "review-ux")
 
 
@@ -4492,7 +4493,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
     board.json; a window counts only in the first digest, across projects, that flags it (windows_flagged_path); each carries the previous digest's value and a flag ("worse", "over twice" or null). A missing or
     broken input counts 0. auto_stalls ({"value", "jobs"}, no limit or flag) counts the auto stall lines of those jobs.
     A For later job's first ask, when it offers only approve and abort, is its planned approval: no stops_per_job hit.
-    A macOS permission ask (MAC_PERMISSION) is no resume_abort_stops hit.
+    A macOS permission ask (MAC_PERMISSION), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
     root = Path(root)
@@ -4565,7 +4566,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         opts = q.get("options") if isinstance(q.get("options"), list) else []
         question = str(q.get("question") or "")
-        if not question.startswith(("auto-resume spent in ", MAC_PERMISSION)) and \
+        if not question.startswith(("auto-resume spent in ", MAC_PERMISSION)) and q.get("stopTitle") not in RESUME_ANSWER_TITLES and \
                 resume_abort_only([str(o.get("command") or "") if isinstance(o, dict) else None for o in opts]):
             hits["resume_abort_stops"].append(job)  # serve.py SPENT: a retry-limit ask is a stop, not a resume/abort one; a macOS permission ask only a person at the Mac clears
         if unreadable_question(question):
@@ -15695,7 +15696,7 @@ def main(argv=None):
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
             or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) or q.startswith(MAC_PERMISSION) \
-            or a.title in ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK")  # job 2494: its Answer=resume carries Trevor's typed answer as the note
+            or a.title in RESUME_ANSWER_TITLES
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')
