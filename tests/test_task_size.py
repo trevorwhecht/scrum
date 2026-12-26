@@ -169,6 +169,12 @@ SAMPLES = [
     # a song named with its album is still a song, and a bare kind word is not a search for "the"
     ("play Dogs from the Animals album on spotify", "spotify-play", {"query": "Dogs from the Animals album"}),
     ("play the playlist on spotify", "spotify-play", {"query": "the playlist"}),
+    ("play my playlist on spotify", "spotify-play", {"query": "my playlist"}),
+    ("play a playlist on spotify", "spotify-play", {"query": "a playlist"}),
+    ("play an album on spotify", "spotify-play", {"query": "an album"}),
+    ("play this album on spotify", "spotify-play", {"query": "this album"}),
+    ("play that playlist on spotify", "spotify-play", {"query": "that playlist"}),
+    ("play some playlist on spotify", "spotify-play", {"query": "some playlist"}),
     ("pause spotify", "spotify-pause", {}),
     ("please, pause spotify", "spotify-pause", {}),
     ("resume spotify", "spotify-resume", {}),
