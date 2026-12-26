@@ -158,6 +158,7 @@ class AgentModelClampTest(unittest.TestCase):
         for model in ("opus", None):
             with self.subTest(model=model):
                 self.assert_untouched(self.builder_event(d, model))
+        self.assertEqual(self.spec_writer(f"JOB_DIR={d}"), "sonnet")  # promote is the builder's mark only
 
     def test_builder_fable_and_cheaper_models_are_untouched(self):
         d = self.job(feature="Complex: no\nx\n## Goal\n")
