@@ -8695,6 +8695,28 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(data[3]["reason"], "old text found 2 times")
         self.assertEqual(self.board.backlog_items(self.scrum), [])
 
+    def test_digest_writes_home_topic_file_with_backup(self):
+        """Job 3271: an existing .md directly in ~/Developer/home/claude/topics is written in place; nothing else there."""
+        topics = self.home / "Developer" / "home" / "claude" / "topics"
+        (topics / "sub").mkdir(parents=True)
+        outside = Path(self.tmp.name) / "outside.md"
+        good, text, deep = topics / "routing.md", topics / "notes.txt", topics / "sub" / "deep.md"
+        for f in (good, text, deep, outside):
+            f.write_text("old line\n")
+        link = topics / "link.md"
+        link.symlink_to(outside)
+        bad = [topics / "gone.md", text, link, deep]
+        self.digest([self.prop("p0", good)] + [self.prop(f"p{i}", t) for i, t in enumerate(bad, 1)])
+        out = self.serve.digest_auto(self.scrum, "001")
+        self.assertEqual([e["id"] for e in out["applied"]], ["p0"])
+        self.assertEqual(out["skipped"], [{"id": f"p{i}", "target": str(t), "reason": "target is not editable"}
+                                          for i, t in enumerate(bad, 1)])
+        self.assertEqual(good.read_text(), "new line\n")
+        self.assertEqual([f.read_text() for f in (text, deep, outside)], ["old line\n"] * 3)
+        self.assertFalse((topics / "gone.md").exists())
+        self.assertEqual([b.read_text() for b in self.backups()], ["old line\n"])
+        self.assertEqual(self.statuses(), ["applied"] + ["skipped"] * 4)
+
     def test_digest_auto_skips_uneditable_target(self):
         outside = Path(self.tmp.name) / "outside.md"
         outside.write_text("old line\n")

@@ -15385,9 +15385,13 @@ def digest_scrum_target(target: str) -> str | None:
 
 
 def editable_path(target):
-    """The path of the editable AI-Settings item at target (same real file), or None. Only Global and the scopes the file
-    sits under can list it, so no other scope's inventory is built."""
+    """The path of the editable file at target, or None: an existing .md directly in the home repo's claude/topics (the
+    chat rules, by real path), else the editable AI-Settings item that is the same real file. Only Global and the scopes
+    the file sits under can list it, so no other scope's inventory is built."""
     real, given = os.path.realpath(target), os.path.abspath(target)
+    topics = os.path.realpath(user_home() / "Developer" / "home" / "claude" / "topics")
+    if os.path.dirname(real) == topics and real.endswith(".md") and os.path.isfile(real):
+        return real
     for sid, (_, _, root) in ai_scopes().items():
         under = root and os.path.realpath(root) + os.sep
         if under and not (real.startswith(under) or given.startswith(under)):
