@@ -5,13 +5,17 @@ Job 1240: a scrum agent whose frontmatter pins `model: sonnet` or `model: haiku`
 install.sh links to this repo's agents/) keeps that model when the orchestrator passes a pricier `model` override
 (opus, fable, or a full id of a pricier family): the hook rewrites `model` to the frontmatter value. Every other call,
 and any error, exits 0 with no output, so the hook never blocks a run. Builder, spec-writer, planner and approver pin
-opus on purpose and are never touched.
+opus on purpose, so this rule never touches them.
 
 Job 1438: a `scrum-builder` call with no `model` (the orchestrator skipped New job step 3's builder Model decision, so
 the builder ran on Opus) gets `model: sonnet` when the JOB_DIR named in its prompt says so: jev.log's last `model` line
 decides sonnet, or, with no such line, `jev-gate.py model <JOB_DIR>` (30 s timeout, appends its own jev.log line)
 answers sonnet (job 2542: a run-all child with a pre-written spec.md skipped step 3's Model decision and a `Complex: yes`
 header left it on Opus with no Jev call). Any error or an opus answer leaves the call alone.
+
+Job 3257: a `scrum-builder` call whose `model` names Opus follows the same decision as a model-less one (messageManager
+job 497, a shop job, passed `model: opus` with no decision run). A job whose jev.log has a `promote` line keeps its
+builder on Opus, with or without an explicit `model`.
 
 Job 1933: a model-less `scrum-spec-writer` call (the orchestrator skipped New job step 3's spec-model decision) gets
 `model: sonnet` when jev.log's last `spec-model` line says sonnet, or, with no such line, when
@@ -45,10 +49,10 @@ MODEL_STEP = {"scrum-builder": "model", "scrum-spec-writer": "spec-model"}  # su
 
 
 def sonnet_override(tool_input, step):
-    """The updatedInput for a model-less call whose job's jev `step` says sonnet, else None."""
+    """The updatedInput for a call whose job's jev `step` says sonnet, else None."""
     job = job_dir(tool_input)
-    if job is None:
-        return None
+    if job is None or step == "model" and last_decision(job, "promote") is not None:
+        return None  # a promoted builder was put on Opus on purpose (lanes/merge.md Sonnet promotion)
     last = last_decision(job, step)
     if last is None:
         gate = os.path.join(os.path.dirname(os.path.realpath(__file__)), "jev-gate.py")
@@ -61,7 +65,8 @@ def clamp(event):
     """The hook output for one PreToolUse event, or None to leave the call alone."""
     tool_input = event["tool_input"]
     kind, model = tool_input.get("subagent_type"), tool_input.get("model")
-    if event.get("tool_name") in ("Agent", "Task") and kind in MODEL_STEP and not model:
+    opus_builder = kind == "scrum-builder" and isinstance(model, str) and "opus" in model.lower()
+    if event.get("tool_name") in ("Agent", "Task") and kind in MODEL_STEP and (not model or opus_builder):
         new = sonnet_override(tool_input, MODEL_STEP[kind])
         return new and {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
                                                "updatedInput": new}}
