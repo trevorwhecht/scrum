@@ -272,6 +272,12 @@ def finish(batch_id: str) -> list[str]:
     return said
 
 
+def recover(batch_id: str) -> list[str]:
+    """finish() for a batch whose session is gone, never beside a filing that still runs."""
+    with note_queue.locked(note_queue.notes_dir() / "filing"):
+        return finish(batch_id)
+
+
 def apply(plan: dict, today: str | None = None) -> list[str]:
     """Check the plan, save its home memory facts, store the rest in the batch and do it."""
     if not isinstance(plan, dict):

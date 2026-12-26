@@ -527,6 +527,32 @@ class NoteTickTest(FilingCase):
         self.assertEqual(self.tick(), 1)
         self.assertEqual(self.batches()[0]["state"], "filed")
 
+    def test_a_batch_that_cannot_be_finished_holds_back_no_other(self):
+        self.put(1000)
+        self.tick()
+        self.b = self.batches()[0]
+        with mock.patch.object(note_queue, "log_change", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.apply([self.detail()])
+        self.alive.clear()
+        self.put(1000, text="later")
+        os.environ["SCRUM_REGISTRY"] = str(self.tmp / "gone.json")  # the project left the board
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.assertEqual(self.tick(), 2)
+        self.assertIn(f"batch {self.b['id']}", err.getvalue())
+        self.assertEqual(self.batches()[0]["state"], "filing")
+
+    def test_requeued_notes_are_never_doubled(self):
+        self.put(1000, 950)
+        self.tick()
+        notes_ = self.batches()[0]["notes"]
+        note_queue.write_lines(self.dir / "queue.jsonl", [notes_[0]])  # a requeue cut short, then the second note told again
+        with mock.patch.object(note_queue.time, "time", return_value=self.NOW):
+            note_queue.enqueue("NOTE 1")
+        self.assertEqual(note_queue.requeue(self.batches()[0]["id"], self.NOW), 0)
+        self.assertEqual([n["text"] for n in self.queued()], ["note 0", "NOTE 1"])
+        self.assertEqual(note_queue.requeue(self.batches()[0]["id"], self.NOW), 0)
+
     def test_an_unclear_note_is_not_claimed_again(self):
         self.put(1000)
         self.tick()

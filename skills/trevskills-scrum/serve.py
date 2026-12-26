@@ -9565,7 +9565,7 @@ def note_ended(batch: dict, now: float) -> None:
     """A batch whose session is gone: finish a filing that was cut short, else queue its notes again."""
     if batch["state"] == "filing":
         import note_filing  # here, not at the top: it imports mcp_bridge
-        note_filing.finish(batch["id"])
+        note_filing.recover(batch["id"])
         board.log_process("Note taker", "finished", batch=batch["id"])
     else:
         board.log_process("Note taker", "requeued", batch=batch["id"], notes=note_queue.requeue(batch["id"], now))
@@ -9588,7 +9588,10 @@ def note_tick(now: float | None = None) -> None:
                     os.killpg(batch["pid"], signal.SIGTERM)
                 board.log_process("Note taker", "stopped", batch=batch["id"], reason="ran past 30 min")
             continue
-        note_ended(batch, now)
+        try:  # its own guard: one batch that can't be finished never holds back the notes after it
+            note_ended(batch, now)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: note taker: batch {batch['id']}: {e}", file=sys.stderr, flush=True)
     for key, proc in list(NOTE_PROCS.items()):
         if proc.poll() is not None:  # reaped here, whatever came of its batch
             del NOTE_PROCS[key]
