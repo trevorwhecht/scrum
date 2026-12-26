@@ -14,6 +14,7 @@ os.environ["SCRUM_MUTE"] = "1"  # no test run makes a sound
 DEFAULT_REGISTRY = os.path.join(tempfile.mkdtemp(), "projects.json")  # pulse.log, weekly/ never in the real home
 os.environ["SCRUM_REGISTRY"] = DEFAULT_REGISTRY
 os.environ["SCRUM_PULSE"] = os.path.join(tempfile.mkdtemp(), "pulse.log")  # never the real pulse.log (job 903)
+os.environ["SCRUM_HELD_INLINE"] = "1"  # job 3266: note_held writes in line unless a test lifts this (the background writer is tested on its own)
 os.environ["SCRUM_IDLE_CLEANUP"] = "0"  # a watchdog tick never signals a real dev server or quits Docker
 os.environ["SCRUM_PS"] = os.devnull  # no live sessions unless a test says so, whatever this machine runs
 os.environ["SCRUM_FREE_RAM"] = "100"  # machine_ok passes unless a test says so; no test runs memory_pressure
@@ -14653,13 +14654,61 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.assertEqual((entry.get("held"), entry["text"]), (62, "finish 009-x first"))
 
     def test_note_held_failed_write_is_retried(self):
-        """Job 3148: a call whose note_queue_gate raised is not remembered as stamped."""
+        """Job 3148/3266: a write the background writer failed is made again, and the sweep never sees the error."""
         self.waiting_pair()
-        with mock.patch.object(self.board, "note_queue_gate", side_effect=OSError("disk full")), \
-                self.assertRaises(OSError):
+        real, calls = self.board.note_queue_gate, []
+
+        def flaky(*a, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("disk full")
+            return real(*a, **kw)
+        with mock.patch.dict(os.environ, {"SCRUM_HELD_INLINE": "0"}), mock.patch.object(self.serve, "HELD_RETRY_SECS", 0.01), \
+                mock.patch.object(self.board, "note_queue_gate", side_effect=flaky):
             self.serve.note_held(self.root, "finish_first", ["003-third"], "finish 009-x first")
-        self.serve.note_held(self.root, "finish_first", ["003-third"], "finish 009-x first")
+            self.assertTrue(self.serve.flush_held_writes())
+        self.assertEqual(len(calls), 2)
         self.assertEqual(self.current_gates("003-third")["finish_first"]["text"], "finish 009-x first")
+
+    def test_note_held_slow_writes_do_not_hold_up_the_sweep(self):
+        """Job 3266: 300 held children with a slow note_queue_gate return at once; the writer makes every write after."""
+        self.waiting_pair()
+        ids = [f"{i:03d}-kid" for i in range(300)]
+        done = []
+
+        def slow(root, job_id, gate, reason=None, name="queue-gates.txt", at=None):
+            time.sleep(0.02)  # 300 of these in line take 6 s
+            done.append((job_id, at))
+        with mock.patch.dict(os.environ, {"SCRUM_HELD_INLINE": "0"}), \
+                mock.patch.object(self.serve.time, "time", return_value=5000.0), \
+                mock.patch.object(self.board, "note_queue_gate", side_effect=slow):
+            started = time.monotonic()
+            self.serve.note_held(self.root, "finish_first", ids, "finish 009-x first")
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertTrue(self.serve.flush_held_writes())
+        self.assertEqual(sorted(done), [(i, 5000.0) for i in ids], "every write lands, stamped with the time it was seen")
+
+    def test_note_held_pending_write_keeps_newest_per_gate(self):
+        """Job 3266: a write still pending when a newer one for the same job and gate arrives is replaced by it."""
+        self.waiting_pair()
+        seen, release = [], threading.Event()
+
+        def slow(root, job_id, gate, reason=None, name="queue-gates.txt", at=None):
+            release.wait(30)
+            seen.append((job_id, gate, reason, at))
+        t = [100.0]
+        with mock.patch.dict(os.environ, {"SCRUM_HELD_INLINE": "0"}), mock.patch.object(self.serve.time, "time", side_effect=lambda: t[0]), \
+                mock.patch.object(self.board, "note_queue_gate", side_effect=slow):
+            self.serve.note_held(self.root, "swap", ["a-blocker"], "first")  # taken by the writer, which waits
+            deadline = time.monotonic() + 30
+            while not self.serve.HELD_STATE["busy"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            for at, gate, why in ((140.0, "cpu_load(1%)", "old"), (180.0, "cpu_load(2%)", "newest")):
+                t[0] = at
+                self.serve.note_held(self.root, gate, ["003-third"], why)
+            release.set()
+            self.assertTrue(self.serve.flush_held_writes())
+        self.assertEqual(seen, [("a-blocker", "swap", "first", 100.0), ("003-third", "cpu_load(2%)", "newest", 180.0)])
 
     def test_cpu_held_ignores_stale_gate_in_current_record(self):
         """Job 1408: cpu_load last hit 20 min ago is no CPU hold, even with ram_room fresh in the same record."""
@@ -16897,11 +16946,6 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
     def test_slow_held_memory_clause_names_itself(self):
         self.assertEqual(self.sweep_real_note_held(self.serve, "held_memory_clause"), [mock.call(
             "Watchdog", "slow step", step="sweep_parents", call="note_held.held_memory_clause", project="p",
-            secs=35, n=1, total=35)])
-
-    def test_slow_note_queue_gate_names_itself(self):
-        self.assertEqual(self.sweep_real_note_held(self.board, "note_queue_gate"), [mock.call(
-            "Watchdog", "slow step", step="sweep_parents", call="note_held.note_queue_gate", project="p",
             secs=35, n=1, total=35)])
 
     def test_slow_note_held_names_it(self):

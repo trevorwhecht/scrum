@@ -11332,7 +11332,8 @@ GATE_RESTAMP_SECS = 60  # note_current_gate: a repeat of the same head and text 
 STALL_GATES = "stall-gates.json"  # note_queue_gate's stall-holds.txt heads in current-gates.json's shape; _timing_row's Stalls cell prints their held time
 
 
-def note_current_gate(root, job_id: str, gate: str, reason: str | None = None, name: str = CURRENT_GATES) -> None:
+def note_current_gate(root, job_id: str, gate: str, reason: str | None = None, name: str = CURRENT_GATES,
+                      at: float | None = None) -> None:
     """Stamp `gate`'s head (text before `(`) with {"at": time now, "text": reason, else the full gate string} in
     jobs/<id>/current-gates.json, so serve.py gate_heads and held_by name only gates hit lately while queue-gates.txt
     stays the cumulative log. When the head's last hit was under GATE_HELD_GAP_SECS ago, the gap is added to its
@@ -11341,7 +11342,8 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None, n
     flock on jobs/<id>/.current-gates.lock, so a board.py and a serve.py writer never drop each other's entry. A
     malformed record starts over; a write error never blocks the queue. `name` is the file written (stall-gates.json
     for stall holds), with its own lock. A repeat of the head with the same text under GATE_RESTAMP_SECS after its last
-    write leaves the file as it is (job 3203); the next write adds the whole gap since that one."""
+    write leaves the file as it is (job 3203); the next write adds the whole gap since that one. `at` is the time the
+    hold was seen when a late writer makes the write (job 3266; default now)."""
     folder = Path(root) / "jobs" / job_id
     path = folder / name
     try:
@@ -11353,7 +11355,7 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None, n
                 seen = {}
             if not isinstance(seen, dict):
                 seen = {}
-            head, now = gate.split("(", 1)[0], time.time()
+            head, now = gate.split("(", 1)[0], time.time() if at is None else at
             prior = seen.get(head)
             last = prior.get("at") if isinstance(prior, dict) else prior
             held = prior.get("held", 0) if isinstance(prior, dict) else 0
@@ -11382,12 +11384,12 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None, n
         pass
 
 
-def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt"):
+def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt", at=None):
     """Add `gate` (ram_room(<readings>), ram_room:<live id>, cpu_load(<pct>%), depends_on:<id>) to jobs/<id>/<name>
     (queue-gates.txt) once per head (the text before `(`), so a job held twice keeps its first readings, for timing.md's
     Queue gate column; a repeat hold touches the file's mtime (gate_heads' fallback with no current-gates.json). For
     queue-gates.txt it also stamps the head in current-gates.json (note_current_gate, with the optional `reason` text,
-    else the gate string). A write error never blocks the queue."""
+    else the gate string; `at` is the time the hold was seen, job 3266). A write error never blocks the queue."""
     path = Path(root) / "jobs" / job_id / name
     head = lambda g: g.split("(", 1)[0]
     try:
@@ -11399,9 +11401,9 @@ def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt"):
     except OSError:
         pass
     if name == "queue-gates.txt":
-        note_current_gate(root, job_id, gate, reason)
+        note_current_gate(root, job_id, gate, reason, at=at)
     elif name == "stall-holds.txt":
-        note_current_gate(root, job_id, gate, reason, STALL_GATES)
+        note_current_gate(root, job_id, gate, reason, STALL_GATES, at)
 
 
 def untimed(_name, fn, *args, **kw):
