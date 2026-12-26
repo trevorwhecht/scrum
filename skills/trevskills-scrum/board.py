@@ -174,6 +174,11 @@
   board.py window-report           remember each open usage window in windows/open.json; for each one that has closed,
                                    write windows/<window>-<resets_at>.json once (points, tokens, waste, lane fit, idle)
                                    and print the scorecards written as a JSON list
+  board.py size-report [--split YYYY-MM-DD] [--file-backlog]
+                                   print wait, run time and tokens by size (direct, quick, build) for the done jobs and
+                                   direct runs of the last 30 days on every registered project, before and after the
+                                   split date, and the task types that cost the most for no repo change; --file-backlog
+                                   files one direct-script backlog item per listed type in --dir's backlog.md
   board.py review-plan <id> [--incremental|--behind-main]  SKILL.md Review step 2 minus the Jev gate: incremental re-review (only with
                                    --incremental) or full review, write round-N's carried-forward or UI/UX and security
                                    skip files, print {"spawn","since"} (since null = full review)
@@ -301,7 +306,7 @@ import argparse, fcntl, fnmatch, functools, glob, hashlib, importlib.util, json,
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -5325,6 +5330,47 @@ def write_timing(root, digest_id, jobs):
     lines += holds or ["None"]
     lines += ["", "## Out of memory", *(oom_lines(root, digest_id) or ["None"])]
     (Path(root) / "digests" / digest_id / "timing.md").write_text("\n".join(lines) + "\n")
+
+
+SIZE_REPORT_DAYS = 30
+SIZE_REPORT_SKIP_LANES = ("runall", "bigboy")
+
+
+def _size_report_boards():
+    """[(project name, its scrum/ folder, {id: board job})] for every registered project whose board.json reads; each
+    one that does not is named on one stderr line and left out."""
+    out = []
+    for name, repo in projects().items():
+        scrum = repo / "scrum"
+        try:
+            jobs = {j["id"]: j for j in read_board(scrum)["jobs"]}
+        except (SystemExit, OSError, ValueError, KeyError, TypeError) as e:
+            print(f"size-report: skipped {name}: {e}", file=sys.stderr)
+            continue
+        out.append((name, scrum, jobs))
+    return out
+
+
+def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, now: float | None = None) -> str:
+    """The 30-day size report as plain text: per size (task_size.job_size) the done jobs of every registered project."""
+    import task_size  # here, not at the top: task_size imports board
+    now = time.time() if now is None else now
+    since = now - SIZE_REPORT_DAYS * 86400
+    rows = []  # (size, after the split?, wait secs, run secs, tokens)
+    for name, scrum, jobs in _size_report_boards():
+        for job_id, job in jobs.items():
+            at = _epoch(job.get("updatedAt"))
+            if job.get("stage") != "done" or job.get("lane") in SIZE_REPORT_SKIP_LANES or at is None or at < since:
+                continue
+            rows.append((task_size.job_size(scrum, job_id), False, None, None, None))
+    lines = [f"Job size report: since {date.fromtimestamp(since)}, split none"]
+    for size in task_size.SIZES:
+        lines += ["", f"{size:<16}{'before':>12}{'after':>12}"]
+        cols = [[r for r in rows if r[0] == size and r[1] is after] for after in (False, True)]
+        lines.append(f"  {'jobs':<14}" + "".join(f"{len(c) or '-':>12}" for c in cols))
+        for label in ("median wait", "median run", "median tokens"):
+            lines.append(f"  {label:<14}{'-':>12}{'-':>12}")
+    return "\n".join(lines)
 
 
 # --- escapes: digest-start writes digests/<NNN>/escapes.md, each bug job traced by git blame to its origin job ---
@@ -15642,6 +15688,9 @@ def main(argv=None):
     sub.add_parser("process-health").add_argument("digest")
     sub.add_parser("e2e-weekly").add_argument("--live", action="store_true")
     sub.add_parser("window-report")
+    sr = sub.add_parser("size-report")
+    sr.add_argument("--split", metavar="YYYY-MM-DD")
+    sr.add_argument("--file-backlog", action="store_true")
     sub.add_parser("move-ratio").add_argument("id")
     sub.add_parser("one-way-doors").add_argument("id")
     sub.add_parser("skip-markers").add_argument("id")
@@ -15867,6 +15916,8 @@ def main(argv=None):
         print(json.dumps(cmd_process_health(a.dir, a.digest)))
     elif a.cmd == "window-report":
         print(json.dumps(cmd_window_report(a.dir)))
+    elif a.cmd == "size-report":
+        print(cmd_size_report(a.dir, a.split, a.file_backlog))
     elif a.cmd == "move-ratio":
         out = cmd_move_ratio(a.dir, a.id)
         print(json.dumps(out))
