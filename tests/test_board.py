@@ -7995,6 +7995,14 @@ class BoardTest(unittest.TestCase):
         put([[1900, 1900]])  # a swap hit inside the second gap, over GATE_HELD_GAP_SECS from both ends: only the first gap is bridged
         self.assertEqual(cell(), "vm_pressure 17m, swap 0m, unnamed 2h48m")  # the first gap, 1000 s
 
+    def test_timing_row_leaves_hits_days_apart_unbridged(self):
+        """Job 1814: two hits of one gate 58h apart are two hits, not a 58h hold."""
+        self.claim_clock_job(1_700_000_000)
+        self.write("j/queue-gates.txt", "reinstalling\n")
+        self.write("j/current-gates.json", json.dumps({"reinstalling": {
+            "at": 1.0, "text": "reinstalling", "spans": [[1000, 1000], [1000 + 58 * 3600] * 2]}}))
+        self.assertIn("reinstalling 0m", board._timing_row(self.root, "j", {}, {})[0][4])
+
     def test_timing_row_bridges_gap_between_alternating_heads(self):
         """Job 1731: gate heads take turns, so their hits land under GATE_HELD_GAP_SECS apart across the whole wait
         (2390-2392 read about 6h unnamed); each such gap is held by the head whose span ends it, even with a third
