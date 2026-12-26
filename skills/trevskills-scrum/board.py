@@ -206,6 +206,10 @@
   board.py guard-tests <id>        print each tracked test file whose text names `.baseline.json`, plus the simple-tests
                                    files for the job's base, one per line (the jest fast-lane Test adds them to its
                                    related files)
+  board.py guard-mutants <id>      for each changed non-test .py file, drop one added `and`/`or` operand or added `except`
+                                   at a time in a temp copy, run the job's related tests there (gh, git push, osascript
+                                   stubbed), and print each change no test failed on, one `file:line what` per line
+                                   (removed lines are not covered)
   board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
                                    nothing printed for an .md-only diff (lanes/simple.md step 3)
@@ -6626,6 +6630,130 @@ def cmd_guard_tests(root, job_id) -> list:
     Test also runs a test that reads a changed file by path (jobs 3283 and 3304 left one red on main)."""
     job = worktree_job(root, job_id)
     return sorted(set(guard_tests(job["worktree"])) | set(simple_tests(job["worktree"], job["base"])))
+
+
+def _added_lines(wt, base: str, path: str) -> set:
+    """The new-file line numbers `git diff -U0 base...HEAD -- path` adds."""
+    out = _git(wt, "diff", "-U0", f"{base}...HEAD", "--", path).decode(errors="replace")
+    lines = set()
+    for m in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", out, re.M):
+        start, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+        lines.update(range(start, start + n))
+    return lines
+
+
+def guard_mutations(source: str, added: set) -> list:
+    """[(line, what, mutated source)]: one per added `and`/`or` operand (dropped) and per added `except` handler
+    (dropped) in source, an operand or handler counting as added when its first line is in `added`. A try left
+    with no handler and no `finally` is replaced by its body. Removed lines are not covered (job 3269)."""
+    import ast
+    tree = ast.parse(source)
+    sites = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BoolOp):
+            sites += [(v.lineno, f"dropped operand {i + 1} of `{type(node.op).__name__.lower()}`", node, i)
+                      for i, v in enumerate(node.values) if v.lineno in added]
+        elif isinstance(node, ast.Try):
+            sites += [(h.lineno, "dropped `except`", node, i) for i, h in enumerate(node.handlers) if h.lineno in added]
+    out = []
+    for line, what, target, idx in sites:
+        t = ast.parse(source)
+        hit = None
+        for node in ast.walk(t):
+            if type(node) is type(target) and node.lineno == target.lineno and node.col_offset == target.col_offset:
+                hit = node
+                break
+        if isinstance(hit, ast.BoolOp):
+            del hit.values[idx]
+            if len(hit.values) == 1:
+                keep = hit.values[0]
+                for parent in ast.walk(t):
+                    for field, val in ast.iter_fields(parent):
+                        if val is hit:
+                            setattr(parent, field, keep)
+                        elif isinstance(val, list):
+                            for j, x in enumerate(val):
+                                if x is hit:
+                                    val[j] = keep
+        else:
+            del hit.handlers[idx]
+            if not hit.handlers and not hit.finalbody:
+                for parent in ast.walk(t):
+                    for field, val in ast.iter_fields(parent):
+                        if isinstance(val, list) and hit in val:
+                            j = val.index(hit)
+                            val[j:j + 1] = hit.body + hit.orelse
+        out.append((line, what, ast.unparse(ast.fix_missing_locations(t))))
+    return out
+
+
+def _stub_bin(d: Path, log: Path) -> None:
+    """Executables in d that stand in for gh, osascript and `git push`: each appends its call to log and exits 0
+    (git passes every other subcommand to the real git)."""
+    real_git = shutil.which("git") or "/usr/bin/git"
+    for name in ("gh", "osascript"):
+        (d / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {shlex.quote(str(log))}\nexit 0\n')
+    (d / "git").write_text(
+        f'#!/bin/sh\nfor a in "$@"; do case "$a" in push) echo "git push $*" >> {shlex.quote(str(log))}; exit 0;; esac; done\n'
+        f'exec {shlex.quote(real_git)} "$@"\n')
+    for f in d.iterdir():
+        f.chmod(0o755)
+
+
+def guard_mutants(wt, base: str, timeout: int = 600) -> list:
+    """Each added `and`/`or` operand or `except` in the diff base...HEAD's non-test .py files that no test caught,
+    as `file:line what`, sorted. Every mutation is written into a temp copy of wt and the job's `related_tests` run
+    there with gh, osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit
+    or a timeout means a test caught it. SystemExit when the unmutated copy's tests already fail."""
+    if base.startswith("-"):
+        raise SystemExit(f"base {base!r} starts with '-'")
+    wt = Path(wt)
+    names = sorted(f for f in (_names(wt, f"{base}...HEAD") or ())
+                   if f.endswith(".py") and not is_test_path(Path(f).name) and (wt / f).is_file())
+    tests = [t for t in related_tests(wt, base) if t.endswith(".py")]
+    work = []
+    for f in names:
+        added = _added_lines(wt, base, f)
+        src = (wt / f).read_text(encoding="utf-8")
+        try:
+            work += [(f, *m) for m in guard_mutations(src, added)]
+        except SyntaxError:
+            continue
+    if not work or not tests:
+        return []
+    with tempfile.TemporaryDirectory() as tmp:
+        copy, stubs = Path(tmp) / "copy", Path(tmp) / "bin"
+        stubs.mkdir()
+        log = Path(tmp) / "stub.log"
+        shutil.copytree(wt, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+        _stub_bin(stubs, log)
+        env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+               "PYTHONDONTWRITEBYTECODE": "1"}  # a same-size mutant in the same second would reuse a stale .pyc
+
+        def passes() -> bool:
+            try:
+                return subprocess.run([sys.executable, "-m", "unittest", *tests], cwd=copy, env=env,
+                                      capture_output=True, timeout=timeout).returncode == 0
+            except subprocess.TimeoutExpired:
+                return False
+        if not passes():
+            raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
+        missed = []
+        for f, line, what, mutated in work:
+            orig = (copy / f).read_text(encoding="utf-8")
+            (copy / f).write_text(mutated, encoding="utf-8")
+            try:
+                if passes():
+                    missed.append(f"{f}:{line} {what}")
+            finally:
+                (copy / f).write_text(orig, encoding="utf-8")
+    return sorted(missed)
+
+
+def cmd_guard_mutants(root, job_id) -> list:
+    """guard_mutants for the job's worktree and base."""
+    job = worktree_job(root, job_id)
+    return guard_mutants(job["worktree"], job["base"])
 
 
 def simple_tests(wt, base: str) -> list:
@@ -16274,6 +16402,7 @@ def main(argv=None):
     sub.add_parser("check-reuse").add_argument("id")
     sub.add_parser("related-tests").add_argument("id")
     sub.add_parser("guard-tests").add_argument("id")
+    sub.add_parser("guard-mutants").add_argument("id")
     sub.add_parser("simple-tests", aliases=["lilguy-tests"]).add_argument("id")  # legacy lilguy = simple
     sub.add_parser("render-paths").add_argument("id")
     sub.add_parser("ui-sweep-record").add_argument("review")
@@ -16522,6 +16651,9 @@ def main(argv=None):
     elif a.cmd == "guard-tests":
         if files := cmd_guard_tests(a.dir, a.id):
             print("\n".join(files))
+    elif a.cmd == "guard-mutants":
+        if missed := cmd_guard_mutants(a.dir, a.id):
+            print("\n".join(missed))
     elif a.cmd == "simple-tests":
         if files := cmd_simple_tests(a.dir, a.id):
             print("\n".join(files))

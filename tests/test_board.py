@@ -14522,6 +14522,71 @@ class GuardTestsTest(unittest.TestCase):
         self.assertIn("board.py guard-tests <id>", board.__doc__)
 
 
+class GuardMutantsTest(unittest.TestCase):
+    """board.py guard-mutants: an added `and`/`or` operand or `except` no related test fails without (job 3334)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        (self.repo / "tests").mkdir(parents=True)
+        (self.repo / "mod.py").write_text("def ok(a, b):\n    return a\n\n\ndef load(x):\n    return int(x)\n")
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.git("checkout", "-q", "-b", "work")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def change(self, mod, test):
+        (self.repo / "mod.py").write_text(mod)
+        (self.repo / "tests/test_mod.py").write_text(test)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+
+    GUARD = "def ok(a, b):\n    return a and b\n\n\ndef load(x):\n    return int(x)\n"
+    HEAD = "import sys, unittest\nsys.path.insert(0, '.')\nimport mod\n\n\nclass T(unittest.TestCase):\n"
+
+    def test_lists_an_untested_half_and_not_a_tested_one(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:2 dropped operand 1 of `and`"])
+
+    def test_lists_nothing_when_every_half_is_tested(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n"
+                    "        self.assertEqual(mod.ok(0, 1), 0)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+
+    def test_lists_an_added_except_no_test_needs(self):
+        mod = self.GUARD.replace("    return int(x)\n", "    try:\n        return int(x)\n    except ValueError:\n"
+                                 "        return 0\n")
+        self.change(mod, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n"
+                    "        self.assertEqual(mod.ok(0, 1), 0)\n        self.assertEqual(mod.load('4'), 4)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:8 dropped `except`"])
+        (self.repo / "tests/test_mod.py").write_text(
+            (self.repo / "tests/test_mod.py").read_text() + "        self.assertEqual(mod.load('x'), 0)\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "test the except")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+
+    def test_a_stubbed_gh_is_never_the_real_one(self):
+        real = Path(self.tmp.name) / "realbin"
+        real.mkdir()
+        marker = Path(self.tmp.name) / "real-gh-ran"
+        (real / "gh").write_text(f"#!/bin/sh\ntouch {marker}\n")
+        (real / "gh").chmod(0o755)
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        import subprocess\n"
+                    "        self.assertEqual(subprocess.run(['gh', 'pr', 'merge']).returncode, 0)\n"
+                    "        self.assertEqual(mod.ok(1, 0), 0)\n        self.assertEqual(mod.ok(0, 1), 0)\n")
+        with mock.patch.dict(os.environ, {"PATH": f"{real}{os.pathsep}{os.environ['PATH']}"}):
+            self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+        self.assertFalse(marker.exists())
+
+    def test_usage_names_the_command(self):
+        self.assertIn("board.py guard-mutants <id>", board.__doc__)
+
+
 class SimpleTestsTest(unittest.TestCase):
     """board.py simple-tests: the test files a simple Check runs, mechanically (job 2073)."""
 
