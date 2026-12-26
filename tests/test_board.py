@@ -1068,6 +1068,7 @@ class BoardTest(unittest.TestCase):
                              ("build", True, "stalled: waiting for a solo run: failed under machine load 3 times", 1))
             for k in ("question", "options"):
                 self.assertNotIn(k, job)
+            self.assertLess(time.time() - datetime.fromisoformat(job["soloSince"]).timestamp(), 600)
             board.cmd_ask(self.root, job_id, self.LOAD_Q, opts, title="BUILDER_BLOCKED")
             self.assertEqual(play.call_count, 1)
         job = next(j for j in self.jobs() if j["id"] == job_id)

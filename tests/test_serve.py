@@ -11536,6 +11536,7 @@ class AutoResumeTest(unittest.TestCase):
         resume, hold, mark, board_job = self.quiet_age_sweep(7, 0)
         self.assertEqual(self.jobs[0]["reason"], s.board.STALL + s.board.LOAD_SOLO_WAIT)
         self.assertEqual(board_job["reason"], s.board.STALL + s.board.LOAD_SOLO_WAIT)
+        self.assertLess(time.time() - datetime.fromisoformat(board_job["soloSince"]).timestamp(), 600)
         mark.assert_called_once_with(self.root, "chk")
         resume.assert_called_once()
         hold.assert_not_called()
@@ -11583,6 +11584,39 @@ class AutoResumeTest(unittest.TestCase):
         resume.assert_not_called()
         hold.assert_called_once_with(self.root, "solo", "solo_wait")
         self.assertNotIn("p/solo", s.AUTO_RESUME)
+
+    def aged_solo_sweep(self, hours_old, refusal, live):
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours_old)).isoformat(timespec="seconds")
+        self.jobs = [{"id": "solo", "stage": "check", "stalled": True, "reason": self.SOLOWAIT, "loadWaits": 3, "loadSolo": 1,
+                      "soloSince": since}]
+        with mock.patch.object(self.serve.board, "mark_solo_run") as mark:
+            resume, hold = self.solo_sweep(refusal, live)
+        return resume, hold, mark
+
+    def test_auto_resume_solo_wait_over_6h_resumes_beside_one_session(self):
+        """Job 3281: boisepartyco 589 waited 29 h for a Mac with no other session."""
+        resume, hold, mark = self.aged_solo_sweep(7, None, 1)
+        mark.assert_called_once_with(self.root, "solo")
+        resume.assert_called_once()
+        hold.assert_not_called()
+
+    def test_auto_resume_solo_wait_over_6h_held_beside_two_sessions(self):
+        resume, hold, mark = self.aged_solo_sweep(7, None, 2)
+        resume.assert_not_called()
+        mark.assert_not_called()
+        hold.assert_called_once_with(self.root, "solo", "solo_wait")
+
+    def test_auto_resume_solo_wait_under_6h_held_beside_one_session(self):
+        resume, hold, mark = self.aged_solo_sweep(5, None, 1)
+        resume.assert_not_called()
+        mark.assert_not_called()
+        hold.assert_called_once_with(self.root, "solo", "solo_wait")
+
+    def test_auto_resume_solo_wait_over_6h_held_while_machine_refuses(self):
+        for live in (0, 1):
+            resume, _, mark = self.aged_solo_sweep(7, self.serve.board.MACHINE_WAIT + "CPU load 14", live)
+            resume.assert_not_called()
+            mark.assert_not_called()
 
     def test_auto_resume_solo_wait_resumes_when_alone(self):
         s = self.serve

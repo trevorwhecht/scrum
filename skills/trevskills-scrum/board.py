@@ -12193,7 +12193,7 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
                 reason = f"{STALL}{wait}"
                 for k in ("question", "options", "recommend", "stopTitle", "outcome"):
                     job.pop(k, None)
-                job.update(stalled=True, reason=reason, updatedAt=now(), **({"loadSolo": 1} if solo else {"loadWaits": waits + 1}))
+                job.update(stalled=True, reason=reason, updatedAt=now(), **({"loadSolo": 1, "soloSince": now()} if solo else {"loadWaits": waits + 1}))
                 questions_log(root, {"date": now(), "project": Path(root).resolve().parent.name, "job": job_id,
                                      "question": question, "reason": reason, "kind": "stall", "auto": True})
                 return {"stalled": True}
@@ -14488,8 +14488,9 @@ CI_BILLING_RE = re.compile(r"failed account payments|spending limit|CI refused: 
 LOAD_BLOCK_RE = re.compile(r"CPU load|machine load|overload|load average|\bload \d|swap|out of memory|low memory|memory pressure|free RAM", re.I)
 LOAD_BLOCK_WAIT = "failed under machine load; retrying on a quiet machine"  # serve.py auto_resume re-runs the stage
 LOAD_WAITS_MAX = 3  # load waits per job; the next load ask waits for a solo run, the one after parks at needs-human
-LOAD_SOLO_WAIT = "waiting for a solo run: failed under machine load 3 times"  # serve.py auto_resume resumes when live_sessions() == 0
+LOAD_SOLO_WAIT = "waiting for a solo run: failed under machine load 3 times"  # serve.py auto_resume resumes when live_sessions() == 0 (SOLO_ALONE_MAX_S)
 QUIET_SOLO_AFTER_S = 6 * 3600  # a QUIET_CHECK_WAIT stall older than this (updatedAt) becomes a LOAD_SOLO_WAIT stall: quiet_to_solo
+SOLO_ALONE_MAX_S = 6 * 3600  # a LOAD_SOLO_WAIT stall older than this (soloSince) resumes beside one other live session, not none
 SOLO_RUN_MAX_S = 3 * 3600  # a solo run (soloRun/soloAt, mark_solo_run) holds the Mac at most this long: solo_hold
 LOAD_ASK_TITLES = ("CHECKS_FAILING", "BUILDER_BLOCKED", "REVIEW_ESCALATED")
 QUIET_PREFIX = "waiting on a quiet machine"  # a lane asks it on purpose
@@ -14586,7 +14587,7 @@ def quiet_to_solo(root, job) -> bool:
         live = find(b, job["id"])
         if not str(live.get("reason") or "").startswith(STALL + QUIET_CHECK_WAIT):
             return False
-        live.update(reason=reason, loadSolo=1)
+        live.update(reason=reason, loadSolo=1, soloSince=now())
     job["reason"] = reason
     return True
 
