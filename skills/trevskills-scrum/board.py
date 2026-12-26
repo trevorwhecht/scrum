@@ -9763,6 +9763,24 @@ def primary_account(now):
     return min(accounts(), key=at).name  # min keeps the first of equal keys
 
 
+def pace_behind(now) -> bool:
+    """True while the primary account's week is PACE_LEAD_PCT points or more ahead of its used % (job 3173): its
+    usage.json is at most USAGE_STALE_SECS old, its seven_day window has a numeric used_percentage and a resets_at after
+    `now`, and it is not limited. Anything missing or malformed is False."""
+    primary = primary_account(now)
+    if limited_until(primary, now):
+        return False
+    usage = read_usage(primary) or {}
+    at, limits = usage.get("written_at"), usage.get("rate_limits")
+    if not is_num(at) or now - at > USAGE_STALE_SECS or not isinstance(limits, dict):
+        return False
+    w = limits.get("seven_day")
+    if not (isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at"))
+            and w["resets_at"] > now):
+        return False
+    return elapsed_pct("seven_day", w["resets_at"], now) - w["used_percentage"] >= PACE_LEAD_PCT
+
+
 def account_reserve(acc, now):
     """The (5h, 7d) reserve that holds the account now: PRIMARY_RESERVE's (None when unlisted) for primary_account,
     else acc.reserve."""
