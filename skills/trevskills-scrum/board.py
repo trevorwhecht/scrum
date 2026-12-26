@@ -14650,22 +14650,25 @@ def flight_wait_secs(job: dict) -> float | None:
     return time.time() - min(since) if since else None
 
 
-def finish_first(root=None, jobs=None) -> str | None:
-    """Why no automatic new claim (backlog next, a Run-all or BigBoy child, auto-continue, wake) may start in any
-    project now, or None (job 971: finish the task at hand first). Read across root's board (`jobs` when given: the
+def finish_first(root=None, jobs=None, light=False) -> str | None:
+    """Why no automatic new claim (backlog next, a Run-all or BigBoy child, auto-continue, wake) may start now, or None
+    (job 971: finish the task at hand first). Read across root's board (`jobs` when given: the
     caller's locked copy) and every registered project's: a job held on the E2E, Check or Build queue (queue_waiting, or
     stalled on E2E_WAIT_REASON or CHECK_WAIT_REASON), else a hand-queued start still waiting (hand_queued, job 1454; not one queued over WAIT_CLAIM_SECS, job 1939),
     else a stalled job auto_resume restarts (resume_waits) that waits
     on the machine gate: spawn's gate queued its resume (queued_launch), or resume_gate refuses it. Paused and
     needs-human jobs never hold it (job 751); Trevor's clicks (Play, Resume, Run now) never ask it. Before those checks, a
-    solo run in flight or a job waiting for one (solo_hold, job 1361) holds it too."""
+    solo run in flight or a job waiting for one (solo_hold, job 1361) holds it too.
+    Job 3171: a queue or resume wait on another project's board (every board with no `root`) stops holding once its
+    flight_wait_secs is over FLIGHT_HOLD_SECS (an unreadable time still holds), and neither holds a `light` claim
+    (light_job) on any board. The solo and hand-queued-start holds apply to every claim."""
     if solo := solo_hold(root, jobs):
         return f"{FINISH_FIRST}: {solo}"
     here = Path(root).resolve() if root else None
     waiting, hand = [], None
 
     def flight_holds(scrum, job):  # job 3171: another project's wait stops holding once it is over FLIGHT_HOLD_SECS old
-        return scrum == here or (age := flight_wait_secs(job)) is None or age <= FLIGHT_HOLD_SECS
+        return not light and (scrum == here or (age := flight_wait_secs(job)) is None or age <= FLIGHT_HOLD_SECS)
     for scrum in dict.fromkeys(([here] if here else []) + [(p / "scrum").resolve() for p in projects().values()]):
         try:
             js = jobs if jobs is not None and scrum == here else read_board(scrum)["jobs"]
