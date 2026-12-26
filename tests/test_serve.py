@@ -16602,6 +16602,93 @@ class IdleClaimTest(unittest.TestCase):
             (self.root / "board.json").write_text(json.dumps({"jobs": jobs + [dep]}))
             self.assertEqual([j["id"] for j in s.held_work("ic", self.jobs())], want, reason)
 
+    def test_cpu_first_behind_pace_light_leads_across_projects(self):
+        """Job 3173: behind pace a pace-light candidate in a lower-ranked project starts ahead of every other one, and
+        among pace-light a Complex: yes job first; pace_behind is read once."""
+        s, b = self.serve, self.board
+        roots = {}
+        for name, jobs in (("a", [("001-code", False)]), ("b", [("001-plain", True), ("002-hard", True)])):
+            base = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, base, True)
+            (base / "scrum" / "jobs").mkdir(parents=True)
+            rows = []
+            for i, (job_id, light) in enumerate(jobs):
+                d = base / "scrum" / "jobs" / job_id
+                d.mkdir()
+                (d / "queue-gates.txt").write_text("cpu_load(400%)\n")
+                (d / "spec.md").write_text(f"# x\nComplex: {'yes' if job_id == '002-hard' else 'no'}\n## Likely files\n"
+                                           f"- `{'a.md' if light else 'src/a.py'}`\n")
+                rows.append({"id": job_id, "stage": "spec", "play_queued": f"2026-01-0{i + 1}",
+                             "queued_launch": {"action": "start", "prompt": "p", "stage": "spec"}})
+            (base / "scrum" / "board.json").write_text(json.dumps({"jobs": rows}))
+            roots[name] = base
+        for behind, want in ((True, ("b", "002-hard")), (False, ("a", "001-code"))):
+            with self.subTest(behind=behind), mock.patch.object(b, "projects", return_value=roots), \
+                    mock.patch.object(b, "ram_room", return_value=1), \
+                    mock.patch.object(b, "pace_behind", return_value=behind) as pace:
+                self.assertEqual(tuple(s.cpu_first()), want)
+                self.assertEqual(pace.call_count, 1)
+
+    def test_cpu_first_hand_queued_still_leads_behind_pace(self):
+        s, b = self.serve, self.board
+        base = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, base, True)
+        rows = []
+        for job_id, files, extra in (("001-docs", "a.md", {}), ("002-hand", "src/a.py", {"started_by": "hand"})):
+            d = base / "scrum" / "jobs" / job_id
+            d.mkdir(parents=True)
+            (d / "queue-gates.txt").write_text("cpu_load(400%)\n")
+            (d / "spec.md").write_text(f"# x\n## Likely files\n- `{files}`\n")
+            rows.append({"id": job_id, "stage": "spec", "play_queued": "2026-01-01",
+                         "queued_launch": {"action": "start", "prompt": "p", "stage": "spec"}, **extra})
+        (base / "scrum" / "board.json").write_text(json.dumps({"jobs": rows}))
+        with mock.patch.object(b, "projects", return_value={"a": base}), mock.patch.object(b, "ram_room", return_value=1), \
+                mock.patch.object(b, "pace_behind", return_value=True):
+            self.assertEqual(tuple(s.cpu_first()), ("a", "002-hand"))
+
+    def test_held_order_behind_pace_light_then_complex_first(self):
+        s = self.serve
+        self.write(kids={"002-code": ["c.py"], "003-docs": ["a.md"], "004-hard": ["b.md"]})
+        (self.root / "jobs" / "004-hard" / "spec.md").write_text("# x\nComplex: yes\n## Likely files\n- `b.md`\n")
+        queued = {"action": "start", "prompt": "p", "stage": "spec"}
+        jobs = [{"id": "002-code", "queued_launch": queued, "play_queued": "2026-01-01"},
+                {"id": "003-docs", "play_queued": "2026-01-02"}, {"id": "004-hard", "play_queued": "2026-01-03"}]
+
+        def order(**kw):
+            return [j["id"] for j in sorted(jobs, key=lambda j: s.held_order(self.root, j, **kw))]
+        self.assertEqual(order(behind=True), ["004-hard", "003-docs", "002-code"])
+        self.assertEqual(order(), ["002-code", "003-docs", "004-hard"])
+
+    def test_idle_claim_behind_pace_picks_complex_light_first(self):
+        self.write(kids={"002-code": ["c.py"], "003-docs": ["a.md"], "004-hard": ["b.md", "d.md"]})
+        (self.root / "jobs" / "004-hard" / "spec.md").write_text(
+            "# x\nComplex: yes\n## Likely files\n- `b.md`\n- `d.md`\n")
+        for behind, want in ((True, "004-hard"), (False, "002-code")):
+            with self.subTest(behind=behind):
+                self.pace(behind=behind, cpu="1")
+                self.serve.IDLE_SINCE.clear()
+                got, spawn = self.claim()
+                self.assertEqual(self.started(spawn), [(want, "start", True)])
+                self.write(kids={"002-code": ["c.py"], "003-docs": ["a.md"], "004-hard": ["b.md", "d.md"]})
+
+    def test_idle_claim_behind_pace_cpu_first_code_head_does_not_lead_light(self):
+        self.mixed()
+        self.pace(cpu="1")
+        with mock.patch.object(self.serve, "cpu_first", return_value=("ic", "002-code")):
+            got, spawn = self.claim()
+        self.assertEqual(self.started(spawn), [("003-docs", "start", True)])
+
+    def test_play_queue_tick_behind_pace_starts_light_first(self):
+        s = self.serve
+        launch = {"action": "start", "prompt": "p", "stage": "spec"}
+        self.write({"id": "005-code", "stage": "spec", "play_queued": "2026-01-01", "queued_launch": launch},
+                   {"id": "006-docs", "stage": "spec", "play_queued": "2026-01-02", "queued_launch": launch}, kids={})
+        self.files("005-code", ["c.py"]); self.files("006-docs", ["a.md"])
+        for behind, want in ((True, ["006-docs", "005-code"]), (False, ["005-code", "006-docs"])):
+            with self.subTest(behind=behind):
+                self.pace(behind=behind, cpu="1")
+                with mock.patch.object(s, "launch_queued", return_value="gated") as launched:
+                    s.play_queue_tick("ic", self.root, self.jobs())
+                self.assertEqual([c.args[2]["id"] for c in launched.call_args_list], want)
+
     def test_idle_claim_claims_the_cpu_first_head(self):
         """Job 1222: a light waiting child at the head of cpu_first (a current vm_pressure hold) is claimed even when
         another held child has fewer Likely files, so the head is never a job no path starts."""
@@ -16618,6 +16705,173 @@ class IdleClaimTest(unittest.TestCase):
             got, spawn = self.claim()
         self.assertIs(got, True)
         self.assertEqual(self.started(spawn), [("002-big", "start", True)])
+
+    def pace(self, behind=True, cpu="400", busy=None):
+        """This Mac behind pace (or not), at `cpu` percent load, no Jev call."""
+        for name, value in (("pace_behind", behind), ("tag_low_cpu", False), ("ram_room", 5)):
+            patch = mock.patch.object(self.board, name, return_value=value)
+            patch.start(); self.addCleanup(patch.stop)
+        env = mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT=cpu, **({"SCRUM_CPU_BUSY_PCT": busy} if busy else {}))
+        env.start(); self.addCleanup(env.stop)
+
+    def mixed(self):
+        """A standard code child (fewest files, lowest id: BASE picks it) and a docs-only child, which is pace-light."""
+        self.write(kids={"002-code": ["c.py"], "003-docs": ["a.md"]})
+
+    def gates(self, job_id):
+        path = self.root / "jobs" / job_id / "queue-gates.txt"
+        return path.read_text() if path.exists() else ""
+
+    def test_idle_claim_behind_pace_starts_light_past_cpu(self):
+        for cpu, busy, head in (("400", None, "cpu_load"), ("600", None, "cpu_load"), ("1", "95", "cpu_busy")):
+            with self.subTest(cpu=cpu, busy=busy):
+                self.mixed()
+                (self.root / "jobs" / "002-code" / "queue-gates.txt").unlink(missing_ok=True)
+                self.serve.IDLE_SINCE.clear()
+                self.pace(cpu=cpu, busy=busy)
+                got, spawn = self.claim()
+                self.assertEqual((got, self.started(spawn)), (True, [("003-docs", "start", True)]))
+                self.assertIs(spawn.call_args.kwargs.get("pace_light"), True)
+                self.assertEqual((self.stage("002-code"), self.stage("003-docs")), ("waiting", "spec"))
+                self.assertTrue(self.gates("002-code").startswith(head), self.gates("002-code"))
+
+    def test_idle_claim_behind_pace_starts_queued_light_launch_past_cpu(self):
+        launch = {"action": "review", "prompt": "/trevskills-scrum review 005-q", "stage": "review"}
+        self.write({"id": "005-q", "stage": "review", "play_queued": self.board.now(), "queued_launch": launch}, kids={})
+        (self.root / "jobs" / "005-q").mkdir(exist_ok=True)
+        self.pace(cpu="600")
+        got, spawn = self.claim()
+        self.assertEqual((got, spawn.call_args.args[2], spawn.call_args.kwargs.get("pace_light")), (True, "005-q", True))
+
+    def test_idle_claim_on_pace_holds_light_at_cpu(self):
+        self.mixed()
+        self.pace(behind=False)
+        got, spawn = self.claim()
+        self.assertEqual((got, spawn.call_args_list, self.stage("002-code"), self.stage("003-docs")),
+                         (False, [], "waiting", "waiting"))
+
+    def test_idle_claim_behind_pace_keeps_memory_disk_and_session_limits(self):
+        limits = (("free RAM", {"env": {"SCRUM_FREE_RAM": "14"}}),
+                  ("memory pressure", {"env": {"SCRUM_VM_PRESSURE": "4"}}),
+                  ("swap", {"env": {"SCRUM_SWAP_PCT": "30", "SCRUM_FREE_RAM": "30"}}),
+                  ("disk", {"env": {"SCRUM_FREE_DISK_GB": "6.2"}}),
+                  ("sessions", {"live": self.board.MAX_SESSIONS}),
+                  ("ram room", {"room": 0}))
+        self.pace()
+        for name, limit in limits:
+            with self.subTest(name):
+                self.mixed()
+                self.serve.IDLE_SINCE.clear()
+                with mock.patch.dict(os.environ, limit.get("env", {})), \
+                        mock.patch.object(self.board, "live_sessions", return_value=limit.get("live", 0)), \
+                        mock.patch.object(self.board, "ram_room", return_value=limit.get("room", 5)):
+                    got, spawn = self.claim()
+                self.assertEqual((got, spawn.call_args_list, self.stage("003-docs")), (False, [], "waiting"))
+
+    def tick_budget(self, budget, why):
+        """The serve globals as watchdog_tick leaves them after a `why` machine refusal with `budget` sessions of room."""
+        s = self.serve
+        self.addCleanup(setattr, s, "RESUME_ROOM", None)
+        self.addCleanup(setattr, s, "CPU_ROOM", None)
+        s.RESUME_ROOM, s.CPU_ROOM = budget, None
+        s.zero_room(why)
+
+    def test_idle_claim_behind_pace_spends_the_budget_a_cpu_refusal_left(self):
+        cpu = "CPU load 400% of 8 cores (> 300%)"
+        self.write(kids={"003-docs": ["a.md"], "004-docs": ["b.md"]})
+        self.pace()
+        self.tick_budget(1, cpu)
+        self.serve.zero_room(cpu)  # a later CPU refusal keeps the budget
+        got, spawn = self.claim()
+        self.assertEqual((got, self.started(spawn)), (True, [("003-docs", "start", True)]))
+        got, spawn = self.claim()
+        self.assertEqual((got, spawn.call_args_list, self.stage("004-docs")), (False, [], "waiting"))
+
+    def test_zero_room_keeps_the_budget_only_for_a_cpu_refusal(self):
+        s = self.serve
+        for first, second, kept in (("CPU load 400% of 8 cores (> 300%)", None, 2), ("CPU busy 95% (> 90%)", None, 2),
+                                    ("free RAM 14% (< 20%)", None, 0), ("CPU load 400% of 8 cores (> 300%)", "solo", 0),
+                                    ("free RAM 14% (< 20%)", "CPU load 400% of 8 cores (> 300%)", 0)):
+            with self.subTest(first=first, second=second):
+                self.tick_budget(2, first)
+                if second:
+                    s.zero_room(second)
+                self.assertEqual((s.RESUME_ROOM, s.CPU_ROOM or 0), (0, kept))
+                self.assertIs(s.take_room(), False)
+                self.assertIs(s.take_room(pace_light=True), bool(kept))
+        s.RESUME_ROOM = None
+        s.zero_room("free RAM 14% (< 20%)")
+        self.assertIsNone(s.RESUME_ROOM, "outside a tick there is no budget to zero")
+
+    def test_watchdog_tick_behind_pace_starts_light_past_cpu(self):
+        s = self.serve
+        self.mixed()
+        self.pace()
+        with mock.patch.object(self.board, "projects", return_value={"ic": self.repo}), \
+                mock.patch.object(self.board, "cmd_watchdog", return_value=[]), \
+                mock.patch.object(self.board, "live_sessions", return_value=0), \
+                mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn, \
+                mock.patch.object(s, "sweep_parents"), mock.patch.object(s, "e2e_full_tick"), \
+                mock.patch.object(s, "auto_continue_tick"), mock.patch.object(s, "terminal_batch_tick"):
+            s.watchdog_tick()
+            for t in list(s.WINDOW_TICK_THREADS): t.join(30)
+        self.assertEqual([c.args[2:4] for c in spawn.call_args_list], [("003-docs", "start")])
+
+    def test_idle_claim_behind_pace_no_light_work_starts_nothing(self):
+        (self.root / "backlog.md").write_text("# Backlog\n\n- [ ] Summarise the pricing research\n")
+        for kids in ({"002-code": ["c.py"], "003-code": ["d.py"]}, {}):
+            with self.subTest(kids=list(kids)):
+                self.write(kids=kids)
+                self.pace()
+                self.serve.IDLE_SINCE.clear()
+                before = (self.root / "board.json").read_bytes(), (self.root / "backlog.md").read_bytes()
+                got, spawn = self.claim()
+                self.assertEqual((got, spawn.call_count), (False, 0))
+                self.assertEqual(((self.root / "board.json").read_bytes(), (self.root / "backlog.md").read_bytes()), before)
+
+    def test_idle_claim_pace_pass_is_reread_each_run(self):
+        self.mixed()
+        (self.root / "jobs" / "003-docs" / "queue-gates.txt").write_text("cpu_load(400%)\n")
+        self.pace()
+        got, spawn = self.claim()
+        self.assertEqual((got, self.started(spawn)), (True, [("003-docs", "start", True)]))
+        self.write(kids={"004-docs": ["b.md"]})
+        self.serve.IDLE_SINCE.clear()
+        with mock.patch.object(self.board, "pace_behind", return_value=False):
+            got, spawn = self.claim()
+        self.assertEqual((got, spawn.call_args_list, self.stage("004-docs")), (False, [], "waiting"))
+
+    def test_idle_claim_behind_pace_asks_low_cpu_for_one_unknown_job_off_the_tick(self):
+        self.write(kids={"002-code": ["c.py"], "003-docs": ["a.md"], "004-code": ["d.py"]})
+        self.pace()
+        asked, done = [], threading.Event()
+
+        def ask(root, job_id):
+            asked.append((job_id, threading.current_thread() is threading.main_thread()))
+            done.set()
+            return False
+        with mock.patch.object(self.board, "tag_low_cpu", side_effect=ask):
+            self.claim()
+            self.assertTrue(done.wait(30))
+            for t in list(self.serve.LOW_CPU_THREADS): t.join(30)
+        self.assertEqual(asked, [("002-code", False)])
+
+    def test_spawn_pace_light_passes_every_cpu_gate(self):
+        self.write(kids={"003-docs": ["a.md"]})
+        for pace_light in (True, False):
+            with self.subTest(pace_light=pace_light):
+                (self.root / "jobs" / "003-docs" / "queue-gates.txt").unlink(missing_ok=True)
+                with mock.patch.dict(self.serve.RUNS, {}, clear=True), \
+                        mock.patch.object(self.board, "ram_room", return_value=1), \
+                        mock.patch.object(self.board, "cpu_load_pct", return_value=600.0), \
+                        mock.patch.object(self.serve, "cpu_first", return_value=("other", "999-held")), \
+                        mock.patch.object(self.board, "spawn", return_value=(mock.Mock(), "runs/a.log")) as launch:
+                    got = self.serve.spawn("ic", self.root, "003-docs", "start", "/p", idle=True,
+                                           **({"pace_light": True} if pace_light else {}))
+                self.assertEqual(got, "runs/a.log" if pace_light else None)
+                self.assertEqual(self.gates("003-docs"), "" if pace_light else "cpu_load(600%)\n")
+                if pace_light:
+                    self.assertIs(launch.call_args.kwargs.get("pace_light"), True)
 
     def test_idle_claim_holds_at_hot_load(self):
         """Job 899: idle_claim re-reads CPU load right before claiming; over MAX_LAUNCH_CPU_LOAD_PCT the held job stays

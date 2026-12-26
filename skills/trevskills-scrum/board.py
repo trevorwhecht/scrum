@@ -11567,7 +11567,7 @@ def untimed(_name, fn, *args, **kw):
 
 
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,
-              specs_done=False, timed=None):
+              specs_done=False, timed=None, pace_light=False):
     """Claim (stage -> spec) every waiting child that may start now, under the lock, so no child starts twice.
     While child_specs_pending(parent) (BigBoy step 2 writing the child specs, job 1275) it claims nothing and leaves
     the parent, as for a paused one; `specs_done` (step 3's `ready --specs-done`, never serve.py) first drops the mark.
@@ -11642,7 +11642,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                                            and reason.startswith((WAITING_ON, MACHINE_WAIT))))
         go = not held and (parent["stage"] == "running" or legacy)
         # checked once: a machine-wide state, so it gates the whole call
-        machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True)  # a shop claim runs off this Mac
+        machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True,
+                                                    **({"pace_light": True} if pace_light and only else {}))  # a shop claim runs off this Mac
         light_hold, lights = None, set()  # job 3171: a finish_first hold that only these light children pass
         if go and not shop and not manual and not machine:  # job 971: work in flight finishes before new claims
             machine = timed("cmd_ready.finish_first", finish_first, root, board["jobs"]) or False
@@ -17022,7 +17023,8 @@ UNUSED_TOOLS = ("ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents")
 
 def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags=("--permission-mode", "acceptEdits"),
           model: str | None = None, account: str | None = None, nice: int = SESSION_NICE,
-          caller: int | None = None, hot_hold: bool = True, now_task: bool = False) -> tuple[subprocess.Popen, str]:
+          caller: int | None = None, hot_hold: bool = True, now_task: bool = False,
+          pace_light: bool = False) -> tuple[subprocess.Popen, str]:
     """Start `claude -p <prompt> <flags>` in the repo, detached, logging to scrum/runs/, and set the job's runlog and account.
     A job on the board whose session reads alive (session_alive_fn, ps unreadable counting as alive) launches nothing:
     LiveSession (a SystemExit) names it. `caller` (`B spawn`'s caller_claude_pid) is left out of that scan, so the job's
@@ -17063,7 +17065,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         pid = job.get("pid") if job.get("pid") != caller else None  # the caller's own pid is not the live one
         raise LiveSession(f"job {job_id} already has a live session (pid {pid or 'unknown'})")
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") \
-            and (why := hand_hold(root, now_task=now_task) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
+            and (why := hand_hold(root, now_task=now_task or pace_light) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
         then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else
                 "the shop Mac takes it when a worker has room, else it starts here once this Mac's guard clears")
