@@ -21303,11 +21303,13 @@ class MigrationOrderTest(ScratchBoardCase):
         self.assertIn("fetch", out["why"])
 
     def test_fix_renames_updates_references_and_commits(self):
-        wt = self.make(extra={"docs/n.md": "see 20290101000000_mine\n"})
+        wt = self.make(extra={"docs/n.md": "see 20290101000000_mine\n",
+                              "prisma/migrations/20290101000000_mine/migration.sql": "-- 20290101000000_mine\n"})
         out = self.run_order(fix=True)
         self.assertEqual(out, {"ok": True, "renamed": {"20290101000000_mine": "20300101000001_mine"}})
         self.assertEqual(self.folders(wt), ["20280101000000_first", "20300101000001_mine"])
         self.assertEqual((wt / "docs" / "n.md").read_text(), "see 20300101000001_mine\n")
+        self.assertEqual((wt / "prisma/migrations/20300101000001_mine/migration.sql").read_text(), "-- 20300101000001_mine\n")
         self.assertEqual(self.git(wt, "status", "--porcelain"), "")
         self.assertEqual(self.run_order(), {"ok": True})
 
@@ -21317,7 +21319,7 @@ class MigrationOrderTest(ScratchBoardCase):
         self.assertEqual(out["renamed"], {"20290101000000_one": "20300101000001_one", "20300101000000_two": "20300101000002_two"})
 
     def test_fix_refuses_applied_marker(self):
-        for marker in ("migrated.md", "dev-migrated.md", "prod-migrate-started.md"):
+        for marker in ("migrated.md", "dev-migrated.md"):
             with self.subTest(marker):
                 self.tearDown_repos()
                 wt = self.make()
@@ -21327,6 +21329,16 @@ class MigrationOrderTest(ScratchBoardCase):
                 self.assertIn(marker, out["why"])
                 self.assertIn("20290101000000_mine", self.folders(wt))
                 (self.root / "jobs" / "010-me" / marker).unlink()
+
+    def test_fix_renames_after_migrate_started(self):
+        """The behind-main merge runs --fix after Migrate step 1 wrote prod-migrate-started.md; only dev decides."""
+        wt = self.make()
+        (self.root / "jobs" / "010-me" / "prod-migrate-started.md").write_text("x")
+        out = self.run_order(fix=True, state="held")
+        self.assertEqual(out["ok"], False)
+        self.assertIn("20290101000000_mine", self.folders(wt))
+        self.assertEqual(self.run_order(fix=True), {"ok": True, "renamed": {"20290101000000_mine": "20300101000001_mine"}})
+        self.assertEqual(self.folders(wt), ["20280101000000_first", "20300101000001_mine"])
 
     def tearDown_repos(self):
         for name in ("origin.git", "other", "wt"):

@@ -37,8 +37,8 @@
                                    fetch origin; print {"ok": true}, or {"ok": false, "why", "stale", "newest"} and exit 1
                                    when a prisma/migrations folder the branch adds does not sort after the newest one on
                                    the base branch. --fix renames it (git mv), updates the branch's files and commits,
-                                   printing {"ok": true, "renamed"}; never when migrated.md, dev-migrated.md or
-                                   prod-migrate-started.md exists or dev's _prisma_migrations holds it or is unreadable
+                                   printing {"ok": true, "renamed"}; never when migrated.md or dev-migrated.md
+                                   exists or dev's _prisma_migrations holds it or is unreadable
   board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
                                    attachments/stray-<time>-<id>.patch (`-2`, `-3` when taken), undo it there and backlog a --top simple item to
                                    apply it; print CLEAN, WAIT <file> (edited within 30 min), HEALED <patch> <item id>
@@ -12467,7 +12467,8 @@ def dev_migration_state(wt, folders, timeout=120) -> str:
     return "held" if "scrum_migration_held" in (r.stdout or "") + (r.stderr or "") else "unreadable"
 
 
-APPLIED_MARKERS = ("migrated.md", "dev-migrated.md", "prod-migrate-started.md")
+# prod-migrate-started.md is not one: Migrate step 1 writes it before dev or prod is touched, and dev is migrated first
+APPLIED_MARKERS = ("migrated.md", "dev-migrated.md")
 
 
 def cmd_migration_order(root, job_id, fix=False) -> dict:
