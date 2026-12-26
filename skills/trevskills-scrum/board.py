@@ -5346,6 +5346,18 @@ def write_timing(root, digest_id, jobs):
 
 SIZE_REPORT_DAYS = 30
 SIZE_REPORT_SKIP_LANES = ("runall", "bigboy")
+SIZE_REPORT_TOP = 5
+# (name, pattern) for the ask's first 200 characters; the first match is the job's task type
+TASK_TYPES = tuple((name, re.compile(pattern, re.I | re.S)) for name, pattern in (
+    ("label printing", r"\A(?=.*\b(?:re)?print(?:s|ed|ing)?\b).*\blabels?\b"),
+    ("saving a shop note", r"\bknowledge save\b|\bmixing (?:note|tip)s?\b|\bnotes only\b"),
+    ("film and print files", r"\bfilms?\b|\bgang sheets?\b|\bvectorcraft\b"),
+    ("sending a text", r"\Atext\b|\A(?=.*\bsend(?:s|ing)?\b).*\b(?:imessage|text|sms)\b"),
+    ("order lookup", r"\b(?:open|look(?:ing)? up|lookup|find|check|show|pull(?:ing)? up)\b.*\borders?\b"),
+    ("music", r"\b(?:music|sonos|spotify|songs?|playlists?)\b"),
+    ("status question", r"\A(?:status|how long|when|what time|did|is|are|has|where)\b|\b(?:estimates?|eta)\b"),
+    ("job board changes", r"\blive board\b|\A(?=.*\bmove\b).*\bjobs?\b"),
+))
 
 
 def _size_report_boards():
@@ -5375,6 +5387,37 @@ def _median(values):
     """The median of the known values; None when there are none."""
     known = [v for v in values if v is not None]
     return statistics.median(known) if known else None
+
+
+def task_type(ask: str) -> str | None:
+    """The first TASK_TYPES name matching the ask's first 200 characters, else None."""
+    return next((name for name, pattern in TASK_TYPES if pattern.search(ask[:200])), None)
+
+
+def _size_ask(scrum, job_id) -> str:
+    """The job's feature.md without header lines, a leading `# `, `Lane: task.` and `Task, run right away:`."""
+    import task_size
+    try:
+        text = (scrum / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    head, *rest = re.split(r"(?=^## )", text, maxsplit=1, flags=re.M)
+    # a `Lane: ... — knowledge save. <the ask>` line carries the ask after its first sentence, so it stays
+    head = task_size.HEADER_LINE_RE.sub(lambda m: m[0] if re.match(r"Lane:.*\.\s+\S", m[0], re.I) else "", head)
+    body = re.sub(r"\A#\s+", "", (head + "".join(rest)).strip())
+    return re.sub(r"Lane: task\.|Task, run right away:", "", body, flags=re.I).strip()
+
+
+def _costliest(candidates) -> list[tuple]:
+    """(type, job count, median run, median tokens) for up to SIZE_REPORT_TOP types of the (type, run, tokens)
+    candidates, by total tokens, then total run time, then name."""
+    by_type = {}
+    for kind, run, tokens in candidates:
+        by_type.setdefault(kind, []).append((run, tokens))
+    ranked_types = sorted(by_type, key=lambda k: (-sum(t or 0 for _, t in by_type[k]),
+                                                  -sum(r or 0 for r, _ in by_type[k]), k))
+    return [(k, len(by_type[k]), _median(r for r, _ in by_type[k]), _median(t for _, t in by_type[k]))
+            for k in ranked_types[:SIZE_REPORT_TOP]]
 
 
 def _split_date(split: str | None, boards):
@@ -5416,6 +5459,7 @@ def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, 
     later = lambda day: cut is not None and day is not None and day >= cut
     costs = cost_by_job(transcript_tokens(since, now))
     rows = []  # (size, after the split?, wait secs, run secs, tokens)
+    candidates = []  # (task type, run secs, tokens) of the quick and build jobs with no PR that no script matches
     for name, scrum, jobs in boards:
         stalls, waits, human, queue = _question_spans(scrum, jobs)
         for job_id, job in jobs.items():
@@ -5428,7 +5472,12 @@ def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, 
             wait = secs["queue"]
             run = None if secs["wall"] is None or wait is None else max(secs["wall"] - wait - (secs["human"] or 0), 0)
             tokens = costs.get(name, {}).get(job_id, (None, 0))[0]
-            rows.append((task_size.job_size(scrum, job_id), later(_job_date(scrum, job_id, job)), wait, run, tokens))
+            size = task_size.job_size(scrum, job_id)
+            rows.append((size, later(_job_date(scrum, job_id, job)), wait, run, tokens))
+            if size != "direct" and not job.get("pr"):
+                ask = _size_ask(scrum, job_id)
+                if task_size.match_direct(ask) is None and (kind := task_type(ask)):
+                    candidates.append((kind, run, tokens))
         for line in _json_lines(scrum / "direct-runs.jsonl"):
             at, seconds = _epoch(line.get("at")), line.get("seconds")
             if line.get("ok") is False or at is None or at < since or not is_num(seconds):
@@ -5442,6 +5491,10 @@ def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, 
         for label, at, show in (("median wait", 2, _size_duration), ("median run", 3, _size_duration),
                                 ("median tokens", 4, _size_tokens)):
             lines.append(f"  {label:<14}" + "".join(f"{show(_median([r[at] for r in c])):>12}" for c in cols))
+    top = _costliest(candidates)
+    lines += ["", "Costliest for the least work:"]
+    lines += [f"  {kind}: {n} job{'' if n == 1 else 's'}, median run {_size_duration(run)}, "
+              f"median tokens {_size_tokens(tokens)}" for kind, n, run, tokens in top] or ["  none"]
     return "\n".join(lines)
 
 

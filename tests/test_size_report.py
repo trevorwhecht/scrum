@@ -222,5 +222,67 @@ class SplitTest(Base):
                 self.assertEqual(str(e.exception), "size-report: --split must be YYYY-MM-DD, got " + repr(bad))
 
 
+class TypeTest(Base):
+    def listed(self, out):
+        lines = out.splitlines()
+        rest = lines[lines.index("Costliest for the least work:") + 1:]
+        return [line.strip() for line in rest if line.startswith("  ")]
+
+    def test_task_types(self):
+        cases = (
+            ("label printing", "Reprint the shipping label for the blue hoodies"),
+            ("label printing", "Print two labels for the ink shelf"),
+            ("saving a shop note", "Lane: simple \u2014 knowledge save. Red ink needs a second flash"),
+            ("saving a shop note", "Mixing tip: stir the base first"),
+            ("film and print files", "Make the gang sheet for Friday"),
+            ("film and print files", "VectorCraft the logo"),
+            ("sending a text", "Send Sam a text that the shirts are ready"),
+            ("sending a text", "Task, run right away: text Sam that we are closed"),
+            ("sending a text", "# Lane: task. Send this with iMessage to Sam"),
+            ("order lookup", "Pull up the Hernandez order"),
+            ("order lookup", "Size: quick\nLane: task\nCan you find that order from May"),
+            ("music", "Put on a Spotify playlist in the shop and keep it going"),
+            ("status question", "How long until the dryer is free"),
+            ("status question", "Give me an ETA on the banners"),
+            ("job board changes", "Put the hats on the live board"),
+            ("job board changes", "Move the Smith job to Friday"),
+            (None, "Sweep the floor"),
+            (None, "Fix the text on the page"),
+            (None, "Sweep the floor " * 14 + "then play music"),
+        )
+        for n, (kind, ask) in enumerate(cases):
+            with self.subTest(ask=ask):
+                self.boards["alpha"] = []
+                self.job(f"{n}-t", "Size: build\n" + ask if "Size:" not in ask else ask)
+                got = self.listed(self.report())
+                self.assertEqual(got, ["none"] if kind is None else [kind + ": 1 job, median run -, median tokens -"])
+
+    def test_types_exclude_pr_registry_match_and_direct(self):
+        self.job("1-a", "Size: build\nCheck the order for Sam", pr="https://x/pull/1")
+        self.job("2-b", "Size: build\nopen order 560")
+        self.job("3-c", "Size: direct\nCheck the order for Sam")
+        self.job("4-d", "Size: quick\nCheck the order for Sam", stage="spec")
+        self.assertEqual(self.listed(self.report()), ["none"])
+        self.job("5-e", "Size: quick\nCheck the order for Sam", wait=60, run=120, tokens=1500)
+        self.assertEqual(self.listed(self.report()),
+                         ["order lookup: 1 job, median run 2m, median tokens 1,500"])
+
+    def test_type_ranking_and_top_five(self):
+        self.add_project("beta")
+        self.job("1-a", "Play some music tonight please", wait=1, run=60, tokens=100)
+        self.job("2-b", "Put a song on", project="beta", wait=1, run=60, tokens=900)
+        self.job("3-c", "Mixing tip: stir", wait=1, run=600, tokens=500)
+        self.job("4-d", "Make the gang sheet", wait=1, run=30, tokens=500)
+        self.job("5-e", "Print the label", wait=1, run=30, tokens=500)
+        self.job("6-f", "Put it on the live board", wait=1, run=10, tokens=20)
+        self.job("7-g", "How long is the queue", wait=1, run=900)
+        self.assertEqual(self.listed(self.report()), [
+            "music: 2 jobs, median run 1m, median tokens 500",
+            "saving a shop note: 1 job, median run 10m, median tokens 500",
+            "film and print files: 1 job, median run 30s, median tokens 500",
+            "label printing: 1 job, median run 30s, median tokens 500",
+            "job board changes: 1 job, median run 10s, median tokens 20"])
+
+
 if __name__ == "__main__":
     unittest.main()
