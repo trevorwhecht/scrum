@@ -4574,7 +4574,8 @@ def offload_skip_log(project, repo, reason, now):
     """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason, and
     once a day for `project is not offloadable` and for every api credit spent, expired or unknown with the cloud
     credit unknown. pick_route's dollar amounts and dispatched count move as jobs start
-    and settle, so they do not make a new reason. The last-logged times are kept in offload-skips.json beside
+    and settle, and the `; held jobs left: ...` list (job 3086) changes as held jobs change, so none of them makes a new reason
+    (the logged reason keeps the list; only the dedupe key is cut at it). The last-logged times are kept in offload-skips.json beside
     processes.log (read while OFFLOAD_SKIP_LOGGED is empty, as after a restart; rewritten with each line, entries a
     day old or more dropped). A missing or bad file counts as empty; a failed write only prints. Under unittest the
     real default file is never read or written."""
@@ -4586,7 +4587,7 @@ def offload_skip_log(project, repo, reason, now):
             OFFLOAD_SKIP_LOGGED.update({(p, r): t for p, r, t in json.loads(path.read_text()) if board.is_num(t)})
         except (OSError, ValueError, TypeError):
             pass
-    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, "")))
+    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, "").split("; held jobs left: ")[0]))
     every = (OFFLOAD_SKIP_DAY if "project is not offloadable" in reason
              or OFFLOAD_CREDIT_OUT_RE.match(reason.replace(OFFLOAD_WORKER_PREFIX, "")) else OFFLOAD_SKIP_EVERY)
     if now - OFFLOAD_SKIP_LOGGED.get(key, -every) < every:
@@ -10019,6 +10020,11 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
         own = (path.name in ("signin-alert.json", "free-reset-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         own = own or key.startswith("stvsent:")  # starved_alert: its own episode
+        if key == "dsent" and isinstance(cur, dict):  # job 3256: the last disk text's time and reading outlive the episode and a late send
+            extra = {"ldsent": now, **({"ldfree": cur["dfree"]} if board.is_num(cur.get("dfree")) else {})}
+            live = board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR
+            stuck_write_to(path, {**cur, **extra, **({key: now} if live else {})}, cur)
+            return
         if isinstance(cur, dict) and (key == "isent" or own or key == "usent" or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
             stuck_write_to(path, {**cur, key: now, **({"lsent": now, "lkind": kind} if kind else {}), **({"lusent": now} if key == "usent" else {})}, cur)
 
@@ -10255,7 +10261,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         state = {"held": held, "clear": clear, "sent": sent}
         state.update({k: v for k, v in (("idle", idle), ("isent", isent), ("uheld", uheld or None), ("uclear", uclear or None),
                                         ("usent", usent)) if v is not None})
-        state.update({k: old[k] for k in ("dlow", "dclear", "dsent", "lsent", "lkind", "lusent") if k in old})  # disk_alert_tick's keys
+        state.update({k: old[k] for k in ("dlow", "dclear", "dsent", "dfree", "ldsent", "ldfree", "lsent", "lkind", "lusent") if k in old})  # disk_alert_tick's keys
         state.update({k: v for k, v in old.items() if k.startswith("stv")})  # starved_alert's keys
         stuck_write_to(path, state, old)
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
@@ -10422,7 +10428,11 @@ def disk_alert_tick(now: float, send=None, background=None) -> str | None:
     in a row, capped), `dclear` (clear pulses in a row, capped at STUCK_ALERT_CLEAR) and `dsent` live in stuck-alert.json
     beside the stuck keys, written under STUCK_LOCK (stuck_write_to); STUCK_ALERT_CLEAR clear pulses end the episode and
     drop `dsent`. `dsent` is written only after a send exits 0 (stuck_deliver key="dsent"), so a failed text is retried
-    on the next low pulse. The text names largest_process and never starts `<word>:`. An unreadable disk is no pulse
+    on the next low pulse. Job 3256: `ldsent` (the last text's time) and `ldfree` (its free GB) are written by stuck_mark
+    with it, even when the episode ended while the send ran, and outlive the episode; `dfree` is the reading of the text
+    being sent, set here under STUCK_LOCK when it dispatches. A new episode texts only STUCK_ALERT_REPEAT_S or more after
+    `ldsent`, or when free is at least 1 GB under `ldfree`; a suppressed episode still low when the 3 h pass texts then.
+    Within one episode there is a single text. The text names largest_process and never starts `<word>:`. An unreadable disk is no pulse
     either way. Missing alert-to.txt or script: alert_dispatch's unsent path. Returns the text sent inline, else None."""
     repos = list(board.projects().values())
     free = board.free_disk_gb(repos[0]) if repos else None
@@ -10440,9 +10450,14 @@ def disk_alert_tick(now: float, send=None, background=None) -> str | None:
         state.update({"dlow": dlow, "dclear": dclear})
         if dsent is not None:
             state["dsent"] = dsent
-        stuck_write_to(path, state, old)
+        ldsent, ldfree = num("ldsent"), num("ldfree")
         busy = STUCK_SEND is not None and STUCK_SEND.is_alive()
-    if not (dlow >= DISK_ALERT_PULSES and dsent is None) or busy:
+        allowed = ldsent is None or now - ldsent >= STUCK_ALERT_REPEAT_S or ldfree is not None and free <= ldfree - 1
+        fire = dlow >= DISK_ALERT_PULSES and dsent is None and allowed and not busy
+        if fire:
+            state["dfree"] = free
+        stuck_write_to(path, state, old)
+    if not fire:
         return None
     big = largest_process()
     text = (f"This Mac's disk is nearly full: {free:.1f} GB free." + (f" Largest process: {big}." if big else "")
