@@ -138,6 +138,9 @@ def check(plan: dict, batch: dict, today: str) -> list[dict]:
         for i, fact in enumerate(facts, 1):
             try:
                 step = check_fact(fact if isinstance(fact, dict) else {}, note, today)
+                if step["do"] != "ask" and any(all(s[k] == step[k] for k in ("do", "file", "before", "after"))
+                                               and s["note"] != note["id"] for s in steps):
+                    step |= {"do": "already", "before": step["after"]}  # an earlier note of the batch files it
                 if step["do"] in ("job", "memory"):
                     said = note_queue.same(note_contradiction.split_line(step["after"])[1])
                     if said in homes:

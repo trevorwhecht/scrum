@@ -230,6 +230,14 @@ class FilingTest(FilingCase):
         self.assertEqual(self.status(), ["done", "done", "done"])
         self.assertIn("- Red ink: 2 passes\n", self.doc.read_text())  # only the job edits a repo
 
+    def test_two_notes_with_the_same_fact_file_it_once(self):
+        """A corrected note and its correction carry the same fact, so both close on one edit."""
+        self.batch("red ink flashes 30 s", "no, red ink flashes 40 s", "230 for halftones", "halftones on 230")
+        self.apply([self.detail()], [self.detail()], [self.new()], [self.new()])
+        self.assertIn("2 taught facts", self.jobs()[0]["title"])
+        self.assertEqual(sorted(r["action"] for r in self.log()), ["already had it", "already had it", "saved", "updated"])
+        self.assertEqual(self.status(), ["done"] * 4)
+
     def test_applied_twice_files_once(self):
         self.batch("red ink flashes 40 s")
         self.apply([self.detail()])
