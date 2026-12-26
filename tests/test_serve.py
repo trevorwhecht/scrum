@@ -10569,6 +10569,61 @@ class AutoResumeTest(unittest.TestCase):
         s.AUTO_RESUME["p/limit"] = [s.AUTO_RESUME_MAX, 0.0]
         self.assertEqual(self.sweep(), [], "capped")
 
+    def exited_job(self, log="session ended", **extra):
+        """A stalled Build job whose session exited, with a retry timer an earlier try left in the future (job 3171)."""
+        s = self.serve
+        s.AUTO_RESUME["p/exit"] = [1, time.time() + 1000]
+        (self.root / "runs" / "exit.log").write_text(log)
+        job = dict({"id": "exit", "stage": "build", "stalled": True, "runlog": "runs/exit.log",
+                    "reason": "stalled: session exited while the job was still in build."}, **extra)
+        self.jobs = [job]
+        return job
+
+    def exited_sweep(self, refusal=None, room=True, live=False):
+        s = self.serve
+        with mock.patch.object(s, "resume_job") as resume, mock.patch.object(s, "running", return_value=live), \
+                mock.patch.object(s, "resume_refusal", return_value=refusal), mock.patch.object(s, "take_room", return_value=room), \
+                mock.patch.object(s, "park_spent") as park:
+            busy = s.auto_resume("p", self.root, self.jobs)
+        return busy, [c.args[2]["id"] for c in resume.call_args_list], [c.args[1]["id"] for c in park.call_args_list]
+
+    def test_exited_session_resumes_past_a_pending_retry_timer(self):
+        self.exited_job()
+        self.assertEqual(self.exited_sweep(), (True, ["exit"], []))
+        for name, extra in (("another reason", {"reason": "stalled: no board update for 30 min and no live session"}),
+                            ("network error", {"log": "API Error: Unable to connect (ECONNRESET)"}),
+                            ("usage limit", {"log": "You've hit your limit \u00b7 resets 2am (America/Los_Angeles)"})):
+            with self.subTest(name):
+                self.serve.STALL_RESUMED.clear()
+                self.exited_job(**extra)
+                self.assertEqual(self.exited_sweep(), (False, [], []), "waits for its next try")
+
+    def test_exited_session_resume_keeps_pause_refusal_room_and_spent_limits(self):
+        s = self.serve
+        for name, extra in (("paused", {"paused": True}), ("needs-human", {"stage": "needs-human", "stalled": False}),
+                            ("ops", {"lane": "ops"}), ("task", {"lane": "task"}),
+                            ("manual simple", {"lane": "simple", "runlog": None})):
+            with self.subTest(name):
+                self.exited_job(**extra)
+                self.assertEqual(self.exited_sweep(), (False, [], []))
+        with self.subTest("running"):
+            self.exited_job()
+            self.assertEqual(self.exited_sweep(live=True), (False, [], []))
+        for name, kwargs, busy in (("refused", {"refusal": "claims are off"}, False), ("no room", {"room": False}, True)):
+            with self.subTest(name):
+                self.exited_job()
+                self.assertEqual(self.exited_sweep(**kwargs), (busy, [], []))
+                self.assertEqual((s.AUTO_RESUME["p/exit"][0], s.STALL_RESUMED), (1, set()), "no try spent")
+        with self.subTest("once per stage"):
+            self.exited_job()
+            s.STALL_RESUMED.add("p/exit/build")
+            self.assertEqual(self.exited_sweep()[1:], ([], ["exit"]))
+        with self.subTest("tries spent"):
+            s.STALL_RESUMED.clear()
+            self.exited_job()
+            s.AUTO_RESUME["p/exit"][0] = s.AUTO_RESUME_MAX
+            self.assertEqual(self.exited_sweep()[1:], ([], ["exit"]))
+
     def test_ops_auto_resume_never_resumes(self):
         """Job 1423: a stalled or needs-human lane=ops job is never resumed; a lane=standard job in the same state is."""
         s = self.serve

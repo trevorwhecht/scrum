@@ -4004,7 +4004,9 @@ def main_fetch_bg(root):
 def auto_resume(project, root, jobs):
     """Resume a stalled job only when its session died on the account's usage limit: right after the reset time
     that line names, else every 30 min; at most 12 tries per job. A job whose log ends on a network error resumes
-    at once and every 5 min, on the same try budget. A standalone job (no parent), or a Run-all/BigBoy child of a
+    at once and every 5 min, on the same try budget. A stall on an exited session (EXITED) resumes without waiting
+    for a retry timer an earlier try left, unless its log ends on a network error or names the usage limit (job 3171).
+    A standalone job (no parent), or a Run-all/BigBoy child of a
     running parent, stalled for any other reason is resumed once per stage; any other child stalled for another
     reason, or a job paused by Trevor, is left on the board. A refused restart costs nothing. A job held in its
     stage (limitResetAt) is resumed 120 s after that reset, under the same slot cap and try counter; a limit-killed
@@ -4249,7 +4251,10 @@ def auto_resume_pass(project, root, jobs, timed):
                 AUTO_RESUME[key] = [tries + 1, now]
                 timed("resume_job", resume_job, project, root, job, jobs)
             continue
-        if now < due:  # waits for its next try: holds no claim (job 1219)
+        # job 3171: an exited session does not wait out a retry timer, unless its log still names an outage or the usage limit
+        if now < due and not (str(job.get("reason") or "").startswith(board.STALL + EXITED.split("{")[0])
+                              and not timed("net_error", net_error, root, job) and not timed("limit_reset", limit_reset, root, job)[0]):
+            # waits for its next try: holds no claim (job 1219)
             continue
         hit, reset, fixed = timed("limit_reset", limit_reset, root, job)
         if not hit:
