@@ -841,6 +841,8 @@ def t_take_note(a):
     text, save = a.get("text"), a.get("save")
     if not isinstance(text, (str, type(None))) or not isinstance(save, (bool, type(None))):
         raise ToolError("text is a string and save is true or false")
+    if text and notes_mod().redact(text) != text:
+        raise ToolError("that note looks like it holds a password or key, so it was not saved; send it without the secret")
     if (text or "").strip():
         reply = note_queue.enqueue(text)["reply"] + (", and saving now" if save else "")
     elif save:

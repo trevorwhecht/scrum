@@ -782,6 +782,14 @@ class BridgeTest(unittest.TestCase):
                 self.assertTrue(self.take(**args)[0])
         self.assertFalse(folder.exists())
 
+    def test_take_note_refuses_a_secret(self):
+        folder = self.notes_folder()
+        error, said = self.take(text="the wifi password: hunter22", save=True)
+        self.assertTrue(error)
+        self.assertNotIn("hunter22", said)
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.take(text="The key colour is black, 2 screens"), (False, "queued"))
+
     def test_take_note_save_only(self):
         folder = self.notes_folder()
         self.assertEqual(self.take(save=True), (False, "saving what is queued now"))
