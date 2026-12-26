@@ -237,23 +237,6 @@ def decide(step, job, asked):
         return kind_of(f.read_text() if f.is_file() else "", asked)
     if step == "small-tweak":
         return small_tweak(job, asked)
-    stdin = sys.stdin.read().strip()
-    if step == "rank":
-        return rank_ticket(stdin, job.parent.parent, asked)
-    if step == "critical":
-        return critical_ticket(stdin, asked)
-    if step == "size":
-        return size_ticket(stdin, asked)
-    if step == "safe-pick":
-        return safe_pick(stdin, asked)
-    if step == "prod-error":
-        if not stdin:
-            return "-", "-", "real"
-        asked.append(q)
-        v, raw = jev.noul(stdin, q)
-        return q, raw, "real" if v >= cut else "handled"
-    if step == "promote":
-        return "-", stdin or "-", "opus"
     if step == "same-job":  # this job's feature.md against other live jobs' updated in the last 3 days
         f = job / "feature.md"
         text = f.read_text() if f.is_file() else ""
@@ -271,6 +254,23 @@ def decide(step, job, asked):
         scores = jev.rank(text, items, q)
         top = max(range(len(items)), key=scores.__getitem__)
         return q, scores, f"dupe {ids[top]}" if scores[top] >= cut else "add"
+    stdin = sys.stdin.read().strip()
+    if step == "rank":
+        return rank_ticket(stdin, job.parent.parent, asked)
+    if step == "critical":
+        return critical_ticket(stdin, asked)
+    if step == "size":
+        return size_ticket(stdin, asked)
+    if step == "safe-pick":
+        return safe_pick(stdin, asked)
+    if step == "prod-error":
+        if not stdin:
+            return "-", "-", "real"
+        asked.append(q)
+        v, raw = jev.noul(stdin, q)
+        return q, raw, "real" if v >= cut else "handled"
+    if step == "promote":
+        return "-", stdin or "-", "opus"
     if step == "dupe":
         return dupe_ticket(stdin, job.parent.parent, asked)
     asked.append(q)

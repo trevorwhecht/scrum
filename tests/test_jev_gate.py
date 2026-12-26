@@ -59,7 +59,7 @@ class JevGateTest(unittest.TestCase):
                 raise ask
             return ask(state, questions, timeout, key)
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(jev, "ask", side_effect=fake), mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+        with mock.patch.object(jev, "ask", side_effect=fake), mock.patch.object(sys, "stdin", io.StringIO(stdin) if isinstance(stdin, str) else stdin), \
                 redirect_stdout(out), redirect_stderr(err):
             code = load_gate().main(argv)
         return code, out.getvalue(), err.getvalue()
@@ -363,6 +363,22 @@ class JevGateTest(unittest.TestCase):
         out, f = self.gate("same-job", "", lambda s, q, *a: {"q0": {"noul": 0.2}, "q1": {"noul": 0.9}})
         self.assertEqual(out, "dupe 003-b")
         self.assertEqual(self.sent[0][0], {"query": "mine", "items": {"0": "other a", "1": "other b"}})
+
+    def test_same_job_does_not_read_stdin(self):
+        reads = []
+
+        class OpenStdin(io.StringIO):  # an open pipe nobody writes to: any read would hang
+            def read(self, *a):
+                reads.append("read")
+                return ""
+
+            def readline(self, *a):
+                reads.append("readline")
+                return ""
+
+        self._board([("001-x", "build", 0, "mine"), ("002-a", "build", 1, "other a")])
+        out, _ = self.gate("same-job", OpenStdin(), noul_ask(0.9))
+        self.assertEqual((out, reads), ("dupe 002-a", []))
 
     def test_same_job_below_cut_and_no_candidates(self):
         self._board([("001-x", "build", 0, "mine"), ("002-a", "build", 1, "other a")])
