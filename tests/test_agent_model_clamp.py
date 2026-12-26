@@ -194,11 +194,32 @@ class AgentModelClampTest(unittest.TestCase):
 
     def test_spec_writer_with_model_or_bad_job_dir_is_untouched(self):
         d = self.job(feature="Complex: no\n")
+        for model in ("fable", "sonnet", "haiku"):
+            with self.subTest(model=model):
+                self.assert_untouched(json.dumps({"tool_name": "Agent", "tool_input": {
+                    "subagent_type": "scrum-spec-writer", "model": model, "prompt": f"JOB_DIR={d}"}}))
+        for prompt in ("no job dir here", "JOB_DIR=/nonexistent/zzz"):
+            for extra in ({}, {"model": "opus"}):
+                self.assert_untouched(json.dumps({"tool_name": "Agent", "tool_input": {
+                    "subagent_type": "scrum-spec-writer", "prompt": prompt, **extra}}))
+
+    # Job 3300: an explicit Opus spec writer follows the same spec-model decision.
+    def test_spec_writer_explicit_opus_follows_the_spec_model_decision(self):
+        for model, tool, feature, log in (("opus", "Agent", "x\n", "t\tspec-model\tq\traw\tsonnet\t1\n"),
+                                          ("claude-opus-4-6", "Task", "Complex: no\nx\n## Goal\n", "")):
+            with self.subTest(model=model, tool=tool):
+                d = self.job(feature=feature, log=log)
+                tool_input = {"subagent_type": "scrum-spec-writer", "prompt": f"JOB_DIR={d}", "model": model}
+                out = self.run_hook(json.dumps({"tool_name": tool, "tool_input": tool_input}))
+                self.assertEqual((out.returncode, out.stderr), (0, ""))
+                self.assertEqual(json.loads(out.stdout or "null"), {"hookSpecificOutput": {
+                    "hookEventName": "PreToolUse", "permissionDecision": "allow",
+                    "updatedInput": {**tool_input, "model": "sonnet"}}})
+                fields = (d / "jev.log").read_text().splitlines()[-1].split("\t")
+                self.assertEqual((fields[1], fields[4]), ("spec-model", "sonnet"))
+        d = self.job(log="t\tspec-model\tq\traw\topus\t1\n")
         self.assert_untouched(json.dumps({"tool_name": "Agent", "tool_input": {
             "subagent_type": "scrum-spec-writer", "model": "opus", "prompt": f"JOB_DIR={d}"}}))
-        for prompt in ("no job dir here", "JOB_DIR=/nonexistent/zzz"):
-            self.assert_untouched(json.dumps({"tool_name": "Agent", "tool_input": {
-                "subagent_type": "scrum-spec-writer", "prompt": prompt}}))
 
     def test_non_scrum_agent_is_untouched(self):
         self.assert_untouched(self.event("general-purpose", "opus"))
