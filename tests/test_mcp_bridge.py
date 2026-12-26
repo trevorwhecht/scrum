@@ -720,12 +720,32 @@ class BridgeTest(unittest.TestCase):
                 self.assertTrue(self.call("scrum_job_action", {"project": "vanguard", "job_id": jid, "action": "abort"})["isError"])
             self.assertEqual(FakeDashboard.seen, [])
 
+    def test_backlog_edit_returns_only_the_edited_item(self):
+        """Job 3277: the dashboard answers an edit with the whole backlog; only the edited item goes back."""
+        others = [{"id": f"o{i:03d}", "text": "zebra " * 300, "points": 2, "done": False} for i in range(40)]
+        FakeDashboard.add_reply = others + [{"id": "x1", "text": "new words", "points": 3, "done": False, "needs": []},
+                                            {"id": "x2", "text": "no estimate", "done": False}]
+        self.addCleanup(setattr, FakeDashboard, "add_reply", None)
+
+        def edit(item_id):
+            r = self.call("scrum_backlog_edit", {"project": "vanguard", "id": item_id, "text": "new words"})
+            self.assertFalse(r["isError"], r)
+            return r["content"][0]["text"]
+        raw = edit("x1")
+        self.assertLess(len(raw), 2000)
+        self.assertNotIn("zebra", raw)
+        self.assertEqual(json.loads(raw), {"edited": True, "id": "x1", "text": "new words", "points": 3})
+        self.assertEqual(json.loads(edit("x2")), {"edited": True, "id": "x2", "text": "no estimate", "points": None})
+        self.assertEqual(json.loads(edit("gone")), {"edited": True, "id": "gone"})
+
     def test_backlog_edit_forwards_by_id(self):
         FakeDashboard.seen.clear()
         self.assertFalse(self.call("scrum_backlog_edit", {"project": "vanguard", "id": "x1", "text": "new words"})["isError"])
         self.assertFalse(self.call("scrum_backlog_edit", {"project": "vanguard", "id": "x1", "text": "t", "points": 3})["isError"])
         self.assertEqual([x[3] for x in FakeDashboard.seen],
                          [{"op": "edit", "id": "x1", "text": "new words"}, {"op": "edit", "id": "x1", "text": "t", "points": 3}])
+        r = self.call("scrum_backlog_edit", {"project": "vanguard", "id": "x1", "text": "t"})
+        self.assertEqual(json.loads(r["content"][0]["text"]), {"ok": True})  # a reply that is not a list passes through
         FakeDashboard.seen.clear()
         for args in ({"id": "x1", "text": "  "}, {"text": "t"}, {"id": "", "text": "t"}):
             self.assertTrue(self.call("scrum_backlog_edit", {"project": "vanguard", **args})["isError"])
@@ -1084,6 +1104,44 @@ class BridgeTest(unittest.TestCase):
             with self.subTest(lane=lane):
                 self.assertTrue(self.call("scrum_add", {"project": "vanguard", "text": "x y", "lane": lane})["isError"])
         self.assertEqual(len([s for s in FakeDashboard.seen if s[0] == "POST"]), posts)
+
+    def test_add_refuses_a_long_request_whose_job_is_open(self):
+        """Job 3277: a job's title is cut to 60 characters, so a long request is compared with the whole cut title."""
+        tail = " small sticker for the screen with the order number, the ink colour and the mesh count" * 12
+        long = ("Screen stickers: when Trevor prints a film, also print a" + tail)[:1000]
+        spaced = "Screen   stickers: when Trevor\nprints a film,\n\nalso  print a" + tail
+        plain = "Screen stickers: when Trevor prints a film, also print a\u2026"
+        task = "Lane: task. Screen stickers: when Trevor prints a film\u2026"
+
+        def job(title, stage="build"):
+            FakeDashboard.boards = {"vanguard": {"jobs": [{"id": "301-screen-stickers", "title": title, "stage": stage}]}}
+
+        def add(text, **args):
+            FakeDashboard.seen.clear()
+            r = self.call("scrum_add", {"project": "vanguard", "text": text, **args})
+            self.assertFalse(r["isError"], r)
+            return json.loads(r["content"][0]["text"]), sum(s[0] == "POST" for s in FakeDashboard.seen)
+
+        for title, text, args in ((plain, long, {}), (plain.upper(), long, {}), (task, long, {"lane": "lilguy"}),
+                                  (plain, long, {"lane": "lilguy"}), (plain, spaced, {})):
+            with self.subTest(title=title, args=args, text=text[:30]):
+                job(title)
+                out, posts = add(text, **args)
+                self.assertEqual((out.get("added"), [m["id"] for m in out.get("matches", [])], posts),
+                                 (False, ["301-screen-stickers"], 0))
+        for stage in ("done", "aborted"):
+            with self.subTest(stage=stage):
+                job(plain, stage)
+                self.assertEqual(add(long)[1], 1)
+        job(plain)
+        self.assertEqual(add(long, replaces="301-screen-stickers")[1], 1)
+        self.assertEqual(add(long, force=True)[1], 1)
+
+        first = "Trevor by voice 2026-12-23: print a sticker for every screen" + tail
+        second = "Trevor by voice 2026-12-23: email the customer a proof link" + tail
+        job("Trevor by voice 2026-12-23: print a sticker for every\u2026")
+        self.assertEqual(add(first)[1], 0)
+        self.assertEqual(add(second)[1], 1)
 
     def test_add_refuses_duplicates_unless_forced(self):
         out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"])
@@ -2918,6 +2976,15 @@ class ActionLogTest(unittest.TestCase):
         self.assertNotIn("job", b)
         self.assertEqual((c["tool"], c["action"], c["outcome"], c["project"], c["job"]),
                          ("act", "scrum_add", "ok", "Alpha", "55-foo"))
+
+    def test_params_action_keeps_the_dispatch_action(self):
+        """Job 3277: an action's own `action` input must not overwrite the dispatch action in the log."""
+        params = {"project": "Alpha", "job_id": "101-x", "action": "abort"}
+        with self.tools(scrum_job_action=lambda a: {"ok": 1}):
+            for sent in (params, json.dumps(params)):
+                mcp_bridge.call_tool("decide", {"action": "scrum_job_action", "params": sent})
+        self.assertEqual([(l["tool"], l["action"], l["outcome"], l.get("project"), l.get("job")) for l in self.lines()],
+                         [("decide", "scrum_job_action", "ok", "Alpha", "101-x")] * 2)
 
     def test_outcomes(self):
         def tool_error(_a):
