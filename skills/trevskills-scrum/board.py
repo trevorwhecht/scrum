@@ -6175,8 +6175,60 @@ def _drop_stale(rd, spawn):
             pass
 
 
-def _incremental_since(prev, wt, base):
-    """(SINCE, round-(N-1) verdicts) when an incremental re-review holds, else None (the full-review fallback)."""
+MIGRATION_SQL_RE = re.compile(r"prisma/migrations/[^/]+/migration\.sql")
+RENAME_DROP_RE = re.compile(rb"\b(RENAME|DROP)\b", re.I)
+
+
+def _added_migrations(wt, rng):
+    """The migration.sql paths the diff `rng` adds; None when unreadable."""
+    names = _names(wt, "--no-renames", "--diff-filter=A", rng)
+    return None if names is None else [p for p in names if MIGRATION_SQL_RE.fullmatch(p)]
+
+
+def _own_lines(wt, base, head):
+    """The job's own change at `head`, comparable across a merge of main: the sorted [(path line, changed lines)] of
+    base...head (merge.md step 5 sub-step 4's `+`/`-` test, plus a binary file's blob ids). Each added
+    migration folder's name loses its timestamp everywhere, so a renamed folder compares equal. None when unreadable."""
+    added = _added_migrations(wt, f"{base}...{head}")
+    if added is None:
+        return None
+    try:
+        out = _git(wt, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                   "--no-renames", "-U0", f"{base}...{head}", "--")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+    for folder in (p.split("/")[2] for p in added):
+        out = out.replace(folder.encode(), re.sub(r"^\d{14}_", "_", folder).encode())
+    files = []
+    for block in re.split(rb"^diff --git ", out, flags=re.M)[1:]:
+        header, *hunks = re.split(rb"^@@", block, maxsplit=1, flags=re.M)
+        header = header.split(b"\n")
+        binary = any(l.startswith(b"Binary files ") for l in header)
+        kept = [l for l in header if binary and l.startswith(b"index ")]
+        kept += [l for h in hunks for l in h.split(b"\n") if l.startswith((b"+", b"-"))]
+        files.append((header[0], kept))
+    return sorted(files)
+
+
+def _code_pass_holds(wt, base, since):
+    """True when a behind_main round may carry the code PASS forward: the job's own lines are the same at `since` and
+    HEAD, and no migration the branch adds holds RENAME or DROP (job 811: a clean merge broke its renamed columns).
+    Anything unreadable is False, so the code reviewer runs."""
+    added = _added_migrations(wt, f"{base}...HEAD")
+    if added is None:
+        return False
+    try:
+        if any(RENAME_DROP_RE.search(_git(wt, "show", f"HEAD:{p}")) for p in added):
+            return False
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+    before = _own_lines(wt, base, since)
+    return before is not None and before == _own_lines(wt, base, "HEAD")
+
+
+def _incremental_since(prev, wt, base, behind_main=False):
+    """(SINCE, round-(N-1) verdicts, carry code) when an incremental re-review holds, else None (the full-review
+    fallback). carry code: behind_main and _code_pass_holds, which also covers a renamed migration path no review saw."""
     try:
         since = (prev / "head.txt").read_text(encoding="utf-8", errors="replace").strip()
         if not since or since.startswith("-"):
@@ -6188,9 +6240,10 @@ def _incremental_since(prev, wt, base):
     if any(v not in ("PASS", "CHANGES") for v in verdicts.values()):
         return None  # a re-review would have no findings to check
     fix, seen, own = _names(wt, since, "HEAD"), _names(wt, f"{base}...{since}"), _names(wt, f"{base}...HEAD")
-    if fix is None or seen is None or own is None or not fix & own <= seen:
+    carry = behind_main and _code_pass_holds(wt, base, since)
+    if fix is None or seen is None or own is None or not (carry or fix & own <= seen):
         return None  # the fix touched a file of the job's own diff that the earlier reviews never saw
-    return since, verdicts
+    return since, verdicts, carry
 
 
 def _rework_roles(prev):
@@ -7124,7 +7177,7 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
     (incremental) or UI/UX (no UI file, or project.md `- Has UI: no`) and security skip files (full); never writes
     board.json. behind_main (the Merge step's `Auto-rework: behind main` round, also inferred from rework.md plus an APPROVE
     round-(N-1)/decision.md) implies incremental and also spawns
-    `code`, plus each of security/ui/ux whose file the merge changed inside the job's own diff."""
+    `code` unless _code_pass_holds, plus each of security/ui/ux whose file the merge changed inside the job's own diff."""
     job = live(read_board(root), check_id(job_id))
     wt, base = job.get("worktree"), job.get("base")
     if not wt or not base:
@@ -7148,10 +7201,10 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
         incremental = incremental or "Check: reused from round" in (rd / "check.md").read_text(encoding="utf-8")
     except OSError:
         pass
-    inc = _incremental_since(rd.parent / f"round-{n - 1}", wt, base) if incremental and n >= 2 \
+    inc = _incremental_since(rd.parent / f"round-{n - 1}", wt, base, behind_main) if incremental and n >= 2 \
         and not base.startswith("-") else None
     if inc:
-        since, verdicts = inc
+        since, verdicts, carry_code = inc
         rework = _rework_roles(rd.parent / f"round-{n - 1}")
         extra = rework | _unrendered_roles(root, rd.parent, n, wt, base)
         new, mine = _names(wt, since, "HEAD"), _names(wt, f"{base}...HEAD")
@@ -7159,7 +7212,8 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
         if out_inc:
             extra = extra | {"ux"}  # a fix to print output code gets a fresh UX look
         if behind_main:
-            extra = extra | {"code"}
+            if not carry_code:
+                extra = extra | {"code"}
             both = (new & mine) if new is not None and mine is not None else set()
             if any(rx.search(f) for f in both for rx in SECURITY_RES):
                 extra = extra | {"security"}
