@@ -1553,7 +1553,7 @@ class ShopTickTest(unittest.TestCase):
         self.addCleanup(terms.stop)
         root = self.project("mm", self.runall({"id": "043-a", "feature": "Kind: ops-data\nTidy the vendor sheet\n"}))
         self.assertEqual(self.tick(), self.started("043-a"))
-        root = self.project("mm", self.runall({"id": "044-b", "feature": "Fix the board layout\n"}))
+        self.project("mm", self.runall({"id": "044-b", "feature": "Fix the board layout\n"}))
         self.assertEqual(self.tick(), self.started("044-b"))
 
     def test_stale_tunnel_gate_names_reason(self):
@@ -2980,7 +2980,7 @@ class ShopTickTest(unittest.TestCase):
         for why in ("abort", "brought home"):
             with self.subTest(why):
                 self.serve.CLOUD_LAST.clear()
-                path = self.seed_limit("mac2", 3)
+                self.seed_limit("mac2", 3)
                 root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "account": "owa",
                                            "worker": "mac2"}])
                 self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
