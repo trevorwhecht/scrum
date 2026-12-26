@@ -3,7 +3,8 @@
 
 Only a file whose git root holds skills/trevskills-scrum/board.py (this repo, its job worktrees) is checked; any other
 file exits 0 straight away with no subprocess, since the hook runs on every edit in every project.
-*.py: compile, then `ruff check --select F` when ruff is on PATH. agents/*.md, SKILL.md, lanes/*.md: tests.test_contracts.
+*.py: compile, then `ruff check --select F` when ruff is on PATH. agents/*.md, SKILL.md, lanes/*.md: tests.test_contracts,
+then the merge's prompt size rule against origin/main.
 A failure exits 2 with the first 20 lines on stderr, which Claude sees; a pass prints nothing.
 """
 import json, os, shutil, subprocess, sys, traceback
@@ -25,6 +26,28 @@ def git_root(path):
 def fail(text):
     print("\n".join(text.strip().splitlines()[:20])[:4000], file=sys.stderr)
     sys.exit(2)
+
+
+def check_growth(root, rel, path):
+    """Fail when the merge would refuse this prompt file's size. Any git failure (no origin/main, new file) is silent."""
+    try:
+        r = subprocess.run(["git", "-C", root, "cat-file", "-s", "origin/main:" + rel.replace(os.sep, "/")],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            return
+        before, after = int(r.stdout), os.path.getsize(path)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    import board, serve  # here, not at the top: the hook runs on every edit in every project
+    if not serve.prompt_growth_refused(before, after):
+        return
+    trees, name = os.path.split(root)
+    main_root = os.path.dirname(os.path.dirname(trees))
+    if name.startswith("scrum-") and board.prompt_growth_waived(
+            os.path.join(main_root, "scrum", "jobs", name[len("scrum-"):]), rel.replace(os.sep, "/")):
+        return
+    fail(f"{rel} grows the prompt: {before:,} bytes on origin/main, {after:,} now (cap {serve.AGENT_FILE_CAP:,}), "
+         f"so the merge will refuse it. Trim {after - max(before, serve.AGENT_FILE_CAP):,} bytes.")
 
 
 def main():
@@ -53,6 +76,7 @@ def main():
         r = subprocess.run([sys.executable, "-m", "unittest", "tests.test_contracts"], cwd=root, capture_output=True, text=True)
         if r.returncode:
             fail(r.stderr + r.stdout)
+        check_growth(root, rel, path)
 
 
 if __name__ == "__main__":
