@@ -18065,6 +18065,19 @@ class ProcessHealthTest(unittest.TestCase):
         self.assertEqual(m["resume_abort_stops"]["jobs"], ["104-d"])
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-a", "102-b", "103-c", "104-d"])
 
+    def test_process_health_planned_first_ask(self):
+        ids = ("101-a", "102-b")
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        self.lines("questions.log", [
+            {"job": "101-a", "kind": "ask", "question": "Apply the proposal?", "stopTitle": "DIGEST",
+             "options": [{"command": "resume 101-a"}]},
+            {"job": "102-b", "kind": "ask", "question": "Apply the proposal?", "stopTitle": "DIGEST"},
+            {"job": "102-b", "pick": "Apply"},
+            {"job": "102-b", "kind": "ask", "question": "The edit failed, retry?", "stopTitle": "DIGEST"}])
+        m = self.run_health("001")["metrics"]["stops_per_job"]
+        self.assertEqual((m["value"], m["jobs"]), (0.5, ["102-b"]))
+
     def test_process_health_auto_stalls_own_line(self):
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))
         self.digest("001", "101-a", "102-b")

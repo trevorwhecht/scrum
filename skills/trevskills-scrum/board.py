@@ -4493,6 +4493,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
     board.json; a window counts only in the first digest, across projects, that flags it (windows_flagged_path); each carries the previous digest's value and a flag ("worse", "over twice" or null). A missing or
     broken input counts 0. auto_stalls ({"value", "jobs"}, no limit or flag) counts the auto stall lines of those jobs.
     A For later job's first ask, when it offers only approve and abort, is its planned approval: no stops_per_job hit.
+    A job's first ask titled DIGEST is planned too: no stops_per_job hit.
     A macOS permission ask (MAC_PERMISSION), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
@@ -4551,12 +4552,14 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue  # every machine wait clears on its own (serve.py, cmd_ready), like an auto line
         if kind == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") and _spent_signed_out(root, job, q.get("runlog")):
             continue  # job 2793: a sign-out clears with a login, not a decision, like a machine wait
+        first = first_ask.get(job) == i and kind in (None, "ask")
         planned = False  # a For later job's first ask, approve/abort only: the planned approval, no stop
-        if first_ask.get(job) == i and kind in (None, "ask") and isinstance(q.get("options"), list):
+        if first and isinstance(q.get("options"), list):
             cmds = [str(o.get("command") or "") if isinstance(o, dict) else "" for o in q["options"]]
             planned = any(c.startswith("approve ") for c in cmds) and any(c.startswith("abort ") for c in cmds) \
                 and all(c.startswith(("approve ", "abort ")) for c in cmds) \
                 and header_value(root / "jobs" / str(job) / "feature.md", "For later", ("yes",)) == "yes"
+        planned = planned or first and q.get("stopTitle") == "DIGEST"  # a digest proposal's question is its point
         if not planned and not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
