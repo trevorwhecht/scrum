@@ -234,6 +234,9 @@ class FreeResetLineTest(unittest.TestCase):
                 self.assertNotIn(gone, html)
         self.assertNotIn("frl", self.lines_for(50, -5), "an entry already past draws nothing")
 
+    def test_line_stays_muted_inside_an_amber_or_red_account(self):
+        self.assertIn("#meters .frl .rd,#meters .pcl .rd{color:var(--muted)}", DASHBOARD.read_text())
+
 
 PACE_HINT = ("The first number is the share of this account's week already gone, so the percent it needs to have "
              "used by now to use the whole week; the second is the time left until its weekly reset.")

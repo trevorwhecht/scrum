@@ -12331,8 +12331,8 @@ def mac_limit_tick():
     (board.live_sessions) and the heavy jobs (board.heavy_counted over every registered board). The first step after
     serve.py starts, or after a gap over shoplimit.STALE_S (the Mac slept), restarts the room and tight runs. Writes
     board.mac_limit_path() only on a change, leaves both limits in MAC_LIMIT_VIEW for machine_status and prints one
-    `mac limit: <name> <old or -> -> <new>: <why>` line per start or move. A lower only refuses new starts (board.session_limit, board.heavy_limit): nothing running is
-    stopped. Under unittest it runs only with SCRUM_MAC_LIMIT set, so no test writes a file a later gate reads."""
+    `mac limit: <name> <old or -> -> <new>: <why>` line per start or move. A lower only refuses new starts
+    (board.session_limit, board.heavy_limit): nothing running is stopped. Under unittest it runs only with SCRUM_MAC_LIMIT set, so no test writes a file a later gate reads."""
     global MAC_LIMIT_AT, MAC_LIMIT_VIEW
     if "unittest" in sys.modules and not os.environ.get("SCRUM_MAC_LIMIT"):
         return
