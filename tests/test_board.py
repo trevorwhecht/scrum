@@ -19575,6 +19575,8 @@ class PaceBehindTest(unittest.TestCase):
 
     def test_missing_file(self):
         self.assertIs(board.pace_behind(self.now), False)
+        (self.dirs["main"] / "usage.json").write_text(json.dumps({"written_at": self.now, "rate_limits": []}))
+        self.assertIs(board.pace_behind(self.now), False)
 
     def test_limited_primary(self):
         self.write("main", used=0, left=self.week // 2)

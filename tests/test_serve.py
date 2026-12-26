@@ -16827,6 +16827,9 @@ class IdleClaimTest(unittest.TestCase):
                 self.assertEqual((s.RESUME_ROOM, s.CPU_ROOM or 0), (0, kept))
                 self.assertIs(s.take_room(), False)
                 self.assertIs(s.take_room(pace_light=True), bool(kept))
+        self.tick_budget(2, "CPU load 400% of 8 cores (> 300%)")
+        s.zero_room()  # a solo run: nothing starts beside it, pace-light work included
+        self.assertEqual((s.RESUME_ROOM, s.CPU_ROOM), (0, 0))
         s.RESUME_ROOM = None
         s.zero_room("free RAM 14% (< 20%)")
         self.assertIsNone(s.RESUME_ROOM, "outside a tick there is no budget to zero")

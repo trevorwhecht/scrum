@@ -2079,7 +2079,7 @@ def idle_claim(project, root, jobs) -> bool:
             if not behind or lead["id"] in light or pick["id"] not in light or board.hand_queued(root, lead):
                 pick = lead
         pace = pick["id"] in light
-        if pace and (past_cpu or RESUME_ROOM == 0 and CPU_ROOM):  # spawn(idle=True) skips its RAM check
+        if pace and (past_cpu or CPU_ROOM):  # spawn(idle=True) skips its RAM check
             share = board.light_job(root, pick)
             if timed("ram_room", board.ram_room, floor=0, light=share) < 1:
                 timed("take_room_note", board.note_queue_gate, root, pick["id"], board.ram_room_reason(share))
