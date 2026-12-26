@@ -381,7 +381,8 @@ class MachineMeter(unittest.TestCase):
 
     def test_machine_meter_mac_limits(self):
         """Job 3267: with `limits` This Mac ends with `sessions <running>/<limit>` then `heavy <running>/<limit>` after
-        its disk, each titled with the ceiling, why and when; with no `limits` (or null) it renders as before, and a shop
+        its disk, the three in one dj span as a shop Mac's are (stacked at 640 px or less, so the row never wraps), each
+        titled with the ceiling, why and when; with no `limits` (or null) it renders as before, and a shop
         Mac's group is the same either way."""
         why = "raised to 6: 10 min with room (RAM 60% free, CPU 50%, swap 1%)"
         ses = {"limit": 3, "ceiling": 14, "running": 5, "why": why, "since": NOW - 300}
@@ -395,13 +396,14 @@ class MachineMeter(unittest.TestCase):
                               "  renderMachine({...s, free_ram_pct: 40, swap_pct: 1, free_disk_gb: 100, verdict: null, ...c});\n"
                               "  return el.innerHTML; })));")
         ring = lambda lvl, pct, text, tip: f'<span class="ring {lvl}" role="img" style="--pct:{pct}" aria-label="{tip}" title="{tip}">{text}</span>'
-        mac = (ring("ok", 60, "40%", "RAM 40% free · swap 1%") + L("RAM") + " " + CPU_NONE + ' <span class="ok">disk 100 GB</span>')
+        rings, disk = ring("ok", 60, "40%", "RAM 40% free · swap 1%") + L("RAM") + " " + CPU_NONE, '<span class="ok">disk 100 GB</span>'
         jobs = lambda tip, text: f'<span class="jobs" title="{tip}">{text}</span>'
-        both = (" " + jobs(f"This Mac session limit 3, ceiling 14 · {why} · 5m ago", "sessions 5/3")
+        both = (jobs(f"This Mac session limit 3, ceiling 14 · {why} · 5m ago", "sessions 5/3")
                 + " " + jobs("This Mac heavy job limit 2, ceiling 4 · lowered to 2: &lt;b&gt;&amp;&quot;x&quot;", "heavy 1/2"))
         shop_html = SHOP("shopmac", ring("none", 0, "—", "Shop Mac unreachable · checked 40s ago") + L() + " "
                          + jobs("Shop Mac job limit 3, ceiling 8 · w", "jobs 2/3"))
-        self.assertEqual(out, [MAC(mac + both) + shop_html, MAC(mac) + shop_html, MAC(mac) + shop_html])
+        self.assertEqual(out, [MAC(f'{rings} <span class="dj">{disk} {both}</span>') + shop_html,
+                               MAC(f"{rings} {disk}") + shop_html, MAC(f"{rings} {disk}") + shop_html])
 
     def test_machine_meter_sparklines(self):
         """A 40x14 line of each ring's last 30 min beside it, under its label, scaled 0-100 (CPU: to its peak past 100):

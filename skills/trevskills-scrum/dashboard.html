@@ -1085,14 +1085,15 @@ function renderMachine(m) {
     const tip = `${what} limit ${esc(l.limit)}, ceiling ${esc(l.ceiling)} · ${esc(l.why)}` + (typeof l.since === "number" ? ` · ${ago(l.since)}` : "");
     return `<span class="jobs" title="${tip}">${word} ${esc(l.running)}/${esc(l.limit)}</span>`;
   };
+  // With a limit, the disk part and the limit readings share one dj span, stacked at 640 px or less so the row never wraps.
+  const diskAndLimits = (disk, limits) => limits ? ` <span class="dj">${disk && disk + " "}${limits}</span>` : disk && " " + disk;
   const shopRings = shops.map(s => {
     const label = shopLabel(s.name), read = ago(s.at), head = title(label) + coolLine(s.name, label, s) + " ", jobs = limitPart(s.limit, `${label} job`, "jobs");
     if (s.free_ram_pct == null && s.cpu_load_pct == null) return head + ring("none", 0, "—", "", `${label} unreachable · checked ${read}`) + (jobs && " " + jobs);
     const disk = typeof s.free_disk_gb === "number" ? diskPart(s.free_disk_gb) : "";
-    // With a limit, the disk part and the jobs label share one dj span, stacked at 640 px or less so the row never wraps.
     return head + ramRing(s.free_ram_pct == null ? "none" : machineLevel(s.free_ram_pct, "ram", m), s.free_ram_pct, "RAM", `${label} RAM ${ramFree(s.free_ram_pct)} · read ${read}`, ramSpark(s.history))
       + " " + cpuRing(machineLevel(s.cpu_load_pct, "cpu", m), s.cpu_load_pct, "CPU", `${label} CPU load ${pctText(s.cpu_load_pct)} of ${cores(s.cpu_cores)} cores · read ${read}`, cpuSpark(s.history))
-      + (jobs ? ` <span class="dj">${disk && disk + " "}${jobs}</span>` : disk && " " + disk);
+      + diskAndLimits(disk, jobs);
   });
   // Row 1's groups in order: This Mac (RAM, CPU, disk), each shop Mac; spaced apart, each wraps as a whole when the row
   // is narrow. Claude usage is row 2 (aiUsageHtml). No trailing verdict or server slow text (Trevor 2026-11-18).
@@ -1110,9 +1111,9 @@ function renderMachine(m) {
     const tip = `Time til done: ${about} · ${t.items == null ? "—" : t.items} items, ${num(t.points, 0)} points left · ${num(t.pts_per_hour)} points/h over the last 7 days (updated by the digest ${Number.isFinite(t.at) ? ago(t.at) : "—"})`;
     return title("TTD") + `<span class="ttd" role="img" aria-label="${esc(tip)}" title="${esc(tip)}">${esc(text)}</span>`;
   })();
-  const thisMac = title("This Mac") + coolLine("", "this Mac", m) + " " + [ramRing(level, ram, "RAM", tip, ramSpark(m.history)), cpuRing(cpuLevel, cpu, "CPU", cpuTip, cpuSpark(m.history)),
-    diskPart(m.free_disk_gb), limitPart(m.limits?.sessions, "This Mac session", "sessions"),
-    limitPart(m.limits?.heavy, "This Mac heavy job", "heavy")].filter(Boolean).join(" ");
+  const thisMac = title("This Mac") + coolLine("", "this Mac", m) + " " + [ramRing(level, ram, "RAM", tip, ramSpark(m.history)), cpuRing(cpuLevel, cpu, "CPU", cpuTip, cpuSpark(m.history))].join(" ")
+    + diskAndLimits(diskPart(m.free_disk_gb), [limitPart(m.limits?.sessions, "This Mac session", "sessions"),
+      limitPart(m.limits?.heavy, "This Mac heavy job", "heavy")].filter(Boolean).join(" "));
   // Then one line per process outside the scrum over one core for 10+ minutes (serve.py report_hogs): its name, cut
   // with … by CSS and given in full in its title, and its 10-minute CPU %. Reported only, never stopped.
   const hogs = (Array.isArray(m.hogs) ? m.hogs : []).map(h => {
