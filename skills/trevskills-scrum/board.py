@@ -1242,7 +1242,7 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     beyond reading its spec, it runs under the lock), pins `Lane: bigboy` (job 2486: header_in over feature_text(item
     text), else over its pre-written spec, as job_lane reads feature.md then spec.md; left for the local planner, it
     reserves no files and takes no cloudSpec slot) or `Lane: task` (job 2976: the Lilguy lane runs only on the main
-    Mac, reserving nothing), has no pre-written spec with readable Likely files,
+    Mac, reserving nothing), needs_live_chat (job 3290, reserving nothing), has no pre-written spec with readable Likely files,
     or shares a Likely file with an item claimed in this call or with a board job in stage cloud or build, or in stage spec
     carrying cloudClaim (claimed here, not yet moved to cloud). Such a job with no readable Likely files may touch
     anything, so it blocks every item, except (job 2131) a cloudSpec job (its spec is still being written in the cloud)
@@ -1280,6 +1280,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             text = spec.read_text(encoding="utf-8") if spec.is_file() else ""
             if (header_in(feature_text(item["text"]), "Lane", LANES) or header_in(text, "Lane", LANES)) in ("bigboy", "task"):
                 continue  # job 2486: no planner in the cloud; a local run claims it and splits it; job 2976: a task runs on the main Mac
+            if needs_live_chat(feature_text(item["text"])):  # job 3290: a cloud session has no chat
+                continue
             files = likely_files(text) if spec.is_file() else set()
             bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
             named = ({full_path(Path(root).parent, p, tracked) for p in prose_paths(item["text"]) if "/" in p}

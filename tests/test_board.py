@@ -3411,6 +3411,14 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.jobs()[1]["title"], "L" * 59 + "…")
         self.assertTrue((self.root / "backlog.md").read_text().startswith("# Backlog\n- [ ] Blocked {needs #aaaa}\n"))
 
+    def test_cloud_claim_skips_a_live_chat_item(self):
+        """Job 3290: an interview needs a chat, so its line stays open and the next item is claimed."""
+        ask = "Ask Trevor each gap one at a time"
+        self.cloud_backlog([(ask, ["a.py"]), ("Beta", ["a.py"])])
+        out = board.cmd_cloud_claim(self.root, 1)
+        self.assertEqual(out, {"claimed": [{"id": "001-beta", "feature": "Beta"}]})
+        self.assertEqual((self.root / "backlog.md").read_text(), f"# Backlog\n- [ ] {ask}\n- [x] Beta → 001-beta\n")
+
     def test_cloud_claim_skips_item_parked_on_human_setup(self):
         self.root.mkdir(parents=True)
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] Parked {setup: add the API key}\n- [ ] Free\n")

@@ -5566,7 +5566,7 @@ def shop_tick(project, repo, root) -> bool:
     same tick stashed. With nothing in
     that pool but main jobs (job 1141), new work goes instead, by auto_continue_tick's rules: a project with an `- Auto continue:`
     line, its run-all not running, a claimable backlog line (finish_first never holds it: this Mac's queue waits are not the shop's, and shop work runs on its own CPU and e2e.lock); board.cmd_next(shop=) claims the
-    top item under the board lock (cool-down never refuses it) that is not simple (`Lane: simple` in its text or its
+    top item under the board lock (cool-down never refuses it) that does not board.needs_live_chat and is not simple (`Lane: simple` in its text or its
     pre-written spec's header; job 2691: unless board.simple_item_held, this Mac's pulse guard held over SHOP_SIMPLE_HELD_SECS), names no digest proposals.json and no board.main_only_terms() term (names_main_only of
     its text plus that spec; no Jev under the lock), and whose files (board.text_files of that spec, else
     its text) are clear_of_busy, and its feature.md is the item's text; a fresh claim that tag_runs_on still tags main
@@ -5721,6 +5721,7 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
                     or "task" in (board.header_in(board.feature_text(item["text"]), "Lane", board.LANES),
                                   board.header_value(spec, "Lane", board.LANES)) \
                     or board.DIGEST_PROPOSALS_RE.search(item["text"]) \
+                    or board.needs_live_chat(board.feature_text(item["text"])) \
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main" \
                     or board.names_main_only(item["text"] + "\n" + (text or ""), terms) \
                     or board.live_board_job(board.feature_text(item["text"]) + "\n" + (text or "")):  # job 3121: stays on this Mac
