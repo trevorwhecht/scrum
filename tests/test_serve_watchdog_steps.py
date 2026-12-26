@@ -36,16 +36,18 @@ class TimedStepTest(unittest.TestCase):
 
 class TimeStepsTest(unittest.TestCase):
     def test_wrapped_step_logs_when_slow_and_keeps_result(self):
+        now = [0.0]
+
         def cloud_tick(a, b=0):
             """doc"""
+            now[0] = 40.0
             return a + b
         scope = {"cloud_tick": cloud_tick}
         serve.time_steps(("cloud_tick", "missing"), scope)
         serve.time_steps(("cloud_tick",), scope)  # twice wraps once
         self.assertIs(scope["cloud_tick"].__wrapped__, cloud_tick)
         self.assertEqual(scope["cloud_tick"].__doc__, "doc")
-        ticks = iter([0.0, 40.0])
-        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: next(ticks)), \
+        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0]), \
                 mock.patch("sys.stderr", new=io.StringIO()) as err:
             self.assertEqual(scope["cloud_tick"](1, b=2), 3)
         self.assertEqual(err.getvalue(), "watchdog: slow step cloud_tick 40s\n")
@@ -58,10 +60,15 @@ class TimeStepsTest(unittest.TestCase):
         """Job 1466: the hand pass (job 1454) is a timed watchdog step, so a slow one is named on stderr."""
         self.assertIn("hand_queue_tick", serve.TIMED_STEPS)
         self.assertTrue(serve.hand_queue_tick.timed)
-        ticks = iter([0.0, 0.0, 0.0, 31.0])  # timed_step start, hand_queue_tick start, log_slowest, timed_step end (job 2434)
+        now = [0.0]
+
+        def log_slowest(step, *_):  # the last thing hand_queue_tick does, so only timed_step's end read sees 31 s
+            if step == "hand_queue_tick":
+                now[0] = 31.0
         with mock.patch.object(serve, "launch_queued", return_value=None), \
                 mock.patch.object(serve.board, "projects", return_value={}), \
-                mock.patch.object(serve.time, "monotonic", side_effect=lambda: next(ticks)), \
+                mock.patch.object(serve, "log_slowest", side_effect=log_slowest), \
+                mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0]), \
                 mock.patch("sys.stderr", new=io.StringIO()) as err:
             serve.hand_queue_tick()
         self.assertEqual(err.getvalue(), "watchdog: slow step hand_queue_tick 31s\n")
@@ -455,10 +462,10 @@ class SlowestCallGapTest(unittest.TestCase):
     """Job 2903: step_timer records each call's end time, and slowest_call names the longest stretch between timed calls."""
 
     def test_step_timer_appends_the_end_time(self):
-        ticks = iter([10.0, 14.0])
+        now = [10.0]
         calls = []
-        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: next(ticks)):
-            serve.step_timer(calls, "app")("pick", lambda: None)
+        with mock.patch.object(serve.time, "monotonic", side_effect=lambda: now[0]):
+            serve.step_timer(calls, "app")("pick", lambda: now.__setitem__(0, 14.0))
         self.assertEqual(calls, [("app", "pick", 4.0, 14.0)])
 
     def test_gap_between_two_calls_names_the_earlier_call(self):
@@ -757,10 +764,12 @@ class IdleClaimRunsOnCacheTest(unittest.TestCase):
                         serve.idle_claim("app", root, jobs)
                     except Exception:
                         pass  # only the filter's reads matter here
+                    # this root's reads only: a thread another test left running also calls the patched function
+                    seen = sum(c.args[0] == root for c in reads.call_args_list)
                     if _ == 0:
-                        first = reads.call_count
+                        first = seen
                 self.assertEqual(first, 2)
-                self.assertEqual(reads.call_count, first)
+                self.assertEqual(seen, first)
 
 
 class IdleClaimOverlapNoteSlowStepTest(unittest.TestCase):
