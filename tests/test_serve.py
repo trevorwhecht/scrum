@@ -11759,6 +11759,39 @@ class AutoResumeTest(unittest.TestCase):
             self.assertEqual(s.resume_budget(), 3, "the run moved on: no holder")
             self.assertIsNone(s.RESUME_ONLY, "the run moved on: every queued launch may spend again")
 
+    def long_wait_board(self, waiter_age_s):
+        s = self.serve
+        repo = self.root / "repo"
+        (repo / "scrum").mkdir(parents=True)
+        (self.root / "projects.json").write_text(json.dumps([str(repo)]))
+        since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - waiter_age_s))
+        waiter = {"id": "011-wait", "stage": "check", "stalled": True, "reason": self.SOLOWAIT, "loadSolo": 1, "soloSince": since}
+        (repo / "scrum" / "board.json").write_text(json.dumps({"jobs": [waiter, {"id": "012-other", "stage": "build"}]}))
+        self.addCleanup(s.BOARD_CACHE.pop, str((repo / "scrum").resolve()), None)
+        self.addCleanup(setattr, s, "RESUME_ONLY", None)
+        self.addCleanup(setattr, s, "RESUME_ROOM", None)
+        return str((repo / "scrum").resolve())
+
+    def test_resume_budget_long_solo_waiter_holds_other_resumes(self):
+        """Job 3315: a solo waiter over 2 hours old holds every other resume, never itself."""
+        s = self.serve
+        scrum = self.long_wait_board(2 * 3600 + 600)
+        with mock.patch.object(s.board, "ram_room", return_value=3):
+            self.assertEqual(s.resume_budget(), 3)
+            self.assertEqual(s.RESUME_ONLY, (scrum, "011-wait"))
+            s.RESUME_ROOM = 3
+            self.assertFalse(s.take_room(scrum, "012-other"))
+            self.assertTrue(s.take_room(scrum, "011-wait"))
+
+    def test_resume_budget_newer_solo_waiter_holds_none(self):
+        s = self.serve
+        scrum = self.long_wait_board(2 * 3600 - 600)
+        with mock.patch.object(s.board, "ram_room", return_value=3):
+            self.assertEqual(s.resume_budget(), 3)
+            self.assertIsNone(s.RESUME_ONLY)
+            s.RESUME_ROOM = 3
+            self.assertTrue(s.take_room(scrum, "012-other"))
+
     def test_resume_budget_parses_unchanged_board_once(self):
         """Job 2753: two watchdog ticks over an unchanged board.json decode it once (solo_hold reads cached_board)."""
         s = self.serve
@@ -28253,7 +28286,9 @@ class AutoAnswerTest(unittest.TestCase):
         """Job 3042: a rework pick on a stop only a permission clears is held, as a resume pick is."""
         for phrase in ("Read denied by permission", "authorization denied", "tools absent",
                        "allow Local Network for python3.14", "macOS Privacy Settings",
-                       "NoDeviceConnectedError", "iPhone not connected"):
+                       "NoDeviceConnectedError", "iPhone not connected",
+                       "The privacy check refused the tests", "cc-plugin-privacy blocked pytest",
+                       "the Privacy Plugin denied the run"):
             for command in ("rework {id} \"fix it\"", "resume {id}"):
                 with self.subTest(phrase=phrase, command=command):
                     jid = self.ask(command=command)
@@ -28280,6 +28315,15 @@ class AutoAnswerTest(unittest.TestCase):
                 self.assertTrue(self.serve.denied_stop(self.root, self.job(jid)))
         plain = self.ask(command="rework {id} \"fix it\"")
         self.assertFalse(self.serve.denied_stop(self.root, self.job(plain)))
+        for wording in ("The privacy check refused the tests; retry?", "cc-plugin-privacy hook blocked pytest"):
+            with self.subTest(wording=wording):
+                jid = self.ask(command="resume {id}")
+                self.set_question(jid, wording)
+                self.assertTrue(self.serve.denied_stop(self.root, self.job(jid)))
+        failing = self.ask(command="resume {id}")
+        self.write_stop(failing, "# Stop\n\n3 tests failed\n")
+        self.set_question(failing, "Tests failed, retry?")
+        self.assertFalse(self.serve.denied_stop(self.root, self.job(failing)))
 
     def log_picks(self, jid, question, n, by="auto-answer", title="BUILDER_BLOCKED"):
         for _ in range(n):
