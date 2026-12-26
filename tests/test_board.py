@@ -14570,6 +14570,20 @@ class GuardMutantsTest(unittest.TestCase):
         self.git("commit", "-q", "-m", "test the except")
         self.assertEqual(board.guard_mutants(self.repo, "main"), [])
 
+    def test_lists_every_half_when_no_test_is_related(self):
+        (self.repo / "mod.py").write_text(self.GUARD)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:2 dropped operand 1 of `and`",
+                                                                  "mod.py:2 dropped operand 2 of `and`"])
+
+    def test_a_test_importing_a_sibling_by_bare_name_runs(self):
+        (self.repo / "tests/test_helper.py").write_text("X = 1\n")
+        self.change(self.GUARD, "import sys, unittest\nsys.path.insert(0, '.')\nimport mod\nimport test_helper\n\n\n"
+                    "class T(unittest.TestCase):\n    def test_b(self):\n        self.assertEqual(test_helper.X, 1)\n"
+                    "        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:2 dropped operand 1 of `and`"])
+
     def test_a_stubbed_gh_is_never_the_real_one(self):
         real = Path(self.tmp.name) / "realbin"
         real.mkdir()

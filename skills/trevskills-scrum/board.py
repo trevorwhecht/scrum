@@ -6719,8 +6719,10 @@ def guard_mutants(wt, base: str, timeout: int = 600) -> list:
             work += [(f, *m) for m in guard_mutations(src, added)]
         except SyntaxError:
             continue
-    if not work or not tests:
+    if not work:
         return []
+    if not tests:  # a guard with no related test at all is untested in every half
+        return sorted(f"{f}:{line} {what}" for f, line, what, _ in work)
     with tempfile.TemporaryDirectory() as tmp:
         copy, stubs = Path(tmp) / "copy", Path(tmp) / "bin"
         stubs.mkdir()
@@ -6728,7 +6730,9 @@ def guard_mutants(wt, base: str, timeout: int = 600) -> list:
         shutil.copytree(wt, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
         _stub_bin(stubs, log)
         env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
-               "PYTHONDONTWRITEBYTECODE": "1"}  # a same-size mutant in the same second would reuse a stale .pyc
+               "PYTHONDONTWRITEBYTECODE": "1",  # a same-size mutant in the same second would reuse a stale .pyc
+               # a test module may `import test_serve` by bare name, as CLAUDE.md says
+               "PYTHONPATH": os.pathsep.join(filter(None, [str(copy / "tests"), os.environ.get("PYTHONPATH", "")]))}
 
         def passes() -> bool:
             try:
