@@ -542,6 +542,18 @@ class FinishFirst(unittest.TestCase):
                 self.assertEqual(self.sweep_pass(), [])
                 self.assertEqual(ready.call_count, 1, "the second parent notes the first's hold")
 
+    def test_sweep_parents_skips_a_parent_with_no_light_child_waiting(self):
+        _, (a, b) = self.runall()
+        (self.root / "backlog.md").write_text("- [ ] item c\n- [ ] item d\n")
+        second = board.cmd_runall_start(self.root)
+        with board.locked_board(self.root) as bd:
+            board.find(bd, second["id"]).pop("childSpecs", None)
+            board.find(bd, second["children"][0]).update(lane="fast", stage="done")  # light, but not waiting
+        self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: E2E queue"})
+        with mock.patch.object(board, "cmd_ready", wraps=board.cmd_ready) as ready:
+            self.assertEqual(self.sweep_pass(), [])
+        self.assertEqual(ready.call_count, 1, "the second parent notes the first's hold")
+
     # --- serve.py claim paths ---
     def test_held_gate_token(self):
         self.assertEqual(serve.held_gate(HOLD_E2E), "finish_first")
