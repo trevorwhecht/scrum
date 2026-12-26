@@ -21180,6 +21180,273 @@ class DevOrphansTest(ScratchBoardCase):
         self.assertIn("aborted", para)
 
 
+class OwnedDevDriftAskTest(ScratchBoardCase):
+    """cmd_ask refuses a DATABASE_CHANGE ask when every dev-only migration belongs to an open job."""
+
+    def ask(self, orphans, accepted=None, parent=None, title="DATABASE_CHANGE"):
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main", "parent": parent},
+                 {"id": "020-open", "stage": "review"}, {"id": "030-open", "stage": "review"})
+        if accepted:
+            (self.root / "jobs" / "010-me" / "drift-accepted.md").write_text(accepted)
+        kw = {"side_effect": orphans} if isinstance(orphans, BaseException) else {"return_value": orphans}
+        with mock.patch.object(board, "cmd_dev_orphans", **kw), mock.patch.object(board, "play"):
+            board.cmd_ask(self.root, "010-me", "Drift?", ["Resume=resume 010-me", "Abort=abort 010-me"], title=title)
+
+    def refused(self, *a, **kw):
+        with self.assertRaises(SystemExit) as cm:
+            self.ask(*a, **kw)
+        self.assertEqual(self.jobs()[0]["stage"], "merging")
+        return str(cm.exception)
+
+    def parked(self, *a, **kw):
+        self.ask(*a, **kw)
+        self.assertEqual(self.jobs()[0]["stage"], "needs-human")
+
+    def row(self, folder, job, waits=False):
+        return {"folder": folder, "job": job, "gone": None, "down": None, "waits_on_me": waits}
+
+    def test_owned_folders_name_wait_on(self):
+        why = self.refused([self.row("1_a", "020-open"), self.row("2_b", "030-open", waits=True)])
+        self.assertIn('wait-on 010-me 020-open --then "approve 010-me"', why)
+
+    def test_owners_all_waiting_on_me_name_accept_drift(self):
+        why = self.refused([self.row("1_a", "020-open", waits=True)])
+        self.assertIn("accept-drift", why)
+        self.assertIn("1_a 020-open", why)
+
+    def test_unowned_folder_asks(self):
+        self.parked([self.row("1_a", "020-open"), self.row("2_b", None)], parent="090-other")
+
+    def test_empty_list_asks(self):
+        self.parked([])
+
+    def test_failed_dev_orphans_asks(self):
+        self.parked(SystemExit("prisma migrate status gave no recognisable output"))
+
+    def test_already_accepted_drift_asks(self):
+        self.parked([self.row("1_a", "020-open", waits=True)], accepted="1_a 020-open\n")
+
+    def test_owner_is_parent_asks(self):
+        self.parked([self.row("1_a", "020-open")], parent="020-open")
+
+    def test_other_title_is_not_checked(self):
+        self.parked([self.row("1_a", "020-open")], title="MERGE_CONFLICT")
+
+
+class MigrationOrderTest(ScratchBoardCase):
+    """board.py migration-order: a branch migration folder must sort after the base branch's newest at origin."""
+
+    BASE_NEWEST = "20300101000000_base_new"
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+    def commit(self, repo, files, msg="c"):
+        for rel, text in files.items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text)
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", msg)
+
+    def make(self, added=("20290101000000_mine",), extra=None, first="20280101000000_first"):
+        """origin with one base folder; wt branches before base gets BASE_NEWEST, so only a fetch can see it."""
+        origin, other, wt = self.root / "origin.git", self.root / "other", self.root / "wt"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        for clone in (other, wt):
+            if clone == wt:
+                self.git(other, "push", "-q", "origin", "HEAD:main")
+            subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
+            self.git(clone, "config", "user.name", "t")
+            self.git(clone, "config", "user.email", "t@t")
+            if clone == other:
+                self.commit(other, {"prisma/schema.prisma": "//\n", f"prisma/migrations/{first}/migration.sql": "SELECT 1;\n"})
+        self.git(wt, "checkout", "-q", "-b", "job")
+        files = {f"prisma/migrations/{f}/migration.sql": "SELECT 2;\n" for f in added}
+        self.commit(wt, {**files, **(extra or {})})
+        self.commit(other, {f"prisma/migrations/{self.BASE_NEWEST}/migration.sql": "SELECT 3;\n"})
+        self.git(other, "push", "-q", "origin", "HEAD:main")
+        self.put({"id": "010-me", "stage": "check", "worktree": str(wt), "base": "origin/main"})
+        return wt
+
+    def run_order(self, fix=False, state="free"):
+        with mock.patch.object(board, "dev_migration_state", return_value=state):
+            return board.cmd_migration_order(self.root, "010-me", fix)
+
+    def folders(self, wt):
+        return sorted(p.name for p in (wt / "prisma" / "migrations").iterdir())
+
+    def test_stale_folder_fails(self):
+        wt = self.make()
+        out = self.run_order()
+        self.assertEqual((out["ok"], out["stale"], out["newest"]), (False, ["20290101000000_mine"], self.BASE_NEWEST))
+        self.assertIn("20290101000000_mine", self.folders(wt))
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit) as e:
+            board.main(["--dir", str(self.root), "migration-order", "010-me"])
+        self.assertEqual((e.exception.code, json.loads(buf.getvalue())["ok"]), (1, False))
+
+    def test_newest_folder_passes(self):
+        self.make(added=("20310101000000_mine",))
+        self.assertEqual(self.run_order(), {"ok": True})
+
+    def test_no_migration_passes_without_origin(self):
+        wt = self.root / "plain"
+        subprocess.run(["git", "init", "-q", str(wt)], check=True)
+        self.put({"id": "010-me", "stage": "check", "worktree": str(wt), "base": "origin/main"})
+        self.assertEqual(self.run_order(), {"ok": True})
+
+    def test_failed_fetch_fails(self):
+        wt = self.make()
+        self.git(wt, "remote", "set-url", "origin", str(self.root / "gone.git"))
+        out = self.run_order()
+        self.assertEqual(out["ok"], False)
+        self.assertIn("fetch", out["why"])
+
+    def test_fix_renames_updates_references_and_commits(self):
+        wt = self.make(extra={"docs/n.md": "see 20290101000000_mine\n",
+                              "prisma/migrations/20290101000000_mine/migration.sql": "-- 20290101000000_mine\n"})
+        out = self.run_order(fix=True)
+        self.assertEqual(out, {"ok": True, "renamed": {"20290101000000_mine": "20300101000001_mine"}})
+        self.assertEqual(self.folders(wt), ["20280101000000_first", "20300101000001_mine"])
+        self.assertEqual((wt / "docs" / "n.md").read_text(), "see 20300101000001_mine\n")
+        self.assertEqual((wt / "prisma/migrations/20300101000001_mine/migration.sql").read_text(), "-- 20300101000001_mine\n")
+        self.assertEqual(self.git(wt, "status", "--porcelain"), "")
+        self.assertEqual(self.run_order(), {"ok": True})
+
+    def test_fix_keeps_branch_folder_order(self):
+        wt = self.make(added=("20290101000000_one", "20300101000000_two"))
+        out = self.run_order(fix=True)
+        self.assertEqual(out["renamed"], {"20290101000000_one": "20300101000001_one", "20300101000000_two": "20300101000002_two"})
+
+    def test_fix_refuses_applied_marker(self):
+        for marker in ("migrated.md", "dev-migrated.md"):
+            with self.subTest(marker):
+                self.tearDown_repos()
+                wt = self.make()
+                (self.root / "jobs" / "010-me" / marker).write_text("x")
+                out = self.run_order(fix=True)
+                self.assertEqual(out["ok"], False)
+                self.assertIn(marker, out["why"])
+                self.assertIn("20290101000000_mine", self.folders(wt))
+                (self.root / "jobs" / "010-me" / marker).unlink()
+
+    def test_fix_renames_after_migrate_started(self):
+        """The behind-main merge runs --fix after Migrate step 1 wrote prod-migrate-started.md; only dev decides."""
+        wt = self.make()
+        (self.root / "jobs" / "010-me" / "prod-migrate-started.md").write_text("x")
+        out = self.run_order(fix=True, state="held")
+        self.assertEqual(out["ok"], False)
+        self.assertIn("20290101000000_mine", self.folders(wt))
+        self.assertEqual(self.run_order(fix=True), {"ok": True, "renamed": {"20290101000000_mine": "20300101000001_mine"}})
+        self.assertEqual(self.folders(wt), ["20280101000000_first", "20300101000001_mine"])
+
+    def tearDown_repos(self):
+        for name in ("origin.git", "other", "wt"):
+            shutil.rmtree(self.root / name, ignore_errors=True)
+
+    def test_fix_refuses_dev_held_or_unreadable(self):
+        for state, word in (("held", "holds"), ("unreadable", "cannot read")):
+            with self.subTest(state):
+                self.tearDown_repos()
+                wt = self.make()
+                out = self.run_order(fix=True, state=state)
+                self.assertEqual(out["ok"], False)
+                self.assertIn(word, out["why"])
+                self.assertIn("20290101000000_mine", self.folders(wt))
+
+    def test_fix_refuses_dirty_worktree(self):
+        wt = self.make()
+        (wt / "prisma" / "schema.prisma").write_text("// edit\n")
+        out = self.run_order(fix=True)
+        self.assertEqual(out["ok"], False)
+        self.assertIn("uncommitted", out["why"])
+        self.assertIn("20290101000000_mine", self.folders(wt))
+
+
+    def test_folder_already_on_base_passes(self):
+        wt = self.make()
+        self.commit(self.root / "other", {"prisma/migrations/20290101000000_mine/migration.sql": "SELECT 2;\n"})
+        self.git(self.root / "other", "push", "-q", "origin", "HEAD:main")
+        self.assertEqual(self.run_order(), {"ok": True})
+
+    def test_sha_base_compares_with_origin_default_branch(self):
+        wt = self.make()
+        sha = self.git(wt, "rev-parse", "origin/main").strip()
+        self.put({"id": "010-me", "stage": "check", "worktree": str(wt), "base": sha})
+        self.assertEqual(self.run_order()["newest"], self.BASE_NEWEST)
+
+    def test_no_origin_fails(self):
+        wt = self.make()
+        self.git(wt, "remote", "remove", "origin")
+        self.put({"id": "010-me", "stage": "check", "worktree": str(wt), "base": "main"})
+        out = self.run_order()
+        self.assertEqual(out, {"ok": False, "why": "no base branch at origin to compare with"})
+
+    def test_fix_uses_the_current_time_when_later_than_base(self):
+        self.BASE_NEWEST = "20290101000000_base_new"
+        self.make(added=("20000101000000_mine",))
+        out = self.run_order(fix=True)
+        self.assertEqual(out["renamed"], {"20000101000000_mine": "20290101000001_mine"})
+        self.BASE_NEWEST = "20010101000000_base_new"
+        self.tearDown_repos()
+        self.make(added=("20000101000000_mine",), first="20000601000000_first")
+        before = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        new = self.run_order(fix=True)["renamed"]["20000101000000_mine"]
+        self.assertGreaterEqual(new, before)
+
+    def test_fix_leaves_a_symlink_alone(self):
+        outside = self.root / "outside.md"
+        outside.write_text("20290101000000_mine")
+        wt = self.make()
+        (wt / "link.md").symlink_to(outside)
+        self.git(wt, "add", "-A")
+        self.git(wt, "commit", "-q", "-m", "link")
+        self.assertTrue(self.run_order(fix=True)["ok"])
+        self.assertEqual(outside.read_text(), "20290101000000_mine")
+
+
+    def test_fix_reports_a_failed_commit(self):
+        wt = self.make()
+        hook = wt / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        out = self.run_order(fix=True)
+        self.assertEqual(out["ok"], False)
+        self.assertIn("git commit", out["why"])
+
+
+class DevMigrationStateTest(unittest.TestCase):
+    """board.dev_migration_state reads _prisma_migrations on dev with one read-only DO block."""
+
+    def state(self, code, output=""):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(cmd=cmd, sql=kw["input"], cwd=kw["cwd"])
+            return subprocess.CompletedProcess(cmd, code, "", output)
+        with tempfile.TemporaryDirectory() as wt:
+            (Path(wt) / ".env.local").write_text("X=1")
+            with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+                out = board.dev_migration_state(wt, ["20290101000000_mine"])
+        return out, seen
+
+    def test_states(self):
+        out, seen = self.state(0)
+        self.assertEqual(out, "free")
+        self.assertEqual(seen["cmd"], ["npx", "dotenv", "-e", ".env.local", "--", "npx", "prisma", "db", "execute",
+                                       "--stdin", "--schema", "prisma/schema.prisma"])
+        self.assertIn("""FROM "_prisma_migrations" WHERE migration_name IN ('20290101000000_mine')""", seen["sql"])
+        self.assertEqual(self.state(1, "Error: ERROR: scrum_migration_held")[0], "held")
+        self.assertEqual(self.state(1, "Error: P1001 can't reach database")[0], "unreadable")
+
+    def test_spawn_failure_and_odd_name_are_unreadable(self):
+        with mock.patch.object(board.subprocess, "run", side_effect=subprocess.TimeoutExpired("npx", 1)):
+            self.assertEqual(board.dev_migration_state("/nowhere", ["20290101000000_mine"]), "unreadable")
+        with mock.patch.object(board.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.assertEqual(board.dev_migration_state("/nowhere", ["a'); DROP TABLE x;--"]), "unreadable")
+
+
 class WaitOnManyTest(ScratchBoardCase):
     def board_two(self):
         self.put({"id": "001-a", "stage": "review"}, {"id": "002-b", "stage": "review"},
