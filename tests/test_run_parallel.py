@@ -38,7 +38,7 @@ class RunParallelTest(unittest.TestCase):
         self.assertEqual(len(lines), 4, r.stdout)
         self.assertEqual(sum("1 tests OK" in line for line in lines), 3, lines)
         self.assertEqual(sum("FAILED" in line for line in lines), 1, lines)
-        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 16 tests in "), r.stdout)
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 4 tests in "), r.stdout)
 
     def test_syntax_error_module_fails_with_its_name(self):
         r = self.run_on({"test_good": "import unittest\nclass G(unittest.TestCase):\n    def test_ok(self): pass\n",
@@ -85,7 +85,7 @@ class RunParallelTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("b ran", r.stdout)
         self.assertNotIn("not in the suite", r.stdout)
-        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 16 tests in "), r.stdout)
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 4 tests in "), r.stdout)
 
     def test_missing_path_is_refused_before_running(self):
         r = self.run_on({"test_a": self.PASS2}, paths=("test_gone",))
