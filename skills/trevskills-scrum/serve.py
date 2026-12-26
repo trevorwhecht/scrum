@@ -9187,8 +9187,8 @@ def watchdog_tick():
        unless a higher-ranked project's sweep is due (sweep_due) and may run this tick (job 2661).
     2. Auto-play: when nothing was resumed and nothing waits on a slot or queue (a stall waiting only for its next try or
        reset does not count), and no headless session runs, Play the oldest paused job.
-    3. Claim: only when passes 1 and 2 started nothing and nothing waits (and, in each claim, board.finish_first finds
-       no job anywhere on the Check or E2E queue or stalled on the machine gate), start the ready siblings of flagged children,
+    3. Claim: only when passes 1 and 2 started nothing and nothing waits (and, in each claim, board.finish_first holds
+       nothing: another project's old queue or resume wait, or a light job, can pass it, job 3171), start the ready siblings of flagged children,
        start parentless jobs whose wait-on blocker merged (wake_waiting), let sweep_parents claim, and run
        auto_continue_tick. Job 2661: once the claim has been off for CLAIM_OFF_LIMIT_SECS without a break
        (CLAIM_OFF_SINCE), a tick that launched nothing runs auto_continue_tick too, skipping each project whose own
