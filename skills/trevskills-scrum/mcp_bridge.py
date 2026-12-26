@@ -509,7 +509,7 @@ def replaced_id(project, ref):
     return near[0] if len(near) == 1 else None
 
 
-NOTE_LOCK = threading.Lock()  # job 3126: one note merge at a time in this bridge (ThreadingHTTPServer)
+ADD_LOCK = threading.Lock()  # jobs 3126, 3302: one add at a time in this bridge (ThreadingHTTPServer)
 MERGED = "into the open note job, not started yet"
 
 
@@ -584,19 +584,19 @@ def t_add(a):
         if urgency != "now":
             raise ToolError("approved_by_trevor needs urgency now: only a job started now keeps the approval")
     old = replaced_id(project, replaces) if replaces is not None else None  # left out of the duplicate check
-    if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
-        return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
-                                          "force=true only if he says it is different", "matches": dupes}
-    marker = "{for-later} " if a.get("for_later") else ""
-    routed = lane == "lilguy" and not send and not a.get("for_later") and repo_note_edit(a["text"])  # job 3064: the task lane refuses repo edits
-    if routed:
-        import board  # beside this file; a Messages or Gmail read stays `Lane: task`, which serve.py refuses (job 3014)
-        routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
-    if routed:
-        text = f"{KNOWLEDGE_SAVE} {a['text']}"
-    else:
-        text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else f"{a['text']}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
-    with NOTE_LOCK if routed else contextlib.nullcontext():  # job 3126: find, merge and first add are one step, so two phone adds cannot both edit the same old text or both make the first note
+    with ADD_LOCK:  # jobs 3126, 3302: check, merge and add are one step, so two phone adds cannot both pass the check or edit the same old note
+        if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
+            return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
+                                              "force=true only if he says it is different", "matches": dupes}
+        marker = "{for-later} " if a.get("for_later") else ""
+        routed = lane == "lilguy" and not send and not a.get("for_later") and repo_note_edit(a["text"])  # job 3064: the task lane refuses repo edits
+        if routed:
+            import board  # beside this file; a Messages or Gmail read stays `Lane: task`, which serve.py refuses (job 3014)
+            routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
+        if routed:
+            text = f"{KNOWLEDGE_SAVE} {a['text']}"
+        else:
+            text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else f"{a['text']}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
         if routed and replaces is None and (merged := merge_note(a, urgency, approval)):  # job 3084: one note job per project until it starts; a replace is its own item
             return merged
         reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(project)}/backlog",
@@ -756,7 +756,8 @@ def open_work(project, query, skip=None):
     """The open jobs and backlog items of `project` that look like `query`, leaving out job id `skip` (a job being replaced)."""
     import board  # beside this file
     stored = board.clean(query, board.ITEM_MAX)  # job 3277: a job title is cut to 60 characters, too short for matches
-    cut = {board.short_title(t).lower() for t in (stored, f"Lane: task. {stored}")}
+    leads = ("", "Lane: task. ", "Lane: task. {for-later} ", f"{KNOWLEDGE_SAVE} ")  # job 3302: every head t_add writes
+    cut = {board.short_title(f"{lead}{stored}").lower() for lead in leads}
     out = []
     for j in jobs_of(project):
         title = j.get("title", "")
