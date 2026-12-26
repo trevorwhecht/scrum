@@ -5467,6 +5467,8 @@ def _file_direct_script(root, kind, n, run, tokens) -> str:
 
 def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, now: float | None = None) -> str:
     """The 30-day size report as plain text: per size (task_size.job_size) the done jobs of every registered project."""
+    if file_backlog and on_worker():
+        raise SystemExit("size-report: --file-backlog runs only on the main Mac")
     import task_size  # here, not at the top: task_size imports board
     now = time.time() if now is None else now
     since = now - SIZE_REPORT_DAYS * 86400
