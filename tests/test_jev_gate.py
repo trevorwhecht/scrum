@@ -119,6 +119,22 @@ class JevGateTest(unittest.TestCase):
         self.assertIn("runs-on kind)", load_gate().__doc__)
         self.assertIn("|kind>", err)
 
+    def test_low_cpu_step_prints_decision(self):
+        (self.job / "feature.md").write_text("Audit the pricing docs")
+        (self.job / "spec.md").write_text("Write findings to a report")
+        q = "Does this job only read, audit, research, review or write documents, with no code build or test run"
+        for score, want in ((0.9, "yes"), (0.7, "yes"), (0.69, "no")):
+            with self.subTest(score=score):
+                out, f = self.gate("low-cpu", ask=noul_ask(score))
+                self.assertEqual((out, f[1], f[2], f[4]), (want, "low-cpu", q, want))
+        self.assertIn("Audit the pricing docs\n\nWrite findings to a report", self.sent[-1][0])
+        out, f = self.gate("low-cpu", ask=RuntimeError("boom"))
+        self.assertEqual((out, f[3], f[4]), ("no", "RuntimeError", "no"))
+        (self.job / "feature.md").write_text("  \n")
+        (self.job / "spec.md").unlink()
+        out, f = self.gate("low-cpu")  # ask=None: a Jev call would raise
+        self.assertEqual((out, f[2], f[3]), ("no", "-", "-"))
+
     def test_fallbacks(self):
         (self.job / "feature.md").write_text("# Feature\nDo a thing")
         (self.root / "backlog.md").write_text(BACKLOG)
