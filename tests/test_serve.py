@@ -11725,6 +11725,24 @@ class AutoResumeTest(unittest.TestCase):
         hold.assert_called_once_with(self.root, "chk", "solo_run")
         self.assertNotIn("p/chk", s.AUTO_RESUME)
 
+    def solo_run_spends_cpu_room(self, reason):
+        """Job 3173: a solo run started after a CPU refusal saved CPU_ROOM leaves nothing for a pace-light start."""
+        s = self.serve
+        self.addCleanup(setattr, s, "RESUME_ROOM", None)
+        self.addCleanup(setattr, s, "CPU_ROOM", None)
+        s.RESUME_ROOM, s.CPU_ROOM = 1, 2
+        self.jobs = [{"id": "solo", "stage": "check", "stalled": True, "reason": reason, "loadWaits": 3, "loadSolo": 1}]
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="100"), mock.patch.object(s.board, "mark_solo_run"):
+            resume, _ = self.solo_sweep(None, 0)
+        resume.assert_called_once()
+        self.assertIs(s.take_room(pace_light=True), False)
+
+    def test_auto_resume_solo_wait_run_leaves_no_pace_light_budget(self):
+        self.solo_run_spends_cpu_room(self.SOLOWAIT)
+
+    def test_auto_resume_quiet_wait_run_leaves_no_pace_light_budget(self):
+        self.solo_run_spends_cpu_room(self.QUIETWAIT)
+
     def test_auto_resume_solo_wait_held_while_full_e2e_runs(self):
         s = self.serve
         self.jobs = [{"id": "solo", "stage": "check", "stalled": True, "reason": self.SOLOWAIT, "loadWaits": 3, "loadSolo": 1}]
@@ -27060,7 +27078,7 @@ class ParkedResumeTickTest(unittest.TestCase):
                   mock.patch.object(serve, "AUTO_RESUME", {})):
             p.start()
             self.addCleanup(p.stop)
-        for name in ("RESUME_ROOM", "RESUME_ONLY", "SOLO_HOLDER", "MACHINE_WHY", "CLAIM_OFF_BY"):
+        for name in ("RESUME_ROOM", "CPU_ROOM", "RESUME_ONLY", "SOLO_HOLDER", "MACHINE_WHY", "CLAIM_OFF_BY"):
             self.addCleanup(setattr, serve, name, None)
         self.queued = {"id": "794-queued", "stage": "spec", "play_queued": "2026-12-10T15:20:00+00:00",
                        "queued_launch": {"action": "start", "prompt": "/trevskills-scrum start 794-queued", "stage": "spec"}}
@@ -27140,6 +27158,16 @@ class ParkedResumeTickTest(unittest.TestCase):
         resume.assert_not_called()
         self.assertEqual((s.RESUME_ROOM, s.MACHINE_WHY), (0, self.CPU))
 
+    def test_cpu_refusal_keeps_the_pace_light_budget(self):
+        """Job 3173: a park the CPU gate refuses leaves the tick's room for pace-light starts only."""
+        s = self.serve
+        s.RESUME_ROOM, s.CPU_ROOM = 2, None
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=self.CPU), \
+                mock.patch.object(s, "resume_job", return_value="log"):
+            s.parked_resume_tick()
+        self.assertEqual((s.RESUME_ROOM, s.CPU_ROOM), (0, 2))
+
     def test_solo_only_job_skipped(self):
         s = self.serve
         s.RESUME_ROOM = 3
@@ -27178,7 +27206,7 @@ class MachineHoldTest(unittest.TestCase):
                   mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal under test"))):
             p.start()
             self.addCleanup(p.stop)
-        for name in ("RESUME_ROOM", "RESUME_ONLY", "SOLO_HOLDER", "MACHINE_WHY"):
+        for name in ("RESUME_ROOM", "CPU_ROOM", "RESUME_ONLY", "SOLO_HOLDER", "MACHINE_WHY"):
             self.addCleanup(setattr, serve, name, None)
 
     def put(self, *jobs):
@@ -27230,6 +27258,16 @@ class MachineHoldTest(unittest.TestCase):
                     mock.patch.object(s.board, "machine_ok", return_value=None):
                 self.assertEqual(s.hand_queue_tick(), want)
                 self.assertEqual(s.CLAIM_OFF_BY, [] if result == "capped" else ["001-hand"])
+
+    def test_hand_queue_tick_cpu_refusal_keeps_the_pace_light_budget(self):
+        """Job 3173: a hand-queued start the CPU gate refuses leaves the tick's room for pace-light starts only."""
+        s = self.serve
+        self.put(self.queued("001-hand", "start", "spec", started_by="hand"))
+        (self.root / "jobs" / "001-hand").mkdir()
+        s.RESUME_ROOM, s.CPU_ROOM = 2, None
+        with mock.patch.object(s, "spawn", return_value="log"), mock.patch.object(s.board, "machine_ok", return_value=self.CPU):
+            s.hand_queue_tick()
+        self.assertEqual((s.RESUME_ROOM, s.CPU_ROOM), (0, 2))
 
     def test_hand_queue_tick_records_machine_hold(self):
         # board.hand_queued takes only a `start` launch, so the hand pass's job is a hand-queued start
