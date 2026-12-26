@@ -12467,7 +12467,7 @@ def dev_migration_state(wt, folders, timeout=120) -> str:
     return "held" if "scrum_migration_held" in (r.stdout or "") + (r.stderr or "") else "unreadable"
 
 
-# prod-migrate-started.md is not one: Migrate step 1 writes it before dev or prod is touched, and dev is migrated first
+# prod-migrate-started.md is not one: Migrate step 1 writes it before prod is touched; dev, migrated first, holds an applied folder
 APPLIED_MARKERS = ("migrated.md", "dev-migrated.md")
 
 
