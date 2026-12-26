@@ -355,10 +355,65 @@ class DiskAlertTest(AlertBase):
         self.pulse(2)
         self.assertEqual(len(self.sent), 1)
         for _ in range(6):
-            self.pulse(50)
-        self.assertIsNone(self.pulse(2))
-        self.assertIsNotNone(self.pulse(2))  # a new episode texts again
+            self.pulse(50, 1000.0 + serve.STUCK_ALERT_REPEAT_S)
+        self.assertIsNone(self.pulse(2, 1000.0 + serve.STUCK_ALERT_REPEAT_S))
+        self.assertIsNotNone(self.pulse(2, 1000.0 + serve.STUCK_ALERT_REPEAT_S))  # a new episode, 3 h on, texts again
         self.assertEqual(len(self.sent), 2)
+
+    def episode(self, low, now, then=50):
+        for _ in range(6):
+            self.pulse(then, now)
+        self.pulse(low, now)
+        return self.pulse(low, now)
+
+    def test_disk_alert_new_episode_within_repeat_sends_nothing(self):
+        self.episode(2.9, 1000.0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIsNone(self.episode(2.0, 2000.0))  # 0.9 GB lower
+        self.assertIsNone(self.episode(2.9, 3000.0))  # the same
+        self.assertIsNone(self.episode(2.95, 4000.0))  # higher
+        self.assertEqual(len(self.sent), 1)
+
+    def test_disk_alert_texts_again_after_repeat(self):
+        self.episode(2.0, 1000.0)
+        self.assertIsNotNone(self.episode(2.0, 1000.0 + serve.STUCK_ALERT_REPEAT_S))
+        self.assertEqual(len(self.sent), 2)
+        # a suppressed episode still low when the 3 h pass texts then
+        t = 1000.0 + serve.STUCK_ALERT_REPEAT_S
+        self.assertIsNone(self.episode(2.0, t + 100))
+        self.assertIsNone(self.pulse(2, t + serve.STUCK_ALERT_REPEAT_S - 1))
+        self.assertIsNotNone(self.pulse(2, t + serve.STUCK_ALERT_REPEAT_S))
+        self.assertEqual(len(self.sent), 3)
+
+    def test_disk_alert_one_gb_lower_texts_within_repeat(self):
+        self.episode(2.5, 1000.0)
+        self.assertIsNotNone(self.episode(1.5, 2000.0))
+        self.assertEqual(len(self.sent), 2)
+        self.assertIsNone(self.episode(1.0, 3000.0))  # 0.5 below the new reading
+        self.assertIsNone(self.episode(1.4, 2000.0 + serve.STUCK_ALERT_REPEAT_S - 1))  # 3 h counts from the 2nd text
+        self.assertIsNotNone(self.episode(0.5, 4000.0))  # 1 GB under 1.5
+        self.assertEqual(len(self.sent), 3)
+
+    def test_disk_alert_last_text_survives_stuck_alert_and_late_send(self):
+        self.episode(2.0, 1000.0)
+        self.pulse(50, 1100.0)
+        serve.stuck_alert(1200.0, None, 1)
+        state = json.loads((Path(os.environ["SCRUM_PULSE"]).parent / "stuck-alert.json").read_text())
+        self.assertEqual((state["ldsent"], state["ldfree"]), (1000.0, 2.0))
+        self.assertIsNone(self.episode(1.9, 2000.0))
+        # the episode ended while the send ran: the text still records its time and reading
+        path = Path(os.environ["SCRUM_PULSE"]).parent / "stuck-alert.json"
+        self.pulse(2, 5000.0 + serve.STUCK_ALERT_REPEAT_S)
+        with mock.patch.object(serve, "stuck_deliver") as deliver:
+            deliver.side_effect = lambda *a, **k: None
+            self.pulse(2, 5000.0 + serve.STUCK_ALERT_REPEAT_S)
+        state = json.loads(path.read_text())
+        for _ in range(6):
+            self.pulse(50, 9000.0)
+        serve.stuck_mark(path, 9100.0, "dsent")
+        state = json.loads(path.read_text())
+        self.assertEqual((state["ldsent"], state["ldfree"]), (9100.0, 2.0))
+        self.assertNotIn("dsent", state)
 
     def test_disk_alert_failed_send_retried(self):
         self.ok = False

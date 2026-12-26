@@ -522,6 +522,16 @@ class OffloadCloudRouteTest(OffloadBase):
             t + 9 + self.serve.OFFLOAD_SKIP_EVERY + 1)
         self.assertEqual(len(self.skipped()), 6)
 
+    def test_held_list_is_not_part_of_the_dedupe_key(self):
+        log = self.serve.offload_skip_log
+        t = time.time()
+        r = "no route: owa api credit spent, main api credit spent; cloud credit unknown"
+        log("mm", self.base, r + "; held jobs left: 3001: files busy", t)
+        log("mm", self.base, r + "; held jobs left: 3002: files busy", t + self.serve.OFFLOAD_SKIP_EVERY + 100)
+        lines = self.skipped()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("; held jobs left: 3001: files busy", lines[0]["reason"])
+
     def test_machine_hold_logs_once_while_its_reading_moves(self):
         self.project()
         for reading in ("3 sessions running (ceiling 3)", "4 sessions running (ceiling 4)"):
