@@ -668,6 +668,24 @@ class ClaudeMapTest(unittest.TestCase):
                        "The botwork connector is not built yet"):
             self.assertIn(phrase, botwork)
 
+    def test_chat_topic_files_listed_under_home_repo(self):
+        """Job 3271: each .md in the home repo's claude/topics has a note under Chat topic files; no folder, no section."""
+        n = self.build()  # make_home has no topics folder
+        self.assertNotIn("## Chat topic files", n["home repo"])
+        topics = self.dev / "home" / "claude" / "topics"
+        put(topics / "routing.md", "route\n")
+        put(topics / "lanes.md", "lanes\n")
+        put(topics / "notes.txt", "not a topic\n")
+        (topics / "old.md").mkdir()
+        n = self.build()
+        section = n["home repo"].split("## Chat topic files\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(section.strip().splitlines(), ["- [[lanes.md (home repo claude topics)]]",
+                                                        "- [[routing.md (home repo claude topics)]]"])
+        for name in ("lanes.md (home repo claude topics)", "routing.md (home repo claude topics)"):
+            self.assertIn("A chat opens it when the home `CLAUDE.md` index says.", n[name])
+            self.assertNotIn("Claude Code loads", n[name])
+        self.assertIn("A chat rule goes in its `claude/topics/` file.", n["what lives where"])
+
 
 if __name__ == "__main__":
     unittest.main()
