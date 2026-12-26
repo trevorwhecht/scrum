@@ -38,7 +38,7 @@ class RunParallelTest(unittest.TestCase):
         self.assertEqual(len(lines), 4, r.stdout)
         self.assertEqual(sum("1 tests OK" in line for line in lines), 3, lines)
         self.assertEqual(sum("FAILED" in line for line in lines), 1, lines)
-        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 4 tests in "), r.stdout)
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 16 tests in "), r.stdout)
 
     def test_syntax_error_module_fails_with_its_name(self):
         r = self.run_on({"test_good": "import unittest\nclass G(unittest.TestCase):\n    def test_ok(self): pass\n",
@@ -85,7 +85,7 @@ class RunParallelTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("b ran", r.stdout)
         self.assertNotIn("not in the suite", r.stdout)
-        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 4 tests in "), r.stdout)
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 16 tests in "), r.stdout)
 
     def test_missing_path_is_refused_before_running(self):
         r = self.run_on({"test_a": self.PASS2}, paths=("test_gone",))
@@ -102,18 +102,25 @@ class RunParallelTest(unittest.TestCase):
         self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 2 tests in "), r.stdout)
 
     def test_slowest_test_is_the_first_slow_line(self):
-        mods = {"test_s": "import time, unittest\nclass S(unittest.TestCase):\n    def test_a(self): pass\n"
-                          "    def test_b(self): pass\n    def test_sleep(self): time.sleep(0.3)\n"
-                          "    def test_c(self): time.sleep(0.01)\n"}
+        # test_a and test_b print a fake duration row: stderr lands before the real table, buffered stdout after it
+        naps = "".join(f"    def test_nap{n:02}(self): time.sleep(0.01)\n" for n in range(12))
+        mods = {"test_s": "import sys, time, unittest\nclass S(unittest.TestCase):\n"
+                          "    def test_a(self): print('\\n9.000s     test_out (fake.F.test_out)')\n"
+                          "    def test_b(self): print('\\n9.000s     test_err (fake.F.test_err)', file=sys.stderr)\n"
+                          "    def test_sleep(self): time.sleep(0.6)\n"
+                          "    def test_c(self): time.sleep(0.3)\n" + naps}
         r = self.run_on(mods, "-j", "2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         slow = re.findall(r"^slow: \d+\.\d+s (\S+)$", r.stdout, re.M)
         if sys.version_info >= (3, 12):
             self.assertEqual(slow[:2], ["test_s.S.test_sleep", "test_s.S.test_c"], r.stdout)
+            self.assertNotIn("fake.F.test_out", slow)
+            self.assertNotIn("fake.F.test_err", slow)
+            self.assertEqual(len(slow), 10, r.stdout)  # 14 tests take over 1 ms, 7 or so in each shard
             self.assertLess(r.stdout.rindex("shard "), r.stdout.index("slow: "), r.stdout)
         else:  # unittest has no --durations there: the run still passes and prints no slow line
             self.assertNotIn("slow:", r.stdout)
-        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 4 tests in "), r.stdout)
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 16 tests in "), r.stdout)
 
 
 if __name__ == "__main__":
