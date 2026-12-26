@@ -160,6 +160,14 @@ class TimingTest(Base):
         self.assertEqual(self.row(out, "build", "median tokens"), ("500", "-"))
         self.assertEqual(self.row(out, "quick", "median wait"), ("-", "-"))
 
+    def test_run_time_is_never_below_zero(self):
+        self.job("1-a", wait=60, run=10)
+        done = self.now - DAY
+        lines = [{"date": self.iso(done - 70), "job": "1-a", "options": []},
+                 {"date": self.iso(done), "job": "1-a", "kind": "answer"}]
+        (self.tmp / "alpha" / "scrum" / "questions.log").write_text("".join(json.dumps(x) + "\n" for x in lines))
+        self.assertEqual(self.row(self.report(), "build", "median run"), ("0s", "-"))
+
     def test_direct_runs(self):
         lines = [{"at": self.iso(self.now - DAY), "entry": "e", "seconds": 4, "ok": True},
                  {"at": self.iso(self.now - DAY), "entry": "e", "seconds": 8, "ok": True},
@@ -206,6 +214,20 @@ class SplitTest(Base):
         self.job("1-a", ago=1, wait=3 * DAY, run=1)
         self.assertEqual(self.table(self.report(split=self.day(2)))["build", "jobs"], ("1", "-"))
 
+    def test_split_uses_local_dates_across_daylight_saving(self):
+        with mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):
+            time.tzset()
+            self.addCleanup(time.tzset)
+            for split, before, after in (("2026-03-08", (2026, 3, 7, 23, 30), (2026, 3, 8, 23, 30)),
+                                         ("2026-11-01", (2026, 10, 31, 23, 30), (2026, 11, 1, 23, 30))):
+                with self.subTest(split=split):
+                    self.now = int(datetime(*after[:3]).timestamp()) + 3 * DAY
+                    at = [self.iso(datetime(*t).timestamp()) for t in (before, after)]
+                    (self.tmp / "alpha" / "scrum" / "direct-runs.jsonl").write_text(
+                        "".join(json.dumps({"at": a, "seconds": 1, "ok": True}) + "\n" for a in at))
+                    self.assertEqual(self.table(self.report(split=split))["direct", "jobs"], ("1", "1"))
+        time.tzset()
+
     def test_split_none_leaves_after_empty(self):
         self.job("1-a", ask="x", wait=60, run=60, tokens=100)
         out = self.report()
@@ -239,6 +261,8 @@ class TypeTest(Base):
             ("sending a text", "Send Sam a text that the shirts are ready"),
             ("sending a text", "Task, run right away: text Sam that we are closed"),
             ("sending a text", "# Lane: task. Send this with iMessage to Sam"),
+            ("sending a text", "# text Sam that we are closed"),
+            ("sending a text", "Lane: task. text Sam that we are closed"),
             ("order lookup", "Pull up the Hernandez order"),
             ("order lookup", "Size: quick\nLane: task\nCan you find that order from May"),
             ("music", "Put on a Spotify playlist in the shop and keep it going"),
