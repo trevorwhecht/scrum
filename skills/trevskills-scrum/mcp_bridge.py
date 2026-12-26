@@ -37,8 +37,9 @@ files, the scrum map, each linked skill, the repos' .claude folders and each pro
 .claude, docs, skills and agents) and, read-only, any text file under ~/Developer, which notes_list lists by folder:
 secrets, keys, logins, dumps, exports, .git, build and package folders, binaries and files over 512 KB are never
 shown, and secret values come back as [redacted]; memory_save adds a short fact to a memory note in the home memory
-folder. The rule for what lives where (structure map note "what lives where"): the local files are the source of
-truth, a short fact or preference is a memory note, repo, skill and shop knowledge goes through a knowledge save job
+folder; take_note queues one note he teaches, in his words (note_queue.py), and serve.py's note_tick files the queued
+notes together in one headless session, so a note makes no job of its own. The rule for what lives where (structure
+map note "what lives where"): the local files are the source of truth, a short fact or preference is a memory note, repo, skill and shop knowledge goes through a knowledge save job
 (scrum_add), never a hand edit, and no password or key is saved anywhere; claude.ai memory holds only pointers.
 sessions_list, sessions_read and sessions_search (sessions.py, imported on first use) list, read and search the Claude
 Code sessions open in Trevor's terminals, or active in the last 24 hours, on this Mac and the shop Mac (the same file
@@ -673,7 +674,8 @@ TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum
               "Weslee's or Korbin's Needs you lane. Search the local notes with notes_search before answering about "
               "Trevor's work, and read one with notes_read; notes_list lists a folder under ~/Developer, and "
               "notes_read reads any text file there. When he teaches a fact, save it with memory_save, or as a "
-              "knowledge save job through scrum_add, never in claude.ai memory. Never save a password or key. The "
+              "knowledge save job through scrum_add, never in claude.ai memory. While he teaches several facts, or a shop "
+              "fact, pass each one to take_note as he says it, and save true when he says save. Never save a password or key. The "
               'local files win over chat memory; the full rule is scrum_map note "what lives where".')
 # Characters: the know-this part and the in queue and ready orders end by here. The app cut the old opening text
 # inside order #522, at character 4,078 of it (8r5g).
@@ -830,6 +832,28 @@ def t_sessions_watch(a):
 def t_memory_save(a):
     return notes_mod().save(a.get("name"), a.get("fact"), a.get("title") or "", a.get("description") or "",
                             a.get("type") or "", a.get("replace") or "", bool(a.get("force")))
+
+
+def t_take_note(a):
+    """Queue one note, ask for a save, or both. The reply is one short line, then the oldest question waiting for him."""
+    import note_contradiction  # beside this file, imported on first use
+    import note_queue
+    text, save = a.get("text"), a.get("save")
+    if not isinstance(text, (str, type(None))) or not isinstance(save, (bool, type(None))):
+        raise ToolError("text is a string and save is true or false")
+    if (text or "").strip():
+        reply = note_queue.enqueue(text)["reply"] + (", and saving now" if save else "")
+    elif save:
+        reply = "saving what is queued now"
+    else:
+        raise ToolError("text is the note, in Trevor's words")
+    if save:
+        note_queue.request_save()
+    try:
+        asked = note_contradiction.next_question(note_contradiction.questions_path())
+    except (ValueError, OSError):  # the note is queued; a question that can't be read waits
+        asked = None
+    return reply + (f"\nAsk Trevor: {asked['question']}" if asked else "")
 
 
 TEXT_MAX = 1500
@@ -1695,6 +1719,14 @@ TOOLS = {
                      "type": {"type": "string", "enum": ["user", "feedback", "project", "reference"]},
                      "replace": {"type": "string", "description": "Text in the note the fact replaces"},
                      "force": {"type": "boolean"}}, ["name", "fact"], RW),
+    "take_note": (t_take_note, "Queue one thing Trevor teaches, in his own words; never a password or key. Call it once per "
+                  "note, as he says it. The queued notes are filed together, each in its one right file, once he has been "
+                  "quiet for 15 minutes, at 10 notes or 1,800 characters, or at once with save=true (with or without text) "
+                  "when he says save, finishes the run or is leaving. A note makes no job by itself. The reply can end with "
+                  "one question from an earlier note: ask it, and pass his answer to take_note as a note that names what it "
+                  "is about. Skip a question he already answered in this chat.",
+                  {"text": {"type": "string", "description": "The note, in Trevor's words"},
+                   "save": {"type": "boolean", "description": "true files everything queued now"}}, [], RW),
     "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
                      "to be texted something, such as a handoff to open on his Mac.",
                      {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),
