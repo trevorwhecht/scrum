@@ -4,6 +4,7 @@ scrum-review-ui and scrum-review-ux read instead of loading it themselves.
 
   python3 render.py <url> <out_dir> [--cookies <file>] <path>... [--click <path>=<selector>]...
   python3 render.py --reap
+  python3 render.py --drop-base <render_dir> <render_base_dir>
 
 For each path: <slug>-430.png (430x739 CSS px, device scale 2, so 860 px wide) and <slug>-1920.png (1920x960, scale 1): Trevor's iPhone 15 Pro Max and desktop, console errors and warnings appended
 to out_dir/console.log as `<path> <width> <level>: <text>`, and out_dir/manifest.json
@@ -30,6 +31,9 @@ element sets the page status to click_failed and saves no clicked shot there (ex
 Exit 0 when every page is ok, redirected or http_error; 1 on a timeout or when Chrome cannot run (manifest "error");
 2 on a usage error. Every render first reaps (reap()) each scrum-render Chrome whose render.py is gone (ppid 1) and
 its temp dir; --reap does only that, prints {"reaped": [<pids>]} and exits 0.
+--drop-base (the review's Shared base render): in render_dir/manifest.json each page's "fails" entry that the base
+manifest lists for the same path (same string, so a changed size stays) moves to the page's "base_fails", and
+layout-fails.md is rewritten without those lines. Prints {"dropped": <count>}; exit 0, or 2 on a missing manifest.
 Images from https://res.cloudinary.com/ are kept on disk (cache_dir(): SCRUM_CLOUDINARY_CACHE, else
 ~/.claude/trevskills-scrum/cloudinary-cache), keyed by the sha1 of the URL like the app's e2e/helpers/cloudinaryCache.ts, so a
 sweep downloads each mockup once; only a 200 is stored, never expired (a re-upload has a new /v<n>/ URL).
@@ -42,7 +46,8 @@ from urllib.parse import urlparse
 
 import buildlock  # a sibling: machine_hold and board_module for main()'s hold before Chrome starts (job 1227)
 
-USAGE = "usage: render.py <url> <out_dir> [--cookies <file>] <path>... [--click <path>=<selector>]...\n       render.py --reap"
+USAGE = ("usage: render.py <url> <out_dir> [--cookies <file>] <path>... [--click <path>=<selector>]...\n"
+         "       render.py --reap\n       render.py --drop-base <render_dir> <render_base_dir>")
 MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 WIDTHS = ((430, True), (1920, False))
 HEIGHT = {430: 739, 1920: 960}  # CSS px viewport height per width
@@ -823,7 +828,36 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
         (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
+def drop_base(out_dir: Path, base_dir: Path) -> int:
+    """Move each page's manifest fails entry the base manifest lists for the same path into base_fails and rewrite
+    layout-fails.md without it; returns how many entries moved."""
+    manifest = json.loads((out_dir / "manifest.json").read_text())
+    base = {p["path"]: set(p.get("fails", [])) for p in json.loads((base_dir / "manifest.json").read_text())["pages"]}
+    dropped = set()
+    for page in manifest["pages"]:
+        old = [f for f in page.get("fails", []) if f in base.get(page["path"], ())]
+        page["fails"] = [f for f in page.get("fails", []) if f not in old]
+        page["base_fails"] = page.get("base_fails", []) + old
+        dropped.update((page["path"], f) for f in old)
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    md = out_dir / "layout-fails.md"
+    if md.is_file():
+        keep = []
+        for line in md.read_text(encoding="utf-8").splitlines(keepends=True):
+            head, _, fail = line.rstrip("\n").partition(": ")
+            if (head.rsplit(" ", 1)[0], fail) not in dropped:
+                keep.append(line)
+        md.write_text("".join(keep), encoding="utf-8")
+    return len(dropped)
+
+
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["--drop-base"]:
+        if len(argv) != 3 or not all((Path(d) / "manifest.json").is_file() for d in argv[1:]):
+            print(USAGE, file=sys.stderr)
+            return 2
+        print(json.dumps({"dropped": drop_base(Path(argv[1]), Path(argv[2]))}))
+        return 0
     if list(argv) == ["--reap"]:
         print(json.dumps({"reaped": reap()}))
         return 0

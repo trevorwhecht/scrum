@@ -20514,6 +20514,87 @@ class ParkedBigboyTest(unittest.TestCase):
                 self.assertIsNotNone(board.resume_blocker(root, "108"))
 
 
+
+class ReviewCleanTest(unittest.TestCase):
+    """`review-clean <id>` (lanes/review.md): leftovers of a reviewer's dev server in the job worktree."""
+    TSCONFIG = '{\n  "include": [\n    "next-env.d.ts",\n    "**/*.ts"\n  ]\n}\n'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.wt = Path(os.path.realpath(self.tmp.name)) / "wt"
+        self.wt.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        (self.wt / "tsconfig.json").write_text(self.TSCONFIG)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+
+    def git(self, *a):
+        subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True)
+
+    def edit(self, old, new):
+        f = self.wt / "tsconfig.json"
+        f.write_text(f.read_text().replace(old, new))
+
+    def test_include_only_diff_is_restored(self):
+        self.edit('"**/*.ts"\n', '"**/*.ts",\n    ".next-ui/types/**/*.ts"\n')
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": ["tsconfig.json"], "removed": [], "kept": []})
+        self.assertEqual((self.wt / "tsconfig.json").read_text(), self.TSCONFIG)
+
+    def test_real_tsconfig_edit_is_kept_and_reported(self):
+        self.edit('"**/*.ts"\n', '"**/*.ts",\n    ".next-ui/types/**/*.ts"\n')
+        self.edit('"next-env.d.ts"', '"next-env.d.ts",\n    "extra.d.ts"')
+        edited = (self.wt / "tsconfig.json").read_text()
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": [], "removed": [], "kept": ["tsconfig.json"]})
+        self.assertEqual((self.wt / "tsconfig.json").read_text(), edited)
+
+    def test_tsconfig_line_removal_is_kept(self):
+        self.edit('    "next-env.d.ts",\n', '')
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res["kept"], ["tsconfig.json"])
+
+    def test_untracked_next_folder_is_removed(self):
+        (self.wt / ".next-ui" / "cache").mkdir(parents=True)
+        (self.wt / ".next-ui" / "cache" / "a").write_text("x")
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": [], "removed": [".next-ui/"], "kept": []})
+        self.assertFalse((self.wt / ".next-ui").exists())
+
+    def test_next_folder_in_use_is_kept(self):
+        (self.wt / ".next-ui").mkdir()
+        (self.wt / ".next-ui" / "a").write_text("x")
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: True)
+        self.assertEqual(res["removed"], [])
+        self.assertEqual(res["kept"], [".next-ui/ (in use)"])
+        self.assertTrue((self.wt / ".next-ui" / "a").exists())
+
+    def test_other_untracked_file_is_kept_and_reported(self):
+        (self.wt / "notes.txt").write_text("keep")
+        (self.wt / "sub" / ".next-x").mkdir(parents=True)
+        (self.wt / "sub" / ".next-x" / "f").write_text("y")
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": [], "removed": [], "kept": ["notes.txt", "sub/"]})
+        self.assertEqual((self.wt / "notes.txt").read_text(), "keep")
+        self.assertTrue((self.wt / "sub" / ".next-x" / "f").exists())
+
+    def test_cli_exits_nonzero_naming_kept_file(self):
+        root = self.wt.parent / "scrum"
+        root.mkdir()
+        job_id = board.cmd_new(root, "Clean me")
+        board.cmd_set(root, job_id, [f"worktree={self.wt}"])
+        r = run_board("--dir", str(root), "review-clean", job_id)
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"restored": [], "removed": [], "kept": []}))
+        (self.wt / "notes.txt").write_text("keep")
+        r = run_board("--dir", str(root), "review-clean", job_id)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("notes.txt", r.stderr)
+        self.assertIn("review-clean <id>", board.__doc__)
+
+
 class StopWorktreeServersTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

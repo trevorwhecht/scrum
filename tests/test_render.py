@@ -475,6 +475,42 @@ class RenderChromeSkipTest(unittest.TestCase):
         self.assertEqual((res[0], calls), (0, 2))
 
 
+class RenderDropBaseTest(unittest.TestCase):
+    """--drop-base: touch target debt the base render also has is not new."""
+    OLD = 'button "Save" 30x30 (min 44x44)'
+    NEW = 'button "Add" 20x20 (min 44x44)'
+    GREW = 'button "Close" 30x30 (min 44x44)'
+
+    def write(self, d, pages, md):
+        d.mkdir()
+        (d / "manifest.json").write_text(json.dumps({"url": "u", "pages": [
+            {"path": p, "status": "ok", "fails": f} for p, f in pages.items()]}))
+        (d / "layout-fails.md").write_text("".join(f"{p} 430: {f}\n" for p, f in md))
+
+    def test_base_entry_moves_new_and_changed_size_stay(self):
+        with tempfile.TemporaryDirectory() as t:
+            head, base = Path(t) / "render", Path(t) / "render-base"
+            self.write(head, {"/a": [self.OLD, self.NEW, self.GREW], "/b": [self.OLD]},
+                       [("/a", self.OLD), ("/a", self.NEW), ("/a", self.GREW), ("/b", self.OLD)])
+            self.write(base, {"/a": [self.OLD, 'button "Close" 44x30 (min 44x44)'], "/b": []}, [])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = render.main(["--drop-base", str(head), str(base)])
+            self.assertEqual((code, json.loads(out.getvalue())), (0, {"dropped": 1}))
+            pages = {p["path"]: p for p in json.loads((head / "manifest.json").read_text())["pages"]}
+            self.assertEqual(pages["/a"]["fails"], [self.NEW, self.GREW])
+            self.assertEqual(pages["/a"]["base_fails"], [self.OLD])
+            self.assertEqual(pages["/b"]["fails"], [self.OLD], "same string on another path is new")
+            self.assertEqual(pages["/b"]["base_fails"], [])
+            self.assertEqual((head / "layout-fails.md").read_text(),
+                             f"/a 430: {self.NEW}\n/a 430: {self.GREW}\n/b 430: {self.OLD}\n")
+
+    def test_missing_manifest_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as t, redirect_stderr(io.StringIO()):
+            self.assertEqual(render.main(["--drop-base", t, t + "/none"]), 2)
+            self.assertEqual(render.main(["--drop-base", t]), 2)
+
+
 class RenderUnitTest(unittest.TestCase):
     def test_viewport_override_is_trevors_real_sizes(self):
         sent = []

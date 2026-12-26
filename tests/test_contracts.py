@@ -1506,7 +1506,7 @@ class Cross:
             self.assertEqual(text.count(phrase), 1, name)
             para = next(l for l in text.splitlines() if l.startswith("**Compare with the base.**"))
             self.assertIn(phrase, para, name)
-            self.assertLessEqual(len(text), 22500 if name == "review-ui" else 22550, name)  # +layout fails review-ui, job 2339; +headless binary order and /tmp/scrum-<job id>-<name> paths, job 1831; +Walk the task review-ux, job 1318; +Open what it makes review-ux, job 1315; +Real data review-ui, job 830, +tall-row rule job 893, +Sweep mode, job 894, +digest 030 p1, job 1056; +WebKit phone shot, job 2373
+            self.assertLessEqual(len(text), 22550 if name == "review-ui" else 22550, name)  # +layout fails review-ui, job 2339; +headless binary order and /tmp/scrum-<job id>-<name> paths, job 1831; +Walk the task review-ux, job 1318; +Open what it makes review-ux, job 1315; +Real data review-ui, job 830, +tall-row rule job 893, +Sweep mode, job 894, +digest 030 p1, job 1056; +WebKit phone shot, job 2373; +base_fails Notes rule review-ui, job 3275
 
     def test_ui_reviewer_reuses_harness_dir(self):
         """Job 1247: the UI reviewer keeps its harness in HARNESS_DIR and reuses it from round 2."""
@@ -3472,8 +3472,9 @@ class Cross:
             self.assertIn(phrase, render, phrase)
         ui = next(l for l in (ROOT / "agents" / "scrum-review-ui.md").read_text().splitlines()
                   if l.startswith("**Shared render.**"))
-        self.assertIn("Each page's manifest `fails` entry is a `[blocking]` finding you report as given (touch target or "
-                      "mobile dialog width) and need not look for; the judgment rules stay yours.", ui)
+        self.assertIn("A `base_fails` entry, or with no base render a `fails` entry on an element the diff does not change, "
+                      "goes under Notes as `pre-existing:`; every other `fails` entry is a `[blocking]` finding you report as "
+                      "given (touch target or mobile dialog width) and need not look for; the judgment rules stay yours.", ui)
         self.assertLess(steps.index("write `round-$N/dev-url.txt` containing exactly"), steps.index("B render-paths $ID"))
         step3 = self.section(text, "3. Spawn **in ONE message**", "4. **WAIT FOR ALL.**")
         self.assertIn("When step 2's **Shared render** exited 0, the `scrum-review-ui` and `scrum-review-ux` spawns, and "
