@@ -12,6 +12,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -77,3 +78,34 @@ def enqueue(text: str, source: str = "phone") -> dict:
         note = {"id": secrets.token_hex(4), "text": text, "source": source, "at": time.time()}
         write_lines(notes_dir() / "queue.jsonl", [*rows, note])
     return {"id": note["id"], "reply": "queued"}
+
+
+def _batch_path(batch_id: str) -> Path:
+    if not re.fullmatch(r"[0-9a-z-]+", str(batch_id)):
+        raise ValueError(f"no batch {batch_id!r}")
+    return notes_dir() / "batches" / f"{batch_id}.json"
+
+
+def _save_batch(batch: dict) -> None:
+    write(_batch_path(batch["id"]), json.dumps(batch, indent=2, ensure_ascii=False) + "\n")
+
+
+def read_batch(batch_id: str) -> dict:
+    try:
+        return json.loads(_batch_path(batch_id).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"no batch {batch_id!r}") from None
+
+
+def claim() -> dict | None:
+    """Move the whole queue into one new batch and return it, or None when nothing waits. The batch is written before
+    the queue is emptied, so a crash between the two loses no note."""
+    with locked():
+        rows = _queue()
+        if not rows:
+            return None
+        batch = {"id": f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}", "at": time.time(), "pid": None,
+                 "state": "claimed", "notes": [{**r, "status": "open"} for r in rows]}
+        _save_batch(batch)
+        write_lines(notes_dir() / "queue.jsonl", [])
+    return batch
