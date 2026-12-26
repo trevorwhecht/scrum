@@ -1020,15 +1020,78 @@ def note_hold(root, reason, text=None):
 HELD_STAMP_SECS = 30  # job 3148: note_held writes a job's unchanged hold at most this often; under board.GATE_HELD_GAP_SECS
 # (resolved root, job id) -> (gate, whether the text had a Memory: clause, time.time()) of note_held's last write; memory only
 HELD_STAMPS: dict[tuple[Path, str], tuple[str, bool, float]] = {}
+HELD_RETRY_SECS = 5  # job 3266: the writer waits this long before it retries a write that failed
+HELD_COND = threading.Condition()  # guards HELD_PENDING, HELD_STATE and the writer thread's start
+# (root, job id, gate head) -> (root as given, gate, text, time the hold was seen): the newest write not yet made
+HELD_PENDING: dict[tuple[Path, str, str], tuple[object, str, str | None, float]] = {}
+HELD_STATE = {"busy": False, "thread": None}
+
+
+def held_write(root, job_id, reason, text, seen):
+    """One board.note_queue_gate write stamped with `seen`, the time the hold was seen (job 3266)."""
+    board.note_queue_gate(root, job_id, reason, reason=text, at=seen)
+
+
+def held_writer():
+    """The background thread of note_held (job 3266): makes the pending writes, one at a time, off the watchdog tick. A
+    write that raised goes back to HELD_PENDING (unless a newer one for its key is there) and is retried after HELD_RETRY_SECS."""
+    while True:
+        with HELD_COND:
+            while not HELD_PENDING:
+                HELD_COND.wait()
+            key = next(iter(HELD_PENDING))
+            item = HELD_PENDING.pop(key)
+            HELD_STATE["busy"] = True
+        failed = False
+        try:
+            held_write(item[0], key[1], item[1], item[2], item[3])
+        except Exception:
+            failed = True
+        with HELD_COND:
+            if failed:
+                HELD_PENDING.setdefault(key, item)
+            HELD_STATE["busy"] = False
+            HELD_COND.notify_all()
+            if failed:
+                HELD_COND.wait(HELD_RETRY_SECS)
+
+
+def flush_held_writes(timeout=30.0):
+    """True once no held write is pending or running, waiting up to `timeout` s (job 3266; tests and shutdown)."""
+    deadline = time.monotonic() + timeout
+    with HELD_COND:
+        while HELD_PENDING or HELD_STATE["busy"]:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            HELD_COND.wait(min(left, 0.05))
+    return True
+
+
+def queue_held_write(root, job_id, reason, text, seen):
+    """Hand one write to the writer thread, replacing the pending one for the same root, job and gate head; starts the
+    thread on first use. With SCRUM_HELD_INLINE=1 (the tests' default) the write is made here and now."""
+    if os.environ.get("SCRUM_HELD_INLINE") == "1":
+        held_write(root, job_id, reason, text, seen)
+        return
+    key = (Path(root).resolve(), job_id, reason.split("(", 1)[0])
+    with HELD_COND:
+        HELD_PENDING.pop(key, None)  # newest wins, and moves to the back of the line
+        HELD_PENDING[key] = (root, reason, text, seen)
+        if not (HELD_STATE["thread"] and HELD_STATE["thread"].is_alive()):
+            HELD_STATE["thread"] = threading.Thread(target=held_writer, name="held-writer", daemon=True)
+            HELD_STATE["thread"].start()
+        HELD_COND.notify_all()
 
 
 def note_held(root, reason, job_ids, text=None, timed=None):
-    """note_queue_gate(root, id, reason, reason=text) for each of `job_ids` (a ready waiting job the tick passed over;
+    """Queue note_queue_gate(root, id, reason, reason=text) for each of `job_ids` (a ready waiting job the tick passed over;
     `text` is the why shown on its card, else the token), and note_hold(root, reason) when there are any.
-    A job written under HELD_STAMP_SECS ago with the same gate (`reason` before `(`) and the same presence of a Memory:
-    clause is not written again (job 3148), so its card text may lag that long; note_hold runs on every call.
-    timed is the caller's step_timer (default: untimed): the two slow parts are timed as
-    note_held.held_memory_clause and note_held.note_queue_gate."""
+    The writes are made by one background thread (queue_held_write, job 3266) that keeps only the newest pending write
+    per root, job and gate, each stamped with the time it was seen here, so held minutes stay right however late it lands.
+    A job queued under HELD_STAMP_SECS ago with the same gate (`reason` before `(`) and the same presence of a Memory:
+    clause is not queued again (job 3148), so its card text may lag that long; note_hold runs on every call.
+    timed is the caller's step_timer (default: untimed): the slow read is timed as note_held.held_memory_clause."""
     timed = timed or board.untimed
     clause = ""
     if job_ids and text:  # job 1810: name the memory holders, never top inline
@@ -1041,7 +1104,7 @@ def note_held(root, reason, job_ids, text=None, timed=None):
         last = HELD_STAMPS.get(key)
         if last and last[:2] == (gate, bool(clause)) and 0 <= now - last[2] < HELD_STAMP_SECS:
             continue
-        timed("note_held.note_queue_gate", board.note_queue_gate, root, job_id, reason, reason=text)
+        queue_held_write(root, job_id, reason, text, now)
         HELD_STAMPS[key] = (gate, bool(clause), now)
     if job_ids:
         note_hold(root, reason, text)

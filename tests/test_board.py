@@ -10301,6 +10301,20 @@ class CurrentGateTextTest(unittest.TestCase):
             hit(1220.0, "sweep_turn")
             self.assertEqual(read()["sweep_turn"]["at"], 1220.0)
 
+    def test_note_current_gate_late_write_adds_seen_time(self):
+        """Job 3266: a write made late with `at` (the time the hold was seen) stamps and adds held seconds from that
+        time, not from when it lands, through note_queue_gate too; an `at` before the last stamp adds nothing."""
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "jobs" / "002-x"
+            folder.mkdir(parents=True)
+            read = lambda: json.loads((folder / "current-gates.json").read_text())
+            with mock.patch("time.time", return_value=9000.0):  # every write lands long after the hold was seen
+                board.note_queue_gate(t, "002-x", "swap(5GB)", reason="swap 5GB", at=1000.0)
+                board.note_queue_gate(t, "002-x", "swap(6GB)", reason="swap 6GB", at=1200.0)
+                self.assertEqual(read()["swap"], {"at": 1200.0, "text": "swap 6GB", "held": 200.0, "spans": [[1000.0, 1200.0]]})
+                board.note_queue_gate(t, "002-x", "swap(7GB)", reason="swap 7GB", at=1100.0)
+                self.assertEqual((read()["swap"]["at"], read()["swap"]["held"]), (1100.0, 200.0))
+
     def test_note_current_gate_adds_held_seconds(self):
         """Job 1485: a hit under GATE_HELD_GAP_SECS after the head's last one adds the gap to its "held" seconds; a longer gap,
         a first hit or an old bare-number entry adds nothing, and a malformed "held" starts over."""
