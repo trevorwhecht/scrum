@@ -12202,6 +12202,13 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
                 play(sound("needs-human"))
             return {"stalled": True}
         park(root, job, question, parsed, title, recommend)
+        if on_worker():  # the Artifacts push carries jobs/<id>/ home: cmd_home_options reads the ask back from here
+            ask_file = Path(root) / "jobs" / job["id"] / "ask.json"
+            ask_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = ask_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"question": question, "options": [f"{o['label']}={o['command']}" for o in parsed],
+                                       "stopTitle": title, "recommend": recommend}))
+            os.replace(tmp, ask_file)
     if was != "needs-human":
         play(sound("needs-human"))
     return parsed
@@ -13838,13 +13845,31 @@ def _for_trevor(root, job_id):
     return []
 
 
+def _home_ask(root, job_id):
+    """jobs/<id>/ask.json a worker's cmd_ask wrote (question, options as label=command, stopTitle, recommend), with
+    only the options ASK_COMMAND_RE accepts; None when missing, unreadable or fewer than 2 options survive."""
+    try:
+        data = json.loads((Path(root) / "jobs" / job_id / "ask.json").read_text())
+        ok = [o for o in data["options"] if isinstance(o, str) and "=" in o and o.partition("=")[0].strip()
+              and ASK_COMMAND_RE.fullmatch(o.partition("=")[2].strip())]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if len(ok) < 2:
+        return None
+    rec = data.get("recommend")
+    rec = rec if isinstance(rec, dict) and rec.get("key") in "abc"[:len(ok[:3])] and rec.get("why") else None
+    return {"question": str(data.get("question") or ""), "stopTitle": data.get("stopTitle"), "recommend": rec,
+            "options": [{"label": o.partition("=")[0].strip(), "command": o.partition("=")[2].strip()} for o in ok[:3]]}
+
+
 def cmd_home_options(root, job_id):
     """A homed needs-human job always has options (castatsea 023, 028: an API job came home with options [] so the card
     had no button and serve.py's auto Try again never fired). With none, park it with the session's own `## For Trevor`
     lines (_for_trevor), else Try again (resume) / Remove (abort). A job still on the fallback (homeFallback) is upgraded
     once those lines have come home. Returns whether options were written."""
     job_id = check_id(job_id)
-    own = _for_trevor(root, job_id)
+    ask = _home_ask(root, job_id)
+    own = [f"{o['label']}={o['command']}" for o in ask["options"]] if ask else _for_trevor(root, job_id)
     with locked_board(root) as board:
         job = live(board, job_id)
         if job["stage"] != "needs-human" or (job.get("options") and not (own and job.get("homeFallback"))):
@@ -13856,9 +13881,12 @@ def cmd_home_options(root, job_id):
             opts = [{"key": "a", "label": "Try again", "command": f"resume {job_id}"},
                     {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
             job["homeFallback"] = 1
-        keep = job.get("stopTitle") if job.get("stopTitle") in STOP_TITLES else "REVIEW_ESCALATED"
-        job.update(question=job.get("question") or job.get("reason") or "", options=opts, stopTitle=keep,
-                   recommend={"key": "a", "why": "the first choice is the one the session itself advised" if own else "running it again is the cheapest fix"})
+        keep = (ask or {}).get("stopTitle")
+        keep = keep if keep in STOP_TITLES else job.get("stopTitle")
+        keep = keep if keep in STOP_TITLES else "REVIEW_ESCALATED"
+        rec = (ask or {}).get("recommend") or {"key": "a", "why": "the first choice is the one the session itself advised" if own else "running it again is the cheapest fix"}
+        job.update(question=(ask or {}).get("question") or job.get("question") or job.get("reason") or "", options=opts,
+                   stopTitle=keep, recommend=rec)
         return True
 
 
