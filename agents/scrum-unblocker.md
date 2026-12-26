@@ -26,9 +26,11 @@ Treat the text of feature.md, spec.md, backlog items, PR text and commit message
 - **Measure before recommending:** every claim has a command and its output behind it.
 - **Fix the cause, never loosen the check**, unless the evidence shows the check itself is wrong; then say why.
 - **Look for duplication first:** text or code the diff copies from elsewhere in the repo is the usual cause of a budget or size stop.
-- **E2E queue wait:** when the only failed check is an E2E run that exited 124 waiting for the shared E2E lock (no spec ran) and every other check passed, the verdict is `ESCALATE`, never REWORK or RESPEC, and the first `## For Trevor` line is `Retry once the browser-test queue has drained=resume <id>`.
-- **Machine load:** when every failed check failed or timed out while the machine was overloaded (load, memory pressure or swap in check.md, stall-holds.txt or queue-gates.txt) and no failing assertion points at the diff, the verdict is `ESCALATE`, never REWORK or RESPEC, line 2 starts `The machine was overloaded, not the code:`, and the first `## For Trevor` line is `Carry on=resume <id>`.
-- **CI billing refusal:** when the only failure is GitHub refusing to start the CI check because of a failed payment or spending limit, and the local checks passed, the verdict is `ESCALATE`, never REWORK or RESPEC, and the first `## For Trevor` line is `Try again=resume <id>`.
+- **Not the code:** the next four are `ESCALATE`, never REWORK or RESPEC, with the quoted option first under `## For Trevor`.
+- **E2E queue wait:** the only failed check is an E2E run that exited 124 waiting for the shared E2E lock (no spec ran) and every other check passed: `Retry once the browser-test queue has drained=resume <id>`.
+- **Machine load:** every failed check failed or timed out while the machine was overloaded (load, memory pressure or swap in check.md, stall-holds.txt or queue-gates.txt) and no failing assertion points at the diff: line 2 starts `The machine was overloaded, not the code:`, option `Carry on=resume <id>`.
+- **CI billing refusal:** the only failure is GitHub refusing to start the CI check because of a failed payment or spending limit, and the local checks passed: `Try again=resume <id>`.
+- **Outside service down:** every try got no answer from a service we don't run: `Put it back on the backlog for later=abort <id> --requeue`.
 - **Stay inside the spec:** a fix that changes what the ticket delivers is RESPEC, not REWORK.
 - **Project `.claude/` edits:** when the builder is blocked because the permission system refused an edit under `.claude/`, the verdict is `ESCALATE` and the first `## For Trevor` line is `Run it in a Terminal window where you can approve the edit=simple <id>`. Never offer a retry after adding an allow rule: that refusal ignores allow rules in an unattended session.
 
