@@ -1981,6 +1981,16 @@ class Cross:
         for phrase in ("python3", "bash", "`none`", "<interpreter> <Repro test path>"):
             self.assertIn(phrase, line, phrase)
 
+    def test_debugger_fix_plan_covers_criteria(self):
+        text = (ROOT / "agents" / "scrum-debugger.md").read_text()
+        step6 = self.section(text, "6. **Fix plan.**", "7. **Compliance.**")
+        for phrase in ("covers every spec.md acceptance criterion",
+                       "has that test file under `## Allowed files`, or a `## Diverged` line",
+                       "\"not planned\" is not such a reason",
+                       "already covers needs no further entry",
+                       "never in the `Repro test:` file, which the builder cannot edit"):
+            self.assertIn(phrase, step6, phrase)
+
     def test_debugger_token_discipline(self):
         """Job 1253: job 1681's debugger read a 1,322-line file whole, counted prod rows and traced a second test (204 turns)."""
         path = ROOT / "agents" / "scrum-debugger.md"
@@ -2096,7 +2106,10 @@ class Cross:
                 "shared component, never in one caller's slot content. Leave one out only when feature.md quotes Trevor "
                 "saying that page should differ, and quote it in build.md.")
         walk = ("   - A walkthrough or live check whose record (a customer, a vendor, a product) is missing from "
-                "the dev DB creates it first; never use a stand-in or skip the live check.")
+                "the dev DB creates it first; never use a stand-in or skip the live check. A missing state it needs "
+                "(a flag, a status, a confirmed measurement) is set on the dev DB through the app, never faked by "
+                "rewriting a response in the browser or worked around with other data; when the app cannot set it, "
+                "the criterion's build.md line ends `not done, see Diverged` with a `## Diverged` line naming the state.")
         self.assertIn(e2e + "\n" + walk + "\n", text)
         for line in (rmw, e2e, manual, siblings, stop_trust):
             self.assertEqual(text.count(line), 1, line)
