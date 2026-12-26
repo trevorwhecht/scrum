@@ -7995,6 +7995,14 @@ class BoardTest(unittest.TestCase):
         put([[1900, 1900]])  # a swap hit inside the second gap, over GATE_HELD_GAP_SECS from both ends: only the first gap is bridged
         self.assertEqual(cell(), "vm_pressure 17m, swap 0m, unnamed 2h48m")  # the first gap, 1000 s
 
+    def test_timing_row_leaves_hits_days_apart_unbridged(self):
+        """Job 1814: two hits of one gate 58h apart are two hits, not a 58h hold."""
+        self.claim_clock_job(1_700_000_000)
+        self.write("j/queue-gates.txt", "reinstalling\n")
+        self.write("j/current-gates.json", json.dumps({"reinstalling": {
+            "at": 1.0, "text": "reinstalling", "spans": [[1000, 1000], [1000 + 58 * 3600] * 2]}}))
+        self.assertIn("reinstalling 0m", board._timing_row(self.root, "j", {}, {})[0][4])
+
     def test_timing_row_bridges_gap_between_alternating_heads(self):
         """Job 1731: gate heads take turns, so their hits land under GATE_HELD_GAP_SECS apart across the whole wait
         (2390-2392 read about 6h unnamed); each such gap is held by the head whose span ends it, even with a third
@@ -20514,6 +20522,87 @@ class ParkedBigboyTest(unittest.TestCase):
                 self.assertIsNotNone(board.resume_blocker(root, "108"))
 
 
+
+class ReviewCleanTest(unittest.TestCase):
+    """`review-clean <id>` (lanes/review.md): leftovers of a reviewer's dev server in the job worktree."""
+    TSCONFIG = '{\n  "include": [\n    "next-env.d.ts",\n    "**/*.ts"\n  ]\n}\n'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.wt = Path(os.path.realpath(self.tmp.name)) / "wt"
+        self.wt.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        (self.wt / "tsconfig.json").write_text(self.TSCONFIG)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+
+    def git(self, *a):
+        subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True)
+
+    def edit(self, old, new):
+        f = self.wt / "tsconfig.json"
+        f.write_text(f.read_text().replace(old, new))
+
+    def test_include_only_diff_is_restored(self):
+        self.edit('"**/*.ts"\n', '"**/*.ts",\n    ".next-ui/types/**/*.ts"\n')
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": ["tsconfig.json"], "removed": [], "kept": []})
+        self.assertEqual((self.wt / "tsconfig.json").read_text(), self.TSCONFIG)
+
+    def test_real_tsconfig_edit_is_kept_and_reported(self):
+        self.edit('"**/*.ts"\n', '"**/*.ts",\n    ".next-ui/types/**/*.ts"\n')
+        self.edit('"next-env.d.ts"', '"next-env.d.ts",\n    "extra.d.ts"')
+        edited = (self.wt / "tsconfig.json").read_text()
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": [], "removed": [], "kept": ["tsconfig.json"]})
+        self.assertEqual((self.wt / "tsconfig.json").read_text(), edited)
+
+    def test_tsconfig_line_removal_is_kept(self):
+        self.edit('    "next-env.d.ts",\n', '')
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res["kept"], ["tsconfig.json"])
+
+    def test_untracked_next_folder_is_removed(self):
+        (self.wt / ".next-ui" / "cache").mkdir(parents=True)
+        (self.wt / ".next-ui" / "cache" / "a").write_text("x")
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": [], "removed": [".next-ui/"], "kept": []})
+        self.assertFalse((self.wt / ".next-ui").exists())
+
+    def test_next_folder_in_use_is_kept(self):
+        (self.wt / ".next-ui").mkdir()
+        (self.wt / ".next-ui" / "a").write_text("x")
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: True)
+        self.assertEqual(res["removed"], [])
+        self.assertEqual(res["kept"], [".next-ui/ (in use)"])
+        self.assertTrue((self.wt / ".next-ui" / "a").exists())
+
+    def test_other_untracked_file_is_kept_and_reported(self):
+        (self.wt / "notes.txt").write_text("keep")
+        (self.wt / "sub" / ".next-x").mkdir(parents=True)
+        (self.wt / "sub" / ".next-x" / "f").write_text("y")
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": [], "removed": [], "kept": ["notes.txt", "sub/"]})
+        self.assertEqual((self.wt / "notes.txt").read_text(), "keep")
+        self.assertTrue((self.wt / "sub" / ".next-x" / "f").exists())
+
+    def test_cli_exits_nonzero_naming_kept_file(self):
+        root = self.wt.parent / "scrum"
+        root.mkdir()
+        job_id = board.cmd_new(root, "Clean me")
+        board.cmd_set(root, job_id, [f"worktree={self.wt}"])
+        r = run_board("--dir", str(root), "review-clean", job_id)
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"restored": [], "removed": [], "kept": []}))
+        (self.wt / "notes.txt").write_text("keep")
+        r = run_board("--dir", str(root), "review-clean", job_id)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("notes.txt", r.stderr)
+        self.assertIn("review-clean <id>", board.__doc__)
+
+
 class StopWorktreeServersTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -21314,7 +21403,7 @@ class MigrationOrderTest(ScratchBoardCase):
         self.assertEqual(self.run_order(), {"ok": True})
 
     def test_fix_keeps_branch_folder_order(self):
-        wt = self.make(added=("20290101000000_one", "20300101000000_two"))
+        self.make(added=("20290101000000_one", "20300101000000_two"))
         out = self.run_order(fix=True)
         self.assertEqual(out["renamed"], {"20290101000000_one": "20300101000001_one", "20300101000000_two": "20300101000002_two"})
 
@@ -21364,7 +21453,7 @@ class MigrationOrderTest(ScratchBoardCase):
 
 
     def test_folder_already_on_base_passes(self):
-        wt = self.make()
+        self.make()
         self.commit(self.root / "other", {"prisma/migrations/20290101000000_mine/migration.sql": "SELECT 2;\n"})
         self.git(self.root / "other", "push", "-q", "origin", "HEAD:main")
         self.assertEqual(self.run_order(), {"ok": True})
