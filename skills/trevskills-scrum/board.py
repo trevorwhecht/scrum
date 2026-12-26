@@ -4535,6 +4535,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
             open_ask.pop(q.get("job"), None)
         elif q.get("kind") == "ask":
             open_ask[q.get("job")] = i
+
     def spent_signed_out(q):
         return q.get("kind") == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") \
             and _spent_signed_out(root, q.get("job"), q.get("runlog"))
