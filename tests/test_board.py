@@ -23659,7 +23659,7 @@ class MacLimitsTest(HeavyCapBase):
         HeavyCapReadyTest.runall(self, {"id": "011-h"})
         self.assertEqual(board.cmd_ready(self.root, "010-p")["ready"], ["011-h"], "cmd_ready claims a third heavy child")
         self.store(14, 1)
-        self.assertTrue(board.heavy_cap_reason(self.root).startswith("heavy_cap(3/1):"))
+        self.assertTrue(board.heavy_cap_reason(self.root).startswith("heavy_cap(2/1):"), "the claimed child is at spec: no slot")
         self.live.return_value = 20
         self.assertEqual(board.machine_ok(self.root), "20 sessions running (ceiling 14)")
 
