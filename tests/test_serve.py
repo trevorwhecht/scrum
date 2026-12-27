@@ -650,13 +650,72 @@ class ServeTest(unittest.TestCase):
         with mock.patch.object(self.serve, "spawn", side_effect=held):
             code, out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Compa the pickup", "urgency": "now"})
         self.assertEqual(code, 202)
-        self.assertEqual(out, {"id": out["id"], "feature": "Text Compa the pickup", "held": "hard_stop: owa at 98%"})
+        self.assertEqual(out, {"id": out["id"], "feature": "Text Compa the pickup", "held": "hard_stop: owa at 98%",
+                               "heads": ["hard_stop"]})
         with mock.patch.object(self.serve, "spawn", return_value=None):
             out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Dylan", "urgency": "now"})[1]
         self.assertEqual(out["held"], "queued, not started")
         with mock.patch.object(self.serve, "spawn", return_value="runs/x.log"):
             out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Nick", "urgency": "now"})[1]
         self.assertEqual(set(out), {"id", "feature"})
+
+    def test_backlog_add_customer_waiting_goes_first_as_critical(self):
+        """Job 3158: customer_waiting files the item at the top with {p:5}, at any backlog urgency."""
+        self.keep_backlog()
+        with mock.patch.object(self.serve, "estimate"):
+            for urgency in ("later", "next"):
+                code, items = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": f"Fix Person A proof {urgency}",
+                                                                       "urgency": urgency, "customer_waiting": True})
+                self.assertEqual(code, 200)
+                open_items = [i for i in items if not i["done"]]
+                self.assertEqual((open_items[0]["text"], open_items[0]["priority"]), (f"Fix Person A proof {urgency}", 5))
+            code, items = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Plain later", "urgency": "later",
+                                                                   "customer_waiting": False})
+            self.assertEqual(items[-1]["text"], "Plain later")
+
+    def test_backlog_add_customer_waiting_not_boolean_files_nothing(self):
+        self.keep_backlog()
+        path = self.root / "backlog.md"
+        before, jobs = path.read_text(), len(self.serve.board.read_board(self.root)["jobs"])
+        for urgency in ("later", "now"):
+            for bad in ("yes", 1, None, [True]):
+                code, out = self.post_raw("/api/p/repo/backlog", {"op": "add", "text": "S", "urgency": urgency,
+                                                                  "customer_waiting": bad})
+                self.assertEqual((code, out), (400, {"error": "customer_waiting must be true or false"}), bad)
+        self.assertEqual((path.read_text(), len(self.serve.board.read_board(self.root)["jobs"])), (before, jobs))
+
+    def test_backlog_add_now_customer_waiting_flags_the_job_and_names_heads(self):
+        """Job 3158: a start-now customer job carries customer_waiting; a held start names its gate heads."""
+        self.keep_backlog()
+
+        def held(project, root, job_id, *a, **k):
+            self.serve.board.note_queue_gate(root, job_id, "cpu_load(400%)", reason="CPU load 400%")
+            return None
+        with mock.patch.object(self.serve, "spawn", side_effect=held):
+            code, out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Reprint for Person A",
+                                                                 "urgency": "now", "customer_waiting": True})
+        self.assertEqual(code, 202)
+        self.assertEqual((out["held"], out["heads"]), ("CPU load 400%", ["cpu_load"]))
+        job = next(j for j in self.serve.board.read_board(self.root)["jobs"] if j["id"] == out["id"])
+        self.assertIs(job.get("customer_waiting"), True)
+        with mock.patch.object(self.serve, "spawn", return_value="runs/x.log"):
+            out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Plain now", "urgency": "now"})[1]
+        job = next(j for j in self.serve.board.read_board(self.root)["jobs"] if j["id"] == out["id"])
+        self.assertNotIn("customer_waiting", job)
+
+    def test_job_customer_waiting_action_flags_an_open_job(self):
+        """Job 3158: the phone's raise of an open job sets customer_waiting; a done or missing job answers gone."""
+        b = self.serve.board
+        open_id = b.cmd_new(self.root, "Open customer job")
+        code, out = self.req("POST", f"/api/p/repo/jobs/{open_id}/customer-waiting", {})
+        self.assertEqual((code, out), (200, {"id": open_id, "raised": True}))
+        self.assertIs(next(j for j in b.read_board(self.root)["jobs"] if j["id"] == open_id)["customer_waiting"], True)
+        with b.locked_board(self.root) as data:
+            b.find(data, open_id)["stage"] = "done"
+        code, out = self.req("POST", f"/api/p/repo/jobs/{open_id}/customer-waiting", {})
+        self.assertEqual((code, out), (200, {"id": open_id, "gone": True}))
+        code, out = self.req("POST", "/api/p/repo/jobs/999-none/customer-waiting", {})
+        self.assertEqual((code, out), (200, {"id": "999-none", "gone": True}))
 
     def test_backlog_add_now_says_main_mac_only(self):
         """Job 3106: a queued add-now job only this Mac can run answers a note and records the same main_only reason;
@@ -30883,6 +30942,51 @@ class DraftTextTickTest(unittest.TestCase):
             for t in [*s.WINDOW_TICK_THREADS, *s.IDLE_CLEANUP_THREADS]:
                 t.join(30)
         bg.assert_called_once_with(self.root)
+
+
+class HeldOrderTest(unittest.TestCase):
+    """Job 3158: a customer_waiting queued launch sorts first in held_order, ahead of a light job and an older audit."""
+
+    def setUp(self):
+        import serve
+        self.serve, self.board = serve, serve.board
+        self.repo = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.repo, True)
+        self.root = self.repo / "scrum"
+        queued = {"action": "start", "prompt": "p", "stage": "spec"}
+        self.rows = [
+            {"id": "010-light", "stage": "spec", "lane": "fast", "play_queued": "2026-01-02", "queued_launch": queued},
+            {"id": "011-audit", "title": "Audit the docs", "stage": "spec", "play_queued": "2026-01-01", "queued_launch": queued},
+            {"id": "012-cust", "stage": "spec", "play_queued": "2026-01-03", "queued_launch": queued, "customer_waiting": True}]
+        for job_id, path in (("010-light", "a.md"), ("011-audit", "src/b.py"), ("012-cust", "src/c.py")):
+            d = self.root / "jobs" / job_id
+            d.mkdir(parents=True)
+            (d / "spec.md").write_text(f"# x\nComplex: no\n## Likely files\n- `{path}`\n")
+            (d / "queue-gates.txt").write_text("cpu_load(400%)\n")
+        (self.root / "board.json").write_text(json.dumps({"jobs": self.rows}))
+
+    def order(self, **kw):
+        return [j["id"] for j in sorted(self.rows, key=lambda j: self.serve.held_order(self.root, j, **kw))]
+
+    def test_customer_waiting_sorts_first(self):
+        self.assertEqual(self.order(), ["012-cust", "010-light", "011-audit"])
+        self.assertEqual(self.order(behind=True)[0], "012-cust")
+        self.rows[2].pop("customer_waiting")
+        self.assertEqual(self.order(), ["010-light", "011-audit", "012-cust"])
+
+    def test_cpu_first_takes_customer_job_from_a_lower_ranked_project(self):
+        other = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, other, True)
+        d = other / "scrum" / "jobs" / "020-audit"
+        d.mkdir(parents=True)
+        (d / "spec.md").write_text("# x\n## Likely files\n- `a.md`\n")
+        (d / "queue-gates.txt").write_text("cpu_load(400%)\n")
+        (other / "scrum" / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "020-audit", "stage": "spec", "play_queued": "2025-12-01",
+             "queued_launch": {"action": "start", "prompt": "p", "stage": "spec"}}]}))
+        for behind in (False, True):
+            with self.subTest(behind=behind), mock.patch.object(self.board, "projects", return_value={"a": other, "b": self.repo}), \
+                    mock.patch.object(self.board, "ram_room", return_value=1), \
+                    mock.patch.object(self.board, "pace_behind", return_value=behind):
+                self.assertEqual(tuple(self.serve.cpu_first()), ("b", "012-cust"))
 
 
 if __name__ == "__main__":
