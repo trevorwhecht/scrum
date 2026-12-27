@@ -13848,6 +13848,18 @@ class SweepParentsHeldTest(unittest.TestCase):
         self.seed_held({"claim_off": 300, "claim_off:2001-a": 400, "claim_off:2002-b": 260})
         self.claim_off_sweep().assert_called_once_with("p", self.root, "001-par", timed=mock.ANY)
 
+    def test_claim_off_pass_over_many_parents_reads_no_board_job_3333(self):
+        jobs = []
+        for n in range(1, 21):
+            par, kid = f"{n:03d}-par", f"{n:03d}-kid"
+            jobs += [{**self.jobs[0], "id": par, "reason": None, "children": [kid]},
+                     {**self.jobs[1], "id": kid, "parent": par}]
+        with mock.patch.object(self.board, "read_board", wraps=self.board.read_board) as read, \
+                mock.patch.object(self.serve, "note_held"), mock.patch.object(self.serve, "start_ready"), \
+                mock.patch.object(self.serve, "respawn_orphans", return_value=False):
+            self.serve.sweep_parents("p", self.root, jobs, alive=lambda: (lambda j: True), claim=False)
+        read.assert_not_called()
+
     def test_bigboy_child_held_over_wait_claim_secs_by_claim_off_starts_job_2449(self):
         self.seed_held({"claim_off:105-other": self.serve.WAIT_CLAIM_SECS + 60})
         self.bigboy("build")
