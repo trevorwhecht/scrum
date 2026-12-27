@@ -10922,13 +10922,20 @@ COOLDOWN_CHAT = "Cool down is on: nothing started. Resume work first, or click i
 COOLDOWN_GATED = ("start", "resume", "rework")  # `B spawn` actions that start work; approve and run-all are not held
 
 
-def cooldown_spawn_refusal(root, action, bypass=False, caller=None):
+def cooldown_spawn_refusal(root, action, bypass=False, caller=None, job_id=None):
     """None, or COOLDOWN_CHAT when `B spawn <id> <action>` must start nothing (job 2021): this Mac's cool-down flag is
     on, action starts work (COOLDOWN_GATED), --cooldown-bypass was not given, and caller (caller_claude_pid) is no board
     job's recorded pid. A running job session's own hand-off (simple, a BigBoy child start) is let through; a chat's
-    start is held like an automatic claim. serve.py cooldown_refusal returns the same string for the dashboard API."""
+    start is held like an automatic claim, except the `start` of a print task (print_task, job 3247) named by `job_id`.
+    serve.py cooldown_refusal returns the same string for the dashboard API."""
     if action not in COOLDOWN_GATED or bypass or not cooling_down():
         return None
+    if action == "start" and job_id:
+        try:
+            if print_task(root, find(read_board(root), job_id), True):
+                return None
+        except (SystemExit, OSError, ValueError, KeyError):
+            pass  # not on the board: gated as any chat start
     if caller is not None and any(j.get("pid") == caller for j in read_board(root)["jobs"]):
         return None
     return COOLDOWN_CHAT
@@ -11259,6 +11266,50 @@ def now_task(root, job: dict, manual: bool = False) -> bool:
     gates, goes first in the hand queue and runs one at a time (serve.spawn)."""
     trevors = manual or job.get("play_queued_manual") or not job.get("parent") and job.get("started_by") == "hand"
     return bool(trevors) and job_lane(root, job) == "task"
+
+
+PRINT_MIN_FREE_DISK_GB = 1  # job 3247: a print task holds only under this much free disk on the repo volume
+PRINT_VERB_RE = re.compile(r"\b(?:print|prints|printed|printing|reprint)\b")
+PRINT_NOT_RE = re.compile(r"\bprint (?:notes?|ready|timers?|time)\b")  # a noun phrase that is not a print request
+PRINT_THING_RE = re.compile(r"\bfilms?\b|\b(?:box|ink|order) labels?\b|\blabels? on the (?:polono|knaon)\b")
+
+
+def print_text(text: str) -> bool:
+    """True when one sentence of `text` (split on `.`, `!`, `?` or a newline) holds a print verb (PRINT_VERB_RE: print,
+    prints, printed, printing, reprint) and a film, a box, ink or order label, or `label(s) on the POLONO / Knaon`
+    (PRINT_THING_RE), in either order, any case. The phrases print notes, print ready, print time and print timer
+    never count as the verb (job 3247)."""
+    for sentence in re.split(r"[.!?\n]", text or ""):
+        low = PRINT_NOT_RE.sub(" ", sentence.lower())
+        if PRINT_VERB_RE.search(low) and PRINT_THING_RE.search(low):
+            return True
+    return False
+
+
+def print_task(root, job: dict, manual: bool = False) -> bool:
+    """A now_task (Trevor's Lilguy lane job) whose feature.md print_text says it prints a film or label (job 3247):
+    serve.spawn starts it past the machine gates and ahead of queued work (PRINT_MIN_FREE_DISK_GB is its one disk
+    stop). A missing or unreadable feature.md is False."""
+    if not job.get("id") or not now_task(root, job, manual):
+        return False
+    try:
+        return print_text((Path(root) / "jobs" / str(job["id"]) / "feature.md").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return False
+
+
+def print_add(text: str) -> bool:
+    """True when a new now job's `text` would be a print task: feature_text pins `Lane: task` and print_text holds."""
+    return header_in(feature_text(text or ""), "Lane", LANES) == "task" and print_text(text or "")
+
+
+def print_disk_hold(root) -> str | None:
+    """None, or why a print task does not start: free disk on root's volume under PRINT_MIN_FREE_DISK_GB. An unknown
+    reading passes."""
+    disk = free_disk_gb(root)
+    if disk is not None and disk < PRINT_MIN_FREE_DISK_GB:
+        return f"disk full: {disk:.1f} GB free (< {PRINT_MIN_FREE_DISK_GB} GB), nothing printed"
+    return None
 
 
 SHOP_TASK_REPO = "onewitharts"  # job 3167: the one repo folder whose now tasks a shop worker may run, with its .env.prod
@@ -17088,7 +17139,7 @@ def main(argv=None):
         print(cmd_live_record(a.dir, a.id))
     elif a.cmd == "spawn":
         caller = caller_claude_pid()
-        if why := cooldown_spawn_refusal(a.dir, a.action, a.cooldown_bypass, caller):
+        if why := cooldown_spawn_refusal(a.dir, a.action, a.cooldown_bypass, caller, a.id):
             raise SystemExit(why)
         prompt = a.prompt
         if prompt is None and a.action == "start":  # job 1927: a Run-all child's start gets the slim simple prompt, as serve.slim_prompt gives a queued one
@@ -17611,7 +17662,10 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     if job and session_alive_fn(skip=({caller} | ancestor_pids()) if caller else None)(job):  # job 1329: caller's whole tree  # job 1275: two sessions on one job fight over its worktree
         pid = job.get("pid") if job.get("pid") != caller else None  # the caller's own pid is not the live one
         raise LiveSession(f"job {job_id} already has a live session (pid {pid or 'unknown'})")
-    if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") \
+    printing = bool(job) and print_task(root, job, now_task)  # job 3247: past every machine hold, at normal priority
+    if printing and nice == SESSION_NICE:
+        nice = 0
+    if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") and not printing \
             and (why := hand_hold(root, now_task=now_task or pace_light)) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
         then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else

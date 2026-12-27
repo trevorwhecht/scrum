@@ -1757,6 +1757,17 @@ class Cross:
         self.assertIn("makes no job: tell Trevor to run it in a Claude chat", self.lane("task"))
         self.assertIn("not lane=lilguy", self.lane("commands"))
 
+    def test_task_lane_checks_the_printer_first(self):
+        """Job 3247: a print task checks its printer before rendering or sending, and stops with a resume option."""
+        task = self.lane("task")
+        bullet = next(l for l in task.splitlines() if "**Printer check.**" in l)
+        for phrase in ("before it renders or sends anything", "`lpstat -p <printer>`", "`FILM_AUTO`'s own queue state",
+                       "only routes", "texts Trevor at once", "nothing printed", "--title BUILDER_BLOCKED",
+                       '--a "Printer is on, print it=resume $ID"', '--b "Remove this job=abort $ID --cascade"'):
+            self.assertIn(phrase, bullet, phrase)
+        self.assertLess(task.index("**Printer check.**"), task.index("**Recipients.**"))
+        self.assertGreater(task.index("**Printer check.**"), task.index("3. **Do the task.**"))
+
     def test_task_lane_permission_block_resumes(self):
         """Job 3038: a macOS permission block offers carry on (resume), never a rework note."""
         task = self.lane("task")

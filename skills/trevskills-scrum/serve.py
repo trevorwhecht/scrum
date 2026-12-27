@@ -611,6 +611,15 @@ def stop_live_idle(project, job) -> bool:
     return bool(board.term_kill([pid], LIVE_IDLE_STOP_S))
 
 
+def print_launch(root, job, action, manual) -> bool:
+    """True when this launch is a print task's (job 3247): its `start` (board.print_task: Trevor's hand start or queued
+    click), or Trevor's own click or answer on one (`manual`: a resume, rework or approve). A non-manual resume is gated
+    as any other."""
+    if not job or action not in GATED:
+        return False
+    return board.print_task(root, job, manual) if action == "start" else bool(manual) and board.print_task(root, job, True)
+
+
 def now_task_holder(job_id: str, project: str) -> str | None:
     """`<project>/<id>` of another running now task in any registered project, else None: a job marked `now_task` with a
     live RUNS process, or one not done, aborted or needs-human whose session reads alive (board.session_alive_fn). An
@@ -853,9 +862,11 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             raise
         try:
             now = action == "start" and board.now_task(root, job, manual)
+            prints = print_launch(root, job, action, manual)  # job 3247: no machine gate, no one-now-task wait, no ceiling
+            disk_why = board.print_disk_hold(root) if prints else None
             cpu = None if manual else timed("launch_queued.spawn.cpu_load_pct", board.cpu_load_pct)
             light = board.light_job(root, job)
-            ram_short = not idle and timed("launch_queued.spawn.ram_room", board.ram_room, floor=0, light=light) < 1
+            ram_short = not idle and not prints and timed("launch_queued.spawn.ram_room", board.ram_room, floor=0, light=light) < 1
             # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
             exempt = pace_light or (not manual and not now and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
                                                                  or action == "start")
@@ -863,14 +874,15 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt and not now
             first = None if manual or now or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first_pass)
             behind = first is not None and tuple(first) != (project, job_id)  # the longest-held CPU launch goes first
-            holder = now_task_holder(job_id, project) if now else None
-            if ram_short or cpu_short or behind or net_short or reinstall_short or holder:
+            holder = now_task_holder(job_id, project) if now and not prints else None
+            if disk_why or ram_short or cpu_short or behind or net_short or reinstall_short or holder:
                 proc = None
-                gates = (["reinstalling"] if reinstall_short else ["net_down"] if net_short else [board.ram_room_reason(light)] + [f"ram_room:{i}" for i in sorted(live_ids(project))]
+                gates = (["disk"] if disk_why else ["reinstalling"] if reinstall_short else ["net_down"] if net_short else [board.ram_room_reason(light)] + [f"ram_room:{i}" for i in sorted(live_ids(project))]
                          if ram_short else ["now_task"] if holder else [f"cpu_load({cpu:.0f}%)"] if cpu_short else [f"cpu_queue({first[0]}/{first[1]})"])
                 for gate in gates:
                     timed("launch_queued.spawn.note_queue_gate", board.note_queue_gate, root, job_id, gate, reason=(
-                        f"{gate}: CPU load is over the {board.MAX_LAUNCH_CPU_LOAD_PCT}% launch limit" if gate.startswith("cpu_load(")
+                        disk_why if gate == "disk"
+                        else f"{gate}: CPU load is over the {board.MAX_LAUNCH_CPU_LOAD_PCT}% launch limit" if gate.startswith("cpu_load(")
                         else "net_down: api.anthropic.com does not resolve (the network is down)" if gate == "net_down"
                         else "reinstalling: npm install is running for the job's worktree" if gate == "reinstalling"
                         else f"now_task: waiting for the running now task {holder}" if gate == "now_task" else None))
@@ -886,7 +898,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 try:
                     proc, log = timed("launch_queued.spawn.board_spawn", board.spawn, root, job_id, action,
                                      timed("launch_queued.spawn.slim_prompt", slim_prompt, root, job, action, prompt), flags, **niced,
-                                     **({"now_task": True} if now else {}), **({"pace_light": True} if pace_light else {}))
+                                     **({"now_task": True} if now or prints else {}), **({"pace_light": True} if pace_light else {}))
                     if now:  # still under LAUNCH_LOCK, so the next now task sees this one
                         note_run(project, job_id, action, proc, log, account, reason)
                         with board.locked_board(root) as b:
@@ -1547,7 +1559,7 @@ def launch_queued(project, root, job, jobs, timed=None) -> str:
     if launch["action"] == "start" and timed("launch_queued.stored_runs_on", board.stored_runs_on, root, job) == "shop":
         board.note_queue_gate(root, job["id"], "runs_on_shop")  # job 2297: each skip names its own gate
         return "skip"  # Runs on: shop never starts here; it stays queued for shop_tick
-    if timed("launch_queued.shop_may_send", shop_may_send, project, job):
+    if not print_launch(root, job, launch["action"], manual) and timed("launch_queued.shop_may_send", shop_may_send, project, job):
         board.note_queue_gate(root, job["id"], "shop_may_send")
         return "skip"  # job 1794: this project's shop_tick pass runs now on its thread and may be sending it, or sent it
     if launch["action"] == "start" and not manual and not board.hand_queued(root, job) and board.cooling_down():
@@ -1577,9 +1589,10 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
     """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's."""
     timed = timed or board.untimed
     now = launch["action"] == "start" and board.now_task(root, job, manual)
-    took = timed("launch_queued.take_room", take_room, root, job["id"])
+    prints = print_launch(root, job, launch["action"], manual)  # job 3247: waits behind no budget, solo run or machine refusal
+    took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"])
     machine = now_machine_hold(root) if now and not took else MACHINE_WHY
-    if not took and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
+    if not took and not prints and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
         noted = RESUME_ROOM is not None and (now or not solo_only(root, job["id"]))
         if machine and noted:
@@ -1646,12 +1659,13 @@ def hand_queue_pass(calls, timers) -> set[str]:
         found += [(not board.now_task(root, j), j.get("play_queued") or "", project, j["id"], root, j, jobs)
                   for j in jobs if board.hand_queued(root, j)]
     pending = set()
-    ordered = sorted(found, key=lambda f: (f[0], not f[5].get("customer_waiting"), *f[1:4]))  # job 3158: customer work first
+    ordered = sorted(found, key=lambda f: (not board.print_task(f[4], f[5]), f[0], not f[5].get("customer_waiting"), *f[1:4]))  # job 3158: customer work first; job 3247: print tasks before every other start
     for n, (other, _, project, job_id, root, job, jobs) in enumerate(ordered):
         if other and solo_only(root, job_id):
             continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
         timed = timer(project)
-        refused = timed("machine_ok", board.machine_ok, root, **({} if other else {"manual": True}))
+        printing = board.print_task(root, job)  # job 3247: spawn holds it only on a full disk, HardStop or net_down
+        refused = None if printing else timed("machine_ok", board.machine_ok, root, **({} if other else {"manual": True}))
         if refused and refused.startswith("free disk"):
             if not other:
                 timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused), reason=refused)
@@ -1797,7 +1811,7 @@ def play_queue_tick(project, root, jobs) -> bool:
         # now tasks first (they skip the CPU gates), then cpu_held, so the order agrees with cpu_first(): spawn holds every other start while it waits
         behind = board.pace_behind(time.time())
         order = sorted((j for j in jobs if j.get("play_queued")),
-                       key=lambda j: (not queued_now(root, j), not cpu_held(root, j), *held_order(root, j, **({"behind": True} if behind else {}))))
+                       key=lambda j: (not board.print_task(root, j), not queued_now(root, j), not cpu_held(root, j), *held_order(root, j, **({"behind": True} if behind else {}))))
         for n, job in enumerate(order):
             beside_solo = solo_only(root, job["id"])
             if beside_solo and not queued_now(root, job):
@@ -2199,7 +2213,10 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     if board.no_pr_job(job, root) and not task_resume_pick(job):
         return TASK_RESUME if board.job_lane(root, job) == "task" else OPS_RESUME
     global RESUME_ROOM, MACHINE_WHY
-    machine = timed("resume_refusal.resume_gate", board.resume_gate, root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
+    if manual and board.print_task(root, job, True):  # job 3247: Trevor's click on a print task passes the machine gate; only a full disk holds it
+        machine = board.print_disk_hold(root)
+    else:
+        machine = timed("resume_refusal.resume_gate", board.resume_gate, root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
     if machine and RESUME_ROOM is not None:
         zero_room(machine)  # inside watchdog_tick's resume pass: no later project resumes this tick
         MACHINE_WHY = machine  # job 2206: later queued launches this tick note this refusal, not tick_budget
@@ -2309,13 +2326,13 @@ def queued(started):
     return {} if started else {"queued": True, "message": PLAY_QUEUED}
 
 
-def cooldown_refusal(body):
+def cooldown_refusal(body, text=None):
     """None, or board.COOLDOWN_CHAT when a POST that starts a job (Run now, add Now, Resume, Rework, Reopen) must start
     nothing (job 2021): this Mac's cool-down flag is on and the body has no {"cooldown_bypass": true} (the JSON boolean
     only). The dashboard's clicks send it, so Trevor's clicks still start work; a chat's curl does not, so cool down holds
     it like an automatic claim. Not authentication: it only stops an accidental chat start. board.py
     cooldown_spawn_refusal holds `B spawn` the same way."""
-    if board.cooling_down() and body.get("cooldown_bypass") is not True:
+    if board.cooling_down() and body.get("cooldown_bypass") is not True and not (text and board.print_add(text)):  # job 3247: a print add passes
         return board.COOLDOWN_CHAT
     return None
 
@@ -17603,7 +17620,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise SystemExit("approved_by_trevor needs urgency now")
                 replaced = None
                 if body.get("replaces") is not None:  # job 3134: every check that can refuse the add runs first, then the old job stops
-                    if urgency == "now" and (why := cooldown_refusal(body)):
+                    if urgency == "now" and (why := cooldown_refusal(body, body.get("text"))):
                         return 409, {"error": why}
                     board.check_item_length(body.get("text") or "")
                     if not board.clean(body.get("text") or "", board.ITEM_MAX):
@@ -17617,7 +17634,7 @@ class Handler(BaseHTTPRequestHandler):
                         return code, out
                     return code, ({"items": out, "replaced": replaced} if isinstance(out, list) else {**out, "replaced": replaced})
                 if urgency == "now":  # start a job at once, like Run now, with no backlog line
-                    if why := cooldown_refusal(body):
+                    if why := cooldown_refusal(body, body.get("text")):
                         return 409, {"error": why}
                     board.check_item_length(body.get("text") or "")
                     text = board.clean(body.get("text") or "", board.ITEM_MAX)
@@ -17635,7 +17652,8 @@ class Handler(BaseHTTPRequestHandler):
                     board.pin_main_only(root, job_id)  # job 3106: before the start queues, so no shop pass meets it untagged
                     if spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True) is None:
                         ents = gate_entries(root, {"id": job_id})  # job 3100: say a queued start is held, and by what
-                        if board.quick_job(root, {"id": job_id, "urgent": True}):  # job 3106: no wait for the next tick
+                        printing = board.print_task(root, {"id": job_id}, True)  # job 3247: it prints on this Mac, never the shop's
+                        if not printing and board.quick_job(root, {"id": job_id, "urgent": True}):  # job 3106: no wait for the next tick
                             try:
                                 # every project, as the tick passes them: an older quick job elsewhere goes first
                                 shop_tick_bg([(name, repo, repo / "scrum") for name, repo in board.projects().items()])  # none while one runs: the tick sends it
@@ -17644,7 +17662,7 @@ class Handler(BaseHTTPRequestHandler):
                         out = {"id": job_id, "feature": text,
                                "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started",
                                "heads": sorted(ents)}  # job 3158: the connector names a load gate from these, not the prose
-                        only = board.main_only_reason(root, job_id)  # job 3106: say at once that no shop slot helps
+                        only = None if printing else board.main_only_reason(root, job_id)  # job 3106: say at once that no shop slot helps; a print task's hold names its own reason
                         if only:
                             out["note"] = f"Main Mac only: {only}. It starts when this Mac has room."
                             board.note_queue_gate(root, job_id, "main_only", reason=only)
