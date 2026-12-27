@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""defect_photo.py on a fixture chat database: it saves the photo Trevor texted to himself, or says nothing was saved."""
+import os, sqlite3, sys, tempfile, unittest, unittest.mock  # noqa: E401
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "trevskills-scrum"))
+import defect_photo  # noqa: E402
+
+ME = "+15555550100"
+NOW = datetime(2026, 12, 22, 20, 30, tzinfo=timezone.utc).timestamp()  # 12:30 pm Pacific
+APPLE_EPOCH = 978307200
+JPEG = b"\xff\xd8\xff\xe0"
+
+
+class DefectPhotoTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.photos = self.tmp / "defect-photos"
+        self.db = self.tmp / "chat.db"
+        con = sqlite3.connect(self.db)
+        con.executescript(
+            "CREATE TABLE message (date INTEGER, associated_message_type INTEGER);"
+            "CREATE TABLE chat (guid TEXT);"
+            "CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);"
+            "CREATE TABLE attachment (filename TEXT, mime_type TEXT, uti TEXT, transfer_name TEXT);"
+            "CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);")
+        con.close()
+        env = unittest.mock.patch.dict(os.environ, {"SCRUM_DEFECT_PHOTOS": str(self.photos),
+                                                    "SCRUM_CHAT_DB": str(self.db), "SCRUM_NOTIFY_TO": ME})
+        env.start()
+        self.addCleanup(env.stop)
+        clock = unittest.mock.patch.object(defect_photo.time, "time", return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def source(self, name, data):
+        path = self.tmp / name
+        path.write_bytes(data)
+        return path
+
+    def text(self, files, minutes_ago=5, guid="iMessage;-;" + ME, reaction=0, mime="image/jpeg"):
+        """One message carrying `files` (a path, or None for a photo this Mac has no file name for yet)."""
+        con = sqlite3.connect(self.db)
+        with con:
+            date = int((NOW - minutes_ago * 60 - APPLE_EPOCH) * 1_000_000_000)
+            message = con.execute("INSERT INTO message VALUES (?, ?)", (date, reaction)).lastrowid
+            chat = con.execute("INSERT INTO chat VALUES (?)", (guid,)).lastrowid
+            con.execute("INSERT INTO chat_message_join VALUES (?, ?)", (chat, message))
+            for file in files:
+                attachment = con.execute("INSERT INTO attachment VALUES (?, ?, NULL, NULL)",
+                                         (None if file is None else str(file), mime)).lastrowid
+                con.execute("INSERT INTO message_attachment_join VALUES (?, ?)", (message, attachment))
+        con.close()
+
+    def save(self, order=560, color="Heather Grey", size="M", defect="hole", **more):
+        return defect_photo.save_defect_photo(order, color, size, defect, **more)
+
+    def saved_files(self):
+        return sorted(str(p.relative_to(self.photos)) for p in self.photos.rglob("*") if p.is_file() and p.name != ".lock")
+
+    # criterion 1
+    def test_saves_newest_self_photo_named_with_order(self):
+        self.text([self.source("older.jpg", JPEG + b"older")], minutes_ago=30)
+        self.text([self.source("newest.HEIC", b"newest photo")], minutes_ago=10, mime="image/heic")
+        self.text([self.source("customer.jpg", JPEG + b"customer")], minutes_ago=1, guid="iMessage;-;+15555550999")
+        self.text([self.source("group.jpg", JPEG + b"group")], minutes_ago=1, guid="iMessage;+;chat123")
+        self.text([self.source("tapback.jpg", JPEG + b"tapback")], minutes_ago=1, reaction=2000)
+        self.text([self.source("notes.pdf", b"%PDF")], minutes_ago=2, mime="application/pdf")
+        paths = self.save()
+        expected = self.photos / "order-560" / "order-560_heather-grey_m_hole_2026-12-22-1220.HEIC"
+        self.assertEqual(paths, [str(expected)])
+        self.assertEqual(expected.read_bytes(), b"newest photo")
+
+    def test_saves_every_image_of_the_newest_message(self):
+        self.text([self.source("a.jpg", JPEG + b"front"), self.source("b.png", b"back")])
+        paths = self.save()
+        folder = self.photos / "order-560"
+        self.assertEqual(paths, [str(folder / "order-560_heather-grey_m_hole_2026-12-22-1225.jpg"),
+                                 str(folder / "order-560_heather-grey_m_hole_2026-12-22-1225-2.png")])
+        self.assertEqual([Path(p).read_bytes() for p in paths], [JPEG + b"front", b"back"])
+
+    def test_stamp_is_pacific_on_both_sides_of_daylight_saving(self):
+        summer = datetime(2026, 7, 1, 20, 0, tzinfo=timezone.utc).timestamp()
+        with unittest.mock.patch.object(defect_photo.time, "time", return_value=summer):
+            self.text([self.source("july.jpg", JPEG + b"july")], minutes_ago=(NOW - summer) / 60)
+            self.assertIn("_2026-07-01-1300.jpg", self.save()[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
