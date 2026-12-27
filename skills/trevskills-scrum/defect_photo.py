@@ -6,7 +6,7 @@
 Without --file it takes the image(s) of the newest message carrying one in Trevor's text thread with himself
 (mcp_bridge's notify-to), sent within the last 60 minutes, read from the Messages database ($SCRUM_CHAT_DB).
 Photos go under ~/Developer/defect-photos ($SCRUM_DEFECT_PHOTOS)."""
-import contextlib, fcntl, filecmp, os, shutil, sqlite3, tempfile, time  # noqa: E401
+import contextlib, fcntl, filecmp, os, re, shutil, sqlite3, tempfile, time  # noqa: E401
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -125,7 +125,14 @@ def _free_name(folder: Path, base: str, extension: str) -> Path:
 
 def save_defect_photo(order: int, color: str, size: str, defect: str, file: str | None = None) -> list[str]:
     """The saved path(s): one per image, the existing file for a photo already saved under these labels."""
-    labels = [label.lower().replace(" ", "-") for label in (color, size, defect)]
+    if type(order) is not int or order < 1:  # not isinstance: True is an int
+        raise DefectPhotoError("order must be a whole number from 1 up; ask which order the shirt is on")
+    labels = []
+    for name, value in (("color", color), ("size", size), ("defect", defect)):
+        label = re.sub(r"[^a-z0-9]+", "-", str("" if value is None else value).lower()).strip("-")
+        if not label:
+            raise DefectPhotoError(f"{name} is required, in letters or numbers; ask what it is")
+        labels.append(label)
     sources, taken_at = _newest_self_photos()
     if any(source is None or not _size(source) for source in sources):
         raise DefectPhotoError("the photo is not on the Mac yet; open Messages on the Mac or wait a minute, "

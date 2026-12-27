@@ -202,6 +202,18 @@ class DefectPhotoTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(self.saved_files(), ["order-560/order-560_heather-grey_m_hole_2026-12-22-1225.jpg"])
 
+    # criterion 4
+    def test_rejects_bad_order_and_labels(self):
+        self.text([self.source("a.jpg", JPEG + b"shirt")])
+        for order in (0, -1, 1.5, True, None, "560"):
+            self.refused("order must be a whole number", order=order)
+        for name in ("color", "size", "defect"):
+            for label in ("", "   ", "!/..", None):
+                self.refused(f"{name} is required", **{name: label})
+        self.assertEqual(self.saved_files(), [])
+        paths = self.save(order=1, color="../../Tie_Dye  Blue", size="2XL/", defect="..\\Hole: 1\u201d")
+        self.assertEqual(paths, [str(self.photos / "order-1" / "order-1_tie-dye-blue_2xl_hole-1_2026-12-22-1225.jpg")])
+
 
 if __name__ == "__main__":
     unittest.main()
