@@ -2478,7 +2478,8 @@ def say_time():
 def act_say(action, reply):
     """Job 3158: an act action's reply with `say`, the one true sentence a voice chat may say, ending with the Pacific
     time. A dict (or a JSON object as text) keeps its own say, else gets ACT_VERBS' word; a plain text reply becomes
-    {"say": its first line} (and "reply": the whole text when it has more lines); anything else is {"say", "result"}."""
+    {"say": its first line as a sentence} (and "reply": the whole text as it was, unless the say is it word for word);
+    anything else is {"say", "result"}."""
     at = f" At {say_time()}."
 
     def sentence(text):
@@ -2491,7 +2492,7 @@ def act_say(action, reply):
             parsed = None
         if not isinstance(parsed, dict):
             first = next((ln for ln in reply.splitlines() if ln.strip()), "") or f"{ACT_VERBS.get(action, 'Done')}."
-            return {"say": sentence(first) + at, **({"reply": reply} if reply.strip() != first.strip() else {})}
+            return {"say": sentence(first) + at, **({"reply": reply} if reply != sentence(first) else {})}
         reply = parsed
     if isinstance(reply, dict):
         own = reply.get("say") if isinstance(reply.get("say"), str) and reply["say"].strip() else None

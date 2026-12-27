@@ -300,10 +300,14 @@ class NotesTest(unittest.TestCase):
                      "drafts waiting on his yes and what was already sent\n")
 
     def handoff(self, **params):
-        """(is an error, text) of the connector's act action handoff."""
+        """(is an error, text) of the connector's act action handoff: the whole note for a read, else its say without
+        the time (job 3158)."""
         r = mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                             "params": {"name": "act", "arguments": {"action": "handoff", "params": params}}})["result"]
-        return r["isError"], r["content"][0]["text"]
+        if r["isError"]:
+            return True, r["content"][0]["text"]
+        out = json.loads(r["content"][0]["text"])
+        return False, out["note"] if "note" in out else re.sub(r" At [^.]* P[SD]T\.$", "", out["say"])
 
     def test_handoff_action_adds_changes_removes_and_reads(self):
         note, saved = self.mem / "voice-chat-handoff.md", (False, "Saved to the left off note.")

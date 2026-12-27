@@ -393,7 +393,7 @@ class BridgeTest(unittest.TestCase):
                 with unittest.mock.patch.object(ink_label, "print_ink_label", fake):
                     r = self.call("print_ink_label", args)
                 self.assertEqual(r["isError"], is_error)
-                self.assertEqual(r["content"][0]["text"], text)
+                self.assertEqual(r["content"][0]["text"] if is_error else relayed(r["content"][0]["text"]), text)
         self.assertEqual(seen, [
             {"ink": None, "tub": 121, "copies": 1, "printer": "downstairs", "order_name": None},
             {"ink": None, "tub": 121, "copies": 2, "printer": "downstairs", "order_name": None},
@@ -439,7 +439,8 @@ class BridgeTest(unittest.TestCase):
                     return answer
                 with unittest.mock.patch.object(open_order, "open_order", fake):
                     r = self.call("open_order", args)
-                self.assertEqual((r["isError"], r["content"][0]["text"]), (is_error, str(answer)))
+                self.assertEqual((r["isError"], r["content"][0]["text"] if is_error else relayed(r["content"][0]["text"])),
+                                 (is_error, str(answer)))
         self.assertEqual(seen, [("560", "shop"), ("compa", "shop")])
 
     def test_owa_orders_listed_read_only(self):
@@ -479,7 +480,8 @@ class BridgeTest(unittest.TestCase):
             with self.subTest(text), unittest.mock.patch.object(defect_photo, "save_defect_photo",
                                                                 side_effect=[answer]) as save:
                 r = self.call("act", {"action": "save_defect_photo", "params": {**params, "file": "/etc/passwd"}})
-                self.assertEqual((r["isError"], r["content"][0]["text"]), (is_error, text))
+                self.assertEqual((r["isError"], r["content"][0]["text"] if is_error else relayed(r["content"][0]["text"])),
+                                 (is_error, text))
                 self.assertEqual(save.call_args, unittest.mock.call(560, "heather grey", "M", "hole"))
 
     def test_owa_read_actions_listed_read_only(self):
@@ -576,7 +578,8 @@ class BridgeTest(unittest.TestCase):
             self.env(SCRUM_OWA_DIR=owa, SCRUM_OWA_URL="http://owa.test")
             with unittest.mock.patch.object(mcp_bridge.urllib.request, "urlopen", fake):
                 result = mcp_bridge._call_tool("act", {"action": "owa_order_discount", "params": params})
-        return (result["isError"], result["content"][0]["text"]), sent
+        text = result["content"][0]["text"]
+        return (result["isError"], text if result["isError"] else relayed(text)), sent
 
     DISCOUNT = {"orderId": 560, "nickname": "Spring tees", "customerName": "Cara Customer", "stateTitle": "Print Ready",
                 "field": "discountMistake", "note": "2 holes", "discountBefore": 0, "discountAfter": 30,
@@ -862,12 +865,13 @@ class BridgeTest(unittest.TestCase):
             r = self.call("scrum_backlog_edit", {"project": "vanguard", "id": item_id, "text": "new words"})
             self.assertFalse(r["isError"], r)
             return r["content"][0]["text"]
-        raw = edit("x1")
+        raw = unstamped(edit("x1"))
         self.assertLess(len(raw), 2000)
         self.assertNotIn("zebra", raw)
-        self.assertEqual(json.loads(raw), {"edited": True, "id": "x1", "text": "new words", "points": 3})
-        self.assertEqual(json.loads(edit("x2")), {"edited": True, "id": "x2", "text": "no estimate", "points": None})
-        self.assertEqual(json.loads(edit("gone")), {"edited": True, "id": "gone"})
+        self.assertEqual(json.loads(raw), {"edited": True, "id": "x1", "text": "new words", "points": 3, "say": "Done."})
+        self.assertEqual(json.loads(unstamped(edit("x2"))),
+                         {"edited": True, "id": "x2", "text": "no estimate", "points": None, "say": "Done."})
+        self.assertEqual(json.loads(unstamped(edit("gone"))), {"edited": True, "id": "gone", "say": "Done."})
 
     def test_backlog_edit_forwards_by_id(self):
         FakeDashboard.seen.clear()
@@ -876,7 +880,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([x[3] for x in FakeDashboard.seen],
                          [{"op": "edit", "id": "x1", "text": "new words"}, {"op": "edit", "id": "x1", "text": "t", "points": 3}])
         r = self.call("scrum_backlog_edit", {"project": "vanguard", "id": "x1", "text": "t"})
-        self.assertEqual(json.loads(r["content"][0]["text"]), {"ok": True})  # a reply that is not a list passes through
+        self.assertEqual(json.loads(unstamped(r["content"][0]["text"])), {"ok": True, "say": "Done."})  # a reply that is not a list passes through
         FakeDashboard.seen.clear()
         for args in ({"id": "x1", "text": "  "}, {"text": "t"}, {"id": "", "text": "t"}):
             self.assertTrue(self.call("scrum_backlog_edit", {"project": "vanguard", **args})["isError"])
@@ -892,7 +896,7 @@ class BridgeTest(unittest.TestCase):
 
     def take(self, **args):
         r = self.call("take_note", args)
-        return r["isError"], r["content"][0]["text"]
+        return r["isError"], (r["content"][0]["text"] if r["isError"] else relayed(r["content"][0]["text"]))
 
     def test_take_note_queues_and_creates_no_job(self):
         folder = self.notes_folder()
@@ -1339,7 +1343,7 @@ class BridgeTest(unittest.TestCase):
         finally:
             FakeDashboard.add_reply = None
         self.assertFalse(r["isError"])
-        return r["content"][0]["text"]
+        return unstamped(r["content"][0]["text"])
 
     def test_add_returns_only_new_item(self):
         items = [{"id": "i1", "text": "first old SECRET1"}, {"id": "i2", "text": "second old SECRET2"},
@@ -1381,7 +1385,7 @@ class BridgeTest(unittest.TestCase):
     def test_add_unknown_reply_shape(self):
         for reply in (None, [], {"weird": "SECRET"}):
             raw = self.add_with_reply(reply)
-            self.assertEqual(json.loads(raw), {"added": True, "started": False})
+            self.assertEqual(json.loads(raw), {"added": True, "started": False, "say": "Queued."})  # job 3158: act_say's word
         self.assertEqual(json.loads(self.add_with_reply({"queued": True, "id": "q9"})),
                          {"added": True, "id": "q9", "started": False, "say": "On the backlog, not started."})
 
@@ -2142,7 +2146,7 @@ class BridgeTest(unittest.TestCase):
         for text in ("Newer than the 27", "## ", "Exception to rules 1 and 27"):  # titles and bullets stay in the note
             self.assertNotIn(text, init)
         self.assertEqual(self.init_text(waiting=True), init)
-        for action in ("handoff(section?, op?, line?, new?)", "mistake(words, happened)"):
+        for action in ("handoff(section?, op?, line?, new?, printing?, parked?)", "mistake(words, happened)"):
             self.assertIn(action, rest)
 
     def test_opening_text_caps_open_part_and_survives_unreadable_files(self):
@@ -2198,7 +2202,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "brand new zebra task [FROM PHONE: no access to home rules/MD files] (via phone chat)",
                                                               "urgency": "later", "replaces": "3134-old-zebra"})
         raw = self.add_with_reply({"id": "5", "feature": "x", "replaced": old}, urgency="now", replaces="3134")  # a started job
-        self.assertEqual(json.loads(raw)["say"], "Started. Old job 3134-old-zebra is paused and replaced by 5.")
+        self.assertEqual(STAMP.sub("", json.loads(raw)["say"]), "Started. Old job 3134-old-zebra is paused and replaced by 5.")
         for bad in (True, "  ", ["3134"]):
             r = self.call("scrum_add", {**args, "replaces": bad})
             self.assertTrue(r["isError"], bad)
@@ -2305,7 +2309,7 @@ class BridgeTest(unittest.TestCase):
                 FakeDashboard.seen.clear()
                 raw = self.add_with_reply({"id": "500", "feature": "x"}, text=text)
                 out = json.loads(raw)
-                self.assertEqual((out["routed"], out["started"], out["say"]), ("Message Helper task in messageManager", True, "Started."))
+                self.assertEqual((out["routed"], out["started"], STAMP.sub("", out["say"])), ("Message Helper task in messageManager", True, "Started."))
                 posts = [x for x in FakeDashboard.seen if x[0] == "POST"]
                 self.assertEqual([(x[1], x[3]) for x in posts],
                                  [("/api/p/messageManager/backlog", {"op": "add", "text": f"Lane: task. {text}" + TAG, "urgency": "now"})])
@@ -2392,7 +2396,7 @@ class BridgeTest(unittest.TestCase):
 
         def mistake(**params):
             r = self.call("act", {"action": "mistake", "params": params})
-            return r["isError"], r["content"][0]["text"]
+            return r["isError"], (r["content"][0]["text"] if r["isError"] else relayed(r["content"][0]["text"]))
         with unittest.mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(folder / "projects.json")}):
             for at, words, happened in ((1793521800.9, " You read me\nthe wrong order. ", "Read order 101, not 102."),
                                         (1793525400, "caf\u00e9", "x" * 500)):  # 1:30 AM twice, as the clocks go back
@@ -2736,7 +2740,7 @@ class BridgeTest(unittest.TestCase):
             init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
             self.assertIn("test_action(word, loud?)", init)
             r = self.call("act", {"action": "test_action", "params": {"word": "hi", "loud": "false"}})
-            self.assertEqual(r["content"][0]["text"], "got hi False")
+            self.assertEqual(relayed(r["content"][0]["text"]), "got hi False")
 
     def test_params_object_and_flat_inputs_both_work(self):
         for args in ({"action": "scrum_job", "params": {"project": "vanguard", "job_id": 101}},
@@ -3733,6 +3737,19 @@ class ActionLogTest(unittest.TestCase):
 OLD_NOTE = ('---\nname: voice-chat-handoff\ndescription: "x"\nmetadata:\n  type: project\n---\n\n## Open\n\n## Timers\n\n'
             '## Drafts waiting on his yes\n\n## Already sent, never send again\n')  # a left off note made before job 3158
 STAMP = re.compile(r" At \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} [ap]m P[SD]T\.$")  # job 3158: act_say's time on a say
+
+
+def relayed(text):
+    """Job 3158: the text an act action's handler gave, from the reply act_say made of it (its reply, else its say
+    without the time)."""
+    obj = json.loads(text)
+    return obj["reply"] if "reply" in obj else STAMP.sub("", obj["say"])
+
+
+def unstamped(text):
+    """Job 3158: an act action's JSON reply text with the time taken off its say."""
+    obj = json.loads(text)
+    return json.dumps({**obj, "say": STAMP.sub("", obj["say"])}) if isinstance(obj.get("say"), str) else text
 
 
 class PhoneStateBase(unittest.TestCase):
