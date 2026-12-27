@@ -24510,6 +24510,35 @@ class ForLaterSendsTest(unittest.TestCase):
                 self.assertEqual((self.root / "board.json").read_text(), before)
                 self.assertEqual(self.lines(jid), [])
 
+    def record(self, jid):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "approve-sends", jid])
+        return json.loads(buf.getvalue())
+
+    def approval(self, jid):
+        return json.loads((self.root / "jobs" / jid / "approval.json").read_text())
+
+    def test_approve_sends_records_the_asked_words(self):
+        jid = self.job()
+        self.pending(jid)
+        self.ask(jid)
+        self.pending(jid, [{"recipient": "Mallory", "message": "Edited after the ask."}])
+        board.cmd_answer(self.root, jid, "a")
+        with mock.patch.object(board, "now", return_value="2026-12-26T10:00:00+00:00"):
+            out = self.record(jid)
+        self.assertEqual(out["recorded"], 2)
+        self.assertTrue(out["reason"].strip())
+        self.assertEqual(self.approval(jid), {"sends": [
+            {"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+            {"recipient": "Callie", "message": "Happy New Year, Callie."}],
+            "approved_by": "trevor", "at": "2026-12-26T10:00:00+00:00"})
+        self.assertEqual(list((self.root / "jobs" / jid).glob("*.tmp")), [])
+        self.pending(jid, [{"recipient": "Mayela", "message": "Second ask."}])  # sent back, asked again
+        self.ask(jid)
+        self.assertEqual(self.record(jid)["recorded"], 1)
+        self.assertEqual(self.approval(jid)["sends"], [{"recipient": "Mayela", "message": "Second ask."}])
+
 
 class ApprovalAuditTest(unittest.TestCase):
     """Job 3130: approval-audit checks every filed send approval against its Message Helper draft."""

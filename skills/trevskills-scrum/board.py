@@ -13211,6 +13211,20 @@ def _same_words(text):
     return " ".join(text.split())
 
 
+def cmd_approve_sends(root, job_id) -> dict:
+    """Write approval.json from the sends on the job's latest ask with options (the pending_sends snapshot), for the
+    approve of a For later task job (job 3143). Records nothing when that ask is not Trevor's to approve."""
+    with locked_board(root):
+        ask = None
+        for q in _json_lines(Path(root) / "questions.log"):
+            if q.get("job") == job_id and q.get("options"):
+                ask = q
+        sends = ask["sends"]
+        _write_json(Path(root) / "jobs" / job_id / APPROVAL_FILE,
+                    {"sends": sends, "approved_by": "trevor", "at": now()})
+    return {"recorded": len(sends), "reason": "recorded the sends the job asked about"}
+
+
 def cmd_approval_check(root, job_id, recipient, message):
     """Whether jobs/<id>/approval.json approves sending this message to this recipient, and its Message Helper draft
     still holds those words; never raises (job 2983). A yes carries what `message_helper send` needs."""
@@ -16325,6 +16339,7 @@ def main(argv=None):
     ac.add_argument("id")
     ac.add_argument("--to", required=True)
     ac.add_argument("--message", required=True)
+    sub.add_parser("approve-sends").add_argument("id")
     sub.add_parser("approval-audit").add_argument("--since", required=True, type=datetime.fromisoformat)
     sub.add_parser("stuck-start").add_argument("id")
     sub.add_parser("stuck-escalate").add_argument("id")
@@ -16564,6 +16579,8 @@ def main(argv=None):
         print(json.dumps(cmd_unblock_log(a.dir, a.id)))
     elif a.cmd == "approval-check":
         print(json.dumps(cmd_approval_check(a.dir, a.id, a.to, a.message)))
+    elif a.cmd == "approve-sends":
+        print(json.dumps(cmd_approve_sends(a.dir, a.id)))
     elif a.cmd == "approval-audit":
         code, lines = cmd_approval_audit(a.since.date().isoformat())
         print("\n".join(lines))
