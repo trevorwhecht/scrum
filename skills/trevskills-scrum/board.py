@@ -545,9 +545,14 @@ def slug(title):
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-") or "job"
 
 
+# mcp_bridge.PHONE_TAG, whole or cut partway by a title; it is not part of what the request says
+PHONE_MARK_RE = re.compile(r"\s*\[FROM PHONE:[^\]\n\u2026]*(?:\](?: \(via phone chat\))?|\u2026|$)", re.M)
+
+
 def short_title(text, n=60) -> str:
     """text when it fits in n chars, else cut at the last space in the first n-1 chars (trailing spaces and punctuation
-    stripped) plus "…"; with no such space, the first n-1 chars plus "…". Never longer than n."""
+    stripped) plus "…"; with no such space, the first n-1 chars plus "…". Never longer than n. The phone tag is left off."""
+    text = PHONE_MARK_RE.sub("", text)
     if len(text) <= n:
         return text
     head = text[:n - 1]
@@ -8023,9 +8028,9 @@ def chat_only_reason(text: str) -> str | None:
 
 LANE_START_RE = re.compile(r"(?:(?:\A|[\n.!?;])[ \t]*|\A\s*Critical:\s*)\Z")  # what stands before a `Lane:` clause that opens the text, a line or a sentence
 # A ` — <qualifier>` stops at its sentence end, a note or the next header key, never running on into later sentences.
-_QUALIFIER = r"(?:[ \t]+— (?:(?!\.(?:\s|\Z)|\s+\((?:from|merged|via)\b|\s+(?:Complex|Runs on|Points):)[^\n])*)?"
+_QUALIFIER = r"(?:[ \t]+— (?:(?!\.(?:\s|\Z)|\s+\((?:from|merged|via)\b|\s+\[FROM PHONE:|\s+(?:Complex|Runs on|Points):)[^\n])*)?"
 LANE_TAIL_RE = re.compile(  # all that may follow a mid-sentence `Lane: <word>` clause for it to pin: header matter only
-    rf"{_QUALIFIER}(?:\s|[.!?;,]|\((?:from|merged|via)\b(?:[^()]|\([^()]*\))*\)"
+    rf"{_QUALIFIER}(?:\s|[.!?;,]|\((?:from|merged|via)\b(?:[^()]|\([^()]*\))*\)|\[FROM PHONE:[^\]\n]*\]"
     rf"|(?:Complex|Runs on):\s*\w+{_QUALIFIER}|Points:\s*\d+)*\Z")
 
 
@@ -8057,7 +8062,7 @@ def feature_text(text: str, points: int | None = None) -> str:
         if key == "Runs on" and not re.compile(r"\w+(?:[.;]|\s*\Z)").match(text, m.start(2)):
             continue  # `Runs on: main and a non-shop job` is prose: a Runs on clause pins only when its word ends its sentence (job 2887)
         if word.lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
-            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\s+\((?:from|merged)\b|\Z)", rest) if key == "Lane" else None  # `simple — mechanical` routes
+            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\s+\((?:from|merged)\b|\s+\[FROM PHONE:|\Z)", rest) if key == "Lane" else None  # `simple — mechanical` routes
             hdr[key] = word + (dash[1] if dash else "")  # not the rest of the item up to the next key (job 2051)
     kind = LEADING_KIND_RE.match(text)
     first, _, more = text[kind.end() if kind else 0:].rstrip("\n").partition("\n")
