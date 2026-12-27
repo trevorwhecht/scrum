@@ -390,6 +390,19 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(notes.handoff_open_part(400), "Left off:\nNever send again: Tiger email\nOpen: Zebra banner\n"
                                                        "Whole note: act action handoff.")
 
+    def test_handoff_open_part_keeps_whole_items_in_order(self):
+        for section, line in (("timers", "Lion crews"), ("sent", "Tiger email"), ("open", "z"), ("open", "y" * 60)):
+            self.handoff(section=section, op="add", line=line)
+        full = "Left off:\nTimers: Lion crews\nNever send again: Tiger email\nOpen: " + "y" * 60 + "; z\nWhole note: act action handoff."
+        self.assertEqual(notes.handoff_open_part(len(full)), full)
+        self.assertEqual(notes.handoff_open_part(len(full) - 1), full.replace("; z", ""))
+        short = "Left off:\nTimers: Lion crews\nNever send again: Tiger email\nWhole note: act action handoff."
+        self.assertEqual(notes.handoff_open_part(100), short)  # the last item would fit alone, but never jumps ahead
+        self.assertEqual(notes.handoff_open_part(-5), "Left off:\nWhole note: act action handoff.")
+        note = self.mem / "voice-chat-handoff.md"
+        note.write_text("## Open\n- one\n\n## Typed by hand\n- not an item\n\n## Timers\n- two\n# Old\n- nor this\n")
+        self.assertEqual(notes.handoff_open_part(400), "Left off:\nTimers: two\nOpen: one\nWhole note: act action handoff.")
+
     def test_handoff_seed_holds_the_facts(self):
         """Job 3156: the seed is empty headings only (the repo is public); facts come in through handoff."""
         def start():
