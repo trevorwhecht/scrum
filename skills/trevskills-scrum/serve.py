@@ -12732,10 +12732,10 @@ def refresh_machine_status(old):
 def cached_machine_status():
     """GET /api/machine: the last machine_status(), since memory_pressure and sysctl fork on every read. One older than
     MACHINE_TTL is still returned at once and starts one refresh_machine_status; only an empty cache (first call, or
-    after a clear) or MACHINE_TTL 0 reads inline. The claim and resume gates call board.machine_ok directly, uncached. Every return overlays
-    "cooldown" for this Mac and each shop entry from the flag files (one stat each, job 1994) and "eta_at" from
-    COOLDOWN_ETA, on a copy, so a Cool down click and its ETA show on the next poll even from a reading taken before it.
-    The seconds spent waiting on MACHINE_LOCK go to note_lock_wait (job 2477)."""
+    after a clear) or MACHINE_TTL 0 reads inline. The claim and resume gates call board.machine_ok directly, uncached.
+    Every return overlays "cooldown" for this Mac and each shop entry from the flag files (one stat each, job 1994) and
+    "eta_at" from COOLDOWN_ETA, on a copy, so a Cool down click and its ETA show on the next poll even from a reading
+    taken before it. The seconds spent waiting on MACHINE_LOCK go to note_lock_wait (job 2477)."""
     t0 = time.monotonic()
     with MACHINE_LOCK:  # held while reading inline, so concurrent tabs share one set of forks
         note_lock_wait(time.monotonic() - t0)

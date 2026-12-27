@@ -26731,6 +26731,11 @@ class _OwnServer:
         patch = mock.patch.object(serve.board, "projects", return_value={"repo": self.repo})
         patch.start()
         self.addCleanup(patch.stop)
+        ttl = mock.patch.object(serve, "MACHINE_TTL", 0)  # job 3366: never another test's /api/machine reading, however old
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        self.addCleanup(serve.MACHINE_CACHE.clear)
+        serve.MACHINE_CACHE.clear()
         self.server = serve.make_server(0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -28376,6 +28381,8 @@ class CreditTest(_OwnServer, unittest.TestCase):
             "main": None}, "the old flat file is owa's entry, its guessed end of day read as the Console's 18:27")
         self.write("cloud-credit.json", '{"usd": 20, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 7}')
         self.assertEqual(self.serve.credit_status(self.NOW)["cloud"]["left"], -15, "many dispatches: left goes negative")
+        # another test's old reading, which a live MACHINE_TTL would answer with (job 3366)
+        self.serve.MACHINE_CACHE.update(at=time.monotonic() - 60, value={"credits": {"cloud": None, "api": self.NONE}, "shop": []})
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="50"):
             code, out = self.call_json("GET", "/api/machine")
         self.assertEqual((code, out["credits"]["cloud"]["left"], out["credits"]["api"]["owa"]["left"]), (200, -15, 67.5))
