@@ -3983,6 +3983,25 @@ class ParkedFlushTest(PhoneStateBase):
         self.assertEqual(self.notes.parked_items(), ["Buy more plastisol white"])
         self.assertIn("not sent (Messages refused the send: x); they stay parked", out["say"])
 
+    def test_repeated_printing_false_retries_a_failed_send(self):
+        self.park("Buy more plastisol white")
+        self.notes.printing_flag(True)
+        self.t_text.side_effect = mcp_bridge.ToolError("Messages refused the send: x")
+        self.reply(self.act("handoff", printing=False))
+        self.assertEqual(self.notes.parked_items(), ["Buy more plastisol white"])
+        self.t_text.side_effect = lambda a: self.sent.append(a["message"]) or "Sent."
+        out = self.reply(self.act("handoff", printing=False))
+        self.assertEqual(self.sent, ["Parked while you printed:\n- Buy more plastisol white"])
+        self.assertEqual(self.notes.parked_items(), [])
+        self.assertIn("Sent you the 1 parked item in one text.", out["say"])
+
+    def test_printing_false_with_a_timer_running_sends_nothing(self):
+        self.timers(self.RUN)
+        self.park("Buy more plastisol white")
+        self.reply(self.act("handoff", printing=False))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.notes.parked_items(), ["Buy more plastisol white"])
+
     def test_nothing_parked_sends_nothing(self):
         self.timers(self.RUN)
         self.stop()

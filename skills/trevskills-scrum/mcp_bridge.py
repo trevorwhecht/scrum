@@ -1113,7 +1113,8 @@ def t_memory_save(a):
 def t_handoff(a):
     """The left off note (notes.handoff), plus job 3158's printing flag and parked items: every input is checked before
     anything is saved. When this call stops the last running timer (a change or remove of a running Timers line) or
-    clears the flag, flush_parked sends what was parked, once printing is off."""
+    says printing: false (even when the flag was already off), flush_parked sends what was parked, once printing is
+    off."""
     n = notes_mod()
     printing, parked = a.get("printing"), a.get("parked")
     if printing is not None and not isinstance(printing, bool):
@@ -1129,7 +1130,7 @@ def t_handoff(a):
         said.append(n.handoff(a.get("section"), a.get("op"), a.get("line"), a.get("new")))
         stopped = a.get("section") == "timers" and a.get("op") in ("change", "remove") and n.timer_running(a.get("line"))
     if printing is not None:
-        stopped |= n.printing_flag() and not printing
+        stopped |= printing is False  # also a repeat after a failed send; parked_flush rechecks timers under the lock
         n.printing_flag(printing)
         said.append("Printing mode is on." if printing else "The printing flag is off.")
     if item is not None:
