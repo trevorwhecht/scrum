@@ -4045,5 +4045,158 @@ class QueuedNotRunningTest(unittest.TestCase):
         self.assertFalse(mcp_bridge.is_running(jobs[0]))
 
 
+class FakeBoard:
+    """Job 3158: stands in for call_dashboard: one project's backlog and jobs, every call kept as (method, path, body)."""
+    def __init__(self, items=(), jobs=(), refuse=()):
+        self.items, self.jobs, self.calls, self.refuse = [dict(i) for i in items], [dict(j) for j in jobs], [], set(refuse)
+
+    def __call__(self, method, path, body=None):
+        self.calls.append((method, path, body))
+        op = (body or {}).get("op")
+        if path == "/api/projects":
+            return 200, [{"name": "vanguard"}]
+        if path.endswith("/board.json"):
+            return 200, {"jobs": self.jobs}
+        if path.endswith("/customer-waiting"):
+            job_id = path.split("/")[-2]
+            job = next((j for j in self.jobs if j["id"] == job_id and j.get("stage") not in ("done", "aborted")), None)
+            return 200, ({"id": job_id, "raised": True} if job else {"id": job_id, "gone": True})
+        if method == "GET" and path.endswith("/backlog"):
+            return 200, [{**i, "index": n} for n, i in enumerate(self.items)]
+        if op in self.refuse:
+            return 400, {"error": f"no open backlog item with id {body.get('id')!r}"}
+        if op == "add" and body.get("urgency") == "now":
+            return 202, {"id": "3200", "feature": body["text"], "held": "CPU load 400%", "heads": ["cpu_load"]}
+        if op == "add":
+            new = {"id": "nw01", "text": body["text"], "done": False}
+            self.items.insert(0, new) if body.get("urgency") == "next" else self.items.append(new)
+            return 200, self.items
+        return 200, self.items
+
+
+class CustomerWaitingTest(PhoneStateBase):
+    def setUp(self):
+        super().setUp()
+        for patch in (unittest.mock.patch.object(mcp_bridge, "owa_route", return_value=(None, False)),
+                      unittest.mock.patch.object(mcp_bridge, "kind_lead", return_value="")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def add(self, fake, text="Reprint the shirts for Person A (order 1)", **args):
+        with unittest.mock.patch.object(mcp_bridge, "call_dashboard", fake):
+            return mcp_bridge.call_tool("act", {"action": "scrum_add", "params": {"project": "vanguard", "text": text, **args}})
+
+    def posts(self, fake, op=None):
+        return [(path, body) for method, path, body in fake.calls if method == "POST" and (op is None or (body or {}).get("op") == op)]
+
+    def test_backlog_add_is_filed_urgent_with_the_flag(self):
+        fake = FakeBoard(items=[{"id": "old1", "text": "Dark mode", "done": False}])
+        out = self.reply(self.add(fake, customer_waiting=True))
+        (path, body), = self.posts(fake, "add")
+        self.assertEqual((path, body["urgency"], body["customer_waiting"]), ("/api/p/vanguard/backlog", "next", True))
+        self.assertEqual(out["id"], "nw01")
+        self.assertEqual(STAMP.sub("", out["say"]), "On the backlog, not started. It is first on the backlog, marked critical.")
+        fake = FakeBoard()
+        self.forget()
+        self.reply(self.add(fake, customer_waiting=False))
+        (_path, body), = self.posts(fake, "add")
+        self.assertEqual(body["urgency"], "later")
+        self.assertNotIn("customer_waiting", body)
+
+    def test_start_now_carries_the_flag_and_says_mac_full(self):
+        fake = FakeBoard()
+        out = self.reply(self.add(fake, urgency="now", customer_waiting=True))
+        (_path, body), = self.posts(fake, "add")
+        self.assertEqual((body["urgency"], body["customer_waiting"]), ("now", True))
+        self.assertEqual(STAMP.sub("", out["say"]), "Waiting, the Mac is full.")
+
+    def test_not_boolean_refused_with_nothing_filed(self):
+        for bad in ("maybe", 1, ["yes"]):
+            fake = FakeBoard()
+            r = self.add(fake, customer_waiting=bad)
+            self.assertTrue(r["isError"], bad)
+            self.assertIn("customer_waiting", r["content"][0]["text"])
+            self.assertEqual(self.posts(fake), [])
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "customer_waiting must be true or false"):
+            mcp_bridge.t_add({"project": "vanguard", "text": "Reprint", "customer_waiting": "yes"})
+
+    def test_merge_into_unstarted_item_raises_it(self):
+        fake = FakeBoard(items=[{"id": "old1", "text": "Dark mode", "done": False},
+                                {"id": "ab12", "text": "Reprint the shirts for Person A", "done": False}])
+        out = self.reply(self.add(fake, customer_waiting=True))
+        self.assertEqual([op for _p, b in self.posts(fake) for op in [b["op"]]], ["edit", "priority", "move"])
+        self.assertEqual(self.posts(fake, "priority")[0][1], {"op": "priority", "id": "ab12", "priority": 5})
+        self.assertEqual(self.posts(fake, "move")[0][1], {"op": "move", "index": 1, "to": 0})
+        self.assertEqual(STAMP.sub("", out["say"]),
+                         "Added to backlog item ab12, which has not started. It is first on the backlog, marked critical.")
+
+    def test_merge_note_raises_the_note_item(self):
+        note = mcp_bridge.KNOWLEDGE_SAVE + " Add the proof rule to docs/proofs.md"
+        fake = FakeBoard(items=[{"id": "old1", "text": "Dark mode", "done": False}, {"id": "nt01", "text": note, "done": False}])
+        with unittest.mock.patch.object(board, "chat_only_reason", return_value=None):
+            out = self.reply(self.add(fake, text="Update docs/printing.md with the dryer temp", urgency="later",
+                                      customer_waiting=True))
+        self.assertEqual([b["op"] for _p, b in self.posts(fake)], ["edit", "priority", "move"])
+        self.assertEqual(self.posts(fake, "priority")[0][1], {"op": "priority", "id": "nt01", "priority": 5})
+        self.assertIn("It is first on the backlog, marked critical.", out["say"])
+
+    def test_repeat_words_file_nothing_but_raise(self):
+        fake = FakeBoard(items=[{"id": "old1", "text": "Dark mode", "done": False}])
+        self.reply(self.add(fake))
+        fake.calls.clear()
+        out = self.reply(self.add(fake, customer_waiting=True))
+        self.assertEqual(self.posts(fake, "add"), [])
+        self.assertEqual(self.posts(fake, "priority")[0][1], {"op": "priority", "id": "nw01", "priority": 5})
+        self.assertIn("nothing new was added. It is first on the backlog, marked critical.", out["say"])
+
+    def test_open_job_match_flags_the_job(self):
+        for stage, extra, said in (("build", {}, "Job 301 is already running."),
+                                   ("spec", {"play_queued": "2026-12-22T01:00:00Z"}, "Job 301 goes first when the Mac has room.")):
+            fake = FakeBoard(jobs=[{"id": "301", "title": "Reprint the shirts for Person A", "stage": stage, **extra}])
+            out = self.reply(self.add(fake, customer_waiting=True))
+            self.assertEqual(self.posts(fake), [("/api/p/vanguard/jobs/301/customer-waiting", {})])
+            self.assertEqual(out["added"], False)
+            self.assertIn(said, out["say"])
+            self.forget()
+
+    def forget(self):
+        (mcp_bridge.state_dir() / "recent-adds.json").unlink(missing_ok=True)
+
+    def test_billmeez_feature_stays_on_that_list_at_the_top(self):
+        fake = FakeBoard()
+        with unittest.mock.patch.object(mcp_bridge, "owa_route", return_value=(("billmeez", None), False)):
+            out = self.reply(self.add(fake, customer_waiting=True))
+        (path, body), = self.posts(fake, "add")
+        self.assertEqual((path, body["urgency"]), ("/api/p/billmeez/backlog", "next"))
+        self.assertNotIn("Started", out["say"])
+        self.assertTrue(STAMP.sub("", out["say"]).startswith("On the backlog, not started on the billmeez list."), out["say"])
+
+    def test_raise_of_started_or_deleted_item_does_not_fail(self):
+        items = [{"id": "old1", "text": "Dark mode", "done": False},
+                 {"id": "ab12", "text": "Reprint the shirts for Person A", "done": False}]
+        fake = FakeBoard(items=items, refuse={"priority"})
+        orig = fake.__call__
+
+        def started(method, path, body=None):  # the item became job 3300 between the merge and the raise
+            if (body or {}).get("op") == "priority":
+                fake.items[1] = {**fake.items[1], "job": "3300"}
+                fake.jobs = [{"id": "3300", "title": "Reprint", "stage": "build"}]
+            return orig(method, path, body)
+        out = self.reply(self.add(started))
+        self.forget()
+        out = self.reply(self.add(started, text="Reprint the shirts for Person A today", customer_waiting=True))
+        self.assertIn("/api/p/vanguard/jobs/3300/customer-waiting", [p for _m, p, _b in fake.calls])
+        self.assertIn("Job 3300 is already running.", out["say"])
+        fake = FakeBoard(items=items, refuse={"priority"})
+
+        def deleted(method, path, body=None):
+            if (body or {}).get("op") == "priority":
+                del fake.items[1]
+            return fake(method, path, body)
+        self.forget()
+        out = self.reply(self.add(deleted, customer_waiting=True))
+        self.assertIn("That work is gone, so nothing was raised.", out["say"])
+
+
 if __name__ == "__main__":
     unittest.main()

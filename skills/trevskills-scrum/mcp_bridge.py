@@ -583,7 +583,7 @@ def backlog_position(project, item_id):
     return mine, first
 
 
-def merge_note(a, urgency, approval, kind):
+def merge_note(a, urgency, approval, kind, customer=False):
     """Job 3084/3126: add a note edit to the project's open note item, or None when there is none. Urgency still counts:
     later only edits it, next also moves it to the top, now starts a job from the merged text and removes the old line
     (the add runs first, so a refused start (cooldown) leaves the old item and its text as they were)."""
@@ -594,6 +594,7 @@ def merge_note(a, urgency, approval, kind):
     out = {"added": True, "id": open_note["id"], "merged": MERGED, "routed": "docs-only scrum job"}
     if urgency == "now":
         reply = ok_or_raise(*call_dashboard("POST", path, {"op": "add", "text": merged, "urgency": "now",
+                                                          **({"customer_waiting": True} if customer else {}),
                                                           **({"approved_by_trevor": approval} if approval is not None else {})}))
         out = {**added_summary(reply, "now"), "routed": "docs-only scrum job"}
         out["merged"] = ("into the open note job, started now" if out.get("started")
@@ -606,6 +607,11 @@ def merge_note(a, urgency, approval, kind):
             out["note"] = "the older queued note line is still on the backlog; delete it"
         return out
     ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": open_note["id"], "text": merged}))
+    if customer:  # job 3158: the note item is raised to critical at the top (raise_item moves it too)
+        out["say"] = raise_item(a.get("project"), open_note["id"])
+        if out["say"] == RAISED:
+            out["merged"] = "into the open note job, first on the backlog as critical, not started yet"
+        return out
     if urgency == "next":
         idx, first = backlog_position(a.get("project"), open_note["id"])
         if idx is not None and idx != first:
@@ -709,10 +715,62 @@ def refuse_add(dupes, job_id, extra=None):
             "reason": "tell Trevor, and pass force=true only if he says it is different", "matches": dupes}
 
 
+RAISED = "It is first on the backlog, marked critical."  # job 3158
+
+
+def raise_job(project, job):
+    """Job 3158: flag an open job a customer waits on (serve.py's customer-waiting action, which held_order ranks
+    first); the sentence for the reply."""
+    reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(project)}/jobs/{quote(str(job['id']), safe='')}/customer-waiting", {}))
+    if isinstance(reply, dict) and reply.get("gone"):
+        return "That work is gone, so nothing was raised."
+    return f"Job {job['id']} is already running." if is_running(job) else f"Job {job['id']} goes first when the Mac has room."
+
+
+def raise_item(project, item_id):
+    """Job 3158: raise an unstarted backlog item to critical ({p:5}, op priority) and move it to the top; an item that
+    has since started raises its job, one deleted says so. Never raises a ToolError: the reply still answers."""
+    path = f"/api/p/{p(project)}/backlog"
+    try:
+        try:
+            ok_or_raise(*call_dashboard("POST", path, {"op": "priority", "id": item_id, "priority": 5}))
+            idx, first = backlog_position(project, item_id)
+            if idx is None:
+                raise ToolError("it left the open list")
+            if idx != first:
+                ok_or_raise(*call_dashboard("POST", path, {"op": "move", "index": idx, "to": first}))
+            return RAISED
+        except ToolError:
+            job = job_after(project, item_id)  # started meanwhile, or gone
+            return raise_job(project, job) if job else "That work is gone, so nothing was raised."
+    except ToolError as e:
+        return f"It could not be raised ({e})."
+
+
+def customer_raise(project, ref):
+    """Job 3158: raise the open work a recorded id stands for: an unstarted backlog item, else its job or the job."""
+    try:
+        if unstarted_item(project, ref):
+            return raise_item(project, ref)
+        job = job_after(project, ref)
+        return raise_job(project, job) if job else "That work is gone, so nothing was raised."
+    except ToolError as e:
+        return f"It could not be raised ({e})."
+
+
+def with_raise(out, said):
+    """The reply `out` with the raise's sentence after its own say."""
+    return {**out, "say": f"{out.get('say', '')} {said}".strip()}
+
+
 def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks it
     if not (a.get("text") or "").strip():
         raise ToolError("text is required")
     project, replaces = a.get("project"), a.get("replaces")
+    customer = a.get("customer_waiting")
+    if customer is not None and not isinstance(customer, bool):
+        raise ToolError("customer_waiting must be true or false; nothing was filed")
+    customer = customer is True
     if replaces is not None and (isinstance(replaces, bool) or not isinstance(replaces, (str, int)) or not str(replaces).strip()):
         raise ToolError("replaces must be a job id")
     send = False  # job 3134: a send-only text is a Message Helper task, not a scrum job with nothing to build
@@ -729,6 +787,8 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
     urgency = a.get("urgency") or ("now" if lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
     if urgency not in ("now", "next", "later"):
         raise ToolError("urgency must be now, next or later")
+    if customer and urgency == "later":  # job 3158: a waiting customer files it urgent, at the top
+        urgency = "next"
     approval = a.get("approved_by_trevor")  # job 2983: serve.py keeps it in jobs/<id>/approval.json for the send step
     if approval is not None:
         import board  # beside this file
@@ -749,15 +809,20 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
         file = note_file(a["text"]) if routed else None
         words_now, day = frozenset(words(a["text"])), pacific_day(_now())
         if not a.get("force") and replaces is None:
+            repeat = None
             with recent_adds() as recent:
                 for e in sorted(recent.get(project, []), key=lambda e: -e["t"]):
                     if sorted(words_now) == e.get("words") and _now() - e["t"] <= RECENT_WINDOW:
                         when = pacific(datetime.fromtimestamp(e["t"], ZoneInfo("UTC")).isoformat())
-                        return {"added": False, "say": f"That was already filed at {when}{' as ' + str(e['id']) if e.get('id') else ''}; nothing new was added."}
+                        repeat = e, {"added": False, "say": f"That was already filed at {when}{' as ' + str(e['id']) if e.get('id') else ''}; nothing new was added."}
+                        break
                 same = next((e for e in sorted(recent.get(project, []), key=lambda e: -e["t"])
                              if file and e.get("file") == file and e.get("day") == day), None)
+            if repeat:  # job 3158: nothing new, but the work already filed is raised for the waiting customer
+                return with_raise(repeat[1], customer_raise(project, repeat[0]["id"])) if customer and repeat[0].get("id") else repeat[1]
             if same and not unstarted_item(project, same["id"]) and (job := job_after(project, same["id"])):
-                return refuse_add([{"project": project, "kind": "job", **brief(job)}], job["id"])  # one file, one day, one job
+                out = refuse_add([{"project": project, "kind": "job", **brief(job)}], job["id"])  # one file, one day, one job
+                return with_raise(out, raise_job(project, job)) if customer else out
         if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
             job = next((d for d in dupes if d["kind"] == "job"), None) or next((d for d in dupes if d.get("job")), None)
             item = next((d for d in dupes if d["kind"] == "backlog" and d.get("id") and not d.get("job")), None)
@@ -772,13 +837,15 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                 out = {"added": True, "id": item["id"], "merged": "into the open backlog item, not started yet",
                        "say": f"Added to backlog item {item['id']}, which has not started."}
                 self_record(project, words_now, out["id"], file, day)
-                return out
-            return refuse_add(dupes, (job["id"] if job["kind"] == "job" else job["job"]) if job else (item or {}).get("id"))
+                return with_raise(out, raise_item(project, item["id"])) if customer else out
+            ref = (job["id"] if job["kind"] == "job" else job["job"]) if job else (item or {}).get("id")
+            out = refuse_add(dupes, ref)
+            return with_raise(out, customer_raise(project, ref)) if customer and ref else out
         if routed:
             text = f"{kind}{KNOWLEDGE_SAVE} {a['text']}{PHONE_TAG}"
         else:
             text = f"Lane: task. {marker}{a['text']}{PHONE_TAG}" if lane == "lilguy" else f"{kind}{a['text']}{' OWA now.' if owa_now else ''}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
-        if routed and replaces is None and (merged := merge_note(a, urgency, approval, kind)):  # job 3084: one note job per project until it starts; a replace is its own item
+        if routed and replaces is None and (merged := merge_note(a, urgency, approval, kind, customer)):  # job 3084: one note job per project until it starts; a replace is its own item
             if merged.get("id"):
                 self_record(project, words_now, merged["id"], file, day)
             return merged
@@ -789,12 +856,15 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             into = target[0]
         reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(path_project)}/backlog",
                                             {"op": "add", "text": text, "urgency": urgency,
+                                             **({"customer_waiting": True} if customer else {}),
                                              **({"approved_by_trevor": approval} if approval is not None else {}),
                                              **({"replaces": old or str(replaces).strip()} if replaces is not None else {})}))
         out = added_summary(reply, urgency)
         if isinstance(out, dict):
             if into:
                 out["say"] = f"{ON_BACKLOG.rstrip('.')} on the {into} list. " + OWA_BOUNCE.format(name=into)
+            elif customer and out.get("say") == ON_BACKLOG:
+                out["say"] = f"{ON_BACKLOG} {RAISED}"
             self_record(project, words_now, out.get("id"), file, day)
     if routed and isinstance(out, dict):
         return {**out, "routed": "docs-only scrum job"}
@@ -2004,6 +2074,9 @@ TOOLS = {
                                "description": "Leave out: the picked lane sets it (now for a task, later otherwise)"},
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"], "description": "Never pass it: ignored"},
                    "force": {"type": "boolean"},
+                   "customer_waiting": {"type": "boolean", "description": "true when he says a customer is waiting on "
+                                        "it: filed urgent (first on the backlog as critical; a job started now goes "
+                                        "first once the Mac has room), and work already open is raised the same way"},
                    "for_later": {"type": "boolean", "description": "A task that preps now (drafts, "
                                  "research), sends nothing, and waits for Trevor's approval on the dashboard"},
                    "replaces": {"type": "string", "description": "A job id on this project (or its leading number) "
