@@ -130,6 +130,17 @@ class FinishFirst(unittest.TestCase):
         self.assertEqual(board.finish_first(self.root),
                          "finishing work in flight first: other/060-stall waits to resume (its launch is queued)")
 
+    def test_heavy_park_never_holds_finish_first(self):
+        """Job 3172: a job parked for a heavy slot waits on another job, not the machine, so it holds no new claim."""
+        job = {"id": "060-heavy", "stage": "build", "stalled": True, "reason": board.STALL + board.HEAVY_PARK}
+        self.other_jobs(job)
+        self.assertIs(board.resume_waits(job, {}), False)
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="10"):  # a machine wait would hold: this one never does
+            self.assertIsNone(board.finish_first(self.root))
+        self.other_jobs(dict(job, reason="stalled: no board update for 30 min and no live session"))
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="10"):
+            self.assertIsNotNone(board.finish_first(self.root), "control: a plain stall under the same RAM holds")
+
     def test_stalled_child_of_idle_parent_never_holds(self):
         self.other_jobs({"id": "070-parent", "stage": "running", "lane": "runall", "paused": True},
                         {"id": "071-kid", "parent": "070-parent", "stage": "build", "stalled": True, "reason": "stalled: x"})
