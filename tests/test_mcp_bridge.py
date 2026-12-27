@@ -1069,6 +1069,13 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(FakeDashboard.seen[-1][3]["text"],
                          "Kind: knowledge Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B" + TAG)
 
+    def test_open_work_finds_a_cut_title_that_leads_with_a_kind(self):
+        ask = "new back print for the surf shop with the old lighthouse, the two boards and the summer dates under it"
+        job = {"id": "8-y", "title": board.short_title(f"Kind: edit-vector {ask}"), "stage": "building"}
+        with unittest.mock.patch.object(mcp_bridge, "call_dashboard", return_value=(200, [])), \
+                unittest.mock.patch.object(mcp_bridge, "jobs_of", return_value=[job]):
+            self.assertEqual([d["id"] for d in mcp_bridge.open_work("vanguard", ask)], ["8-y"])
+
     def test_merged_words_carry_one_tag(self):
         self.assertEqual(mcp_bridge.tagged("old (via phone chat) Also: new"), "old Also: new" + TAG)
         self.assertEqual(mcp_bridge.tagged(f"old{TAG} Also: new"), "old Also: new" + TAG)
