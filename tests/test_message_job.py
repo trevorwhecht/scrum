@@ -1,5 +1,6 @@
 """Job 3109: messageManager task jobs ("message jobs") run past the usage holds, lean, and text Trevor when they can't."""
 import json, os, signal, subprocess, tempfile, time, unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -159,11 +160,12 @@ class MessageJobAccountTest(MessageJobBase):
         """AC3: an earlier queued start held on hard_stop or hot_mac does not end the message job's turn."""
         for gate in ("hard_stop", "hot_mac"):
             with self.subTest(gate=gate):
-                root, first = self.job(lane="standard", title="Build held " + gate)
+                root, first = self.job(lane="simple", title="Build held " + gate)
                 _, message = self.job(title="Text Sam " + gate)
-                _, later = self.job(lane="standard", title="Build later " + gate)
+                _, later = self.job(lane="simple", title="Build later " + gate)
+                began = time.time() - 60
                 for at, job_id in enumerate((first, message, later)):
-                    self.edit(root, job_id, play_queued="2026-01-01T00:00:0%d+00:00" % at, play_queued_manual=True,
+                    self.edit(root, job_id, play_queued=datetime.fromtimestamp(began + at, timezone.utc).isoformat(), started_by="runall",
                               queued_launch={"action": "start", "prompt": "p", "stage": self.stored(root, job_id)["stage"]})
                 board.note_queue_gate(root, first, gate, reason=gate)
                 started = []
