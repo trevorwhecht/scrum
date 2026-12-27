@@ -16487,15 +16487,22 @@ def simple_prompt(root, job) -> str:
 
 
 def task_prompt(root, job_id) -> str:
-    """Job 2976: the slim prompt a Lilguy lane (lane task) job's `start` runs: lanes/task.md only, never SKILL.md."""
+    """Job 2976: the slim prompt a Lilguy lane (lane task) job's `start` runs: lanes/task.md only, never SKILL.md. A
+    message job's session (job 3109) has no CLAUDE.md, rules, memory, Skill or Agent, so its prompt says what to read."""
     lane = LANE_DIR / "task.md"
     root = os.path.abspath(root)
     defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
             f"B() {{ python3 {shlex.quote(str(Path(__file__).resolve()))} --dir \"$F\" \"$@\"; }}")
+    never, lean = "read SKILL.md", ""
+    if message_job(root, {"id": job_id, "lane": "task"}):
+        never = "read the trevskills-scrum SKILL.md"
+        lean = (" The Skill and Agent tools are off and no CLAUDE.md, rules or memory are loaded: when the task names a "
+                "skill, read its SKILL.md by path (under $REPO/.claude/skills or ~/.claude/skills), and read "
+                "$REPO/CLAUDE.md first when the task is not a single text, email or DM.")
     return (f"Lilguy lane session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never "
-            f"read SKILL.md. Every Bash call that runs B starts with `{defs}; `. First run `cat {shlex.quote(str(lane))}`, "
+            f"{never}. Every Bash call that runs B starts with `{defs}; `. First run `cat {shlex.quote(str(lane))}`, "
             f"then follow the Lilguy lane in it for job {job_id} (the job is already claimed and its feature.md written: "
-            f"begin at its step 1), reading no other lane or SKILL file except as that lane says.")
+            f"begin at its step 1), reading no other lane or SKILL file except as that lane says.{lean}")
 
 
 def main(argv=None):
@@ -17430,6 +17437,8 @@ def edit_mcp_config(root: Path, kind: str) -> Path | None:
 # Job 1469: tools no scrum session uses (headless ScheduleWakeup dies with the process; scrum runs no Workflow, review
 # findings go to files). Dropping their schemas cuts ~5k tokens from every turn's re-read, measured with `claude -p`.
 UNUSED_TOOLS = ("ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents")
+# Job 3109: a message job's lean session also drops these (and CLAUDE.md, rules and memory): a text costs little to send.
+MESSAGE_UNUSED_TOOLS = ("Agent", "Skill")
 
 
 def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags=("--permission-mode", "acceptEdits"),
@@ -17445,7 +17454,10 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     (the recorded account on a tie), else the first (Trevor's Play and Resume are never refused on usage). Any account but the first runs with
     CLAUDE_CONFIG_DIR=<its dir>; the first runs with CLAUDE_CONFIG_DIR removed. The session runs at `nice` (SESSION_NICE;
     the UI sweep passes 19). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
-    whose job_lane is not simple runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS. With `hot_hold` (the `B spawn` CLI passes
+    whose job_lane is not simple or task, and every message job (message_job), runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1
+    and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS (a message job also
+    MESSAGE_UNUSED_TOOLS). A message job runs on message_account's account whatever `account` says, past every reserve
+    and hard_stop; HardStop only when every account is used up. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
     reason (with `now_task`, serve.spawn's now task, no CPU load reason): queue_start queues it (job 3172: the heavy cap
     never holds a spec start, heavy_cap_reason gives None at stage spec; it holds the build, see heavy_park),
@@ -17502,7 +17514,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
     account_env(acc, env)
     env["SCRUM_SPAWN"] = "1"  # job 1261: simple-fit tells a spawn session from Trevor's interactive one
-    if job_lane(root, job) in ("simple", "task"):  # its orchestrator writes the code (a task session runs skills by the global rules), so it keeps CLAUDE.md and the rules
+    if job_lane(root, job) in ("simple", "task") and not messages:  # its orchestrator writes the code (a task session runs skills by the global rules), so it keeps CLAUDE.md and the rules
         env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)  # a Run-all parent's own setting is inherited otherwise
         env.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None)  # job 1481: so is its memory setting (a spawned session sets it)
     else:  # job 1253: every other orchestrator writes no code; CLAUDE.md, rules and AGENTS.md cost ~30k tokens a start
@@ -17523,7 +17535,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
             *(() if "--strict-mcp-config" in flags else ("--strict-mcp-config",)),  # job 1253: no MCP server loads
             *(("--mcp-config", str(mcp)) if mcp else ()),
             *(() if "--settings" in flags else ("--settings", spawn_settings(acc.dir, root.parent, "medium" if band else None))),
-            *(() if {"--disallowedTools", "--disallowed-tools"} & set(flags) else ("--disallowedTools", *UNUSED_TOOLS))]  # job 1469
+            *(() if {"--disallowedTools", "--disallowed-tools"} & set(flags)
+              else ("--disallowedTools", *UNUSED_TOOLS, *(MESSAGE_UNUSED_TOOLS if messages else ())))]  # job 1469
     try:
         with open(log, "w") as fh:
             proc = subprocess.Popen(argv, cwd=root.parent,

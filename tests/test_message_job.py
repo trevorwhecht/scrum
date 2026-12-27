@@ -187,6 +187,31 @@ class MessageJobAccountTest(MessageJobBase):
                 self.assertEqual(started, [message], "the other build stays skipped, as before")
 
 
+class MessageJobLeanTest(MessageJobBase):
+    def disallowed(self, argv):
+        return argv[argv.index("--disallowedTools") + 1:]
+
+    def test_message_job_spawn_is_lean(self):
+        root, job_id = self.job()
+        self.spawn(root, job_id, manual=True)
+        argv, env, _ = self.launches[-1]
+        self.assertEqual((env.get("CLAUDE_CODE_DISABLE_CLAUDE_MDS"), env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY")), ("1", "1"))
+        self.assertEqual(self.disallowed(argv), ["ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents", "Agent", "Skill"])
+        prompt = argv[argv.index("-p") + 1]
+        self.assertIn("read its SKILL.md by path", prompt)
+        self.assertIn("$REPO/CLAUDE.md first when the task is not a single text, email or DM", prompt)
+
+    def test_other_task_jobs_keep_env_and_tools(self):
+        with mock.patch.dict(os.environ, CLAUDE_CODE_DISABLE_CLAUDE_MDS="1", CLAUDE_CODE_DISABLE_AUTO_MEMORY="1"):
+            root, job_id = self.job("onewitharts")
+            self.spawn(root, job_id, manual=True)
+        argv, env, _ = self.launches[-1]
+        self.assertNotIn("CLAUDE_CODE_DISABLE_CLAUDE_MDS", env)
+        self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", env)
+        self.assertEqual(self.disallowed(argv), ["ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents"])
+        self.assertNotIn("SKILL.md by path", argv[argv.index("-p") + 1])
+
+
 class MessageJobTextTest(MessageJobBase):
     def setUp(self):
         super().setUp()
