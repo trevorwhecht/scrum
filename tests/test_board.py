@@ -14513,6 +14513,21 @@ class GuardTestsTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "scripts/e2e-fixtures.test.ts\nsrc/app/aGuard.test.ts\n")
 
+    def test_lists_a_test_scanning_all_of_src(self):
+        """Job 1494: a fast job left a test that walks src/ red on main."""
+        (self.wt / "src/order.test.ts").write_text("fs.readdirSync(path.join(ROOT, 'src'))\n")
+        (self.wt / "src/glob.test.ts").write_text("globSync('**/*.ts', { cwd: path.join(ROOT, 'src') })\n")
+        (self.wt / "src/docs.test.ts").write_text("fs.readdirSync(path.join(ROOT, 'docs'))\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "fixture")
+        board.cmd_set(self.root, self.job, [f"base={self.git(self.wt, 'rev-parse', 'HEAD')}"])
+        (self.wt / "src/lib/a.ts").write_text("export const a = 2\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "change")
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "src/app/aGuard.test.ts\nsrc/glob.test.ts\nsrc/order.test.ts\n")
+
     def test_prints_nothing_without_a_guard(self):
         self.git(self.wt, "rm", "-q", "src/app/aGuard.test.ts")
         r = run_board("--dir", str(self.root), "guard-tests", self.job)
