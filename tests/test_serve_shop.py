@@ -1157,6 +1157,28 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.job(root, "060-t")["stage"], "cloud")
             self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n")
 
+    def test_parked_shop_task_resume_prompt(self):
+        """Job 3167: a parked shop task restarts knowing the rule that makes it end with its result file; a build parked
+        beside it keeps today's prompt."""
+        s = self.serve
+        s.SHOP_COOL_SYNCED.clear()
+        self.addCleanup(s.SHOP_COOL_SYNCED.clear)
+        s.SHOP_COOL_SYNCED["shopmac"] = False
+        parked = {"stage": "cloud", "shop": "4242", "account": "owa", "worker": "shopmac", "reason": self.PARK}
+        root = self.project(self.OWA, [{"id": "060-t", "lane": "task", "started_by": "hand", **parked},
+                                       {"id": "061-t", "lane": "task", "limitResetAt": time.time() - 60, **parked},
+                                       {"id": "050-b", "lane": "fast", **parked}])
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(self.base / "cooldown")):
+            self.assertEqual(s.shop_resume_parked(self.OWA, self.projects[self.OWA], root), 3)
+        prompts = {c.args[1]: c.args[2] for c in self.sh.start.call_args_list}
+        self.assertEqual(prompts["050-b"], "/trevskills-scrum resume 050-b")
+        self.assertEqual(prompts["060-t"], "/trevskills-scrum resume 060-t\n\nThis is a shop run of a task job: read "
+                         "jobs/060-t/report.md first, when it exists (every step it lists is done), then follow the Task job "
+                         "rule under Cloud job in lanes/cloud.md, which ends by writing jobs/060-t/task-result.json and "
+                         "running the Artifacts block.")
+        self.assertIn("follow the Task job rule under Cloud job in lanes/cloud.md, which ends by writing "
+                      "jobs/061-t/task-result.json", prompts["061-t"], "a hard stop's restart")
+
     def test_offload_never_takes_a_shop_task(self):
         """Job 3167: the API runner and cloud claims never take a task job, though shop_excluded now lets one through."""
         with self.room(SCRUM_FREE_RAM="5"):

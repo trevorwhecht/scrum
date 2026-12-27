@@ -11850,11 +11850,17 @@ def shop_hard_stop(project, repo, root) -> int:
     return parked
 
 
+SHOP_TASK_RESUME = ("\n\nThis is a shop run of a task job: read jobs/{id}/report.md first, when it exists (every step it "
+                    "lists is done), then follow the Task job rule under Cloud job in lanes/cloud.md, which ends by "
+                    "writing jobs/{id}/task-result.json and running the Artifacts block.")
+
+
 def shop_resume_parked(project, repo, root) -> int:
     """Job 1994: restart each of the project's stage-cloud jobs marked reason=board.COOLDOWN_PARK (shop_park_ended) on
     its own worker once that worker's flag is gone here (board.cooling_down(alias) false) and shop_cool_sync has removed
     the shop Mac's own copy (SHOP_COOL_SYNCED[alias] is False), with shop.start, the prompt `/trevskills-scrum resume
-    <id>`, the job's account (none: the first board.accounts()) and board.orchestrator_model. The new pid is stored as
+    <id>` (a board.shop_task also gets SHOP_TASK_RESUME: job 3167, the resume route alone never writes its result
+    file), the job's account (none: the first board.accounts()) and board.orchestrator_model. The new pid is stored as
     `shop` and the reason cleared under the board lock, which re-checks stage cloud, the old pid and the mark; a job that
     changed meanwhile keeps its board entry and the new session is stopped (`kill <pid>`). A start that returns None
     leaves the mark for the next pass and prints one `resume failed` line. Returns the sessions restarted."""
@@ -11866,9 +11872,11 @@ def shop_resume_parked(project, repo, root) -> int:
                 or time.time() < (job.get("limitResetAt") or 0):  # job 2147: a hard-stopped job waits for its reset
             continue
         job_id = job["id"]
-        pid = shop.start(Path(repo).name, job_id, f"/trevskills-scrum resume {job_id}",
-                         job.get("account") or board.accounts()[0].name, model=board.orchestrator_model(root, job_id),
-                         alias=alias)
+        prompt = f"/trevskills-scrum resume {job_id}"
+        if board.shop_task(root, job):
+            prompt += SHOP_TASK_RESUME.format(id=job_id)
+        pid = shop.start(Path(repo).name, job_id, prompt, job.get("account") or board.accounts()[0].name,
+                         model=board.orchestrator_model(root, job_id), alias=alias)
         if pid is None:
             print(f"shop: {project}: {job_id}: resume failed on {alias}", file=sys.stderr, flush=True)
             continue

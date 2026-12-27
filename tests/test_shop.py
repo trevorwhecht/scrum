@@ -3162,6 +3162,28 @@ class StructureTest(unittest.TestCase):
                        "`CLAUDE_CODE_DISABLE_AUTO_MEMORY`", "`~/.claude/skills/<name>`"):
             self.assertIn(phrase, sync, phrase)
 
+    def test_lane_shop_task(self):
+        """Job 3167: shop.md says when a One With Arts task goes to a worker, how .env.prod travels, and how it ends."""
+        text = (SKILL / "lanes" / "shop.md").read_text()
+        copy = text[text.index("## Env copy"):text.index("`profile_copy(project, repo)`")]
+        bullet = lambda name: text[text.index(f"- **{name}**"):].split("\n")[0]
+        for where, phrases in {
+            copy: ("`prod_env_copy()`", "`<repo>/.env.prod` to the clone's `.env.prod`", "`prod_env_remove()`"),
+            bullet("When."): ("**Shop task**", "folder is `onewitharts`", "no `For later: yes`", "no report.md",
+                              "low free RAM, memory pressure, swap, no RAM room or another running now task",
+                              "urgent or not"),
+            bullet("Runs on."): ("`.env.prod`, `prod data`, `/trevskills-datafix`, `Datafix:` and `Kind: ops-data`",
+                                 "never tag a shop task `main`"),
+            bullet("Steps, in order."): ("Right after `env_copy()` a shop task gets `.env.prod`",
+                                         "a missing or failed copy fails the `env copy` step",
+                                         "any other onewitharts job deletes the clone's",
+                                         "unless a shop task is in stage cloud on that worker"),
+            bullet("Results come home through GitHub."): ("A shop task has no PR", "`task-result.json`",
+                                                          "`done` or `needs-human`", "never aborted, requeued or rerun"),
+        }.items():
+            for phrase in phrases:
+                self.assertIn(phrase, where, phrase)
+
     def test_lane_stash_waits_only_on_its_own_clone(self):
         """Job 2252: a dirty clone is stashed unless a shop job of that same project runs on the worker."""
         text = (SKILL / "lanes" / "shop.md").read_text()
