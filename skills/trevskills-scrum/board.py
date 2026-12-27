@@ -11282,8 +11282,9 @@ def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
 
 def heavy_jobs(root, skip=None) -> list[dict]:
     """The heavy_job jobs on this Mac's boards (job 1314), as their board dicts: jobs on any registered board (and
-    root's, first) in a WATCHED stage with no `shop` field, no queued launch and not paused by Trevor (a paused job runs
-    no session), except the job id `skip` on root's board. Reads each board.json once (job 2544)."""
+    root's, first) in a WATCHED stage other than `spec` (job 3172: a job writing its spec fills no heavy slot) with no
+    `shop` field, no queued launch and not paused by Trevor (a paused job runs no session), except the job id `skip`
+    on root's board. Reads each board.json once (job 2544)."""
     here = Path(root).resolve()
     roots = {here: Path(root)}
     for repo in projects().values():
@@ -11296,7 +11297,7 @@ def heavy_jobs(root, skip=None) -> list[dict]:
             continue
         by_id = {j["id"]: j for j in jobs}
         for j in jobs:
-            if j.get("stage") not in WATCHED or j.get("shop") or j.get("queued_launch") or j.get("paused") \
+            if j.get("stage") not in WATCHED or j.get("stage") == "spec" or j.get("shop") or j.get("queued_launch") or j.get("paused") \
                     or (skip == j["id"] and key == here):
                 continue
             pl = job_lane(r, by_id[j["parent"]]) if j.get("parent") in by_id else None
@@ -11331,8 +11332,9 @@ def heavy_count(root, skip=None) -> int:
 def heavy_cap_reason(root, job=None) -> str | None:
     """None, or why this Mac takes no more heavy work (job 1314): heavy_count(root), leaving out `job` itself, is
     heavy_limit() (job 3138: this Mac's adaptive heavy limit) or more; the text names the first N counted job ids (job 1381). With `job` (a board job or a backlog
-    item) that is not heavy, None."""
-    if job is not None and not heavy_job(root, job):
+    item) that is not heavy, or a board job at stage `spec`, None (job 3172: the cap gates the build, not the spec;
+    heavy_jobs counts no spec-stage job either)."""
+    if job is not None and (job.get("stage") == "spec" or not heavy_job(root, job)):
         return None
     ids, n = heavy_counted(root, skip=(job or {}).get("id") if job is not None and "stage" in job else None)
     cap = heavy_limit()
@@ -12247,7 +12249,9 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     Entering stage=merging is refused for a fast or standard job with no round-N/review-code.md, decision.md or
     human-approval.md. park (only the CLI `set` passes it, job 1994): while cooling down, a stage= move the job's own
     headless session makes (park_caller) also writes `stalled` and reason STALL + COOLDOWN_PARK in the same locked
-    write, keeping the new stage, then SIGTERMs that session; serve.py auto_resume restarts it once cool down ends."""
+    write, keeping the new stage, then SIGTERMs that session; serve.py auto_resume restarts it once cool down ends.
+    Not cooling down, a job leaving `spec` while the heavy cap is full for it (heavy_park, job 3172) is parked the same
+    way with reason STALL + HEAVY_PARK; serve.py auto_resume and parked_resume_tick restart it once a heavy slot frees."""
     if "stage=needs-human" in pairs and not internal:
         raise SystemExit(f'use board.py ask {job_id} "<question>" --a "Label=command" --b "Label=command" --title TITLE: '
                          "set never parks a job at needs-human")
@@ -12258,13 +12262,21 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     pid = (caller_claude_pid() if given["tty"] else None) if "tty" in given else None  # ps before the lock, never under it
     if "stage" in given:
         hoist_feature(d)  # a Lane:/Complex: line below the first `## ` heading moves above it before a gate reads it (job 2338)
-    park_pid = feature_at = None
+    park_pid = feature_at = heavy_why = None
     if park and "stage" in given and cooling_down():
         park_pid = headless_caller_pid()  # ps before the lock, never under it
         try:
             feature_at = (d / "feature.md").stat().st_mtime
         except OSError:
             pass
+    elif park and "stage" in given:
+        try:
+            before = dict(find(read_board(root), check_id(job_id)))
+        except (SystemExit, OSError):
+            before = {}
+        if before.get("stage") == "spec" and given["stage"] in WATCHED and given["stage"] != "spec":
+            park_pid = headless_caller_pid()  # ps before the lock, never under it
+            heavy_why = park_pid is not None and heavy_park(root, before, given["stage"], park_pid)
     if isinstance(spawn_pid, int) and "tty" in given and not given["tty"]:  # int: a mock Popen has a MagicMock pid
         pid = spawn_pid  # job 1274: spawn passes its child's pid (a keyword, not a set key), so a short-id prompt reads alive
     if given.get("stage") == "done":
@@ -12303,7 +12315,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             print(FAST_SIZED_MSG)  # job 2502: a refusal left the lane unset, so the job ran as standard
             given["lane"] = "fast"
             pairs = ["lane=fast" if p == "lane=standard" else p for p in pairs]
-        parks = park_caller(job, given["stage"], park_pid, feature_at) if park_pid is not None else False
+        parks = park_caller(job, given["stage"], park_pid, feature_at) if park_pid is not None and not heavy_why else False
+        heavy_parks = bool(heavy_why) and was == "spec" and job.get("pid") in (None, park_pid)
         for pair in pairs:
             key, sep, value = pair.partition("=")
             if not sep or key not in FIELDS:
@@ -12334,9 +12347,11 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             job.pop("soloAt", None)
         if parks:  # job 1994: parked at its next column; auto_resume restarts it here once cool down ends
             job["stalled"], job["reason"] = True, STALL + COOLDOWN_PARK
+        if heavy_parks:  # job 3172: specced, and this Mac's heavy slots are full: the build waits for one
+            job["stalled"], job["reason"] = True, STALL + HEAVY_PARK
         job["files"], job["diverged"] = files, div
         job["updatedAt"] = now()
-    if parks:
+    if parks or heavy_parks:
         try:
             os.kill(park_pid, signal.SIGTERM)  # after the lock: the session ends having written its new column
         except OSError:
@@ -15045,11 +15060,11 @@ FLIGHT_HOLD_SECS = 600  # job 3171: a queue or resume wait older than this no lo
 
 def resume_waits(job: dict, by_id: dict, root=None) -> bool:
     """A stalled job serve.py auto_resume restarts once the machine lets it: stalled in its own WATCHED stage (never
-    needs-human, never paused: job 751), not simple-in-checkout, not parked for cool down or GitHub billing, with no
+    needs-human, never paused: job 751), not simple-in-checkout, not parked for cool down, a heavy slot (job 3172) or GitHub billing, with no
     parent or a running, unpaused Run-all/BigBoy parent."""
     reason = str(job.get("reason") or "")
     if not stalled(job) or job.get("stage") == "needs-human" or simple_in_checkout(job) or no_pr_job(job, root) \
-            or reason.startswith((STALL + COOLDOWN_PARK, STALL + CI_BILLING_WAIT)):
+            or reason.startswith((STALL + COOLDOWN_PARK, STALL + HEAVY_PARK, STALL + CI_BILLING_WAIT)):
         return False
     p = by_id.get(job.get("parent")) if job.get("parent") else None
     return not job.get("parent") or bool(p) and p.get("stage") == "running" and not p.get("paused") \
@@ -15221,6 +15236,7 @@ LEGACY_STALL_RE = re.compile(rf"^{STALLED}(\w+): (.*)$", re.S)
 
 # --- cool down drains fast: lock waiters are served by progress, and far-off jobs park at their next checkpoint ---
 COOLDOWN_PARK = "parked for cool down; resumes when cool down ends"  # serve.py auto_resume resumes it after cool down
+HEAVY_PARK = "parked for a heavy slot; resumes when a heavy slot frees"  # job 3172: serve.py auto_resume / parked_resume_tick resume it
 PARK_STAGES = ("spec", "build")  # a job that has not reached its first Check gate (board round 0)
 
 
@@ -15239,6 +15255,17 @@ def park_caller(job, new_stage, caller_pid, feature_at=None) -> bool:
     except OSError:
         return False  # not cooling down
     return not (job.get("started_by") == "hand" and feature_at is not None and feature_at > flag_at)
+
+
+def heavy_park(root, job: dict, new_stage: str, caller_pid: int | None) -> str | None:
+    """The heavy_cap_reason text when cmd_set must park this job for a heavy slot (job 3172), else None: the job leaves
+    stage `spec` for another WATCHED stage, the caller is a headless session (caller_pid) and the job's own (its recorded
+    `pid` is unset or that pid), the job has no `manual_run`, and the cap is full for it once it is past spec and heavy
+    (heavy_cap_reason with its new stage; a fast or simple job is never heavy). Reads other boards and ps: never under a lock."""
+    if job.get("stage") != "spec" or new_stage not in WATCHED or new_stage == "spec" or caller_pid is None \
+            or job.get("pid") not in (None, caller_pid) or job.get("manual_run"):
+        return None
+    return heavy_cap_reason(root, {**job, "stage": new_stage})
 
 
 def lock_rank(cwd) -> int:
@@ -17374,8 +17401,9 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     the UI sweep passes 19). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
     whose job_lane is not simple runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
-    reason (with `now_task`, serve.spawn's now task, no CPU load reason), or heavy_cap_reason(root, job) gives one (job 1314: a heavy job at this Mac's heavy cap): queue_start queues it,
-    note_queue_gate names it (heavy_cap or hot_mac, job 1780) and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
+    reason (with `now_task`, serve.spawn's now task, no CPU load reason): queue_start queues it (job 3172: the heavy cap
+    never holds a spec start, heavy_cap_reason gives None at stage spec; it holds the build, see heavy_park),
+    note_queue_gate names it (hot_mac, job 1780) and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
     root = Path(root)  # a chat hand-off passes a str
     if not SPAWN_ID_RE.fullmatch(job_id):
         raise SystemExit(f"bad spawn id {job_id!r}")
@@ -17403,12 +17431,12 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         pid = job.get("pid") if job.get("pid") != caller else None  # the caller's own pid is not the live one
         raise LiveSession(f"job {job_id} already has a live session (pid {pid or 'unknown'})")
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") \
-            and (why := hand_hold(root, now_task=now_task or pace_light) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
+            and (why := hand_hold(root, now_task=now_task or pace_light)) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
         then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else
                 "the shop Mac takes it when a worker has room, else it starts here once this Mac's guard clears")
         why = f"job {job_id} queued, not started on this Mac: {why}; {then}"
-        note_queue_gate(root, job_id, "heavy_cap" if "heavy_cap(" in why else "hot_mac", reason=why)  # job 1780
+        note_queue_gate(root, job_id, "hot_mac", reason=why)  # job 1780
         raise HeldStart(why)
     if account is None:
         recorded = job.get("account")

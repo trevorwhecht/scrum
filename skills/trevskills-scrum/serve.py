@@ -804,6 +804,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     (the longest-held CPU launch), unless cpu_exempt (job 1866), is queued too, noted cpu_queue(<project>/<job id>) naming that holder (job 1875), so that job starts ahead of new claims and other projects.
     `pace_light` (idle_claim's behind-pace pick, job 3173) is exempt from the CPU gate and the cpu_queue wait as
     cpu_exempt is, and board.spawn gets it so its hand_hold skips CPU load; every other gate holds it.
+    The heavy cap never holds a spec `start` (job 3172): it holds the build, through board.heavy_park and a resume.
     A now task's `start` (board.now_task) skips the CPU gate and the cpu_queue wait, and board.spawn gets now_task=True so
     its hand_hold skips CPU load too; RAM, swap, disk, net_down, reinstalling and HardStop still hold it. Only one now task
     runs at a time: while now_task_holder names another it is queued, noted now_task. The check, the launch, the RUNS entry
@@ -811,7 +812,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     `nice` (the UI sweep's UI_SWEEP_NICE) goes to board.spawn only when given; every other session keeps SESSION_NICE.
     A board job whose session is still alive (board.spawn's LiveSession, job 1275) starts nothing: one stderr line, its
     queued launch dropped (unqueue), None. A `start` that board.spawn holds on a hot Mac (board.HeldStart, job 1312) stays
-    queued (marked manual for a click), its hot_mac or heavy_cap gate noted by board.spawn (job 1780; a HardStop's
+    queued (marked manual for a click), its hot_mac gate noted by board.spawn (job 1780; a HardStop's
     hard_stop gate here), prints one `spawn held` line and returns None.
     A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch of a board job first runs reinstall_pruned, before LAUNCH_LOCK is taken (job 2562).
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675), and with the `reinstalling` gate while reinstall_async runs its npm install on a daemon thread (a dashboard click installs inline; a manual launch on the watchdog thread queues too).
@@ -1671,21 +1672,24 @@ def note_hand_queued_behind(later, why):
             board.note_queue_gate(root, job_id, gate, reason=why)
 
 
-# A cool-down park, or a shop-built job with an open PR that _cloud_home_plan left as a spec stall (job 2564).
-PARKED_RESUME_REASONS = (board.STALL + board.COOLDOWN_PARK, board.STALL + "shop session ended leaving PR")
+# A cool-down park, a park for a heavy slot (board.HEAVY_PARK, job 3172), or a shop-built job with an open PR that _cloud_home_plan left as a spec stall (job 2564).
+PARKED_RESUME_REASONS = (board.STALL + board.COOLDOWN_PARK, board.STALL + board.HEAVY_PARK,
+                         board.STALL + "shop session ended leaving PR")
 
 
 def parked_resume_tick() -> set[str]:
     """watchdog_tick's second launch pass (job 2421), right after hand_queue_tick and before any project's
     play_queue_tick or auto_resume: once cool down is over (not board.cooling_down()), resume every registered
-    project's stalled board.COOLDOWN_PARK job or shop-homed job with an open PR (PARKED_RESUME_REASONS), oldest updatedAt first across projects (ties: project, then id), so the
+    project's stalled board.COOLDOWN_PARK job, board.HEAVY_PARK job or shop-homed job with an open PR (PARKED_RESUME_REASONS), oldest updatedAt first across projects (ties: project, then id), so the
     first project in board.projects() no longer spends the tick's room on its own queued starts and resumes first. The
     gates are auto_resume's park branch's: paused, ops, simple-in-checkout, running, limit-held, billing-held and
     spent (AUTO_RESUME_MAX) jobs are left to auto_resume, a solo_only job is skipped, board.resume_gate runs before each
     (a free-disk refusal skips that job; any other sets RESUME_ROOM to 0 and MACHINE_WHY, notes the stall hold and ends
     the pass, as hand_queue_tick does), then resume_refusal (a MACHINE_WAIT refusal ends the pass, a blocker skips the
     job) and one take_room per resume (none left: noted resume_room, the pass ends). Each resume spends one try, as the
-    park branch does. Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
+    park branch does. A HEAVY_PARK job (job 3172) is held, noted `heavy_cap` and spending no try, while
+    board.heavy_cap_reason(root, job) gives a reason; the cap is read again before each resume, so one free heavy slot
+    resumes one parked job. Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
         return set()
@@ -1707,6 +1711,9 @@ def parked_resume_tick() -> set[str]:
         if solo_only(root, job_id) or running(project, job_id) or tries >= AUTO_RESUME_MAX \
                 or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
             continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
+        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and board.heavy_cap_reason(root, job):
+            note_stall_hold(root, job_id, "heavy_cap")  # job 3172: the bare token, never the numbered text
+            continue
         machine = board.resume_gate(root, job)
         if machine and machine.startswith("free disk"):
             continue  # only this project's volume is full: a later project's park may still resume
@@ -1889,10 +1896,10 @@ def clear_of_busy(files, busy) -> bool:
 def heavy_held(root, job, cap, parent_lane=None, items=None) -> bool:
     """True when `cap` (board.heavy_cap_reason(root), read once by the caller) is set and job is a heavy (board.heavy_job)
     `start` launch or waiting child: this Mac takes no more heavy work (job 1314), so it stays queued or waiting for
-    shop_tick. A resume or other queued launch never is. `parent_lane` (the caller's lane of job's parent) goes to
+    shop_tick. A resume or other queued launch never is, nor is a job at stage `spec` (job 3172: the cap gates the build). `parent_lane` (the caller's lane of job's parent) goes to
     heavy_job so it never re-reads board.json per child (job 2227); `items` (read_backlog list) so it never re-parses backlog.md per child (job 2323)."""
     launch = job.get("queued_launch")
-    if not cap or launch and launch.get("action") != "start":
+    if not cap or launch and launch.get("action") != "start" or job.get("stage") == "spec":
         return False
     return board.heavy_job(root, job, parent_lane=parent_lane, items=items)
 
@@ -1999,8 +2006,8 @@ def idle_claim(project, root, jobs) -> bool:
     (machine_ok(pace_light=True) passes) the pace-light held jobs still start, the others noting that gate; a pace-light
     start past the CPU gates still needs board.ram_room(floor=0) >= 1. Each such run asks board.tag_low_cpu about one
     held job with no answer yet, on its own thread (ask_low_cpu), so the answer counts from a later run. A job tagged Runs on shop (board.stored_runs_on) is never held work here: shop_tick
-    sends it. At this Mac's heavy cap (heavy_held, job 1314; its cap read and parent lanes are one pass, job 2227) a heavy start is not held work here either: it waits for
-    the shop. Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
+    sends it. At this Mac's heavy cap (heavy_held, job 1314; its cap read and parent lanes are one pass, job 2227) a heavy waiting child is not held work here either: it waits for
+    the shop (a queued heavy start at stage spec is, job 3172: the cap never holds a spec). Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
     (shop_may_send, job 1794).
     When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (pace_behind, held_work, pace_light,
     stored_runs_on, heavy_cap_reason, read_backlog, job_lane, heavy_held, shop_may_send, finish_first, light_job (each filter one call over its list), live_sessions,
@@ -4125,7 +4132,8 @@ def auto_resume(project, root, jobs):
     at one per watchdog_tick across all projects (E2E_RESUMED), and one per call outside a tick. A job parked at its
     next column for cool down (board.COOLDOWN_PARK, board.cmd_set) is held while board.cooling_down(), spending no try
     and not busy (noted cool_down), and resumed on the first pass after the flag is gone, whatever its parent, with no
-    per-stage limit (job 1994). A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
+    per-stage limit (job 1994). A job parked for a heavy slot (board.HEAVY_PARK, job 3172) is held while
+    board.heavy_cap_reason(root, job) gives a reason (noted heavy_cap, no try, not busy) and resumed like a cool-down park once it is None. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
     per call, once a check.lock slot is free and nobody waits on it. A spec stall with no spec.md (a claim whose
     launch never started) is resumed whatever its parent, with no per-stage limit, once board.ram_room(floor=0) >= 1;
     it waits, spending no try and not busy, until then. A GitHub billing stall (board.CI_BILLING_WAIT) is resumed
@@ -4265,6 +4273,9 @@ def auto_resume_pass(project, root, jobs, timed):
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
             note_stall_hold(root, job["id"], "cool_down")  # job 1994: held at its column while the flag is on, no try spent
             continue
+        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and board.heavy_cap_reason(root, job):
+            note_stall_hold(root, job["id"], "heavy_cap")  # job 3172: waits for a heavy slot, no try spent, never parked as spent
+            continue
         if str(job.get("reason") or "").startswith(board.STALL + board.CI_BILLING_WAIT):  # no try spent, never spent
             first, at = CI_BILLING.setdefault(key, (True, now + 60))
             hit = ACTIONS_ALERT.get(str(Path(root).parent))  # the watchdog refreshes it every ACTIONS_ALERT_EVERY
@@ -4327,7 +4338,7 @@ def auto_resume_pass(project, root, jobs, timed):
         if tries >= AUTO_RESUME_MAX:
             timed("park_spent", park_spent, root, job, board.stall_stage(job), AUTO_RESUME_MAX, project=project)
             continue
-        if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK):  # cool down over: resumes here
+        if str(job.get("reason") or "").startswith((board.STALL + board.COOLDOWN_PARK, board.STALL + board.HEAVY_PARK)):  # cool down over or a heavy slot free: resumes here
             if refused(job) is None and room(job):
                 busy = True
                 AUTO_RESUME[key] = [tries + 1, now]
