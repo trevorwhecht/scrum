@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """defect_photo.py on a fixture chat database: it saves the photo Trevor texted to himself, or says nothing was saved."""
-import os, shutil, sqlite3, sys, tempfile, unittest, unittest.mock  # noqa: E401
+import concurrent.futures, os, shutil, sqlite3, sys, tempfile, threading, unittest, unittest.mock  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -141,6 +141,66 @@ class DefectPhotoTest(unittest.TestCase):
         self.db.unlink()
         self.refused("Full Disk Access")
         self.assertFalse(self.db.exists())
+
+    # criterion 3
+    def test_retry_returns_the_same_file(self):
+        photos = [self.source("a.jpg", JPEG + b"front"), self.source("b.jpg", JPEG + b"back")]
+        self.text(photos, minutes_ago=20)
+        first = self.save()
+        self.assertEqual(self.save(), first)
+        self.text(photos, minutes_ago=2)  # the same photos texted again
+        self.assertEqual(self.save(color="heather grey"), first)
+        self.assertEqual(self.saved_files(), ["order-560/order-560_heather-grey_m_hole_2026-12-22-1210-2.jpg",
+                                              "order-560/order-560_heather-grey_m_hole_2026-12-22-1210.jpg"])
+
+    def test_same_photo_under_other_labels_is_refused(self):
+        self.text([self.source("previous.jpg", JPEG + b"previous shirt")])
+        self.save()
+        name = "order-560_heather-grey_m_hole_2026-12-22-1225.jpg"
+        self.refused(name, size="L")
+        self.refused(name, color="black")
+        self.refused(name, defect="stain")
+        self.refused(name, order=561)
+        self.assertEqual(self.saved_files(), ["order-560/" + name])
+
+    def test_never_overwrites(self):
+        folder = self.photos / "order-560"
+        base = "order-560_heather-grey_m_hole_2026-12-22-1225"
+        folder.mkdir(parents=True)
+        (folder / f"{base}.png").write_bytes(b"kept")
+        self.text([self.source("a.jpg", JPEG + b"second shirt")])
+        self.assertEqual(self.save(), [str(folder / f"{base}-2.jpg")])
+        self.assertEqual((folder / f"{base}.png").read_bytes(), b"kept")
+
+        self.text([self.source("b.jpg", JPEG + b"third shirt")], minutes_ago=4)
+        real_copy = shutil.copyfile
+        taken = folder / "order-560_heather-grey_m_hole_2026-12-22-1226.jpg"
+
+        def another_writer_takes_the_name(source, target):
+            taken.write_bytes(b"theirs")
+            return real_copy(source, target)
+
+        with unittest.mock.patch.object(defect_photo.shutil, "copyfile", another_writer_takes_the_name):
+            self.refused("copy failed")
+        self.assertEqual(taken.read_bytes(), b"theirs")
+
+    def test_two_calls_at_once_write_one_file(self):
+        self.text([self.source("a.jpg", JPEG + b"one shirt")])
+        real_copy = shutil.copyfile
+        together = threading.Barrier(2)
+
+        def copy_beside_the_other_call(source, target):
+            try:
+                together.wait(timeout=1)  # only one call gets here when they take turns
+            except threading.BrokenBarrierError:
+                pass
+            return real_copy(source, target)
+
+        with unittest.mock.patch.object(defect_photo.shutil, "copyfile", copy_beside_the_other_call), \
+                concurrent.futures.ThreadPoolExecutor(2) as pool:
+            first, second = [call.result(timeout=60) for call in [pool.submit(self.save), pool.submit(self.save)]]
+        self.assertEqual(first, second)
+        self.assertEqual(self.saved_files(), ["order-560/order-560_heather-grey_m_hole_2026-12-22-1225.jpg"])
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@
 Without --file it takes the image(s) of the newest message carrying one in Trevor's text thread with himself
 (mcp_bridge's notify-to), sent within the last 60 minutes, read from the Messages database ($SCRUM_CHAT_DB).
 Photos go under ~/Developer/defect-photos ($SCRUM_DEFECT_PHOTOS)."""
-import os, shutil, sqlite3, tempfile, time  # noqa: E401
+import contextlib, fcntl, filecmp, os, shutil, sqlite3, tempfile, time  # noqa: E401
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -87,13 +87,44 @@ def _copy(source: Path, target: Path) -> None:
         shutil.copyfile(source, temporary)
         if os.path.getsize(temporary) != source.stat().st_size:
             raise OSError("the copy is not the source's size")
-        os.replace(temporary, target)
+        os.link(temporary, target)  # unlike a rename, fails when the name is taken
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
+@contextlib.contextmanager
+def _one_save_at_a_time(root: Path):
+    root.mkdir(parents=True, exist_ok=True)
+    with open(root / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _already_saved(source: Path, labelled: str) -> Path | None:
+    """The file already holding this photo under these labels, None when the photo is new."""
+    size = source.stat().st_size
+    matches = [p for p in sorted(photo_root().glob("order-*/order-*"))
+               if p.stat().st_size == size and filecmp.cmp(source, p, shallow=False)]
+    for match in matches:
+        if match.name.startswith(labelled):
+            return match
+    if matches:
+        raise DefectPhotoError(f"this photo is already saved as {matches[0]}. If this is another shirt, its photo has "
+                               "not arrived yet; text it to yourself, then ask again")
+    return None
+
+
+def _free_name(folder: Path, base: str, extension: str) -> Path:
+    number = 1
+    while True:
+        stem = base if number == 1 else f"{base}-{number}"
+        if not any(p.stem == stem for p in folder.iterdir()):
+            return folder / f"{stem}{extension}"
+        number += 1
+
+
 def save_defect_photo(order: int, color: str, size: str, defect: str, file: str | None = None) -> list[str]:
-    """The saved path(s)."""
+    """The saved path(s): one per image, the existing file for a photo already saved under these labels."""
     labels = [label.lower().replace(" ", "-") for label in (color, size, defect)]
     sources, taken_at = _newest_self_photos()
     if any(source is None or not _size(source) for source in sources):
@@ -101,17 +132,21 @@ def save_defect_photo(order: int, color: str, size: str, defect: str, file: str 
                                "then ask again")
     folder = photo_root() / f"order-{order}"
     stamp = datetime.fromtimestamp(taken_at, PACIFIC).strftime("%Y-%m-%d-%H%M")
-    base = "_".join([f"order-{order}", *labels, stamp])
-    saved = []
+    labelled = "_".join([f"order-{order}", *labels, ""])
+    saved, written = [], []
     try:
-        folder.mkdir(parents=True, exist_ok=True)
-        for number, source in enumerate(sources, 1):
-            target = folder / f"{base}{'' if number == 1 else f'-{number}'}{source.suffix}"
-            _copy(source, target)
-            saved.append(target)
+        with _one_save_at_a_time(photo_root()):
+            existing = [_already_saved(source, labelled) for source in sources]  # every refusal before any write
+            folder.mkdir(exist_ok=True)
+            for source, target in zip(sources, existing):
+                if target is None:
+                    target = _free_name(folder, labelled + stamp, source.suffix)
+                    _copy(source, target)
+                    written.append(target)
+                saved.append(str(target))
     except OSError as e:
-        for target in saved:
+        for target in written:
             target.unlink(missing_ok=True)
         raise DefectPhotoError(f"the copy failed ({e}); check the Mac's disk and Full Disk Access, "
                                "then ask again") from None
-    return [str(target) for target in saved]
+    return saved
