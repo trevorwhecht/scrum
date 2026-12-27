@@ -6082,6 +6082,15 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn(phrase, labelled, phrase)
         self.assertIn("closes the PR", labelled[labelled.index("exactly `moved to <folder> backlog`"):])
 
+    def test_cloud_needs_human_asks_before_reporting(self):
+        """Job 1761: a refused ask was posted to GitHub first, so two Macs merged main into diverging copies."""
+        needs = next(l for l in self.lane("cloud").splitlines() if l.lstrip().startswith("- **Needs-human:**"))
+        for phrase in ("it runs that command first",
+                       'posts nothing after a refusal or an `"unblock": true` answer (do what that says)',
+                       "otherwise it reports to GitHub, then stops: "):
+            self.assertIn(phrase, needs, phrase)
+        self.assertLess(needs.index("it runs that command first"), needs.index("push `scrum/$ID`"))
+
     def test_skill_cloud_artifacts_come_home(self):
         cloud = self.lane("cloud")
         job = cloud[cloud.index("2. **Cloud job**"):cloud.index("3. **Sync**")]
