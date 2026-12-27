@@ -18525,6 +18525,41 @@ class HogAlertTest(unittest.TestCase):
             self.addCleanup(patch.stop)
         serve.BOARD_CACHE.clear()
 
+    OLD_TEXT = "1-a wait for the CPU. ReportCrash uses 110% of one core, quit it to start them."
+
+    def report(self, name, age=60):
+        path = self.tmp / "reports" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("")
+        os.utime(path, (time.time() - age,) * 2)
+
+    def crash_alert(self, folder="reports"):
+        self.put(("1-a", "cpu_load"))
+        hog = {"name": "ReportCrash", "pid": 7, "pct": 110, "minutes": 20}
+        with mock.patch.object(self.serve, "HOGS", [hog]), \
+                mock.patch.object(self.serve, "DIAG_REPORTS", self.tmp / folder):
+            return self.serve.hog_alert("2026-11-22")
+
+    def test_reportcrash_names_the_most_crashed_program(self):
+        for n in range(3):
+            self.report(f"JetsamEvent-2026-12-25-12000{n}.ips")
+        self.report("node-2026-12-25-120000.ips")
+        self.report("Spotify Helper (Renderer)-2026-12-25-120001.ips")
+        self.report("Spotify Helper (Renderer)-2026-12-25-120002.000.ips")
+        self.assertEqual(self.crash_alert(),
+                         "1-a wait for the CPU. Spotify Helper (Renderer) keeps crashing, quit it to start them.")
+
+    def test_reportcrash_ignores_reports_over_an_hour_old(self):
+        for n in range(2):
+            self.report(f"old-2026-12-25-12000{n}.ips", age=3700)
+        self.report("node-2026-12-25-120000.ips")
+        self.assertIn("node keeps crashing", self.crash_alert())
+
+    def test_reportcrash_keeps_the_old_text_with_no_report(self):
+        self.assertEqual(self.crash_alert("missing"), self.OLD_TEXT)
+        (self.tmp / "reports").mkdir()
+        self.assertEqual(self.crash_alert(), self.OLD_TEXT)
+
     def put(self, *held):
         jobs = []
         for job_id, gate in held:
@@ -24149,6 +24184,25 @@ class StuckAlertTest(unittest.TestCase):
         self.alert(0, why=why)
         self.assertEqual(self.alert(150, why=why), self.HEAD + why + ". Biggest by CPU: node vitest, pid 4403, 145% CPU, "
                                                                    "1.0 GB. Fix: kill 4403")
+
+    def after_disk_text(self, why, t):
+        """Two held pulses, the second at NOW + t, with disk_alert_tick's last text at NOW."""
+        (self.base / "stuck-alert.json").write_text(json.dumps({"ldsent": self.NOW}))
+        self.alert(t - 150, why=why)
+        return self.alert(t, why=why)
+
+    def test_free_disk_hold_soon_after_a_disk_text_sends_nothing(self):
+        self.assertIsNone(self.after_disk_text("free disk 3.2 GB (< 10 GB)", 600))
+        self.assertEqual(self.sent, [])
+
+    def test_free_disk_hold_texts_three_hours_after_a_disk_text(self):
+        why = "free disk 3.2 GB (< 10 GB)"
+        self.assertIsNone(self.after_disk_text(why, 600))
+        self.assertEqual(self.alert(3 * 3600, why=why), self.HEAD + why + ".")
+
+    def test_memory_hold_soon_after_a_disk_text_still_texts(self):
+        self.assertIsNotNone(self.after_disk_text(self.MEM, 600))
+        self.assertEqual(len(self.sent), 1)
 
     def test_disk_reason_names_no_process(self):
         why = "free disk 3.2 GB (< 10 GB)"
@@ -29796,7 +29850,7 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.assertEqual({p for p, *_ in s.SLOW_CALLS.calls}, {"repo"})
 
     def test_board_with_activity_calls_cpu_held_only_for_queued(self):
-        s, b = self.serve, self.serve.board
+        s = self.serve
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name) / "scrum"
