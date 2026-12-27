@@ -13243,7 +13243,8 @@ def cmd_approve_sends(root, job_id) -> dict:
 
 def cmd_approval_check(root, job_id, recipient, message):
     """Whether jobs/<id>/approval.json approves sending this message to this recipient, and its Message Helper draft
-    still holds those words; never raises (job 2983). A yes carries what `message_helper send` needs."""
+    still holds those words; never raises (job 2983). A yes carries what `message_helper send` needs. An approve-sends
+    file (a `sends` list, job 3143) names no draft: its yes is one entry holding both this recipient and message."""
     if not isinstance(job_id, str) or not ID_RE.match(job_id):
         return {"approved": False, "reason": f"bad job id {job_id!r}"}
     try:
@@ -13252,6 +13253,13 @@ def cmd_approval_check(root, job_id, recipient, message):
         return {"approved": False, "reason": "no approval recorded for this job; ask Trevor"}
     except (OSError, UnicodeDecodeError, ValueError):
         return {"approved": False, "reason": "approval.json is unreadable or not JSON; ask Trevor"}
+    if isinstance(stored, dict) and "sends" in stored:  # approve-sends' list: a For later job's asked words
+        if not valid_sends(stored["sends"]):
+            return {"approved": False, "reason": "approval.json's sends list is malformed; ask Trevor"}
+        pair = (_same_words(recipient or ""), _same_words(message or ""))
+        if any(pair == (_same_words(s["recipient"]), _same_words(s["message"])) for s in stored["sends"]):
+            return {"approved": True, "reason": "matches the approval"}
+        return {"approved": False, "reason": "no approved send has this recipient and message; ask Trevor"}
     if not isinstance(stored, dict) or not stored.get("draft_id"):
         return {"approved": False, "reason": "approval.json names no Message Helper draft; ask Trevor"}
     if not all(isinstance(stored.get(k), str) and stored[k].strip() for k in ("person", "channel", "message")):

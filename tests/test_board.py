@@ -24604,6 +24604,48 @@ class ForLaterSendsTest(unittest.TestCase):
         self.ask(jid)
         self.assertEqual(self.record(jid)["recorded"], 2)
 
+class ApprovalCheckSendsTest(unittest.TestCase):
+    """Job 3143: approval-check over approve-sends' `sends` list, where each entry approves only its own pair."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.job = "486-new-year-texts"
+        (self.root / "jobs" / self.job).mkdir(parents=True)
+
+    def store(self, sends):
+        (self.root / "jobs" / self.job / "approval.json").write_text(
+            json.dumps({"sends": sends, "approved_by": "trevor", "at": "2026-12-26T10:00:00+00:00"}))
+
+    def check(self, to, message):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "approval-check", self.job, "--to", to, "--message", message])
+        return json.loads(buf.getvalue())
+
+    def test_approval_check_sends_list(self):
+        self.store([{"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+                    {"recipient": "Callie", "message": "Happy New Year, Callie."}])
+        ok = {"approved": True, "reason": "matches the approval"}
+        self.assertEqual(self.check("  Nick  Poma ", "Happy New\nYear, Nick. "), ok)
+        self.assertEqual(self.check("Callie", "Happy New Year, Callie."), ok)
+        for to, message in (("Nick Poma", "Happy New Year, Callie."), ("Callie", "Happy New Year, Nick."),
+                            ("callie", "Happy New Year, Callie."), ("Callie", "happy new year, Callie."),
+                            ("Mayela", "Happy New Year, Callie."), ("", "")):
+            with self.subTest(to=to, message=message):
+                out = self.check(to, message)
+                self.assertIs(out["approved"], False)
+                self.assertTrue(out["reason"].strip())
+        good = {"recipient": "Callie", "message": "Hi."}
+        for sends in (None, 3, "Callie Hi.", good, [], ["Callie"], [None], [{"recipient": "Callie"}],
+                      [{"recipient": 3, "message": "Hi."}], [{"recipient": "Callie", "message": ["Hi."]}],
+                      [good, {"recipient": "Nick Poma", "message": " "}]):
+            with self.subTest(sends=sends):
+                self.store(sends)
+                out = self.check("Callie", "Hi.")
+                self.assertIs(out["approved"], False)
+                self.assertIn("sends", out["reason"])
+
 
 class ApprovalAuditTest(unittest.TestCase):
     """Job 3130: approval-audit checks every filed send approval against its Message Helper draft."""
