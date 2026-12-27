@@ -1129,10 +1129,48 @@ def draft_notice() -> str:
         return ""
 
 
+SELF_NAMES = {"me", "myself", "self", "trevor", "trevor hecht"}  # job 3158: who a message to Trevor himself names
+# Job 3158: a text that asks him to do, buy, call, check or print something (verb first), or a "remind me"; a status
+# report or a result is no to do, and a doubt is sent.
+TODO_START = re.compile(r"^(?:please\s+)?(?:do|buy|call|check|print|order|reorder|email|text|reply|send|pick up|get|grab"
+                        r"|make|fix|look at|review|follow up|pay|book|schedule|ask|tell|bring|clean|mix|reclaim)\b", re.I)
+TODO_ANY = re.compile(r"\bremind me\b|\bdon'?t forget\b|\bto ?do\b", re.I)
+
+
+def printing_mode():
+    """Job 3158: True while Trevor prints: a running Timers line in the left off note, or the printing flag."""
+    return notes_mod().printing_on()
+
+
+def right_away(words):
+    """True when his words ask for the send now, as message_send reads send_right_away (SEND_AT_ONCE)."""
+    return any(p in str(words or "").lower() for p in SEND_AT_ONCE)
+
+
+def is_todo(msg):
+    bare = msg.lstrip("".join(BOT_MARKERS) + " ")
+    return bool(TODO_START.match(bare) or TODO_ANY.search(bare))
+
+
+def to_self(*names):
+    """True when any of the names or addresses is Trevor himself: one of SELF_NAMES, or his notify_to number or Apple ID."""
+    own = notify_to().strip().lower()
+    return any(isinstance(n, str) and n.strip() and (n.strip().lower() in SELF_NAMES or n.strip().lower() == own)
+               for n in names)
+
+
+def park_reply(point, what, **extra):
+    """Job 3158: park `point` in the left off note while he prints, and the reply saying so."""
+    item = notes_mod().park(point)
+    return {**extra, "parked": True, "item": item, "say": f"{what}, parked until you stop printing: {item.rstrip('.')}."}
+
+
 def t_text(a):
     msg = (a.get("message") or "").strip()
     if not msg:
         raise ToolError("message is required")
+    if is_todo(msg) and not right_away(a.get("send_right_away")) and printing_mode():  # job 3158
+        return park_reply(msg, "Not sent", sent=False)
     if not msg.startswith(BOT_MARKERS):
         msg = "🤖 " + msg
     if len(msg) > TEXT_MAX:
@@ -1671,11 +1709,15 @@ def t_message_draft(a):
         if subject or to or body:
             if channel != "gmail" or not subject or not (about or body):
                 raise ToolError("a new email needs query, channel gmail, subject, and body (his own words) or about")
+            if to_self(_message_query(a), to) and printing_mode():  # job 3158: an email to himself waits
+                return park_reply(f"Email to you: {subject}: {body or about}", "Not drafted", drafted=False)
             out, entry = _new_draft(_message_query(a), channel, [about] if about else [],
                                     {"subject": subject, "to": to, "body": body})
             return _shown(out["id"], out, **entry)
         if channel not in MESSAGE_CHANNELS or not about:
             raise ToolError("a new draft needs query, channel (text, instagram or gmail) and about")
+        if channel == "gmail" and to_self(_message_query(a)) and printing_mode():  # job 3158
+            return park_reply(f"Email to you: {about}", "Not drafted", drafted=False)
         out, entry = _new_draft(_message_query(a), channel, [about])
         return _shown(out["id"], out, **entry)
     if a.get("query") or channel or subject or to or body:
@@ -1696,6 +1738,8 @@ def t_message_draft(a):
     if not was.get("about"):
         raise ToolError("the connector does not know the facts behind that draft; draft it again with all the facts "
                         "(message_draft with query, channel and about)")
+    if was.get("channel") == "gmail" and to_self(record.get("person"), record.get("to")) and printing_mode():  # job 3158
+        return park_reply(f"Email to you: {about}", "Not drafted", drafted=False)
     new_email = was.get("new_email")
     if new_email and new_email.get("body"):
         raise ToolError("that email holds his own words, so it is not redrafted from facts; draft it again with the new body")
@@ -1710,6 +1754,9 @@ def t_message_send(a):
     record, why = board.draft_check(draft_id, person, channel, message)
     if record is None:
         raise ToolError(f"not sent: {why}. message_draft with that draft_id shows its words")
+    if record.get("channel") == "gmail" and to_self(record.get("person"), record.get("to")) and printing_mode():  # job 3158
+        point = f"{record['subject']}: {record['text']}" if record.get("subject") else record["text"]
+        return park_reply(f"Email to you: {point}", "Not sent", sent=False, draft_id=draft_id)
     words = str(a.get("send_right_away") or "")
     if any(p in words.lower() for p in SEND_AT_ONCE):
         print(f"message_send {draft_id} with no read back, he said: {words!r}", file=sys.stderr, flush=True)
@@ -2044,7 +2091,10 @@ TOOLS = {
                 ["words", "happened"], RW),
     "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
                      "to be texted something, such as a handoff to open on his Mac.",
-                     {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),
+                     {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"},
+                      "send_right_away": {"type": "string", "description": "His words, only when he said to send a to "
+                                                                          "do now while he prints, e.g. just send it"}},
+                     ["message"], RW),
     "sonos_rooms": (t_sonos_rooms, "List Trevor's Sonos rooms with play state, volume and group.", {}, [], RO),
     "sonos_play": (t_sonos_play, "Play a Sonos favorite, Sonos playlist or radio station by name in a room. Names "
                    "match case-insensitively; a wrong or ambiguous name returns the choices. Shuffle applies only to "
@@ -2273,6 +2323,41 @@ def inflight_count() -> int:
         return _INFLIGHT
 
 
+# Job 3158: the word an act reply's say starts with when the action's reply has no sentence of its own; any other act
+# action is Done.
+ACT_VERBS = {"scrum_add": "Queued", "scrum_run_next": "Queued", "take_note": "Queued", "send_me_text": "Sent",
+             "message_send": "Sent", "sessions_send": "Sent"}
+
+
+def say_time():
+    """The call's time as pacific() gives it."""
+    return pacific(datetime.fromtimestamp(_now(), ZoneInfo("UTC")).isoformat())
+
+
+def act_say(action, reply):
+    """Job 3158: an act action's reply with `say`, the one true sentence a voice chat may say, ending with the Pacific
+    time. A dict (or a JSON object as text) keeps its own say, else gets ACT_VERBS' word; a plain text reply becomes
+    {"say": its first line} (and "reply": the whole text when it has more lines); anything else is {"say", "result"}."""
+    at = f" At {say_time()}."
+
+    def sentence(text):
+        text = " ".join(str(text).split())
+        return text if text.endswith((".", "!", "?")) else text + "."
+    if isinstance(reply, str):
+        try:
+            parsed = json.loads(reply)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            first = next((ln for ln in reply.splitlines() if ln.strip()), "") or f"{ACT_VERBS.get(action, 'Done')}."
+            return {"say": sentence(first) + at, **({"reply": reply} if reply.strip() != first.strip() else {})}
+        reply = parsed
+    if isinstance(reply, dict):
+        own = reply.get("say") if isinstance(reply.get("say"), str) and reply["say"].strip() else None
+        return {**reply, "say": sentence(own or ACT_VERBS.get(action, "Done")) + at}
+    return {"say": f"{ACT_VERBS.get(action, 'Done')}.{at}", "result": reply}
+
+
 def _call_tool(name, args):
     global _INFLIGHT
     if name in TOOL_GROUPS:
@@ -2312,6 +2397,8 @@ def _call_tool(name, args):
     finally:
         with _INFLIGHT_LOCK:
             _INFLIGHT -= 1
+    if group_of(name) == "act" and not isinstance(result, Blocks):
+        result = act_say(name, result)
     if isinstance(result, Blocks):
         content = list(result)
     else:

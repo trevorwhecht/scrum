@@ -3730,5 +3730,145 @@ class ActionLogTest(unittest.TestCase):
             opened.assert_not_called()
 
 
+OLD_NOTE = ('---\nname: voice-chat-handoff\ndescription: "x"\nmetadata:\n  type: project\n---\n\n## Open\n\n## Timers\n\n'
+            '## Drafts waiting on his yes\n\n## Already sent, never send again\n')  # a left off note made before job 3158
+STAMP = re.compile(r" At \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} [ap]m P[SD]T\.$")  # job 3158: act_say's time on a say
+
+
+class PhoneStateBase(unittest.TestCase):
+    """Job 3158: a temp home (memory folder), state dir, notify-to and drafts dir; call_tool runs in process."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        (self.tmp / "home" / "Developer" / "home").mkdir(parents=True)
+        (self.tmp / "drafts").mkdir()
+        env = unittest.mock.patch.dict(os.environ, {
+            "HOME": str(self.tmp / "home"), "SCRUM_REGISTRY": str(self.tmp / "projects.json"),
+            "SCRUM_NOTIFY_TO": "+15555550100", "SCRUM_MCP_ACTIONS_LOG": str(self.tmp / "actions.log"),
+            "MESSAGE_HELPER_DRAFTS": str(self.tmp / "drafts")})
+        env.start()
+        self.addCleanup(env.stop)
+        import notes
+        self.notes = notes
+        notes.memory_dir().mkdir(parents=True)
+        self.note = notes.memory_dir() / "voice-chat-handoff.md"
+        self.note.write_text(OLD_NOTE)
+        for patch in (unittest.mock.patch.object(mcp_bridge, "draft_notice", return_value=""),):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def act(self, action, **params):
+        return mcp_bridge.call_tool("act", {"action": action, "params": params})
+
+    def reply(self, r):
+        self.assertFalse(r["isError"], r)
+        text = r["content"][0]["text"]
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def helper(self):
+        fake = FakeHelper(self.tmp / "drafts")
+        for patch in (unittest.mock.patch.object(mcp_bridge.subprocess, "run", fake),
+                      unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda: "/x/uv")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return fake
+
+    def texts(self):
+        """Record each osascript send instead of running it; returns the list of messages sent."""
+        sent = []
+
+        class R:
+            returncode, stderr = 0, ""
+        patch = unittest.mock.patch.object(mcp_bridge.subprocess, "run", lambda argv, **kw: sent.append(argv[-2]) or R())
+        patch.start()
+        self.addCleanup(patch.stop)
+        return sent
+
+    def timers(self, *lines):
+        text = self.note.read_text()
+        self.note.write_text(text.replace("## Timers\n", "## Timers\n" + "".join(f"- {ln}\n" for ln in lines), 1))
+
+
+class PrintingModeTest(PhoneStateBase):
+    def test_gmail_to_self_parked_while_printing(self):
+        fake = self.helper()
+        self.notes.printing_flag(True)
+        out = self.reply(self.act("message_draft", query="me", channel="gmail", subject="Shop list",
+                                  body="Order more white ink"))
+        self.assertIn("parked until you stop printing", out["say"])
+        self.assertEqual(out.get("parked"), True)
+        self.assertEqual(fake.calls, [])  # nothing drafted
+        self.assertEqual(self.notes.parked_items(), ["Email to you: Shop list: Order more white ink"])
+        out = self.reply(self.act("message_draft", query="Trevor", channel="gmail", about="the press needs oil"))
+        self.assertIn("parked until you stop printing", out["say"])
+        self.assertEqual(fake.calls, [])
+
+    def test_gmail_send_to_self_parked_after_draft_check(self):
+        fake = self.helper()
+        record = {"id": "abcdefabcdefabcd", "person": "Trevor", "channel": "gmail", "to": "me@example.com",
+                  "text": "Reorder the 305 mesh", "subject": "Mesh", "created": time.time(), "sent": None}
+        (self.tmp / "drafts" / "abcdefabcdefabcd.json").write_text(json.dumps(record))
+        self.notes.printing_flag(True)
+        args = {"draft_id": "abcdefabcdefabcd", "person": "Trevor", "channel": "gmail", "message": "Reorder the 305 mesh",
+                "send_right_away": "just send it"}
+        with unittest.mock.patch.object(board, "draft_check", wraps=board.draft_check) as check:
+            out = self.reply(self.act("message_send", **args))
+        check.assert_called_once()  # draft_check still runs first
+        self.assertIn("parked until you stop printing", out["say"])
+        self.assertEqual(fake.calls, [])  # nothing sent
+        self.assertEqual(self.notes.parked_items(), ["Email to you: Mesh: Reorder the 305 mesh"])
+        r = self.act("message_send", **{**args, "message": "Other words"})  # a refused draft_check is refused as before
+        self.assertTrue(r["isError"])
+        self.assertIn("not sent", r["content"][0]["text"])
+
+    def test_gmail_to_another_or_text_to_self_untouched_while_printing(self):
+        fake = self.helper()
+        self.notes.printing_flag(True)
+        out = self.reply(self.act("message_draft", query="nick", channel="gmail", about="his order is ready"))
+        self.assertEqual(out["person"], "Nick Poma")
+        out = self.reply(self.act("message_draft", query="me", channel="text", about="buy more tape"))
+        self.assertEqual(out["channel"], "text")
+        self.assertEqual([c[0] for c in fake.calls], ["draft", "draft"])
+        self.assertEqual(self.notes.parked_items(), [])
+
+    def test_todo_text_parked_while_printing(self):
+        sent = self.texts()
+        self.notes.printing_flag(True)
+        for msg in ("Buy more plastisol white", "remind me to call Person A (order 1)", "Check the dryer belt"):
+            out = self.reply(self.act("send_me_text", message=msg))
+            self.assertIn("parked until you stop printing", out["say"], msg)
+        self.assertEqual(sent, [])
+        self.assertEqual(self.notes.parked_items(), ["Buy more plastisol white", "remind me to call Person A (order 1)",
+                                                     "Check the dryer belt"])
+
+    def test_todo_text_with_send_right_away_is_sent(self):
+        sent = self.texts()
+        self.notes.printing_flag(True)
+        out = self.reply(self.act("send_me_text", message="Buy more plastisol white", send_right_away="just send it"))
+        self.assertTrue(out["say"].startswith("Sent."), out)
+        self.assertEqual(sent, ["\U0001f916 Buy more plastisol white"])
+        self.assertEqual(self.notes.parked_items(), [])
+
+    def test_status_text_sent_while_printing(self):
+        sent = self.texts()
+        self.timers("Person A (order 1): running since 6:08 PM")
+        self.reply(self.act("send_me_text", message="Job 3100 is done and merged"))
+        self.assertEqual(sent, ["\U0001f916 Job 3100 is done and merged"])
+
+    def test_printing_off_sends(self):
+        sent, fake = self.texts(), None
+        self.timers("Person A (order 1): paused 6:08 PM")
+        self.reply(self.act("send_me_text", message="Buy more plastisol white"))
+        self.assertEqual(sent, ["\U0001f916 Buy more plastisol white"])
+        fake = self.helper()
+        self.reply(self.act("message_draft", query="me", channel="gmail", about="the press needs oil"))
+        self.assertEqual([c[0] for c in fake.calls], ["draft"])
+        self.assertEqual(self.notes.parked_items(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
