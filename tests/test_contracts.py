@@ -6575,5 +6575,124 @@ class SharedClockGuardTest(unittest.TestCase):
         self.assertEqual(found, [], "use a fake clock the mocked step advances")
 
 
+HELD_CALLS = {"note_held", "start_ready", "wake_waiting", "queue_ready_waiting", "sweep_parents"}  # serve.py's
+HELD_WRITES = {"note_queue_gate", "held_write"}
+
+
+def held_write_faults(source):
+    """Job 3347: the functions in a test file's `source` that can leave a note_held write to timing, as
+    "<qualified name>: <why>". (1) The file imports serve, calls one of HELD_CALLS (not board's own of that name) and no
+    module-level statement sets SCRUM_HELD_INLINE (importing test_serve sets it). (2) A function calling
+    flush_held_writes mocks the write with a function that calls time.sleep."""
+    tree = ast.parse(source)
+
+    def names(node):  # the modules an import statement names
+        if isinstance(node, ast.Import):
+            return [a.name for a in node.names]
+        return [node.module] if isinstance(node, ast.ImportFrom) else []
+
+    def last(node):  # a.b.c gives "c"
+        return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", None)
+
+    def env_set(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return False
+        if "test_serve" in names(node):
+            return True
+        key = None
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and last(node.value) == "environ":
+            key = node.slice
+        elif isinstance(node, ast.Call) and last(node.func) == "setdefault" and node.args \
+                and last(node.func.value) == "environ":
+            key = node.args[0]
+        if isinstance(key, ast.Constant) and key.value == "SCRUM_HELD_INLINE":
+            return True
+        return any(env_set(c) for c in ast.iter_child_nodes(node))
+
+    def functions(node, prefix=""):  # every function not nested in another, with its class-qualified name
+        for c in ast.iter_child_nodes(node):
+            if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                yield prefix + c.name, c
+            else:
+                yield from functions(c, prefix + c.name + "." if isinstance(c, ast.ClassDef) else prefix)
+
+    def called(node):
+        for c in ast.walk(node):
+            if isinstance(c, ast.Call) and not (isinstance(c.func, ast.Attribute) and last(c.func.value) in ("board", "b")):
+                yield last(c.func)
+
+    def mocks(fn):  # the replacements fn patches the write with
+        for c in ast.walk(fn):
+            if not isinstance(c, ast.Call):
+                continue
+            kw = {k.arg: k.value for k in c.keywords}
+            yield from (v for k, v in kw.items() if k in HELD_WRITES)  # patch.multiple(x, note_queue_gate=f)
+            for i, a in enumerate(c.args[:2]):
+                if isinstance(a, ast.Constant) and str(a.value).rsplit(".", 1)[-1] in HELD_WRITES:
+                    yield from (kw[k] for k in ("side_effect", "new") if k in kw)
+                    yield from c.args[i + 1:i + 2]
+
+    defs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+
+    def sleeps(mocked, fn):
+        local = {n.name: n for n in ast.walk(fn) if isinstance(n, ast.FunctionDef)}
+        for n in ast.walk(mocked):
+            body = local.get(last(n)) or defs.get(last(n)) if isinstance(n, (ast.Name, ast.Attribute)) else None
+            for c in ast.walk(body or n):
+                if isinstance(c, ast.Call) and ast.unparse(c.func) in ("time.sleep", "sleep"):
+                    return True
+        return False
+
+    unset = any("serve" in names(n) for n in ast.walk(tree)) and not env_set(tree)
+    found = []
+    for name, fn in functions(tree):
+        calls = set(called(fn))
+        if unset and calls & HELD_CALLS:
+            found.append(f"{name}: calls {', '.join(sorted(calls & HELD_CALLS))} without SCRUM_HELD_INLINE set")
+        if "flush_held_writes" in calls and any(sleeps(m, fn) for m in mocks(fn)):
+            found.append(f"{name}: mocks the held write with a function that calls time.sleep")
+    return found
+
+
+class HeldWriteGuardTest(unittest.TestCase):
+    """Job 3347: tests of serve.py's note_held background writes were flaky or timing-sensitive (jobs 3171, 3271, 3281)."""
+    CALL = "import serve\nclass T:\n    def test_a(self):\n        serve.%s('p', 'r')\n"
+
+    def test_guard_finds_each_call_without_the_env(self):
+        for name in ("note_held", "start_ready", "wake_waiting", "queue_ready_waiting", "sweep_parents"):
+            self.assertEqual(held_write_faults(self.CALL % name), [f"T.test_a: calls {name} without SCRUM_HELD_INLINE set"])
+
+    def test_guard_accepts_the_env_board_calls_and_files_without_serve(self):
+        for setting in ('os.environ["SCRUM_HELD_INLINE"] = "1"', 'os.environ.setdefault("SCRUM_HELD_INLINE", "1")',
+                        "import test_serve"):
+            self.assertEqual(held_write_faults(setting + "\n" + self.CALL % "note_held"), [], setting)
+        self.assertEqual(held_write_faults("import serve\ndef test_a(): board.wake_waiting('r')\n"), [])
+        self.assertEqual(held_write_faults("def test_a(): s.note_held('r')\n"), [])
+
+    def test_guard_env_set_inside_a_function_does_not_count(self):
+        source = "def other(): os.environ['SCRUM_HELD_INLINE'] = '1'\n" + self.CALL % "start_ready"
+        self.assertEqual(held_write_faults(source), ["T.test_a: calls start_ready without SCRUM_HELD_INLINE set"])
+
+    def test_guard_finds_a_sleeping_write_mock(self):
+        fault = ["test_a: mocks the held write with a function that calls time.sleep"]
+        for patch in ('patch.object(board, "note_queue_gate", side_effect=slow)',
+                      'patch.object(serve, "held_write", slow)', 'patch("board.note_queue_gate", new=slow)',
+                      "patch.multiple(serve, held_write=slow)",
+                      'patch.object(board, "note_queue_gate", side_effect=lambda *a: time.sleep(1))'):
+            source = f"def test_a():\n    def slow(*a): time.sleep(1)\n    with mock.{patch}:\n        serve.flush_held_writes()\n"
+            self.assertEqual(held_write_faults(source), fault, patch)
+
+    def test_guard_accepts_an_event_wait_and_a_sleep_outside_the_mock(self):
+        source = ("def test_a():\n    def slow(*a): release.wait(30)\n"
+                  '    with mock.patch.object(board, "note_queue_gate", side_effect=slow):\n'
+                  "        time.sleep(0.01)\n        serve.flush_held_writes()\n")
+        self.assertEqual(held_write_faults(source), [])
+
+    def test_no_test_leaves_a_held_write_to_timing(self):
+        found = [f"{p.name} {fault}" for p in sorted(Path(__file__).parent.glob("*.py"))
+                 for fault in held_write_faults(p.read_text(encoding="utf-8"))]
+        self.assertEqual(found, [], 'set os.environ["SCRUM_HELD_INLINE"] = "1" at the top; block a mocked write on an Event')
+
+
 if __name__ == "__main__":
     unittest.main()
