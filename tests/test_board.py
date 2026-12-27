@@ -14920,7 +14920,8 @@ class SimpleTestsTest(unittest.TestCase):
              "tests/test_hop.py": "from test_b import X\n", "tests/test_far.py": "from test_hop import X\n",
              "web/Acct.tsx": "x\n", "web/Acct.print.test.tsx": "import A from './Acct'\n",
              "web/Other.test.tsx": "import A from './AcctX'\n", "web/lib/index.ts": "x\n",
-             "web/lib.test.ts": "import l from './lib'\n"}
+             "web/lib.test.ts": "import l from './lib'\n",
+             "tests/test_readme.py": "reads README.md\n", "NOTES.md": "n\n"}
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -14982,8 +14983,12 @@ class SimpleTestsTest(unittest.TestCase):
         self.commit("tests/test_none.py")
         self.assertEqual(self.listed(), "tests/test_none.py\n")
 
-    def test_md_only_diff_prints_nothing(self):
+    def test_md_only_diff_lists_the_test_that_names_it(self):
         self.commit("README.md")
+        self.assertEqual(self.listed(), "tests/test_readme.py\n")
+
+    def test_md_only_diff_no_test_names_prints_nothing(self):
+        self.commit("NOTES.md")
         self.assertEqual(self.listed(), "")
 
     def test_base_starting_with_a_dash_is_refused(self):
@@ -15822,6 +15827,20 @@ class RouteCheckTest(unittest.TestCase):
         check.write_text("CHECK: PASS\nTest: skipped, docs only\n")
         self.git("reset", "-q", "--hard", "main")
         self.assertIsNone(self.simple({"docs/a.md": "x\n"}))
+
+    def test_route_check_simple_test_skipped_on_md_a_test_names_promotes(self):
+        (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: none\n")
+        self.jd.mkdir(parents=True, exist_ok=True)
+        (self.jd / "check.md").write_text("CHECK: PASS\nLint: none\nTest: skipped, simple lane\n")
+        self.git("checkout", "-q", "main")
+        (self.wt / "tests").mkdir()
+        (self.wt / "tests/test_guide.py").write_text("reads guide.md\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "test")
+        self.git("checkout", "-q", "-B", "work", "main")
+        self.assertEqual(self.simple({"docs/guide.md": "x\n"}), "test skipped")
+        self.git("reset", "-q", "--hard", "main")
+        self.assertIsNone(self.simple({"docs/other.md": "x\n"}))
 
     def test_route_check_simple_check_fails_3(self):
         self.round(1, check="FAIL")

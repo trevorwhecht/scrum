@@ -6782,12 +6782,13 @@ def simple_tests(wt, base: str) -> list:
     changed Account-OrderDetails.tsx and left a test importing `./Account-OrderDetails` red on main), then one hop
     more: each tracked .py test file that imports (`from <stem> import` or `import <stem>`) a
     test module already listed (job 2089 left test_dashboard_ai_dirty, which imports DASHBOARD from
-    test_dashboard_ai_focus, red on main). [] for a diff of only .md files or one that can't be read."""
+    test_dashboard_ai_focus, red on main). A diff of only .md files lists the tests that name them (job 536's policy.md
+    change left two tests red on messageManager master). [] for an empty diff or one that can't be read."""
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     wt = Path(wt)
     names = _names(wt, f"{base}...HEAD")
-    if not names or all(f.endswith(".md") for f in names):
+    if not names:
         return []
     needles = {Path(f).name for f in names}
     out = {f for f in names if is_test_path(f) and (wt / f).is_file()}
@@ -7488,16 +7489,22 @@ def _simple_test_narrowed(root, check_dir) -> str | None:
     return "test narrowed" if filtered - whole else None
 
 
-def _simple_test_skipped(root, check_dir, names) -> str | None:
+def _simple_test_skipped(root, check_dir, names, job=None) -> str | None:
     """`test skipped` when a passed simple check.md has a `Test: skipped` line and the diff changes a file that is not
-    `.md` (mygirlfriendsbox job 034 skipped `scripts/nav.test.mjs` for a footer change); the Check gate then runs whole files."""
+    `.md` (mygirlfriendsbox job 034 skipped `scripts/nav.test.mjs` for a footer change), or changes only `.md` files
+    that `simple_tests` finds a test naming (jobs 538 and 540); the Check gate then runs whole files."""
     try:
         text = (Path(check_dir) / "check.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     if first_word(Path(check_dir) / "check.md", ("PASS", "FAIL")) != "PASS" or not re.search(r"^\s*Test: skipped", text, re.M):
         return None
-    return "test skipped" if any(not p.endswith(".md") for p in names) else None
+    if any(not p.endswith(".md") for p in names):
+        return "test skipped"
+    try:
+        return "test skipped" if job and job.get("worktree") and simple_tests(job["worktree"], job["base"]) else None
+    except (SystemExit, KeyError):
+        return None
 
 
 def reviewer_specs(job_dir) -> set[str]:
@@ -7628,7 +7635,7 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
             _simple_trigger(*diff, feature) if diff else "diff unreadable"
         promote = promote or _simple_lint_narrowed(root, last if rounds else d) \
             or _simple_test_narrowed(root, last if rounds else d) \
-            or _simple_test_skipped(root, last if rounds else d, names)
+            or _simple_test_skipped(root, last if rounds else d, names, job)
     # a criterion build.md marks NOT RUN has a live check only the approver files (messageManager jobs 291, 318, 320)
     try:
         not_run = any("NOT RUN" in ln for ln in _numbered((d / "build.md").read_text(encoding="utf-8", errors="replace"),

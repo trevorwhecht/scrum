@@ -5597,7 +5597,9 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("a file the regex does not exclude counts as runtime",
                        "at least one runtime file matches `UI globs`",
                        "Build is skipped when there is no runtime file",
-                       "Test, Typecheck and Lint always run",
+                       "Test always runs; Typecheck and Lint are skipped only when every changed file ends in",
+                       "`Typecheck: skipped, docs and images only`", "`Lint: skipped, docs and images only`",
+                       "including `.mdx`, config and test files, runs both",
                        "`E2E: skipped, no runtime file matches UI globs`",
                        "`Build: skipped, no runtime file in diff`",
                        "never makes `CHECK: FAIL`",
@@ -5692,7 +5694,8 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         check = self.section(self.lane("simple"), "3. **Check.**", "4. **Route.**")
         for phrase in ("`Test: skipped, simple lane`", "`Lane: simple — bug, cause pinned:` job runs only its repro test",
                        "`Build: skipped, simple lane`", "`E2E: skipped, simple lane`",
-                       "GitHub CI and the Vercel build still guard merge and deploy"):
+                       "GitHub CI and the Vercel build still guard merge and deploy",
+                       "and `B simple-tests $ID` prints nothing"):
             self.assertIn(phrase, check, phrase)
         self.assertIn("never promotes a `Lane: simple — mechanical` job", self.lane("simple"))
         step2 = self.lane("newjob")
