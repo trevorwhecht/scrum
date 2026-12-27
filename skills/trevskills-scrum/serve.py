@@ -14612,29 +14612,38 @@ def routed_flag(root, job_id, stale_ok=False) -> bool:
 
 
 BOARD_MACHINE_TTL = 0 if "unittest" in sys.modules else 15  # seconds a machine reading is shared by every project's board build; 0 = off, each build reads for itself
-BOARD_MACHINE = {}  # {"at": time.monotonic() of the reading, "memo": {(manual, own_load): machine_ok why}, "refreshing": bool}; the dashboard builds' only, never a claim's, resume's or POST gate's
+BOARD_MACHINE = {}  # board_machine_key(root) -> {"at": time.monotonic() of the reading, "memo": {(manual, own_load): machine_ok why}, "refreshing": bool}; the dashboard builds' only, never a claim's, resume's or POST gate's
 BOARD_MACHINE_LOCK = threading.Lock()  # guards BOARD_MACHINE
 
 
+def board_machine_key(root):
+    """The volume `root` is on (machine_ok reads its free disk), so projects on one volume share a reading (job 3375)."""
+    try:
+        return os.stat(root).st_dev
+    except OSError:
+        return str(root)
+
+
 def board_machine_seed(root):
-    """The memo a board build starts from (job 3375): the shared machine reading, even an older one, so the build never
-    waits on board.machine_ok (a slow ps, memory_pressure or sysctl). When the reading is older than BOARD_MACHINE_TTL one
-    daemon thread (`machine-refresh`) re-reads each key it holds, never the build. {} with TTL 0 or no reading yet."""
+    """The memo a board build starts from (job 3375): its volume's shared machine reading, even an older one, so the build
+    never waits on board.machine_ok (a slow ps, memory_pressure or sysctl). When the reading is older than BOARD_MACHINE_TTL
+    one daemon thread (`machine-refresh`) re-reads each key it holds, never the build. {} with TTL 0 or no reading yet."""
     if BOARD_MACHINE_TTL <= 0:
         return {}
+    key = board_machine_key(root)
     with BOARD_MACHINE_LOCK:
-        if not BOARD_MACHINE:
+        entry = BOARD_MACHINE.get(key)
+        if not entry:
             return {}
-        seed = dict(BOARD_MACHINE["memo"])
-        if time.monotonic() - BOARD_MACHINE["at"] >= BOARD_MACHINE_TTL and not BOARD_MACHINE["refreshing"]:
-            BOARD_MACHINE["refreshing"] = True
-            keys = list(seed)
-            threading.Thread(target=board_machine_refresh, args=(root, keys), daemon=True, name="machine-refresh").start()
+        seed = dict(entry["memo"])
+        if time.monotonic() - entry["at"] >= BOARD_MACHINE_TTL and not entry["refreshing"]:
+            entry["refreshing"] = True
+            threading.Thread(target=board_machine_refresh, args=(root, key, list(seed)), daemon=True, name="machine-refresh").start()
     return seed
 
 
-def board_machine_refresh(root, keys):
-    """Re-read board.machine_ok for each (manual, own_load) key and replace the shared memo (job 3375)."""
+def board_machine_refresh(root, key, keys):
+    """Re-read board.machine_ok for each (manual, own_load) key and replace that volume's shared memo (job 3375)."""
     memo = {}
     try:
         with board.machine_readings():
@@ -14644,22 +14653,23 @@ def board_machine_refresh(root, keys):
         memo = None
     with BOARD_MACHINE_LOCK:
         if memo is not None:
-            BOARD_MACHINE.update(at=time.monotonic(), memo=memo)
-        BOARD_MACHINE["refreshing"] = False
+            BOARD_MACHINE[key].update(at=time.monotonic(), memo=memo)
+        BOARD_MACHINE[key]["refreshing"] = False
 
 
-def board_machine_store(gate_memo, seeded):
-    """After a build: with no shared reading yet, keep what this build read; with one, add only keys it lacked (job 3375)."""
+def board_machine_store(root, gate_memo):
+    """After a build: with no shared reading for its volume yet, keep what this build read; with one, add only keys it lacked."""
     if BOARD_MACHINE_TTL <= 0:
         return
     read = {k: v for k, v in gate_memo.items() if isinstance(k, tuple)}
+    key = board_machine_key(root)
     with BOARD_MACHINE_LOCK:
-        if not BOARD_MACHINE:
+        if key not in BOARD_MACHINE:
             if read:
-                BOARD_MACHINE.update(at=time.monotonic(), memo=read, refreshing=False)
+                BOARD_MACHINE[key] = {"at": time.monotonic(), "memo": read, "refreshing": False}
         else:
             for k, v in read.items():
-                BOARD_MACHINE["memo"].setdefault(k, v)
+                BOARD_MACHINE[key]["memo"].setdefault(k, v)
 
 
 def board_with_activity(root, project):
@@ -14811,7 +14821,7 @@ def board_with_activity(root, project):
             UI_SWEEP_OPEN_CACHE[str(root)] = (key, data["uiSweep"]["open"])
     data["autoOff"] = header.get("autoOff")  # the dashboard's "Auto continue off since" header line
     data["claimHold"] = timed("claim_hold_text", claim_hold_text, root)  # the dashboard's "New work held:" header line
-    board_machine_store(gate_memo, seeded)
+    board_machine_store(root, gate_memo)
     return data
 
 

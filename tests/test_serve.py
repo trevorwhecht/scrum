@@ -5128,14 +5128,15 @@ class ServeTest(unittest.TestCase):
         for i in ids:
             self.assertIn("free RAM 5%", jobs[i]["resumeRefusal"])
 
-    def shared_reading(self, why, age):
-        """Install the shared board machine reading (job 3375) `age` seconds old, TTL 15, and restore both after the test."""
+    def shared_reading(self, why, age, root=None):
+        """Install the shared board machine reading (job 3375) for `root`'s volume, `age` seconds old, TTL 15, and restore both after the test."""
         s = self.serve
         self.addCleanup(setattr, s, "BOARD_MACHINE_TTL", s.BOARD_MACHINE_TTL)
         self.addCleanup(lambda saved=dict(s.BOARD_MACHINE): (s.BOARD_MACHINE.clear(), s.BOARD_MACHINE.update(saved)))
         s.BOARD_MACHINE_TTL = 15
         s.BOARD_MACHINE.clear()
-        s.BOARD_MACHINE.update(at=time.monotonic() - age, memo={(True, False): why, (False, False): why}, refreshing=False)
+        s.BOARD_MACHINE[s.board_machine_key(root or self.root)] = {
+            "at": time.monotonic() - age, "memo": {(True, False): why, (False, False): why}, "refreshing": False}
 
     def test_board_build_with_an_older_shared_reading_never_waits_on_machine_ok(self):
         """job 3375: a board build whose shared reading is older than the TTL returns while board.machine_ok is blocked,
@@ -5163,7 +5164,30 @@ class ServeTest(unittest.TestCase):
             self.assertIn("free RAM 5%", jobs[paused]["resumeRefusal"])
             self.assertTrue(entered.wait(30), "the background refresh never read the machine")
             release.set()
-            self.assertTrue(self.wait_for(lambda: self.serve.BOARD_MACHINE["memo"].get((True, False)) == "free RAM 70%"))
+            self.assertTrue(self.wait_for(lambda: self.serve.BOARD_MACHINE[self.serve.board_machine_key(self.root)]["memo"].get((True, False)) == "free RAM 70%"))
+
+    def test_board_builds_on_two_volumes_keep_their_own_machine_reading(self):
+        """job 3375: machine_ok reads free disk per root, so a reading shared across volumes would show one project another's
+        full disk; a build on each device gets its own refusal, and a build on a device with no reading reads directly."""
+        s = self.serve
+        b = s.board
+        paused = b.cmd_new(self.root, "Paused two volumes")
+        self.addCleanup(self.edit_job, paused, stage="aborted")
+        self.edit_job(paused, stage="build", paused=True)
+        self.shared_reading("free disk 1 GB", age=0)  # saved and restored; moved to fake device 111 below
+        saved = s.BOARD_MACHINE.copy()
+        s.BOARD_MACHINE.clear()
+        s.BOARD_MACHINE[111] = next(iter(saved.values()))
+        devices = {str(self.root): 111}
+        with mock.patch.object(s, "board_machine_key", side_effect=lambda r: devices.get(str(r), 222)), \
+                mock.patch.object(b, "machine_ok", return_value="free disk 900 GB") as ok:
+            first = {j["id"]: j for j in s.board_with_activity(self.root, "repo")["jobs"]}
+            self.assertIn("free disk 1 GB", first[paused]["resumeRefusal"])
+            self.assertEqual(ok.call_count, 0)
+            devices[str(self.root)] = 222  # the same board seen from another volume: no reading there yet
+            other = {j["id"]: j for j in s.board_with_activity(self.root, "repo")["jobs"]}
+            self.assertIn("free disk 900 GB", other[paused]["resumeRefusal"])
+            self.assertGreaterEqual(ok.call_count, 1)
 
     def test_resume_post_reads_machine_ok_directly_not_the_shared_reading(self):
         """job 3375: the Resume POST gate calls board.machine_ok itself, ignoring a fresh shared reading that refuses."""
