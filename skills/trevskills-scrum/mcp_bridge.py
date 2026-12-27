@@ -476,7 +476,42 @@ def repo_note_edit(text):
     return any(NOTE_VERB.search(s) and NOTE_TARGET.search(s) for s in re.split(r"[.!?]\s|\n", text or ""))
 
 
-PHONE_TAG = " (via phone chat)"
+# The mark on everything filed from the phone, so the agent loads the home rules itself. It ends in "(via phone chat)",
+# which the spec writer (job 3084) and board.PHONE_TAG_END read.
+PHONE_TAG = " [FROM PHONE: no access to home rules/MD files] (via phone chat)"
+PHONE_KINDS = {
+    "edit-reel": "cut a video reel from real footage",
+    "edit-animation": "make or change a motion animation or animated ad",
+    "edit-vector": "make or change vector art, a logo or a print design",
+    "edit-photo": "retouch or compose a photo or a mockup",
+    "edit-embroidery": "digitize or change an embroidery stitch file",
+    "knowledge": "teach the system something or update its notes, with nothing to design or edit",
+    "none": "none of these, or not clear which",
+}
+
+
+def tagged(text):
+    """`text` ending in one PHONE_TAG, for a line that merges older words with new ones."""
+    return text.replace(PHONE_TAG, "").replace(" (via phone chat)", "") + PHONE_TAG
+
+
+def kind_lead(project, text):
+    """`Kind: <kind> ` for an add to an edit board (`- Git: none`), whose jobs are blocked without one (lanes/edit.md),
+    else "". Jev picks the kind; an error or "none" leaves the line off, so the lane asks Trevor. A network call: never
+    under ADD_LOCK."""
+    import board  # beside this file
+    import jev
+    try:
+        repo = board.projects().get(project)
+    except Exception:  # noqa: BLE001 - no registry: no Kind line
+        return ""
+    if not repo or not board.no_git(repo / "scrum") or re.search(r"\bKind: \S", text):
+        return ""
+    try:
+        kind = jev.choice(text, "Which kind of work does this request ask for?", PHONE_KINDS, timeout=10)[0]
+    except jev.JevError:
+        return ""
+    return "" if kind == "none" else f"Kind: {kind} "
 KNOWLEDGE_SAVE = "Lane: simple — knowledge save."
 
 
@@ -540,7 +575,7 @@ def merge_note(a, urgency, approval):
     if not (open_note := open_note_item(a.get("project"))):
         return None
     path = f"/api/p/{p(a.get('project'))}/backlog"
-    merged = f"{open_note['text']} Also: {a['text']}"
+    merged = tagged(f"{open_note['text']} Also: {a['text']}")
     out = {"added": True, "id": open_note["id"], "merged": MERGED, "routed": "docs-only scrum job"}
     if urgency == "now":
         reply = ok_or_raise(*call_dashboard("POST", path, {"op": "add", "text": merged, "urgency": "now",
@@ -691,6 +726,7 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             raise ToolError("approved_by_trevor needs urgency now: only a job started now keeps the approval")
     old = replaced_id(project, replaces) if replaces is not None else None  # left out of the duplicate check
     target, owa_now = owa_route(project, a["text"], replaces) if lane == "scrum" and not send else (None, False)
+    kind = kind_lead(project, a["text"]) if lane == "scrum" and not target else ""
     with ADD_LOCK:  # jobs 3126, 3302: check, merge and add are one step, so two phone adds cannot both pass the check or edit the same old note
         marker = "{for-later} " if a.get("for_later") else ""
         file = note_file(a["text"]) if routed else None
@@ -710,16 +746,16 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             item = next((d for d in dupes if d["kind"] == "backlog" and d.get("id") and not d.get("job")), None)
             if job is None and item and approval is None:  # open and not started: his words join it
                 path = f"/api/p/{p(project)}/backlog"
-                ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": item["id"], "text": f"{item['text']} Also: {a['text']}"}))
+                ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": item["id"], "text": tagged(f"{item['text']} Also: {a['text']}")}))
                 out = {"added": True, "id": item["id"], "merged": "into the open backlog item, not started yet",
                        "say": f"Added to backlog item {item['id']}, which has not started."}
                 self_record(project, words_now, out["id"], file, day)
                 return out
             return refuse_add(dupes, (job["id"] if job["kind"] == "job" else job["job"]) if job else (item or {}).get("id"))
         if routed:
-            text = f"{KNOWLEDGE_SAVE} {a['text']}"
+            text = f"{KNOWLEDGE_SAVE} {a['text']}{PHONE_TAG}"
         else:
-            text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else f"{a['text']}{' OWA now.' if owa_now else ''}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
+            text = f"Lane: task. {marker}{a['text']}{PHONE_TAG}" if lane == "lilguy" else f"{kind}{a['text']}{' OWA now.' if owa_now else ''}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
         if routed and replaces is None and (merged := merge_note(a, urgency, approval)):  # job 3084: one note job per project until it starts; a replace is its own item
             if merged.get("id"):
                 self_record(project, words_now, merged["id"], file, day)

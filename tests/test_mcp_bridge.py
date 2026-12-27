@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # test_claude_map's make_home, under `-m unittest tests.x` too
 import board  # noqa: E402
+import jev  # noqa: E402
 import mcp_bridge  # noqa: E402
 from test_drafts import DRAFT, make_root, task_job  # noqa: E402
 
@@ -56,6 +57,9 @@ def write_draft(case, draft_id=DRAFT_ID, **over):
 
 
 APPROVAL = {"draft_id": DRAFT_ID, "person": "Nick Poma", "channel": "text", "message": "Your order is ready for pickup."}
+
+
+TAG = mcp_bridge.PHONE_TAG
 
 
 class FakeHelper:
@@ -957,36 +961,93 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(found, [["## Your job", 3], ["## Messages", 5], ["## The truth", 3], ["## While he prints", 6],
                                  ["## Notes, timers, where we left off", 4], ["## Deciding", 6], ["## Newer than the 27", 0]])
         for n, phrase in enumerate((
-                "no browser, no change to an order, quote, price, rule or code. \"You're my communication to Scrum. And "
-                "Scrum handles things.\"",
-                "If a job or item on it exists, add to that one. Never a second.",
+                '"You\'re my communication to Scrum. And Scrum handles things."',
+                'never a second.',
                 '"OWA now", "in OWA asap", "OWA and Billmeez".',
-                "Give his words to Message Helper as he said them. It writes.",
-                "Before reading a draft, check every point he asked for is in it.",
-                "A yes to the idea is not a yes.",
-                "Then tell him what went out. It never carries to the next message.",
-                "Email only when he asks for that one thing by email.",
-                'Never "on it" or "taking care of that".',
-                "Work a customer is waiting on is filed urgent and goes ahead of audits.",
-                "One log, never a new job each time.",
-                "Never say again what you already said, unless he asks.",
-                "Ask only what only he knows, one question at a time.",
-                "Hold them and give them when he asks what is waiting.",
-                "it waits until he is off the press, then one text.",
-                "The second copy is not a new ask.",
-                "Music at 45 or more means he is working: stay quiet until he speaks.",
-                "One job a day per topic files them into the guides, never one job per note.",
-                "split into setup, printing and cleanup, with floods and hits per screen. Save each start time at once.",
-                "what already went out and must never be sent again.",
-                'Asked "where did we leave off", it answers from the note.',
-                "A yes or no about something else is not the answer.",
+                'before you read him any.',
+                'every point he asked for.',
+                'A yes to the idea is not one.',
+                'It never carries to the next.',
+                'only when he asks for that one by email.',
+                'before checking the actions.',
+                'tell him if it has not started.',
+                'One log, never a new job.',
+                'about his job first in one short sentence.',
+                'save it beside the real one.',
+                'Hold them till he asks.',
+                'then one text.',
+                'not a new ask.',
+                'stay quiet till he speaks.',
+                'never one per note.',
+                'or a count the order has.',
+                'never to resend.',
+                '"where did we leave off" from it.',
+                'not to something else.',
                 '"High, just not next" is not low.',
-                "Scrum writes them. \"whenever you try to add rules yourself, you still don't add it right\"",
-                "only after rule 2 found no job for it.",
-                "The vendor and the customer are told every time, through Message Helper.",
-                "until a tool for them exists and you have passed its test."), 1):
+                'add it right"',
+                'found no job.',
+                'through Message Helper.',
+                'pass its test.'), 1):
             self.assertTrue(rules[n - 1].endswith(phrase), rules[n - 1])
         self.assertNotRegex("\n".join(rules), r"\b(code|new)$|<|&\w+;")  # no chip or markup left from the page
+
+    def test_rules_file_holds_the_seven_voice_corrections(self):
+        """Job 3234: each correction of 12-23 and 24 sits inside the rule it belongs to."""
+        rules = dict(ln.split(". ", 1) for ln in PHONE_RULES_FILE.read_text().splitlines() if re.match(r"\d+\. ", ln))
+        for number, words in (("4", "Message Helper drafts from his words as said, before you read him any"),
+                              ("13", "Before a time estimate, read run notes and piece counts (all in that ink, provided too)"),
+                              ("13", "use real times, save it beside the real one"),
+                              ("19", "3 passes is hit, flood, hit, flood, hit; read strokes back once, in his order"),
+                              ("19", "Any words that he started or moved on start the next timer"),
+                              ("19", "never ask a set phrase, a start he gave or a count the order has"),
+                              ("11", "or him repeating himself"),
+                              ("11", "log it at once with the rule that would have stopped it"),
+                              ("9", "Never say can't before checking the actions"),
+                              ("17", "\"Turn the music on\" is sonos_resume in room OWA"),
+                              ("12", "Know the Print Ready jobs, match an odd name to them first, and answer about his job first"),
+                              ("10", "His print today goes first unasked; tell him if it has not started")):
+            self.assertIn(words, rules[number], number)
+
+    def edit_world(self, kind, git="none"):
+        """One registered edit board; Jev's kind pick is stubbed."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+        (repo / "scrum").mkdir()
+        (repo / "scrum" / "project.md").write_text(f"- Git: {git}\n")
+        pick = unittest.mock.Mock(side_effect=kind if isinstance(kind, Exception) else None, return_value=(kind, {}))
+        for patch in (unittest.mock.patch.object(board, "projects", return_value={"vanguard": repo}),
+                      unittest.mock.patch.object(jev, "choice", pick)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return pick
+
+    def filed(self, text):
+        self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": text, "force": True})["isError"])
+        return FakeDashboard.seen[-1][3]["text"]
+
+    def test_add_to_edit_board_writes_the_kind_line(self):
+        self.edit_world("edit-vector")
+        text = self.filed("new back print for the surf shop")
+        self.assertEqual(text, "Kind: edit-vector new back print for the surf shop" + TAG)
+        self.assertEqual(board.edit_kind(board.feature_text(text)), "edit-vector")
+
+    def test_add_without_a_picked_kind_has_no_kind_line(self):
+        for n, answer in enumerate(("none", jev.JevError("down"))):
+            with self.subTest(answer=answer):
+                self.edit_world(answer)
+                self.assertEqual(self.filed(f"do the zebra thing {n}"), f"do the zebra thing {n}" + TAG)
+
+    def test_add_keeps_a_kind_the_chat_wrote_and_skips_git_boards(self):
+        for git, text in (("none", "Kind: edit-photo make a back photo"), ("yes", "add a csv export of the order list")):
+            with self.subTest(git=git):
+                pick = self.edit_world("edit-vector", git)
+                self.assertEqual(self.filed(text), text + TAG)
+                pick.assert_not_called()
+
+    def test_merged_words_carry_one_tag(self):
+        self.assertEqual(mcp_bridge.tagged(f"old (via phone chat) Also: new"), "old Also: new" + TAG)
+        self.assertEqual(mcp_bridge.tagged(f"old{TAG} Also: new"), "old Also: new" + TAG)
 
     def test_rules_file_keeps_newer_corrections(self):
         """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
@@ -1015,7 +1076,7 @@ class BridgeTest(unittest.TestCase):
 
     def test_add_and_backlog(self):
         self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export (via phone chat)", "urgency": "next"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export [FROM PHONE: no access to home rules/MD files] (via phone chat)", "urgency": "next"})
         self.assertTrue(self.call("scrum_add", {"project": "vanguard", "text": "x", "urgency": "asap"})["isError"])
         items = json.loads(self.call("scrum_backlog", {"project": "vanguard"})["content"][0]["text"])
         self.assertEqual([i["text"] for i in items], ["a", "Vanguard dark mode toggle"])
@@ -1031,7 +1092,7 @@ class BridgeTest(unittest.TestCase):
     def test_add_lane_ignored_and_picked(self):
         """Job 3157: lane is accepted and ignored with any value; the connector picks `Lane: task.` for a one-off task
         (now) and the normal pipeline for anything else or any doubt (later)."""
-        task = {"op": "add", "text": "Lane: task. check the printer ink levels", "urgency": "now"}
+        task = {"op": "add", "text": "Lane: task. check the printer ink levels" + TAG, "urgency": "now"}
         for lane in ("lilguy", "scrum", "bogus", "", 3, None):
             with self.subTest(lane=lane):
                 self.forget_adds()
@@ -1044,14 +1105,14 @@ class BridgeTest(unittest.TestCase):
         for lane in ("lilguy", "task", None):
             self.forget_adds()
             self.call("scrum_add", {"project": "vanguard", "text": "csv export of the order list", "lane": lane})
-            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export of the order list (via phone chat)", "urgency": "later"})
+            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export of the order list [FROM PHONE: no access to home rules/MD files] (via phone chat)", "urgency": "later"})
         self.forget_adds()  # unsure is scrum: a task word with a change request, and a run with no skill
         for text in ("check that the quote total is right and fix it", "run the quote page again"):
             self.call("scrum_add", {"project": "vanguard", "text": text})
-            self.assertEqual(FakeDashboard.seen[-1][3]["text"], f"{text} (via phone chat)")
+            self.assertEqual(FakeDashboard.seen[-1][3]["text"], f"{text} [FROM PHONE: no access to home rules/MD files] (via phone chat)")
         self.forget_adds()
         self.call("scrum_add", {"project": "vanguard", "text": "run the Spotify skill and save this playlist"})
-        self.assertEqual(FakeDashboard.seen[-1][3]["text"], "Lane: task. run the Spotify skill and save this playlist")
+        self.assertEqual(FakeDashboard.seen[-1][3]["text"], "Lane: task. run the Spotify skill and save this playlist" + TAG)
         self.forget_adds()
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
@@ -1079,7 +1140,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(out["id"], "n7")
         self.assertEqual(FakeDashboard.seen[-1][3]["op"], "edit")
         self.assertEqual(FakeDashboard.seen[-1][3]["text"],
-                         "Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B")
+                         "Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B" + TAG)
 
     def test_note_merge_respects_urgency(self):
         """Job 3126: a note edit merged into the open note line still starts it (now) or moves it to the top (next)."""
@@ -1088,7 +1149,7 @@ class BridgeTest(unittest.TestCase):
         listing = [{"text": "x", "done": True, "id": "d1"}, {"text": "y", "done": False, "id": "o1"},
                    {"text": item["text"], "done": False, "id": "n7"}]
         args = {"project": "vanguard", "lane": "lilguy", "text": "add a line to docs/b.md saying B"}
-        merged = "Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B"
+        merged = "Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B" + TAG
         real = mcp_bridge.call_dashboard
 
         def fake(method, path, body=None):
@@ -1147,12 +1208,12 @@ class BridgeTest(unittest.TestCase):
         refusal; an open unstarted backlog item that matches takes his words (an edit) instead of a second item."""
         text = "add a line to skills/trevskills-scrum/phone-chat-rules.md saying X"
         out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text})["content"][0]["text"])
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: simple \u2014 knowledge save. {text}", "urgency": "now"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: simple \u2014 knowledge save. {text}" + TAG, "urgency": "now"})
         self.assertEqual(out["routed"], "docs-only scrum job")
         dupe = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle to the README"})
                           ["content"][0]["text"])
         self.assertEqual((dupe["added"], dupe["id"]), (True, "x1"))
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "edit", "id": "x1", "text": "Vanguard dark mode toggle Also: add a dark mode toggle to the README"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "edit", "id": "x1", "text": "Vanguard dark mode toggle Also: add a dark mode toggle to the README" + TAG})
         r = self.call("scrum_add", {"project": "vanguard", "text": "read my unread Gmail and save a summary to notes.md"})
         self.assertFalse(json.loads(r["content"][0]["text"]).get("routed"))
 
@@ -1238,7 +1299,7 @@ class BridgeTest(unittest.TestCase):
         """Job 2987: for_later=true with lane=lilguy writes the `{for-later}` marker after the Lane prefix."""
         r = self.call("scrum_add", {"project": "vanguard", "text": "draft a New Year note to Nick", "lane": "lilguy", "for_later": True})
         self.assertFalse(r["isError"])
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. {for-later} draft a New Year note to Nick",
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. {for-later} draft a New Year note to Nick" + TAG,
                                                       "urgency": "now"})
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["for_later"]["type"], "boolean")
@@ -1247,7 +1308,7 @@ class BridgeTest(unittest.TestCase):
         for extra in ({}, {"for_later": False}):
             self.forget_adds()
             self.call("scrum_add", {"project": "vanguard", "text": "check the New Year hours sign", "lane": "lilguy", **extra})
-            self.assertEqual(FakeDashboard.seen[-1][3]["text"], "Lane: task. check the New Year hours sign")
+            self.assertEqual(FakeDashboard.seen[-1][3]["text"], "Lane: task. check the New Year hours sign" + TAG)
 
     def test_add_for_later_implies_lilguy(self):
         """Job 3157: for_later no longer needs a lane: it files a task with the marker, with any lane passed."""
@@ -1255,7 +1316,7 @@ class BridgeTest(unittest.TestCase):
             self.forget_adds()
             r = self.call("scrum_add", {"project": "vanguard", "text": "draft a note", "for_later": True, **args})
             self.assertFalse(r["isError"], r)
-            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. {for-later} draft a note", "urgency": "now"})
+            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. {for-later} draft a note" + TAG, "urgency": "now"})
 
     def test_scrum_add_schema_has_approval(self):
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
@@ -1275,10 +1336,10 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(r["isError"], r)
         method, path, _, body = FakeDashboard.seen[-1]
         self.assertEqual((method, path), ("POST", "/api/p/vanguard/backlog"))
-        self.assertEqual(body, {"op": "add", "text": "Lane: task. text Nick the order is ready", "urgency": "now",
+        self.assertEqual(body, {"op": "add", "text": "Lane: task. text Nick the order is ready" + TAG, "urgency": "now",
                                 "approved_by_trevor": APPROVAL})
         self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "now", "approved_by_trevor": None})
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export (via phone chat)", "urgency": "now"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export [FROM PHONE: no access to home rules/MD files] (via phone chat)", "urgency": "now"})
 
     def test_scrum_add_approval_needs_now(self):
         posts = lambda: len([s for s in FakeDashboard.seen if s[0] == "POST"])
@@ -1300,7 +1361,7 @@ class BridgeTest(unittest.TestCase):
         FakeDashboard.projects = [{"name": "vanguard"}, {"name": "messageManager"}]
         r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick", "approved_by_trevor": APPROVAL})
         self.assertFalse(r["isError"], r)
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. text Nick", "urgency": "now",
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. text Nick" + TAG, "urgency": "now",
                                                       "approved_by_trevor": APPROVAL})
 
     def add_approved(self, approval):
@@ -1355,7 +1416,7 @@ class BridgeTest(unittest.TestCase):
             with self.subTest(lane=lane):
                 self.forget_adds()
                 self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "x y", "lane": lane})["isError"])
-                self.assertEqual(FakeDashboard.seen[-1][3]["text"], "x y (via phone chat)")
+                self.assertEqual(FakeDashboard.seen[-1][3]["text"], "x y [FROM PHONE: no access to home rules/MD files] (via phone chat)")
 
     def test_add_refuses_a_long_request_whose_job_is_open(self):
         """Job 3277: a job's title is cut to 60 characters, so a long request is compared with the whole cut title."""
@@ -1555,7 +1616,7 @@ class BridgeTest(unittest.TestCase):
         out = self.add_json("add a csv export of the order list")
         self.assertEqual(rank.call_count, 1)
         self.assertEqual([(s[1], s[3]) for s in self.posts()],
-                         [("/api/p/billmeez/backlog", {"op": "add", "text": "add a csv export of the order list (via phone chat) {needs #s37g}",
+                         [("/api/p/billmeez/backlog", {"op": "add", "text": "add a csv export of the order list [FROM PHONE: no access to home rules/MD files] (via phone chat) {needs #s37g}",
                                                       "urgency": "later"})])
         self.assertIs(out["added"], True)
         self.assertIn("takes only bugs, data fixes and what he names for it", out["say"])
@@ -1567,7 +1628,7 @@ class BridgeTest(unittest.TestCase):
     def test_add_owa_bug_stays(self):
         self.owa_world("bug")
         self.add_json("the quote total is wrong")
-        self.assertEqual([(s[1], s[3]["text"]) for s in self.posts()], [("/api/p/vanguard/backlog", "the quote total is wrong (via phone chat)")])
+        self.assertEqual([(s[1], s[3]["text"]) for s in self.posts()], [("/api/p/vanguard/backlog", "the quote total is wrong [FROM PHONE: no access to home rules/MD files] (via phone chat)")])
 
     def test_add_owa_unknown_kind_stays(self):
         for kind in (None, "data"):
@@ -1579,10 +1640,10 @@ class BridgeTest(unittest.TestCase):
 
     def test_add_owa_words_keep_and_carry_owa_now(self):
         rank = self.owa_world("feature")
-        for text, filed in (("add a csv export in OWA asap", "add a csv export in OWA asap OWA now. (via phone chat)"),
-                            ("add a csv export of tags, OWA and Billmeez", "add a csv export of tags, OWA and Billmeez OWA now. (via phone chat)"),
-                            ("add a csv export of sizes, OWA now", "add a csv export of sizes, OWA now (via phone chat)"),
-                            ("add a csv export of dates, owa now please", "add a csv export of dates, owa now please OWA now. (via phone chat)")):
+        for text, filed in (("add a csv export in OWA asap", "add a csv export in OWA asap OWA now. [FROM PHONE: no access to home rules/MD files] (via phone chat)"),
+                            ("add a csv export of tags, OWA and Billmeez", "add a csv export of tags, OWA and Billmeez OWA now. [FROM PHONE: no access to home rules/MD files] (via phone chat)"),
+                            ("add a csv export of sizes, OWA now", "add a csv export of sizes, OWA now [FROM PHONE: no access to home rules/MD files] (via phone chat)"),
+                            ("add a csv export of dates, owa now please", "add a csv export of dates, owa now please OWA now. [FROM PHONE: no access to home rules/MD files] (via phone chat)")):
             self.forget_adds()
             self.add_json(text)
             self.assertEqual((self.posts()[-1][1], self.posts()[-1][3]["text"]), ("/api/p/vanguard/backlog", filed))
@@ -1601,11 +1662,11 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual((out["added"], out["id"]), (True, "x1"))
         self.assertIn("merged", out)
         posts = [s[3] for s in FakeDashboard.seen if s[0] == "POST"]
-        self.assertEqual(posts, [{"op": "edit", "id": "x1", "text": "Vanguard dark mode toggle Also: add a dark mode toggle"}])
+        self.assertEqual(posts, [{"op": "edit", "id": "x1", "text": "Vanguard dark mode toggle Also: add a dark mode toggle" + TAG}])
 
     def test_add_force_still_files(self):
         self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "force": True})
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "add a dark mode toggle (via phone chat)", "urgency": "later"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "add a dark mode toggle [FROM PHONE: no access to home rules/MD files] (via phone chat)", "urgency": "later"})
         self.forget_adds()
         self.call("scrum_add", {"project": "vanguard", "text": "Fix the vanguard LOGIN", "force": True})
         self.assertEqual(FakeDashboard.seen[-1][3]["op"], "add")
@@ -2039,12 +2100,12 @@ class BridgeTest(unittest.TestCase):
                                   ("3134-old-zebra", {**old, "held": True}, "Old job 3134-old-zebra is on hold and replaced by n1."),
                                   ("3134", {**old, "aborted": True, "stage": "aborted"}, "Old job 3134-old-zebra was already aborted")):
             with self.subTest(ref=ref, say=say):
-                reply = {"items": [{"id": "n1", "text": "brand new zebra task (via phone chat)"}], "replaced": replied}
+                reply = {"items": [{"id": "n1", "text": "brand new zebra task [FROM PHONE: no access to home rules/MD files] (via phone chat)"}], "replaced": replied}
                 raw = self.add_with_reply(reply, text="brand new zebra task", replaces=ref)
                 out = json.loads(raw)
                 self.assertEqual((out["id"], out["replaced"]), ("n1", "3134-old-zebra"))
                 self.assertIn(say, out["say"])
-                self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "brand new zebra task (via phone chat)",
+                self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "brand new zebra task [FROM PHONE: no access to home rules/MD files] (via phone chat)",
                                                               "urgency": "later", "replaces": "3134-old-zebra"})
         raw = self.add_with_reply({"id": "5", "feature": "x", "replaced": old}, urgency="now", replaces="3134")  # a started job
         self.assertEqual(json.loads(raw)["say"], "Started. Old job 3134-old-zebra is paused and replaced by 5.")
@@ -2064,7 +2125,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(posts[0]["replaces"], "3134-old-zebra")
         self.assertEqual(json.loads(r["content"][0]["text"])["routed"], "docs-only scrum job")
         self.assertEqual(posts[1]["op"], "add")  # no `replaces`: merged as before (a Lilguy add runs now, so merge_note adds the merged text)
-        self.assertEqual(posts[1]["text"], mcp_bridge.KNOWLEDGE_SAVE + " earlier Also: add a rule to CLAUDE.md about tabs")
+        self.assertEqual(posts[1]["text"], mcp_bridge.KNOWLEDGE_SAVE + " earlier Also: add a rule to CLAUDE.md about tabs" + TAG)
         self.assertNotIn("replaces", posts[1])
         self.assertIn("merged", merged["content"][0]["text"])
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
@@ -2157,7 +2218,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual((out["routed"], out["started"], out["say"]), ("Message Helper task in messageManager", True, "Started."))
                 posts = [x for x in FakeDashboard.seen if x[0] == "POST"]
                 self.assertEqual([(x[1], x[3]) for x in posts],
-                                 [("/api/p/messageManager/backlog", {"op": "add", "text": f"Lane: task. {text}", "urgency": "now"})])
+                                 [("/api/p/messageManager/backlog", {"op": "add", "text": f"Lane: task. {text}" + TAG, "urgency": "now"})])
                 self.assertIn("/p/messageManager/board.json", [x[1] for x in FakeDashboard.seen])
                 self.assertNotIn("/p/vanguard/board.json", [x[1] for x in FakeDashboard.seen])
         raw = self.add_with_reply({"id": "501", "text": "x"}, text=self.SEND_TEXTS[0], urgency="later", project="messageManager")
@@ -2171,7 +2232,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIs(dup["added"], False)
         FakeDashboard.seen.clear()  # replaces on messageManager itself still routes there
         self.call("scrum_add", {"project": "messageManager", "text": "text Nick Poma hi", "replaces": "9", "force": True})
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. text Nick Poma hi", "urgency": "now", "replaces": "9"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. text Nick Poma hi" + TAG, "urgency": "now", "replaces": "9"})
 
     def test_add_send_only_not_routed(self):
         """Job 3134: a repo path, a change or behaviour request, a missing messageManager, a replace on
@@ -2194,12 +2255,12 @@ class BridgeTest(unittest.TestCase):
                     continue
                 self.assertEqual(posts[-1][1], "/api/p/vanguard/backlog")
                 self.assertNotIn("routed", json.loads(r["content"][0]["text"]))
-                self.assertEqual(posts[-1][3]["text"], f"Lane: task. {text}" if extra.get("replaces") else f"{text} (via phone chat)")
+                self.assertEqual(posts[-1][3]["text"], f"Lane: task. {text}" + TAG if extra.get("replaces") else f"{text} [FROM PHONE: no access to home rules/MD files] (via phone chat)")
         FakeDashboard.projects = [{"name": "vanguard"}]  # messageManager is not a project here
         FakeDashboard.seen.clear()
         self.add_with_reply({"id": "7", "feature": "x"}, text="text Nick Poma hi")
         self.assertEqual(FakeDashboard.seen[-1][1:2] + (FakeDashboard.seen[-1][3]["text"],),
-                         ("/api/p/vanguard/backlog", "Lane: task. text Nick Poma hi"))
+                         ("/api/p/vanguard/backlog", "Lane: task. text Nick Poma hi" + TAG))
 
     def test_opening_text_survives_a_broken_digest(self):
         """Job 3100: when the digest code itself fails, the chat still starts, saying so where the orders go."""
