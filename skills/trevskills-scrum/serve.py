@@ -12108,6 +12108,7 @@ def set_free_reset(account, expires_at):
         board._write_json(path, data, indent=None)
     with MACHINE_LOCK:
         MACHINE_CACHE.clear()
+    clear_machine_usage()
     now = time.time()
     if end is not None:
         cut_free_reset_holds(account, now)
@@ -12757,7 +12758,7 @@ def machine_status():
             "free_disk_gb": r(timed("free_disk_gb", board.free_disk_gb, HERE)), "min_free_ram_pct": board.MIN_FREE_RAM_PCT,
             "max_swap_pct": board.MAX_SWAP_PCT, "min_free_disk_gb": board.MIN_FREE_DISK_GB,
             "verdict": timed("machine_ok", board.machine_ok, HERE, claim=True),
-            "usage": timed("machine_usage", machine_usage, now), "cooldown": timed("cooling_down", board.cooling_down),
+            "usage": timed("machine_usage", cached_machine_usage, now), "cooldown": timed("cooling_down", board.cooling_down),
             "eta_at": COOLDOWN_ETA.get(None), "sessions": timed("live_sessions", board.live_sessions),
             "cpu_busy_pct": r(timed("cpu_busy_pct", board.cpu_busy_pct)),
             "max_cpu_busy_pct": board.MAX_CPU_BUSY_PCT, "cpu_load_pct": cpu,
@@ -12775,7 +12776,60 @@ def machine_status():
             **({"limits": mac_limits} if mac_limits else {})})
 
 
-def machine_usage(now):
+MACHINE_USAGE_TTL = 15  # seconds between background machine_usage reads (0: every call reads inline); /api/machine never waits on one
+MACHINE_USAGE_LOCK = threading.Lock()
+MACHINE_USAGE = {"at": None, "busy": False, "value": None, "gen": 0}  # at: time.monotonic() the last read ended; gen: bumped by a clear
+
+
+def refresh_machine_usage(gen):
+    """cached_machine_usage's background read: stores machine_usage() unless a clear (gen changed) came during it, and
+    names the slowest per-account read on stderr when it took 2 s or more."""
+    calls, value = [], None
+    began = time.monotonic()
+    try:
+        value = machine_usage(time.time(), step_timer(calls, "machine"))
+    except Exception:  # noqa: BLE001 - a failed read keeps the last value until the next refresh, and says so
+        print(f"machine_usage refresh failed: {traceback.format_exc()}", file=sys.stderr, flush=True)
+    finally:
+        with MACHINE_USAGE_LOCK:
+            if MACHINE_USAGE["gen"] == gen:
+                MACHINE_USAGE.update(at=time.monotonic(), busy=False, **({} if value is None else {"value": value}))
+            else:
+                MACHINE_USAGE["busy"] = False
+        if calls and time.monotonic() - began >= 2:
+            _, name, secs, _ = max(calls, key=lambda c: c[2])
+            print(f"machine_usage refresh slow: {time.monotonic() - began:.1f}s, slowest {name} {secs:.1f}s", file=sys.stderr, flush=True)
+
+
+def clear_machine_usage():
+    """Drops the cached machine_usage (set_free_reset), so the next read is inline and shows the new value."""
+    with MACHINE_USAGE_LOCK:
+        MACHINE_USAGE.update(at=None, value=None, busy=False, gen=MACHINE_USAGE["gen"] + 1)
+
+
+def cached_machine_usage(now):
+    """machine_status's "usage" (job 3350): the first call (or the first after clear_machine_usage) reads machine_usage
+    inline, then the last value is returned and one background refresh_machine_usage starts when it is MACHINE_USAGE_TTL
+    old or more, so a poll never waits on the per-account reads. The inline read's calls are timed into the GET's
+    SLOW_CALLS, as are the refresh's on stderr."""
+    if MACHINE_USAGE_TTL <= 0:
+        return machine_usage(now, request_timer("machine"))
+    with MACHINE_USAGE_LOCK:
+        e = MACHINE_USAGE
+        if e["at"] is not None:
+            if time.monotonic() - e["at"] >= MACHINE_USAGE_TTL and not e["busy"]:
+                e["busy"] = True
+                threading.Thread(target=refresh_machine_usage, args=(e["gen"],), daemon=True).start()
+            return e["value"]
+        gen = e["gen"]
+    value = machine_usage(now, request_timer("machine"))
+    with MACHINE_USAGE_LOCK:
+        if MACHINE_USAGE["gen"] == gen:
+            MACHINE_USAGE.update(at=time.monotonic(), value=value)
+    return value
+
+
+def machine_usage(now, timed=None):
     """The meter's usage segment: one weekly reading per board.accounts() account, {"name", "seven_day_pct",
     "resets_at", "as_of", "stale", "max_pct", "free_reset_at", "pace_pct", "hours_left"} (claude_usage's weekly %, whatever its age; as_of its written_at, stale when
     older than USAGE_STALE_SECS; fable_account is the account whose dir holds usage_path(), else "main"; max_pct, where its red starts, is its 7d
@@ -12783,8 +12837,9 @@ def machine_usage(now):
     pace_pct is board.elapsed_pct of its weekly reset, the share of its week already gone, and hours_left the hours to that reset, both None with no
     weekly reset or one already past, job 3129), then board.pick_account's claims cap, board.fable_state and the later reset
     of a held window, which need usage.json under USAGE_STALE_SECS old (else null, "unknown", null). "unknown" when no
-    account has a weekly reading."""
-    accounts = [{"name": a.name, "seven_day_pct": (u := claude_usage(now, a.name))["weekly"],
+    account has a weekly reading. `timed` (step_timer's) times each account's claude_usage and the later reads."""
+    timed = timed or (lambda _name, fn, *a, **kw: fn(*a, **kw))
+    accounts = [{"name": a.name, "seven_day_pct": (u := timed(f"claude_usage.{a.name}", claude_usage, now, a.name))["weekly"],
                  "resets_at": u["weekly_resets_at"], "as_of": u["as_of"],
                  "stale": board.is_num(u["as_of"]) and now - u["as_of"] > board.USAGE_STALE_SECS,
                  "max_pct": 100 if board.effective_reset(a.name, u["weekly_resets_at"], now) != u["weekly_resets_at"]
@@ -12795,8 +12850,8 @@ def machine_usage(now):
                 for a in board.accounts()]
     if all(a["seven_day_pct"] is None for a in accounts):
         return "unknown"
-    usage = board.read_usage() or {}
-    allow = board.pick_account(now)[1]  # job 1184: the real claims cap, None while the primary has room; stale holds stay hidden
+    usage = timed("read_usage", board.read_usage) or {}
+    allow = timed("pick_account", board.pick_account, now)[1]  # job 1184: the real claims cap, None while the primary has room; stale holds stay hidden
     held = [w["resets_at"] for _, _, w in board.held_windows(usage, now)] if allow is not None else []
     return {"accounts": accounts, "allowance": None if allow is None else int(allow),
             "fable": board.fable_state(usage, now), "hold_until": max(held) if held else None,
