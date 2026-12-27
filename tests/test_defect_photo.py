@@ -131,7 +131,7 @@ class DefectPhotoTest(unittest.TestCase):
         self.assertEqual(self.saved_files(), [])
 
         with unittest.mock.patch.object(defect_photo.shutil, "copyfile",
-                                        lambda source, target: Path(target).write_bytes(b"short")):
+                                        lambda source, target: Path(target).write_bytes(b"no")):
             self.refused("copy failed")
         self.assertEqual(self.saved_files(), [])
 
