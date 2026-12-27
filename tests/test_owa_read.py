@@ -29,7 +29,7 @@ const run = async (sql) => {
   }
   return (hit && hit.rows) || [];
 };
-const tx = { $executeRawUnsafe: run, $queryRawUnsafe: run, order: { findMany: () => run("order.findMany") } };
+const tx = { $executeRawUnsafe: run, $queryRawUnsafe: run, order: { findMany: (q) => run("order.findMany " + JSON.stringify(q.where)) } };
 exports.PrismaClient = class {
   constructor(options) { log("url " + options.datasources.db.url); }
   async $transaction(work) {
@@ -327,7 +327,11 @@ class QueryTest(Base):
         self.assertEqual(self.statements(), ["BEGIN", "SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = '10s'",
                                              "SET LOCAL ROLE claude_read", "ROLLBACK"] * 2)
         self.assertIn("1. Jane Doe", owa_read.top_customers({}))
-        self.assertEqual(self.statements()[10:], ["BEGIN", "SET TRANSACTION READ ONLY", "order.findMany", "COMMIT"])
+        self.assertEqual(self.statements()[10:], ["BEGIN", "SET TRANSACTION READ ONLY", 'order.findMany {"stateId":{"in":[3,4,5,6]}}', "COMMIT"])
+        self.fake_db({"match": "SET LOCAL ROLE", "crash": "socket closed"})  # a lost connection is not a missing setup
+        said = self.refused(owa_read.query, "SELECT 1")
+        self.assertIn("socket closed", said)
+        self.assertNotIn("not set up", said)
 
     def test_owa_query_redacts_and_caps(self):
         self.db_rows(json.dumps({"a": DB_URL, "b": {"apiKey": "abcdef123"}, "c": "x" * 501, "d": "y" * 500,
@@ -360,6 +364,8 @@ class QueryTest(Base):
         self.assertEqual(owa_read.query("SELECT 1").split("\n")[1:],
                          ["n | d | t | j | z | b",
                           '1. 9007199254740993 | 1234.50 | 2026-12-01T08:00:00 | {"a": [1, 2.5]} | null | true'])
+        self.db_rows('{"n":' + "9" * 5000 + ',"s":"\\ud800!"}')  # past Python's digit limit; half a character
+        self.assertEqual(owa_read.query("SELECT 1").split("\n")[2], "1. " + "9" * 494 + " (cut) | ?!")
         self.db_rows('{"id":1,"id":2}')  # two columns of one name: neither is lost
         self.assertEqual(owa_read.query("SELECT 1").split("\n")[1:], ["id | id (2)", "1. 1 | 2"])
         self.db_rows()
@@ -451,6 +457,15 @@ class SetupTest(Base):
                      '"_prisma_migrations": the whole table',
                      '"staff": totpSecretEnc, Credential, mySalt, valueHash, session_state'):
             self.assertIn(left, out)
+        with self.assertRaises(SystemExit):
+            self.main("--check-top", "--dry-run")
+        self.rows(columns=[{"table": "User", "column": "id", "type": "text"}])  # fixture rows: only the dry run
+        self.assertIn('GRANT SELECT ("id") ON public."User" TO claude_read;', self.main("--setup", "--dry-run")[1])
+        self.assertIn("only takes --dry-run", self.main("--setup")[2])
+        os.environ["SCRUM_OWA_READ_LOOKUP"] += " --rows ''"  # blank fixture rows never mean the real database
+        del os.environ["SCRUM_OWA_READ_ROWS"]
+        self.assertIn("JSON", self.main("--setup")[2])
+        self.assertEqual(self.statements(), ran)
 
     def test_setup_twice_emits_the_same_statements(self):
         self.setup_db()

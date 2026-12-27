@@ -34,7 +34,6 @@ ROWS_MAX = 200
 VALUE_MAX = 500
 REPLY_MAX = 40000
 ERROR_MAX = 1000
-REDACT_MAX = 20000  # characters of one value the redaction patterns read
 CENT = Decimal("0.01")
 
 
@@ -116,9 +115,7 @@ def _value(value):
     if isinstance(value, (dict, list)):
         value = json.dumps(value, default=float, ensure_ascii=False)
     raw = str(value).encode("utf-8", "replace").decode()  # a lone surrogate cannot be sent
-    text = " ".join(_redact(raw[:REDACT_MAX]).split())
-    if len(raw) > REDACT_MAX and len(text) <= VALUE_MAX:
-        return "[redacted]"  # nearly all of it was secret, and its last secret may be cut in half
+    text = " ".join(_redact(raw).split())
     return text if len(text) <= VALUE_MAX else text[:VALUE_MAX - 6] + " (cut)"
 
 
@@ -160,8 +157,6 @@ def _number(args, name, low, high, whole=True):
         return None
     kind = "a whole number" if whole else "a number"
     wrong = OwaReadError(f"{name} must be {kind} from {low} to {high:,}, not {value!r}.")
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise wrong
     try:
         number = Decimal(str(value).strip())
     except InvalidOperation:

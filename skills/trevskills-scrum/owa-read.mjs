@@ -157,7 +157,7 @@ const MODES = {
 };
 
 function fixture(rows, args) {
-  if (args.mode === "orders") return { orders: (rows.orders ?? []).filter((o) => ORDER_STATES.includes(o.stateId)) };
+  if (args.mode === "orders") return { orders: rows.orders ?? [] };
   if (args.mode === "schema") return { columns: rows.columns ?? [] };
   if (args.mode === "query") return { rows: (rows.rows ?? []).slice(0, ROW_LIMIT).map((r) => JSON.stringify(r)) };
   if (!args.dryRun) throw new Error("--setup changes a real database, so with --rows it only takes --dry-run");
