@@ -295,7 +295,7 @@ def top_customers(args):
         rows.append(f"{n}. {_value(g['name'])}{f', {_value(company)}' if company else ''}: "
                     f"{_count(g['orders'], 'order')}, ${g['total']:,.2f}, last order {g['last']}, "
                     f"{g['difficulty']}{_opt_outs(g, business)}")
-    return _fit(head, rows, "Narrow it with a filter or a smaller limit.")
+    return _fit(head, rows[:ROWS_MAX], "Narrow it with a filter or a smaller limit.", len(rows) > ROWS_MAX)
 
 
 # --- owa_query's SQL check ---
@@ -307,11 +307,12 @@ TOKEN = re.compile(r"""(?P<space>[ \t\r\n]+)|(?P<comment>--|/\*)|(?P<string>'(?:
 WRITES = set("insert update delete merge drop alter create truncate grant revoke copy set reset into lock call do "
              "execute prepare".split())
 LOCKS = {"update", "share", "no", "key"}
-# Words that stand before a parenthesis without calling anything, and types that take a length.
+# Words that stand before a parenthesis without calling anything, and types that take a length. Only types Postgres keeps
+# as keywords: bpchar(...) and timestamptz(...) are real function calls, and bpchar can pad a value to any length.
 BEFORE_PAREN = set("""select distinct on from join lateral using where and or not in any some all exists between symmetric
     like ilike similar is as over filter group by having order limit offset union intersect except values case when then
     else row array cast sets rollup cube within materialized zone
-    numeric decimal varchar char character varying bpchar timestamp timestamptz time bit""".split())
+    numeric decimal varchar char character varying timestamp time bit""".split())
 # Read-only functions that cannot build a huge value from a short query (no repeat, lpad, rpad, format), read a setting
 # or a file, wait, or run text as SQL.
 FUNCTIONS = set("""count sum avg min max stddev stddev_pop stddev_samp variance var_pop var_samp corr mode percentile_cont

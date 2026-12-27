@@ -241,6 +241,15 @@ class TopCustomersTest(Base):
         self.assertIn("left out", text.splitlines()[-1])
         self.assertNotIn("N" * 501, text)
         self.assertNotIn("hunter2", text)
+        # ties past the limit are kept, but never past 200 rows
+        tied = [order(i, user(f"u{i}", "Tie", f"{i:03}"), 5) for i in range(201)]
+        for sort in ("orders", "total"):
+            with self.subTest(sort):
+                rows = self.top(tied, sort=sort)[1]
+                self.assertEqual((len(rows), rows[199].split(":")[0]), (201, "200. Tie 199"))
+                self.assertIn("More rows were left out: only the first 200 are shown.", rows[200])
+        rows = self.top(tied[:200])[1]
+        self.assertEqual((len(rows), rows[-1].split(":")[0]), (200, "200. Tie 199"))
 
 
 class CheckSqlTest(Base):
@@ -297,6 +306,8 @@ class CheckSqlTest(Base):
             ('pg_catalog . "repeat" (\'x\', 9)', "repeat"), ("public.lower('x')", "lower"), ("public.values(1)", "values"), ('"LOWER"(\'x\')', "LOWER"),
             ('"select"(1)', "select"), ("lpad('x', 1000000000)", "lpad"), ("current_setting('x')", "current_setting"),
             ("lower\u00a0(1)", "lower"), ("nope(1)", "nope"),
+            # type names that are also plain functions, unlike char, varchar and numeric
+            ("bpchar('a', 100000000, true)", "bpchar"), ("timestamptz(now(), 3)", "timestamptz"),
             # one-argument functions Postgres also calls as value.name
             ("(5).pg_sleep", "pg_sleep"), ("(5).anything", "anything"), ("(ARRAY[5])[1].anything", "anything"),
             ("x.pg_sleep FROM unnest(ARRAY[5]) AS x", "pg_sleep"), ('x."pg_sleep" FROM unnest(ARRAY[5]) AS x', "pg_sleep"),
