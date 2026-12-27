@@ -18543,6 +18543,9 @@ class HogAlertTest(unittest.TestCase):
     def test_reportcrash_names_the_most_crashed_program(self):
         for n in range(3):
             self.report(f"JetsamEvent-2026-12-25-12000{n}.ips")
+        for n in range(4):  # CPU and disk write reports, not crashes
+            self.report(f"rm_2026-12-25-12000{n}_MacBook-Air-2.diag")
+            self.report(f"pnpm-2026-12-25-12000{n}.diag")
         self.report("node-2026-12-25-120000.ips")
         self.report("Spotify Helper (Renderer)-2026-12-25-120001.ips")
         self.report("Spotify Helper (Renderer)-2026-12-25-120002.000.ips")

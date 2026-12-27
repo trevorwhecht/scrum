@@ -13951,7 +13951,7 @@ def crashing_program() -> str | None:
     counts = collections.Counter()
     try:
         for entry in os.scandir(DIAG_REPORTS):
-            m = re.match(r"(.+?)[-_]\d{4}-\d{2}-\d{2}.*\.ips$", entry.name)
+            m = re.match(r"(.+?)-\d{4}-\d{2}-\d{2}.*\.ips$", entry.name)
             if m and m[1] != "JetsamEvent" and time.time() - entry.stat().st_mtime <= 3600:
                 counts[m[1]] += 1
     except OSError:
