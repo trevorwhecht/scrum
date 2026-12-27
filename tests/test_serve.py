@@ -5128,6 +5128,53 @@ class ServeTest(unittest.TestCase):
         for i in ids:
             self.assertIn("free RAM 5%", jobs[i]["resumeRefusal"])
 
+    def shared_reading(self, why, age):
+        """Install the shared board machine reading (job 3375) `age` seconds old, TTL 15, and restore both after the test."""
+        s = self.serve
+        self.addCleanup(setattr, s, "BOARD_MACHINE_TTL", s.BOARD_MACHINE_TTL)
+        self.addCleanup(lambda saved=dict(s.BOARD_MACHINE): (s.BOARD_MACHINE.clear(), s.BOARD_MACHINE.update(saved)))
+        s.BOARD_MACHINE_TTL = 15
+        s.BOARD_MACHINE.clear()
+        s.BOARD_MACHINE.update(at=time.monotonic() - age, memo={(True, False): why, (False, False): why}, refreshing=False)
+
+    def test_board_build_with_an_older_shared_reading_never_waits_on_machine_ok(self):
+        """job 3375: a board build whose shared reading is older than the TTL returns while board.machine_ok is blocked,
+        its paused job gets the older reading's refusal, and the background refresh then replaces the reading."""
+        b = self.serve.board
+        paused = b.cmd_new(self.root, "Paused older reading")
+        self.addCleanup(self.edit_job, paused, stage="aborted")
+        self.edit_job(paused, stage="build", paused=True)
+        self.shared_reading("free RAM 5%", age=60)
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked(*a, **kw):
+            entered.set()
+            release.wait(60)
+            return "free RAM 70%"
+
+        self.addCleanup(release.set)
+        with mock.patch.object(b, "machine_ok", side_effect=blocked):
+            result = []
+            t = threading.Thread(target=lambda: result.append(self.serve.board_with_activity(self.root, "repo")), daemon=True)
+            t.start()
+            t.join(30)
+            self.assertFalse(t.is_alive(), "the board build waited on the blocked board.machine_ok")
+            jobs = {j["id"]: j for j in result[0]["jobs"]}
+            self.assertIn("free RAM 5%", jobs[paused]["resumeRefusal"])
+            self.assertTrue(entered.wait(30), "the background refresh never read the machine")
+            release.set()
+            self.assertTrue(self.wait_for(lambda: self.serve.BOARD_MACHINE["memo"].get((True, False)) == "free RAM 70%"))
+
+    def test_resume_post_reads_machine_ok_directly_not_the_shared_reading(self):
+        """job 3375: the Resume POST gate calls board.machine_ok itself, ignoring a fresh shared reading that refuses."""
+        paused = self.paused_job("Resume ignores shared reading")
+        self.addCleanup(self.serve.board.cmd_abort, self.root, paused, False)
+        self.shared_reading("free RAM 5%", age=0)
+        with mock.patch.object(self.serve.board, "machine_ok", return_value=None) as ok, \
+                mock.patch.object(self.serve, "spawn"):
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{paused}/resume", {}), (202, {"id": paused, "action": "resume"}))
+        self.assertGreaterEqual(ok.call_count, 1)
+
     def test_board_with_activity_reads_ps_once_across_manual_and_queued_jobs(self):
         """job 3116: a manual paused job and a paused job with play_queued (no play_queued_manual) need two machine_ok
         keys; with the real machine_ok, one board build still reads the SCRUM_PS file once, and both get no refusal."""
