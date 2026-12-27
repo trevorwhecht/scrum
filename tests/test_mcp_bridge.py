@@ -1045,6 +1045,30 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(self.filed(text), text + TAG)
                 pick.assert_not_called()
 
+    def test_routed_note_on_an_edit_board_is_kind_knowledge(self):
+        pick = self.edit_world("edit-vector")
+        ask = "add a line to docs/a.md saying X"
+        head = "Kind: knowledge Lane: simple \u2014 knowledge save. "
+        text = self.filed(ask)
+        self.assertEqual(text, head + ask + TAG)
+        pick.assert_not_called()
+        self.assertTrue(board.KNOWLEDGE_ITEM_RE.match(text))
+        self.assertIn("\nLane: simple \u2014 knowledge save.", board.feature_text(text))
+        listing = [{"text": text, "done": False, "id": "n7"}]
+        job = {"id": "7-x", "title": board.short_title(text), "stage": "building"}
+        with unittest.mock.patch.object(mcp_bridge, "call_dashboard", return_value=(200, listing)), \
+                unittest.mock.patch.object(mcp_bridge, "jobs_of", return_value=[job]):
+            self.assertEqual(mcp_bridge.open_note_item("vanguard")["id"], "n7")
+            self.assertEqual([d["kind"] for d in mcp_bridge.open_work("vanguard", ask)], ["job", "backlog"])
+
+    def test_merge_gives_an_older_open_note_the_knowledge_kind(self):
+        self.edit_world("edit-vector")
+        item = {"id": "n7", "text": "Lane: simple \u2014 knowledge save. A."}
+        with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value=item):
+            self.call("scrum_add", {"project": "vanguard", "text": "add a line to docs/b.md saying B", "urgency": "later"})
+        self.assertEqual(FakeDashboard.seen[-1][3]["text"],
+                         "Kind: knowledge Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B" + TAG)
+
     def test_merged_words_carry_one_tag(self):
         self.assertEqual(mcp_bridge.tagged("old (via phone chat) Also: new"), "old Also: new" + TAG)
         self.assertEqual(mcp_bridge.tagged(f"old{TAG} Also: new"), "old Also: new" + TAG)
