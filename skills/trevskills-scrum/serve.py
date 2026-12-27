@@ -14334,7 +14334,7 @@ def board_with_activity(root, project):
                 job["buildLockWait"] = True  # the dashboard's "Waiting for the build lock" line
             if job.get("stage") == "check" and job.get("worktree") and (wait := timed("e2e_wait_info", e2e_wait_info, job, time.time())):
                 job["e2eWait"] = wait  # the dashboard's "Waiting for the E2E queue" line
-            if not job.get("ram_hold") and timed("cpu_held", cpu_held, root, job, gate_memo):  # the dashboard's "Waiting for CPU 2h 10m" line
+            if job.get("play_queued") and not job.get("ram_hold") and timed("cpu_held", cpu_held, root, job, gate_memo):  # the dashboard's "Waiting for CPU 2h 10m" line
                 try:
                     job["cpuHeldSecs"] = max(0, int(time.time() - datetime.fromisoformat(job["play_queued"]).timestamp()))
                 except ValueError:
@@ -14362,8 +14362,14 @@ def board_with_activity(root, project):
     rec = timed("ui_sweep_record", ui_sweep_record, root)  # the same line's "UI sweep" part
     data["uiSweep"] = {k: rec.get(k) for k in ("at", "head", "result", "findings")} if rec else None
     if rec:  # open: the sweep's backlog items still open; 0 once all were retired, so a fail sweep is not red
-        data["uiSweep"]["open"] = sum(1 for i in timed("read_backlog", board.read_backlog, root)[1]
-                                      if not i["done"] and i["text"].startswith("UI sweep"))
+        key = file_key(root / "backlog.md")  # taken before the parse: a write during it is parsed again next build
+        hit = UI_SWEEP_OPEN_CACHE.get(str(root))
+        if hit and hit[0] == key:
+            data["uiSweep"]["open"] = hit[1]
+        else:
+            data["uiSweep"]["open"] = sum(1 for i in timed("read_backlog", board.read_backlog, root)[1]
+                                          if not i["done"] and i["text"].startswith("UI sweep"))
+            UI_SWEEP_OPEN_CACHE[str(root)] = (key, data["uiSweep"]["open"])
     data["autoOff"] = header.get("autoOff")  # the dashboard's "Auto continue off since" header line
     data["claimHold"] = timed("claim_hold_text", claim_hold_text, root)  # the dashboard's "New work held:" header line
     return data
@@ -14391,6 +14397,7 @@ def live_check_info(root: Path, job: dict) -> dict | None:
 
 
 BOARD_ACTIVITY_TTL = 3  # seconds a board.json response is reused; counted from when its compute finished
+UI_SWEEP_OPEN_CACHE = {}  # str(scrum root) -> (file_key of backlog.md, open UI sweep count); no lock, a race only parses twice
 BOARD_ACTIVITY_CACHE = {}  # str(scrum root) -> (file_key of board.json, time.monotonic() at, board_with_activity result)
 BOARD_ACTIVITY_LOCKS = {}  # str(scrum root) -> threading.Lock held while that root's board is computed
 BOARD_ACTIVITY_GUARD = threading.Lock()  # guards BOARD_ACTIVITY_LOCKS
