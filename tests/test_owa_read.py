@@ -471,6 +471,50 @@ GRANTS = ['GRANT SELECT ("id", "totalPrice") ON public."Order" TO claude_read',
           'GRANT SELECT ("id") ON public."odd""name" TO claude_read']
 
 
+class LookupsTest(Base):
+    """owa_customer, owa_order_detail and owa_recent_quotes: fixed SELECTs that go through the same checked read."""
+
+    def sql(self, call, args):
+        self.fake_db({"match": "SELECT row_to_json", "rows": [{"r": '{"n":1}'}]})
+        (self.owa / "plan.json.log").unlink(missing_ok=True)
+        self.assertEqual(call(args), "1 row. Times are UTC.\nn\n1. 1" + ("\nState ids: " + self.states
+                                                                         if call is owa_read.recent_quotes else ""))
+        return next(s for s in self.statements() if isinstance(s, str) and "row_to_json" in s)
+
+    states = "0 archived, 1 Needs Review, 2 Awaiting Payment, 3 Print Ready, 4 Pick Up Ready, 5 Payment Needed, 6 completed."
+
+    def test_customer_matches_name_or_company_with_the_word_quoted(self):
+        sql = self.sql(owa_read.customer, {"name": "  O'Brien   Co "})
+        self.assertIn("ILIKE '%' || 'O''Brien Co' || '%'", sql)
+        self.assertIn('u."companyName" ILIKE', sql)
+        self.assertIn("LIMIT 10", sql)
+        self.assertNotIn("email", sql.lower())
+
+    def test_customer_refuses_bad_names(self):
+        for bad in (None, "", "   ", 5, "a" * 101, "a\\", "100%", "a_b", "a\x00b"):
+            with self.subTest(bad=bad):
+                self.assertIn("name must be", self.refused(owa_read.customer, {"name": bad}))
+        self.assertEqual(self.statements(), [])
+
+    def test_order_detail_by_number(self):
+        sql = self.sql(owa_read.order_detail, {"order": "557"})
+        self.assertIn('WHERE o."id" = 557', sql)
+        for bad in (None, "", 0, -1, 1.5, "x", 2 ** 31):
+            with self.subTest(bad=bad):
+                self.assertIn("order must be", self.refused(owa_read.order_detail, {"order": bad}))
+
+    def test_recent_quotes_limit_and_state(self):
+        sql = self.sql(owa_read.recent_quotes, {})
+        self.assertTrue(sql.endswith("ORDER BY o.\"createdAt\" DESC, o.\"id\" DESC LIMIT 10\n) AS q LIMIT 201"))
+        self.assertNotIn("WHERE", sql)
+        sql = self.sql(owa_read.recent_quotes, {"limit": 50, "state": 0})
+        self.assertIn('WHERE o."stateId" = 0 ORDER BY', sql)
+        self.assertIn("LIMIT 50\n", sql)
+        for args in ({"limit": 0}, {"limit": 51}, {"state": 7}, {"state": -1}, {"state": "1; DROP"}):
+            with self.subTest(args=args):
+                self.assertIn("must be a whole number", self.refused(owa_read.recent_quotes, args))
+
+
 class SetupTest(Base):
     def setup_db(self, readable=(), password=None, user_id=None):
         """A database with COLUMNS where, after the grants, `readable` withheld columns still read."""

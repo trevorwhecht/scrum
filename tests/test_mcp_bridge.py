@@ -517,7 +517,10 @@ class BridgeTest(unittest.TestCase):
         cases = [("owa_top_customers", "top_customers", {}, ({},)),
                  ("owa_top_customers", "top_customers", everything, (everything,)),
                  ("owa_schema", "schema", {}, (None,)), ("owa_schema", "schema", {"table": "User"}, ("User",)),
-                 ("owa_query", "query", {"sql": "SELECT 1"}, ("SELECT 1",))]
+                 ("owa_query", "query", {"sql": "SELECT 1"}, ("SELECT 1",)),
+                 ("owa_customer", "customer", {"name": "Jane"}, ({"name": "Jane"},)),
+                 ("owa_order_detail", "order_detail", {"order": 12}, ({"order": 12},)),
+                 ("owa_recent_quotes", "recent_quotes", {"limit": 5, "state": 1}, ({"limit": 5, "state": 1},))]
         for action, function, params, given in cases:
             for answer, is_error in (("the answer", False), (owa_read.OwaReadError("the reason"), True)):
                 with self.subTest(action, params=params, is_error=is_error):
@@ -2971,7 +2974,8 @@ class BridgeTest(unittest.TestCase):
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
                        "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
                        "sessions_read", "sessions_search", "botwork_needs", "owa_orders", "photos_search", "photos_view",
-                       "scrum_drafts", "owa_top_customers", "owa_schema", "owa_query"}
+                       "scrum_drafts", "owa_top_customers", "owa_schema", "owa_query",
+                       "owa_customer", "owa_order_detail", "owa_recent_quotes"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "take_note", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
