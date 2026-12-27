@@ -511,15 +511,17 @@ def mem_held(root, job, memo=None, light=None):
 
 
 def held_order(root, job, light=None, behind=False):
-    """The queued-launch order: light jobs (board.light_job: fast or simple) first, then queued launches ahead of a waiting
+    """The queued-launch order: a job a customer waits on (customer_waiting, job 3158) first, then light jobs
+    (board.light_job: fast or simple), then queued launches ahead of a waiting
     child of the same weight (no queued_launch: idle_claim treats a queued launch as work in flight first), then the oldest play_queued.
     `light` is the job's already-computed board.light_job (job 3186). `behind` (board.pace_behind, job 3173) puts
-    pace-light work (board.pace_light) ahead of all other, its `Complex: yes` jobs first, then the order above."""
+    pace-light work (board.pace_light) ahead of all but customer work, its `Complex: yes` jobs first, then the order above."""
+    waits = not job.get("customer_waiting")
     base = not (board.light_job(root, job) if light is None else light), not job.get("queued_launch"), job.get("play_queued") or ""
     if not behind:
-        return base
+        return (waits, *base)
     pace = board.pace_light(root, job)
-    return (not pace, not (pace and board.job_complex(root, job["id"])), *base)
+    return (waits, not pace, not (pace and board.job_complex(root, job["id"])), *base)
 
 
 CPU_BLIND_HEADS = ("runs_alone", "overlap:", "depends_on:", "hard_stop", "claim_off", "heavy_cap", "now_task")  # gate heads a CPU-only start cannot clear
@@ -566,12 +568,13 @@ def cpu_first():
                         fin[weight] = board.finish_first(root, light=weight[1])
                     if fin[weight]:
                         continue
-                # job 2662: Trevor's own hand starts first (oldest first, job 1454), then project rank, then held_order
+                # job 2662: Trevor's own hand starts first (oldest first, job 1454), then project rank, then held_order;
+                # job 3158: customer work (held_order's first key) leads the held launches of every project, ahead of rank
                 if board.hand_queued(root, job):
                     key = (-1, False, False, job.get("play_queued") or "")
                 else:
                     order = held_order(root, job, light(job), behind)
-                    key = (0, *order[:2], rank, *order[2:]) if behind else (rank, *order)
+                    key = (0, *order[:3], rank, *order[3:]) if behind else (order[0], rank, *order[1:])
                 if best is None or key < best[0]:
                     best = (key, project, job["id"])
     return best and best[1:]
@@ -1643,7 +1646,7 @@ def hand_queue_pass(calls, timers) -> set[str]:
         found += [(not board.now_task(root, j), j.get("play_queued") or "", project, j["id"], root, j, jobs)
                   for j in jobs if board.hand_queued(root, j)]
     pending = set()
-    ordered = sorted(found, key=lambda f: f[:4])
+    ordered = sorted(found, key=lambda f: (f[0], not f[5].get("customer_waiting"), *f[1:4]))  # job 3158: customer work first
     for n, (other, _, project, job_id, root, job, jobs) in enumerate(ordered):
         if other and solo_only(root, job_id):
             continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
@@ -17507,6 +17510,9 @@ class Handler(BaseHTTPRequestHandler):
                 urgency = "later" if body.get("urgency") is None else body["urgency"]
                 if urgency not in ("now", "next", "later"):
                     raise SystemExit("urgency must be now, next or later")
+                customer = body.get("customer_waiting", False)  # job 3158: the phone files customer work urgent
+                if not isinstance(customer, bool):
+                    raise SystemExit("customer_waiting must be true or false")
                 approval = None
                 if "approved_by_trevor" in body:  # job 2983: only a job made now can carry it; a backlog line has nowhere to keep it
                     approval = board.approval_record(body["approved_by_trevor"])
@@ -17535,6 +17541,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not text:
                         raise SystemExit("backlog item text is empty")
                     job_id = board.cmd_new(root, board.short_title(text), urgent=True)
+                    if customer:  # before the start, so a held launch is ranked first by held_order from its first tick
+                        with board.locked_board(root) as b:
+                            board.find(b, job_id)["customer_waiting"] = True
                     (root / "jobs" / job_id / "feature.md").write_text(board.feature_text(text))
                     if board.CONFIRM_RE.search(text):  # job 3087: its {confirm:} tag raises its card now
                         board.confirm_scan_quiet(root)
@@ -17550,14 +17559,15 @@ class Handler(BaseHTTPRequestHandler):
                             except (Exception, SystemExit) as e:
                                 print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
                         out = {"id": job_id, "feature": text,
-                               "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started"}
+                               "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started",
+                               "heads": sorted(ents)}  # job 3158: the connector names a load gate from these, not the prose
                         only = board.main_only_reason(root, job_id)  # job 3106: say at once that no shop slot helps
                         if only:
                             out["note"] = f"Main Mac only: {only}. It starts when this Mac has room."
                             board.note_queue_gate(root, job_id, "main_only", reason=only)
                         return replied(202, out)
                     return replied(202, {"id": job_id, "feature": text})
-                top = urgency == "next"
+                top = urgency == "next" or customer  # job 3158: customer work goes first with {p:5}
                 if body.get("async") is True:  # answer now; a drain thread runs backlog_op under the board lock
                     board.check_item_length(body.get("text") or "")
                     text = board.clean(body.get("text") or "", board.ITEM_MAX)
@@ -17629,7 +17639,8 @@ class Handler(BaseHTTPRequestHandler):
                 return 400, {"error": "decision must be revert"}
             return digest_revert(root, digest_id, unquote(pid))
         job_id, action = board.check_id(rest.split("/")[2]), rest.split("/")[3]
-        if action not in ("abort", "pause", "setup-done", "reopen", "answer", "resume", "approve", "discuss", "rework", "view"):
+        if action not in ("abort", "pause", "setup-done", "reopen", "answer", "resume", "approve", "discuss", "rework", "view",
+                          "customer-waiting"):
             return 404, {"error": "no such action"}  # else it would fall through to rework
         if action in ("reopen", "resume", "rework") and (why := cooldown_refusal(body)):
             return 409, {"error": why}  # before any lookup: a held start changes nothing (job 2021)
@@ -17648,6 +17659,13 @@ class Handler(BaseHTTPRequestHandler):
             return 200, {"id": job_id, "paused": ids}
         if action == "setup-done":
             return setup_done(project, root, job_id)
+        if action == "customer-waiting":  # job 3158: the phone raises an open job a customer waits on; no gate changes
+            with board.locked_board(root) as b:
+                live = next((j for j in b["jobs"] if j["id"] == job_id), None)
+                if live is None or live.get("stage") in ("done", "aborted"):
+                    return 200, {"id": job_id, "gone": True}
+                live["customer_waiting"] = True
+            return 200, {"id": job_id, "raised": True}
         if action == "reopen":
             new_id = board.cmd_reopen(root, job_id, body.get("note") or "")
             started = spawn(project, root, new_id, "start", f"/trevskills-scrum start {new_id}", manual=True)
