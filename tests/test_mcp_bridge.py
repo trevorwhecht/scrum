@@ -3979,5 +3979,59 @@ class ParkedFlushTest(PhoneStateBase):
         self.assertEqual(self.notes.parked_items(), [])
 
 
+class SayLineTest(PhoneStateBase):
+    WINTER = datetime.fromisoformat("2026-12-21T22:08:00+00:00").timestamp()
+    SUMMER = datetime.fromisoformat("2026-07-01T19:05:00+00:00").timestamp()
+    VERBS = {"scrum_add": "Queued", "scrum_run_next": "Queued", "take_note": "Queued", "send_me_text": "Sent",
+             "message_send": "Sent", "sessions_send": "Sent"}  # every other act action: Done
+
+    def at(self, t):
+        return unittest.mock.patch.object(mcp_bridge, "_now", return_value=t)
+
+    def acts(self):
+        names = [n for n in mcp_bridge.TOOLS if mcp_bridge.group_of(n) == "act"]
+        self.assertIn("handoff", names)
+        self.assertIn("mistake", names)
+        self.assertGreater(len(names), 30)
+        return names
+
+    def test_every_act_action_returns_a_say_with_the_time(self):
+        for name in self.acts():
+            entry = mcp_bridge.TOOLS[name]
+            for reply, want in (("Plain sentence.", "Plain sentence."), ({}, f"{self.VERBS.get(name, 'Done')}."),
+                                ({"say": "Its own words."}, "Its own words."), ("Two\nlines", "Two."),
+                                (json.dumps({"draft_id": "d1"}), f"{self.VERBS.get(name, 'Done')}."), (["x"], None)):
+                with self.subTest(name=name, reply=reply), self.at(self.WINTER), \
+                        unittest.mock.patch.dict(mcp_bridge.TOOLS, {name: (lambda _a, r=reply: r, *entry[1:])}):
+                    out = self.reply(mcp_bridge.call_tool(name, {}))
+                    self.assertEqual(out["say"], f"{want or self.VERBS.get(name, 'Done') + '.'} At 2026-12-21 2:08 pm PST.")
+        with self.at(self.SUMMER), unittest.mock.patch.dict(mcp_bridge.TOOLS, {"sonos_pause": (lambda _a: "Paused.", *mcp_bridge.TOOLS["sonos_pause"][1:])}):
+            self.assertEqual(self.reply(mcp_bridge.call_tool("sonos_pause", {}))["say"], "Paused. At 2026-07-01 12:05 pm PDT.")
+
+    def test_read_actions_get_no_say(self):
+        with unittest.mock.patch.dict(mcp_bridge.TOOLS, {"scrum_projects": (lambda _a: "Plain.", *mcp_bridge.TOOLS["scrum_projects"][1:])}):
+            self.assertEqual(mcp_bridge.call_tool("scrum_projects", {})["content"][0]["text"], "Plain.")
+
+    def test_handoff_and_mistake_keep_their_words(self):
+        with self.at(self.WINTER):
+            out = self.reply(self.act("handoff", section="open", op="add", line="Person A (order 1) proof"))
+            self.assertEqual(out["say"], "Saved to the left off note. At 2026-12-21 2:08 pm PST.")
+            out = self.reply(self.act("mistake", words="that was wrong", happened="said started"))
+            self.assertEqual(out["say"], "Logged. At 2026-12-21 2:08 pm PST.")
+            out = self.reply(self.act("handoff"))
+            self.assertEqual(out["say"], "Here is the whole left off note. At 2026-12-21 2:08 pm PST.")
+            self.assertIn("- Person A (order 1) proof", out["note"])
+
+    def test_load_gate_hold_says_mac_full(self):
+        for head in ("cpu_load", "cpu_busy", "ram", "ram_room", "vm_pressure", "swap", "heavy_cap"):
+            out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": f"{head}: held", "heads": [head]}, "now")
+            self.assertEqual(out["say"], "Waiting, the Mac is full.", head)
+            self.assertEqual(out["started"], False)
+        out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": "runs alone", "heads": ["runs_alone"]}, "now")
+        self.assertEqual(out["say"], "Queued, not started: held by runs alone.")
+        out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": "queued, not started", "heads": []}, "now")
+        self.assertEqual(out["say"], "Queued, not started.")
+
+
 if __name__ == "__main__":
     unittest.main()

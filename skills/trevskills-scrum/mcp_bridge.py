@@ -407,6 +407,8 @@ def t_backlog_edit(a):
 
 
 NOT_STARTED = "queued, not started"  # serve.py's held text for a queued start with no gate noted
+LOAD_HEADS = ("cpu", "ram", "vm_pressure", "swap", "heavy_cap")  # job 3158: serve.py gate heads of a full Mac
+MAC_FULL = "Waiting, the Mac is full."
 ON_BACKLOG = "On the backlog, not started."
 
 
@@ -427,7 +429,11 @@ def added_summary(reply, urgency):
         item = {"id": reply.get("id"), "text": reply.get("feature")}
         if "held" in reply:
             out["held"] = held = str(reply["held"])
-            out["say"] = "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
+            heads = reply.get("heads") if isinstance(reply.get("heads"), list) else []
+            if any(isinstance(h, str) and h.startswith(LOAD_HEADS) for h in heads):  # job 3158: a load gate holds it
+                out["say"] = MAC_FULL
+            else:
+                out["say"] = "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
         else:
             out["started"], out["say"] = True, "Started."
         if "note" in reply:  # job 3106: only this Mac can run it
@@ -1041,7 +1047,7 @@ def t_handoff(a):
     item = n.park_line(parked) if parked is not None else None
     edit = any(a.get(k) not in (None, "") for k in ("section", "op", "line", "new"))
     if not edit and printing is None and parked is None:
-        return n.handoff()
+        return {"note": n.handoff(), "say": "Here is the whole left off note."}
     said, stopped = [], False
     if edit:
         said.append(n.handoff(a.get("section"), a.get("op"), a.get("line"), a.get("new")))
