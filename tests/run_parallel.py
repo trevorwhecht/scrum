@@ -16,8 +16,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-# `FAIL: name (module.Class.name)` or `ERROR: ...`; a trailing subtest suffix is ignored
-FAILED_ID = re.compile(r"^(?:FAIL|ERROR): \S+ \(([^\s()]+)\)", re.M)
+# `FAIL: name (module.Class.name)` or `ERROR: ...`; a trailing subtest suffix is ignored.
+# Before Python 3.11 the id stops at the class, see failed_ids.
+FAILED_ID = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([^\s()]+)\)", re.M)
 # a `--durations` row: `0.301s     name (module.Class.name)`
 DURATION = re.compile(r"^(\d+\.\d+)s +\S+ \(([^\s()]+)\)", re.M)
 SLOWEST = 10
@@ -56,6 +57,13 @@ def pick(ids, paths, start):
             mods[path] = None
     kept = [i for i in ids if any(in_module(i, m) for m in mods.values())]
     return kept, [path for path, m in mods.items() if not any(in_module(i, m) for i in kept)]
+
+
+def failed_ids(out):
+    """The test ids on the FAIL and ERROR lines of `out`, with the method name added where Python left it off.
+    A setUpClass or setUpModule line keeps its class or module id."""
+    return [f"{tid}.{name}" if name.startswith("test") and tid.rsplit(".", 1)[-1] != name else tid
+            for name, tid in FAILED_ID.findall(out)]
 
 
 def slowest(outputs):
@@ -110,7 +118,7 @@ def main(argv=None):
         if code != 0:
             print(f"\n===== shard {n} output =====\n{out}")
     ok = all(code == 0 for code, _, _ in results)
-    failed = list(dict.fromkeys(i for code, _, out in results if code != 0 for i in FAILED_ID.findall(out)))
+    failed = list(dict.fromkeys(i for code, _, out in results if code != 0 for i in failed_ids(out)))
     finished = all(code == 0 or re.search(r"^FAILED \(", out, re.M) for code, _, out in results)  # no crashed shard
     if not ok and failed and finished:  # ponytail: one serial re-run each, no known-flaky list
         ok = True

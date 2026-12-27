@@ -6519,13 +6519,14 @@ def claim_off_gate(cause) -> str:
     return f"claim_off:{cause}" if cause else "claim_off"
 
 
-def claim_off_overheld(root, parent_id) -> bool:
+def claim_off_overheld(root, parent_id, ready=None) -> bool:
     """True when a ready waiting child of `parent_id` has been held over WAIT_CLAIM_SECS by its fresh claim_off and
     claim_off:<id> heads in current-gates.json: other projects' launches took turns keeping claims off (job 1961).
     Job 1974: the hold is the wall-clock seconds since the earliest fresh span start, as in board.shop_excluded, because
-    summed "held" undercounts spans that interleave with other heads; with no span start it falls back to the sum."""
+    summed "held" undercounts spans that interleave with other heads; with no span start it falls back to the sum.
+    `ready` is the ready waiting ids the caller already has (job 3333), else they are read from board.json."""
     now = time.time()
-    for job_id in ready_waiting(root, parent_id):
+    for job_id in ready_waiting(root, parent_id) if ready is None else ready:
         try:
             seen = json.loads((Path(root) / "jobs" / str(job_id) / board.CURRENT_GATES).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -6662,7 +6663,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 or p.get("paused"):
             continue
         kids = [by_id[k] for k in p["children"] if k in by_id]
-        claim = claim_all or timed("claim_off_overheld", claim_off_overheld, root, p["id"])  # job 1961; job 2449: a bigboy parent too
+        claim = claim_all or timed("claim_off_overheld", claim_off_overheld, root, p["id"], waiting(p["id"]))  # job 1961; job 2449: a bigboy parent too
         why = p.get("reason") or ""
         machine_wait = why.startswith(board.MACHINE_WAIT)
         fresh = None
