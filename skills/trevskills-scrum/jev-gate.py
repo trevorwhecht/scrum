@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Jev decision for the pipeline. Never fails the caller: any error prints the step's fallback.
 
-usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick small-tweak runs-on kind)
+usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick small-tweak size low-cpu runs-on kind)
 stdout is one line, the decision. Every run appends to <job-dir>/jev.log:
 timestamp, step, question, raw answer, decision, elapsed seconds (tab-separated).
 """
@@ -34,8 +34,12 @@ STEPS = {
     "small-tweak": ("Does this note from Trevor say the work already looks good and ask only for a small tweak (one or two "
                     "minor changes, not a new direction, a redo or a new piece)?", 0.5,
                     "no"),  # prints yes or no; stdin unused, the newest `## ` section of <job-dir>/rework.md is the note
+    "size": ("This request is a small one-off task that one short session can finish without changing code in a "
+             "repository", 0.7, "build"),  # prints quick or build (task_size.py: an ask its plain rules could not sort)
+    "low-cpu": ("Does this job only read, audit, research, review or write documents, with no code build or test run",
+                0.7, "no"),  # prints yes or no (board.tag_low_cpu)
     # stdin: one block per job, split by a `---` line (job id, question, `label | command`, why); prints the ids answered below the cutoff (a no)
-    "runs-on": ("Does this job need any of these, which only this Mac has: {terms}?", (0.3, 0.7),
+    "runs-on": ("Does building, testing or checking this job need any of these, which only this Mac has: {terms}? A job that only edits a skill, doc or test that names them does not.", (0.3, 0.7),
                 "unsure"),  # prints main, any or unsure (board.tag_runs_on falls back to the term list)
     "kind": ("Does this job only run an existing data script against production, with no code change", 0.7,
              "code"),  # prints ops-data, ops-content or code (board.jev_ops_kind); the content question is KIND_CONTENT_Q
@@ -114,6 +118,28 @@ def critical_ticket(text, asked):
     asked.append(q)
     v, raw = jev.noul(text.strip(), q)
     return q, raw, "critical" if v >= cut else "normal"
+
+
+def size_ticket(text, asked):
+    """(question, raw answer, decision) for one ask: `quick` at the cutoff or more, else `build`; 5 s timeout.
+    task_size.sort_ask calls this too."""
+    q, cut, _ = STEPS["size"]
+    if not text.strip():
+        return "-", "-", "build"
+    asked.append(q)
+    v, raw = jev.noul(text.strip(), q, timeout=5)
+    return q, raw, "quick" if v >= cut else "build"
+
+
+def low_cpu(text, asked):
+    """(question, raw answer, decision) for one job's feature.md plus spec.md: `yes` at the cutoff or more, else `no`;
+    `no` with no Jev call on empty text. 20 s timeout. board.tag_low_cpu calls this too."""
+    q, cut, _ = STEPS["low-cpu"]
+    if not text.strip():
+        return "-", "-", "no"
+    asked.append(q)
+    v, raw = jev.noul(text.strip(), q, timeout=20)
+    return q, raw, "yes" if v >= cut else "no"
 
 
 def runs_on(text, terms, asked):
@@ -219,26 +245,13 @@ def decide(step, job, asked):
     if step == "runs-on":
         return runs_on("\n\n".join(f.read_text() for f in (job / "feature.md", job / "spec.md") if f.is_file()),
                        board.main_only_terms(), asked)
+    if step == "low-cpu":
+        return low_cpu("\n\n".join(f.read_text() for f in (job / "feature.md", job / "spec.md") if f.is_file()), asked)
     if step == "kind":
         f = job / "feature.md"
         return kind_of(f.read_text() if f.is_file() else "", asked)
     if step == "small-tweak":
         return small_tweak(job, asked)
-    stdin = sys.stdin.read().strip()
-    if step == "rank":
-        return rank_ticket(stdin, job.parent.parent, asked)
-    if step == "critical":
-        return critical_ticket(stdin, asked)
-    if step == "safe-pick":
-        return safe_pick(stdin, asked)
-    if step == "prod-error":
-        if not stdin:
-            return "-", "-", "real"
-        asked.append(q)
-        v, raw = jev.noul(stdin, q)
-        return q, raw, "real" if v >= cut else "handled"
-    if step == "promote":
-        return "-", stdin or "-", "opus"
     if step == "same-job":  # this job's feature.md against other live jobs' updated in the last 3 days
         f = job / "feature.md"
         text = f.read_text() if f.is_file() else ""
@@ -256,6 +269,23 @@ def decide(step, job, asked):
         scores = jev.rank(text, items, q)
         top = max(range(len(items)), key=scores.__getitem__)
         return q, scores, f"dupe {ids[top]}" if scores[top] >= cut else "add"
+    stdin = sys.stdin.read().strip()
+    if step == "rank":
+        return rank_ticket(stdin, job.parent.parent, asked)
+    if step == "critical":
+        return critical_ticket(stdin, asked)
+    if step == "size":
+        return size_ticket(stdin, asked)
+    if step == "safe-pick":
+        return safe_pick(stdin, asked)
+    if step == "prod-error":
+        if not stdin:
+            return "-", "-", "real"
+        asked.append(q)
+        v, raw = jev.noul(stdin, q)
+        return q, raw, "real" if v >= cut else "handled"
+    if step == "promote":
+        return "-", stdin or "-", "opus"
     if step == "dupe":
         return dupe_ticket(stdin, job.parent.parent, asked)
     asked.append(q)

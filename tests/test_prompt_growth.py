@@ -101,3 +101,30 @@ class PromptGrowthTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BuildCriteriaPromptGrowthTest(PromptGrowthTest):
+    """cmd_build_criteria lists prompt growth in missing, so the Check gate fails round 1 before any reviewer (job 2788)."""
+
+    def criteria(self, feature=""):
+        self.git("init", "-q", "-b", "main")
+        self.write("agents/a.md", 30000)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.git("checkout", "-qb", "branch")
+        self.write("agents/a.md", 30001)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "grow")
+        root = Path(self.tmp.name) / "scrum"
+        job = board.cmd_new(root, "Growth")
+        board.cmd_set(root, job, [f"worktree={self.wt}", "base=main"])
+        (root / "jobs" / job / "feature.md").write_text(feature)
+        return board.cmd_build_criteria(root, job)
+
+    def test_growing_over_cap_file_is_missing(self):
+        missing = self.criteria()["missing"]
+        self.assertEqual([m["n"] for m in missing], ["prompt growth"])
+        self.assertIn("agents/a.md", missing[0]["why"])
+
+    def test_prompt_growth_line_leaves_missing_empty(self):
+        self.assertEqual(self.criteria("# T\nPrompt growth: agents/a.md \u2014 chat asked\n\n## Spec\n"), {"missing": []})

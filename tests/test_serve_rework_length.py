@@ -1,5 +1,5 @@
-"""Repro: Send back to builder (serve.rework_job) cuts the feedback to 300 characters, while the dashboard
-textarea allows 2,000. A 900-character rework was cut mid-word and the rework run refused it."""
+"""Send back to builder (serve.rework_job) keeps feedback up to the 2,000-char dashboard textarea limit whole and
+refuses longer text (board.check_item_length) instead of cutting it."""
 import os, sys, unittest
 from unittest import mock
 from pathlib import Path
@@ -22,9 +22,13 @@ class ReworkFeedbackLengthTest(unittest.TestCase):
         self.assertEqual(len(feedback), 1500)
         self.assertEqual(self.rework_prompt(feedback), '/trevskills-scrum rework 179 "' + feedback + '"')
 
-    def test_rework_clamps_to_textarea_maxlength_2000(self):
-        prompt = self.rework_prompt("x" * 2500)
-        self.assertEqual(prompt, '/trevskills-scrum rework 179 "' + "x" * 2000 + '"')
+    def test_rework_keeps_2000_whole_and_refuses_over_textarea_maxlength(self):
+        feedback = "x" * 2000
+        self.assertEqual(self.rework_prompt(feedback), '/trevskills-scrum rework 179 "' + feedback + '"')
+        with mock.patch.object(serve, "spawn") as spawn:
+            with self.assertRaises(SystemExit):
+                serve.rework_job("repo", Path("/nowhere"), "179", "x" * 2500)  # refused, never cut
+        spawn.assert_not_called()
 
 
 if __name__ == "__main__":

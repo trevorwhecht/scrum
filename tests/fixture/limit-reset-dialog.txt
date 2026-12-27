@@ -1,0 +1,19 @@
+# Written by the builder of job 3115 from the strings found in claude 2.1.356 ("Which reset do you want to use?",
+# "Yes, use my ", "Reset used"); the rest of the layout is a guess, no real capture existed. Sections start at a line
+# `=== <name>`; fake claude prints one after each input. Emails and personal details: none.
+=== prompt
+[1mClaude Code[0m v2.1.356
+[2m? for shortcuts[0m
+=== picker
+ [1mWhich reset do you want to use?[0m
+
+ [36m❯ 1. Weekly reset[0m  clears your 7-day limit
+   2. Full reset  clears every limit
+   3. Fable reset  clears the Fable limit
+=== confirm
+ [1mUse a free reset?[0m
+
+ [36m❯ 1. Yes, use my weekly reset[0m
+   2. No, keep it
+=== used
+ [32mReset used[0m  Your weekly limit has been reset.

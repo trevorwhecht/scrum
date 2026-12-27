@@ -59,7 +59,7 @@ class JevGateTest(unittest.TestCase):
                 raise ask
             return ask(state, questions, timeout, key)
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(jev, "ask", side_effect=fake), mock.patch.object(sys, "stdin", io.StringIO(stdin)), \
+        with mock.patch.object(jev, "ask", side_effect=fake), mock.patch.object(sys, "stdin", io.StringIO(stdin) if isinstance(stdin, str) else stdin), \
                 redirect_stdout(out), redirect_stderr(err):
             code = load_gate().main(argv)
         return code, out.getvalue(), err.getvalue()
@@ -118,6 +118,22 @@ class JevGateTest(unittest.TestCase):
         code, _, err = self.run_gate(["nope", str(self.job)])
         self.assertIn("runs-on kind)", load_gate().__doc__)
         self.assertIn("|kind>", err)
+
+    def test_low_cpu_step_prints_decision(self):
+        (self.job / "feature.md").write_text("Audit the pricing docs")
+        (self.job / "spec.md").write_text("Write findings to a report")
+        q = "Does this job only read, audit, research, review or write documents, with no code build or test run"
+        for score, want in ((0.9, "yes"), (0.7, "yes"), (0.69, "no")):
+            with self.subTest(score=score):
+                out, f = self.gate("low-cpu", ask=noul_ask(score))
+                self.assertEqual((out, f[1], f[2], f[4]), (want, "low-cpu", q, want))
+        self.assertIn("Audit the pricing docs\n\nWrite findings to a report", self.sent[-1][0])
+        out, f = self.gate("low-cpu", ask=RuntimeError("boom"))
+        self.assertEqual((out, f[3], f[4]), ("no", "RuntimeError", "no"))
+        (self.job / "feature.md").write_text("  \n")
+        (self.job / "spec.md").unlink()
+        out, f = self.gate("low-cpu")  # ask=None: a Jev call would raise
+        self.assertEqual((out, f[2], f[3]), ("no", "-", "-"))
 
     def test_fallbacks(self):
         (self.job / "feature.md").write_text("# Feature\nDo a thing")
@@ -363,6 +379,22 @@ class JevGateTest(unittest.TestCase):
         out, f = self.gate("same-job", "", lambda s, q, *a: {"q0": {"noul": 0.2}, "q1": {"noul": 0.9}})
         self.assertEqual(out, "dupe 003-b")
         self.assertEqual(self.sent[0][0], {"query": "mine", "items": {"0": "other a", "1": "other b"}})
+
+    def test_same_job_does_not_read_stdin(self):
+        reads = []
+
+        class OpenStdin(io.StringIO):  # an open pipe nobody writes to: any read would hang
+            def read(self, *a):
+                reads.append("read")
+                return ""
+
+            def readline(self, *a):
+                reads.append("readline")
+                return ""
+
+        self._board([("001-x", "build", 0, "mine"), ("002-a", "build", 1, "other a")])
+        out, _ = self.gate("same-job", OpenStdin(), noul_ask(0.9))
+        self.assertEqual((out, reads), ("dupe 002-a", []))
 
     def test_same_job_below_cut_and_no_candidates(self):
         self._board([("001-x", "build", 0, "mine"), ("002-a", "build", 1, "other a")])

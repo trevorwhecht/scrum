@@ -1,5 +1,5 @@
 """Job 643: serve.spawn also queues a non-manual GATED launch while the CPU load is above MAX_LAUNCH_CPU_LOAD_PCT (500)."""
-import json, os, shutil, tempfile, unittest
+import json, os, shutil, tempfile, threading, unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -22,7 +22,7 @@ class LaunchCpuGate(ServeBase):
     def launch(self, cpu, job_id, call):
         b = self.serve.board
 
-        def fake_spawn(root, jid, action, prompt=None, flags=()):
+        def fake_spawn(root, jid, action, prompt=None, flags=(), now_task=False):
             proc = mock.Mock()
             proc.poll.return_value = None
             return proc, f"runs/{jid}-{action}.log"
@@ -41,6 +41,82 @@ class LaunchCpuGate(ServeBase):
     def approve(self, job_id):
         return self.serve.spawn("repo", self.root, job_id, "approve", f"/trevskills-scrum approve {job_id}")
 
+    def task_job(self, title, **fields):
+        job_id = self.serve.board.cmd_new(self.root, title)
+        self.edit_job(job_id, lane="task", **fields)
+        self.addCleanup(lambda: self.serve.RUNS.pop(f"repo/{job_id}", None))
+        self.addCleanup(lambda: self.edit_job(job_id, now_task=False, stage="aborted"))
+        return job_id
+
+    def hermetic(self):
+        ps = os.path.join(self.tmp.name, "no-sessions")
+        Path(ps).write_text("")
+        for p in (mock.patch.dict(os.environ, SCRUM_PS=ps, SCRUM_FREE_RAM="90", SCRUM_SWAP_PCT="0",
+                                  SCRUM_VM_PRESSURE="1", SCRUM_CPU_LOAD_PCT="600", SCRUM_CPU_BUSY_PCT="95",
+                                  SCRUM_NET_UP="1"),
+                  mock.patch.object(self.serve, "run_terminal", side_effect=AssertionError("no Terminal under test")),
+                  mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda j: False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def start_job(self, job_id, **kw):
+        return self.serve.spawn("repo", self.root, job_id, "start", f"/trevskills-scrum start {job_id}", **kw)
+
+    def fake_session(self, root, jid, action, prompt=None, flags=(), **kw):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        return proc, f"runs/{jid}-{action}.log"
+
+    def test_now_task_starts_on_hot_cpu_run_all_child_waits(self):
+        self.hermetic()
+        now = self.task_job("Now task hot")
+        child = self.task_job("Run all child hot", parent="000-parent", started_by="runall")
+        with mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
+            self.assertIsNotNone(self.start_job(now, manual=True))
+            self.assertIsNone(self.start_job(child))
+        self.assertEqual([(c.args[1], c.kwargs.get("now_task")) for c in spawn.call_args_list], [(now, True)])
+        self.assertTrue(self.stage_of(child).get("queued_launch"))
+
+    def test_now_task_chat_start_skips_cpu_queue_but_approve_does_not(self):
+        self.hermetic()
+        chat = self.task_job("Now task chat", started_by="hand")
+        approve = self.task_job("Now task approve", started_by="hand", stage="needs-human")
+        with mock.patch.object(self.serve, "cpu_first", return_value=("repo", "000-other")), \
+                mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
+            self.assertIsNone(self.serve.spawn("repo", self.root, approve, "approve", "p"))  # first: no now task runs yet
+            self.assertIsNotNone(self.start_job(chat))
+        self.assertEqual([c.args[1] for c in spawn.call_args_list], [chat])
+
+    def test_now_task_check_and_mark_share_the_launch_lock(self):
+        self.hermetic()
+        first, second = self.task_job("Now task one"), self.task_job("Now task two")
+        threads, results = [], []
+
+        class Gate:  # after the first launch lets go of the lock, the waiting second one runs to its end first
+            lock = threading.Lock()
+
+            def acquire(self):
+                self.lock.acquire()
+
+            def release(self):
+                self.lock.release()
+                if threads and threading.current_thread() is not threads[0]:
+                    threads[0].join(30)
+
+        def spawn_first(root, jid, action, prompt=None, flags=(), **kw):
+            if jid == first:
+                threads.append(threading.Thread(target=lambda: results.append(self.start_job(second, manual=True))))
+                threads[0].start()
+            return self.fake_session(root, jid, action)
+
+        with mock.patch.object(self.serve, "LAUNCH_LOCK", Gate()), \
+                mock.patch.object(self.serve.board, "spawn", side_effect=spawn_first) as spawn:
+            self.assertIsNotNone(self.start_job(first, manual=True))
+            threads[0].join(30)
+        self.assertEqual(results, [None])
+        self.assertEqual([c.args[1] for c in spawn.call_args_list], [first])
+        self.assertTrue(self.stage_of(second).get("queued_launch"))
+
     def test_launch_queued_above_500_cpu(self):
         job_id = self.needs_human("Cpu hot", reason="approve: ready to merge")
         out, spawn = self.launch(600, job_id, lambda: self.approve(job_id))
@@ -50,6 +126,19 @@ class LaunchCpuGate(ServeBase):
         self.assertTrue(job.get("play_queued"), job)
         self.assertEqual(job["queued_launch"], {"action": "approve", "stage": "needs-human",
                                                 "prompt": f"/trevskills-scrum approve {job_id}"})
+
+    def test_second_queued_rework_keeps_the_latest_note(self):
+        """Job 3107: a queued rework start runs the latest pick's note; any other queued action keeps its first launch."""
+        job_id = self.needs_human("Cpu hot rework", reason="approve: ready to merge")
+        for action, notes in (("rework", ("template", "full note")), ("approve", ("first", "second"))):
+            for note in notes:
+                self.launch(600, job_id, lambda: self.serve.spawn("repo", self.root, job_id, action, f"/trevskills-scrum {action} {job_id} {note}"))
+            want = notes[-1] if action == "rework" else notes[0]
+            self.assertEqual(self.stage_of(job_id)["queued_launch"]["prompt"], f"/trevskills-scrum {action} {job_id} {want}")
+            with self.serve.board.locked_board(self.root) as b:
+                for j in b["jobs"]:
+                    j.pop("queued_launch", None)
+                    j.pop("play_queued", None)
 
     def test_launch_starts_at_400_cpu(self):
         job_id = self.needs_human("Cpu warm", reason="approve: ready to merge")
@@ -138,7 +227,7 @@ class LaunchCpuGate(ServeBase):
                               ("2-manual", "fast", "2026-11-16T00:00:00+00:00", "cpu", {"play_queued_manual": True}),
                               ("3-std", "standard", "2026-11-15T00:00:00+00:00", "cpu", {})),
                  }
-        repos["b"] = project("b", ("4-old", "lilguy", "2026-11-16T03:00:00+00:00", "cpu", {}),
+        repos["b"] = project("b", ("4-old", "simple", "2026-11-16T03:00:00+00:00", "cpu", {}),
                              ("5-ram", "fast", "2026-11-16T01:00:00+00:00", "ram", {}))
         repos = {"b": repos["b"], "a": repos["a"]}  # job 2662: b ranks first, so its light job leads
         with mock.patch.object(b, "projects", return_value=repos), mock.patch.object(b, "ram_room", return_value=1):
@@ -208,7 +297,7 @@ class LaunchCpuGate(ServeBase):
             out, spawn = self.launch(400, "2-a", lambda: s.play_queue_tick("a", root_a, jobs))
         spawn.assert_not_called()  # both wait behind b's leader
         self.assertEqual(scans.call_count, 1)
-        self.assertEqual(ff.call_count, 1)
+        self.assertEqual(ff.call_count, 2)  # job 3171: once per (project, light) pair
 
     def test_cpu_first_runs_alone_gate_counts_only_while_holder_holds(self):
         """Job 2207: a fresh runs_alone:<id> line keeps a CPU-held job from leading only while a solo run holds."""
@@ -339,15 +428,21 @@ class LaunchCpuGate(ServeBase):
         self.assertEqual(ff.call_count, 1)
 
     def test_cpu_first_finish_first_only_for_waiting_child(self):
-        """Job 1499: finish_first is never asked when no waiting child is a candidate, and once per project otherwise."""
-        self.cpu_held_job("Cpu held only", "fast", "2020-01-01T00:00:00+00:00")
+        """Job 1499: finish_first is never asked when no waiting child is a candidate. Job 3171: else once per
+        (project, light), and only a hold at the child's own weight skips it."""
+        held = self.cpu_held_job("Cpu held only", "fast", "2020-01-01T00:00:00+00:00")
         with mock.patch.object(self.serve.board, "finish_first", return_value=None) as ff:
             self.assertIsNotNone(self.cpu_first_here())
         self.assertEqual(ff.call_count, 0)
-        self.waiting_child_with_gate("vm_pressure(70%)", 0)
+        self.edit_job(held, stage="aborted")  # a queued launch would lead any waiting child
+        light = self.waiting_child_with_gate("vm_pressure(70%)", 0)
         self.waiting_child_with_gate("swap(30%)", 0)
+        with mock.patch.object(self.serve.board, "finish_first",
+                               side_effect=lambda root, light=False: None if light else "finish first: x") as ff:
+            self.assertEqual(tuple(self.cpu_first_here()), ("repo", light))
+        self.assertEqual([c.kwargs for c in ff.call_args_list], [{"light": True}])
         with mock.patch.object(self.serve.board, "finish_first", return_value="finish first: x") as ff:
-            self.assertIsNotNone(self.cpu_first_here())
+            self.assertIsNone(self.cpu_first_here())
         self.assertEqual(ff.call_count, 1)
 
     def ram_blocked_setup(self):

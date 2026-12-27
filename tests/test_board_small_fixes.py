@@ -65,8 +65,10 @@ class SmallFixesTest(unittest.TestCase):
 
         old2 = board.cmd_new(self.root, "old2")
         board.cmd_set(self.root, old2, ["stage=done"])
-        new2 = board.cmd_reopen(self.root, old2, "y" * 2500)
-        self.assertEqual((self.root / "jobs" / new2 / "feature.md").read_text().split("\n", 1)[0], "y" * 2000)
+        with self.assertRaises(SystemExit) as e2:
+            board.cmd_reopen(self.root, old2, "y" * 2500)
+        self.assertIn("2500 characters, over the 2000 cap", str(e2.exception))
+        self.assertFalse(self.job(old2).get("reopened_to"))
 
         old3 = board.cmd_new(self.root, "old3")
         board.cmd_set(self.root, old3, ["stage=done"])

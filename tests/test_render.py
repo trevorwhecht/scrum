@@ -60,6 +60,10 @@ LAYOUT_PAGES = {k: (LAYOUT_HEAD + v).encode() for k, v in {
                   "<button id=tiny style=&quot;box-sizing:border-box;width:20px;height:20px;padding:0&quot;>X</button>"
                   "</div>')\">Go</button>",
 }.items()}
+SKIP_CSS = ("<style>a.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}"
+            "a.sr-only:focus{position:static;width:auto;height:%dpx;clip:auto;display:block}</style>")
+LAYOUT_PAGES.update({k: (LAYOUT_HEAD + SKIP_CSS % h + '<a class="sr-only focus:not-sr-only" href="#main">Skip to content</a>'
+                         '<main id=main>x</main>').encode() for k, h in (("/lay-skip-36", 36), ("/lay-skip-44", 44))})
 TITLE_CSS = "margin:0;font:32px/32px sans-serif"  # a 32 px line: 3 lines = 96 px (13% of 739), 2 lines = 64 px (9%)
 BAR_CSS = "position:fixed;left:0;right:0;bottom:0;background:#ccc"
 PAD_MAIN = '<main style="padding-bottom:100px">'  # keeps the last row clear of a 100 px bar at scroll end
@@ -153,6 +157,14 @@ def run_main(argv, env=None):
     with mock.patch.dict(os.environ, env or {}), reap, redirect_stdout(out), redirect_stderr(err):
         code = render.main(argv)
     return code, out.getvalue(), err.getvalue()
+
+
+def seen(items, want, within=15):
+    """True once `want` is in `items` (the server thread appends), polled up to `within` seconds."""
+    deadline = time.monotonic() + within
+    while want not in items and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return want in items
 
 
 def gone(pid, within):
@@ -463,6 +475,42 @@ class RenderChromeSkipTest(unittest.TestCase):
         self.assertEqual((res[0], calls), (0, 2))
 
 
+class RenderDropBaseTest(unittest.TestCase):
+    """--drop-base: touch target debt the base render also has is not new."""
+    OLD = 'button "Save" 30x30 (min 44x44)'
+    NEW = 'button "Add" 20x20 (min 44x44)'
+    GREW = 'button "Close" 30x30 (min 44x44)'
+
+    def write(self, d, pages, md):
+        d.mkdir()
+        (d / "manifest.json").write_text(json.dumps({"url": "u", "pages": [
+            {"path": p, "status": "ok", "fails": f} for p, f in pages.items()]}))
+        (d / "layout-fails.md").write_text("".join(f"{p} 430: {f}\n" for p, f in md))
+
+    def test_base_entry_moves_new_and_changed_size_stay(self):
+        with tempfile.TemporaryDirectory() as t:
+            head, base = Path(t) / "render", Path(t) / "render-base"
+            self.write(head, {"/a": [self.OLD, self.NEW, self.GREW], "/b": [self.OLD]},
+                       [("/a", self.OLD), ("/a", self.NEW), ("/a", self.GREW), ("/b", self.OLD)])
+            self.write(base, {"/a": [self.OLD, 'button "Close" 44x30 (min 44x44)'], "/b": []}, [])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = render.main(["--drop-base", str(head), str(base)])
+            self.assertEqual((code, json.loads(out.getvalue())), (0, {"dropped": 1}))
+            pages = {p["path"]: p for p in json.loads((head / "manifest.json").read_text())["pages"]}
+            self.assertEqual(pages["/a"]["fails"], [self.NEW, self.GREW])
+            self.assertEqual(pages["/a"]["base_fails"], [self.OLD])
+            self.assertEqual(pages["/b"]["fails"], [self.OLD], "same string on another path is new")
+            self.assertEqual(pages["/b"]["base_fails"], [])
+            self.assertEqual((head / "layout-fails.md").read_text(),
+                             f"/a 430: {self.NEW}\n/a 430: {self.GREW}\n/b 430: {self.OLD}\n")
+
+    def test_missing_manifest_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as t, redirect_stderr(io.StringIO()):
+            self.assertEqual(render.main(["--drop-base", t, t + "/none"]), 2)
+            self.assertEqual(render.main(["--drop-base", t]), 2)
+
+
 class RenderUnitTest(unittest.TestCase):
     def test_viewport_override_is_trevors_real_sizes(self):
         sent = []
@@ -736,6 +784,12 @@ class RenderChromeTest(unittest.TestCase):
         self.assertEqual(lines, ['/lay-click 430: button#tiny "X" 20x20 (min 44x44)',
                                  "/lay-click 430: dialog#late 300 px wide (min 398 at viewport 430)"])
 
+    def test_sr_only_skip_link_measured_when_focused(self):
+        self.assertEqual(self._layout("/lay-skip-36")[1]["fails"], ['a.sr-only "Skip to content" 414x36 (min 44x44)'])
+
+    def test_sr_only_skip_link_44_high_passes(self):
+        self.assertEqual(self._layout("/lay-skip-44")[1]["fails"], [])
+
     def _fails(self, path):
         code, page, lines, err = self._layout(path)
         self.assertEqual(code, 0, err)
@@ -839,12 +893,29 @@ class RenderChromeTest(unittest.TestCase):
         holds = [l for l in log if " hold: " in l]
         self.assertTrue(holds and all("1 request held" in l for l in holds), log)
 
+    def _click_waits_for_held(self, want):
+        """render._click that returns once the click's `want` requests are paused: a loaded machine can take longer
+        than render.BUSY_WITHIN to send them."""
+        click = render._click
+
+        def waited(cdp, *args):
+            before = len(cdp.held)
+            text = click(cdp, *args)
+            events, deadline = [], time.monotonic() + 30
+            while text is not None and len(cdp.held) - before < want and time.monotonic() < deadline:
+                if (ev := cdp.event(0.05)) is not None:
+                    events.append(ev)
+            cdp.events.extend(events)
+            return text
+        return mock.patch.object(render, "_click", waited)
+
     def test_busy_probe_skips_risky_and_requestless_buttons(self):
         page, lines, log = self._busy_render("/busy-skip")
         self.assertEqual((page["status"], page["fails"], lines), ("ok", [], []))
         self.assertEqual(self.srv.hits, [])  # Delete order and Pay now are never clicked, Saved is disabled
         self.assertFalse([l for l in log if " hold: " in l], log)  # Show more starts no request: not checked
-        code, _, err = run_main([self.url, str(self.out), "/busy-nav"])  # never retried: a hang must fail, not skip
+        with self._click_waits_for_held(2):  # the fetch and the reload
+            code, _, err = run_main([self.url, str(self.out), "/busy-nav"])  # never retried: a hang must fail, not skip
         page = json.loads((self.out / "manifest.json").read_text())["pages"][0]
         log = (self.out / "console.log").read_text().splitlines()
         self.assertEqual((code, page["status"], page["fails"]), (0, "ok", []), err)  # held reload: no hang, no check
@@ -868,7 +939,7 @@ class RenderChromeTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         m = json.loads((self.out / "manifest.json").read_text())
         self.assertEqual(m["cookies"], "loaded 1")
-        self.assertIn(f"session-652={SENTINEL}", self.srv.cookies)  # the page loaded signed in
+        self.assertTrue(seen(self.srv.cookies, f"session-652={SENTINEL}"), self.srv.cookies)  # the page loaded signed in
         for blob in [out, err] + [p.read_bytes().decode("latin-1") for p in self.out.iterdir()]:
             self.assertNotIn(SENTINEL, blob)
             self.assertNotIn("session-652", blob)

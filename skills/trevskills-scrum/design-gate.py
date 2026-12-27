@@ -5,14 +5,16 @@
   design-gate.py check <spec.md> <render_dir> <out.md>    reads <render_dir>/manifest.json; out.md line 1 is
                                                           `DESIGN GATE: PASS|FAIL|n/a`, then `- D-NN <route> PASS|FAIL <why>` per row.
 A row with no route, an unrendered route or a missing shot is FAIL, never skipped. Exit 1 on FAIL. Stdlib only."""
-import json, os, re, shutil, sys
+import json, os, re, shutil, sys, tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))  # works through the skill symlink
+import render as render_py  # noqa: E402
 from render import slug  # noqa: E402  (one slug, so the shot names match render.py's)
 
 IMAGES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg")
-ROW = re.compile(r"^\s*(?:[-*]\s*)?\**(D-\d+)\b")
+HTML = (".html", ".htm")  # an HTML mockup is rendered, not copied
+ROW = re.compile(r"^\s*\|?\s*(?:[-*]\s*)?\**(D-\d+)\b")  # a list item or a `| D-01 | ... |` table row
 FILE = re.compile(r"[~\w./\-]+\.[A-Za-z0-9]{2,5}(?::\d+)?")
 
 
@@ -29,10 +31,10 @@ def parse(spec_path) -> dict:
         rest = line[m.end():]
         files = [f for f in FILE.findall(rest) if not f.startswith("/") or "/" in f[1:] or f.lower().split(":")[0].endswith(IMAGES)]
         design = files[0] if files else None
-        r = re.search(r"route:\s*(/[^\s,;)`\"']*)", rest)
+        r = re.search(r"route:\s*(/[^\s,;)|`\"']*)", rest)
         route = r.group(1) if r else None
         if route is None:
-            for tok in re.findall(r"(?<![\w./])(/[^\s,;)`\"']*)", rest):
+            for tok in re.findall(r"(?<![\w./])(/[^\s,;)|`\"']*)", rest):
                 if design is None or not design.startswith(tok):
                     route = tok
                     break
@@ -43,9 +45,30 @@ def parse(spec_path) -> dict:
 def find_design(spec_path: Path, design: str) -> Path | None:
     name = re.sub(r":\d+$", "", design)
     for base in (Path(name).expanduser(), spec_path.parent / name, Path.cwd() / name):
-        if base.is_file() and base.suffix.lower() in IMAGES:
+        if base.is_file() and base.suffix.lower() in IMAGES + HTML:
             return base
     return None
+
+
+def render_html(src: Path, dest_stem: Path) -> str | None:
+    """Render an HTML mockup at 1920 and 430 to <dest_stem>-1920.png and -430.png; None on success, else why not."""
+    tmp = tempfile.mkdtemp(prefix="design-gate-")
+    try:
+        name = src.resolve().name
+        manifest = render_py.render("file://" + str(src.resolve().parent), Path(tmp) / "r", ["/" + name])
+        page = (manifest.get("pages") or [{}])[0]
+        if manifest.get("error") or page.get("status") not in ("ok", "redirected", "http_error"):
+            return f"design render failed ({manifest.get('error') or page.get('status') or 'no page'})"
+        for w in (1920, 430):
+            shot = Path(tmp) / "r" / f"{slug('/' + name)}-{w}.png"
+            if not shot.is_file():
+                return f"design render failed (no {w} shot)"
+            shutil.copyfile(shot, f"{dest_stem}-{w}.png")
+        return None
+    except Exception as e:  # never let a render crash end the gate without a verdict
+        return f"design render failed ({e})"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def check_row(row, manifest: dict, render_dir: Path) -> tuple[bool, str]:
@@ -69,10 +92,18 @@ def check_row(row, manifest: dict, render_dir: Path) -> tuple[bool, str]:
     note = ""
     if row["design"]:
         src = find_design(Path(row["_spec"]), row["design"])
-        if src:
+        if src and src.suffix.lower() in HTML:
+            why = render_html(src, render_dir / f"{s}-{row['id']}-design")
+            if why:
+                return False, why
+            stem = render_dir / f"{s}-{row['id']}-design"
+            note = f" design={stem}-1920.png {stem}-430.png"
+        elif src:
             dest = render_dir / f"{s}-{row['id']}-design{src.suffix.lower()}"
             shutil.copyfile(src, dest)
             note = f" design={dest}"
+        elif Path(re.sub(r":\d+$", "", row["design"])).suffix.lower() in HTML:
+            return False, f"design file {row['design']} not found"
         elif Path(re.sub(r":\d+$", "", row["design"])).suffix.lower() in IMAGES:
             note = f" (design image {row['design']} not found)"
     return True, f"{render_dir / desk} {render_dir / phone}{note}"

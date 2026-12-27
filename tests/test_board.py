@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time, unittest
+import contextlib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
 tempfile.tempdir = os.path.realpath(tempfile.gettempdir())  # macOS: /var/folders is a symlink to /private/var; code logs resolved paths
 os.environ["SCRUM_MUTE"] = "1"  # no test run makes a sound
-os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B lilguy-fit (job 1400)
+os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B simple-fit (job 1400)
 os.environ["SCRUM_FREE_RAM"] = "100"  # machine_ok passes unless a test says so; no test runs memory_pressure
 os.environ["SCRUM_VM_PRESSURE"] = "1"  # kernel memory pressure normal unless a test says so; no test runs sysctl
 os.environ["SCRUM_COOLDOWN"] = os.path.join(os.devnull, "no-cooldown")  # never Trevor's real cool-down flag
@@ -19,7 +19,6 @@ os.environ["SCRUM_NET_UP"] = "1"  # the network lookup passes unless a test says
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
 os.environ["SCRUM_SWAP_LOG"] = os.path.join(tempfile.mkdtemp(), "swap.json")  # never the real swap log
 os.environ["SCRUM_IDLE_HOLD"] = os.path.join(tempfile.mkdtemp(), "idle-hold.json")  # never the real idle-hold file
-os.environ["SCRUM_HEAVY_STEPS_LOG"] = os.path.join(tempfile.mkdtemp(), "heavy-steps.log")  # cmd_ask never reads the real one (job 1536)
 os.environ.setdefault("SCRUM_PS", os.devnull)  # no live sessions unless a test says so, whatever this machine runs
 os.environ.setdefault("SCRUM_USAGE", os.path.join(os.devnull, "no-usage.json"))  # never Trevor's real usage.json
 os.environ.pop("SCRUM_PW_CHANNEL", None)  # E2E commands carry no --config unless a test sets it
@@ -27,8 +26,20 @@ os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projec
 import board  # noqa: E402
 REAL_UNNAMED_CLUE = board._unnamed_clue
 
+
+def setUpModule():
+    # cmd_ask never reads the real heavy-steps.log (job 1536). Set per module, not at import: a shard runs other modules
+    # (test_waste_log) in this process, and they must not read this file (job 3175).
+    os.environ["SCRUM_HEAVY_STEPS_LOG"] = os.path.join(tempfile.mkdtemp(), "heavy-steps.log")
+
+
+def tearDownModule():
+    os.environ.pop("SCRUM_HEAVY_STEPS_LOG", None)
+
+
 BOARD_PY = ROOT / "skills" / "trevskills-scrum" / "board.py"
 CALLER_CLAUDE_PID = board.caller_claude_pid  # the real one; fixtures patch it so the test runner's claude is never recorded
+SESSION_ALIVE_FN = board.session_alive_fn  # the real one; SpawnTest patches it, its liveness tests put it back over a fake ps
 
 
 def run_board(*argv, env=None, input=None):
@@ -409,7 +420,7 @@ class BoardTest(unittest.TestCase):
     def test_set_lane_stored(self):
         job_id = board.cmd_new(self.root, "x")
         self.assertNotIn("lane", self.jobs()[0])  # no lane key = standard
-        for lane in ("fast", "standard", "debug", "bigboy", "lilguy"):
+        for lane in ("fast", "standard", "debug", "bigboy", "simple"):
             board.cmd_set(self.root, job_id, [f"lane={lane}"])
             self.assertEqual(self.jobs()[0]["lane"], lane)
         board.cmd_set(self.root, job_id, ["lane="])
@@ -428,10 +439,6 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((self.root / "board.json").read_text(), before)
 
     # --- ask / answer ---
-    def log_lines(self):
-        p = self.root / "questions.log"
-        return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
-
     def test_guard_ask_logged_auto(self):
         job_id = board.cmd_new(self.root, "x")
         opts = [f"Carry on=resume {job_id}", f"Remove=abort {job_id}"]
@@ -619,6 +626,7 @@ class BoardTest(unittest.TestCase):
         for stage, question in (("merging", "Unpushed commits in repo: x"),
                                 ("check", "waiting on the E2E queue"),
                                 ("check", "waiting on the Build queue"),
+                                ("build", "blocked: macOS permission: Local Network refused python3.14"),
                                 ("merging", "GitHub refused to start the checks because of failed account payments.")):
             with self.subTest(question=question):
                 job_id = board.cmd_new(self.root, "x")
@@ -732,9 +740,9 @@ class BoardTest(unittest.TestCase):
             "aborted job": (gone, "Q?", [f"A=approve {gone}", f"B=abort {gone}"]),
         }
         allowed = ('allowed: approve <id>, rework <id> "<text>", followup <id> "<fix>", abort <id> [--requeue|--cascade], resume <id>, '
-                   "lilguy <id>, apply <id>, datafix <id>, shell: <command>")
+                   "simple <id>, apply <id>, datafix <id>, shell: <command>")
         cases["datafix extra word"] = (job_id, "Q?", [f"Go=datafix {job_id} now", ok])
-        cases["lilguy extra word"] = (job_id, "Q?", [f"Go=lilguy {job_id} now", ok])
+        cases["simple extra word"] = (job_id, "Q?", [f"Go=simple {job_id} now", ok])
         cases["cascade and requeue"] = (job_id, "Q?", [f"Go=abort {job_id} --cascade --requeue", ok])
         cases["misspelt cascade"] = (job_id, "Q?", [f"Go=abort {job_id} --cascad", ok])
         for name, (jid, q, opts) in cases.items():
@@ -743,7 +751,7 @@ class BoardTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as e:
                     board.cmd_ask(self.root, jid, q, opts, title="MERGE_CONFLICT")
                 self.assertTrue(str(e.exception.code))
-                if name in ("cascade and requeue", "misspelt cascade", "lilguy extra word", "datafix extra word"):
+                if name in ("cascade and requeue", "misspelt cascade", "simple extra word", "datafix extra word"):
                     self.assertIn(allowed, str(e.exception.code))
                 self.assertEqual((self.root / "board.json").read_bytes(), before)
                 self.assertEqual(len(self.log_lines()), 1)
@@ -1060,6 +1068,7 @@ class BoardTest(unittest.TestCase):
                              ("build", True, "stalled: waiting for a solo run: failed under machine load 3 times", 1))
             for k in ("question", "options"):
                 self.assertNotIn(k, job)
+            self.assertLess(time.time() - datetime.fromisoformat(job["soloSince"]).timestamp(), 600)
             board.cmd_ask(self.root, job_id, self.LOAD_Q, opts, title="BUILDER_BLOCKED")
             self.assertEqual(play.call_count, 1)
         job = next(j for j in self.jobs() if j["id"] == job_id)
@@ -1709,6 +1718,16 @@ class BoardTest(unittest.TestCase):
         self.raw_set(parent, childSpecs="not a time")
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
 
+    def test_ready_never_claims_a_held_child(self):
+        """Job 3134: a waiting child a replace holds (`paused`) is left in waiting, and claimed again once Play clears it."""
+        parent = self.plan(self.ticket(1), self.ticket(2, deps="T1", exposure="yes"))
+        c1, _ = board.cmd_plan_apply(self.root, parent)["children"]
+        self.raw_set(parent, childSpecs=None)
+        self.raw_set(c1, stage="waiting", paused=True)
+        self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [])
+        self.raw_set(c1, paused=None)
+        self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
+
     def test_runall_start_marks_child_specs_until_ready_specs_done(self):
         """runall-start marks its parent too, and the CLI's `ready <id> --specs-done` (BigBoy step 3) drops the mark."""
         self.root.mkdir(parents=True)
@@ -2057,6 +2076,29 @@ class BoardTest(unittest.TestCase):
         parent, c1, out = self.held_pair("needs-human")
         self.assertEqual(board.cmd_ready(self.root, parent, live=[out])["ready"], [])
 
+    def test_ready_no_room_pass_drops_finished_overlap_holders(self):
+        # Job 2806: a pass that skips the overlap check (no room) kept the ids of the last pass that ran it.
+        parent, (c1, c2, c3) = self.three()
+        self.spec(c1, "src/a.py")
+        self.spec(c2, "src/a.py")
+        board.cmd_ready(self.root, parent)
+        board.cmd_set(self.root, c1, ["stage=build"])
+        board.cmd_ready(self.root, parent)
+        since = self.child(c2)["overlap_hold"]["since"]
+        with board.locked_board(self.root) as b:
+            board.find(b, c2)["overlap_hold"]["ids"] = [c1, "999-live"]
+            board.find(b, c1)["stage"] = "done"
+            b["jobs"].append({"id": "999-live", "title": "x", "stage": "build"})
+        with mock.patch.object(board, "ram_room", return_value=0):
+            board.cmd_ready(self.root, parent)
+        self.assertEqual(self.child(c2)["overlap_hold"]["ids"], ["999-live"])
+        self.assertEqual(self.child(c2)["overlap_hold"]["since"], since)
+        with board.locked_board(self.root) as b:
+            board.find(b, "999-live")["stage"] = "aborted"
+        with mock.patch.object(board, "ram_room", return_value=0):
+            board.cmd_ready(self.root, parent)
+        self.assertNotIn("overlap_hold", self.child(c2))
+
     def test_ready_overlap_hold_keeps_since(self):
         parent, c1, out = self.held_pair()
         board.cmd_ready(self.root, parent)
@@ -2209,12 +2251,12 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.child(c3)["stage"], "waiting")
         self.assertIn(c1, self.child(c3)["overlap_hold"]["ids"])
 
-    def test_ready_lilguy_child_skips_unbuilt_outside_holder(self):
+    def test_ready_simple_child_skips_unbuilt_outside_holder(self):
         out = board.cmd_new(self.root, "Outside")  # stage spec, another tree's leaf job
         self.spec(out, "src/a.py")
         parent = self.plan(self.ticket(1), self.ticket(2, deps="T1", exposure="yes"))
         c1, _ = plan_applied(self.root, parent)["children"]
-        board.cmd_set(self.root, c1, ["lane=lilguy"])
+        board.cmd_set(self.root, c1, ["lane=simple"])
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
 
     def outside_holder_ready(self, files):
@@ -2321,6 +2363,26 @@ class BoardTest(unittest.TestCase):
             board.cmd_set(self.root, a, ["stage=build"])
             self.assertEqual(board.resume_blocker(self.root, b2), f"sibling {a} shares src/shared.py")
 
+    def test_resume_blocker_memo_reads_a_sibling_once(self):
+        """Job 3186: two resume_blocker calls sharing a memo read one busy sibling's files, funcs and lane once."""
+        parent, (a, b2, c) = self.runall(3)
+        for k in (a, b2, c):
+            self.spec(k, "src/shared.py")
+        board.cmd_set(self.root, a, ["stage=build"])
+        board.cmd_set(self.root, b2, self.STALLED, internal=True)
+        calls = {"child_files": [], "spec_funcs": [], "spec_lane": []}
+        wrap = lambda name: (lambda real: lambda jd, jid: (calls[name].append(jid), real(jd, jid))[1])(getattr(board, name))
+        memo = {}
+        with mock.patch.object(board, "session_alive_fn", lambda: (lambda job: True)), \
+                mock.patch.object(board, "child_files", wrap("child_files")), \
+                mock.patch.object(board, "spec_funcs", wrap("spec_funcs")), \
+                mock.patch.object(board, "spec_lane", wrap("spec_lane")):
+            for _ in range(2):
+                self.assertEqual(board.resume_blocker(self.root, b2, memo=memo), f"sibling {a} shares src/shared.py")
+        self.assertEqual(calls["child_files"].count(a), 1, calls)
+        self.assertEqual(calls["spec_funcs"].count(a), 1, calls)
+        self.assertEqual(calls["spec_lane"].count(b2), 1, calls)
+
     def lane_spec(self, job_id, lane, *paths, name="spec.md"):
         self.write(f"{job_id}/{name}", f"# x\nLane: {lane}\n## Likely files\n" + "".join(f"- `{p}`: why\n" for p in paths)
                    + "## Assumptions\n- none\n")
@@ -2339,7 +2401,7 @@ class BoardTest(unittest.TestCase):
             self.lane_spec(c1, lane, *kid_files, name=name)
             return parent, c1, out
         for lane, name, claimed in (("fast", "spec.md", True), ("standard", "spec.md", False),
-                                    ("lilguy", "spec.md", False), ("fast", "feature.md", True)):
+                                    ("simple", "spec.md", False), ("fast", "feature.md", True)):
             with self.subTest(outside=lane, file=name):
                 parent, c1, out = setup(lane, name=name)
                 self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1] if claimed else [])
@@ -2723,6 +2785,17 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.slot_conflict(job("k", False), [job("b1")], files, big=big)[0], "this job runs alone")
         self.assertEqual(board.slot_conflict(job("k"), [job("unread")], files, big=big)[1], ["unread"])
         self.assertEqual(board.slot_conflict(job("k"), [job("b1", False)], files, big=big)[1], ["b1"])
+
+    def test_shared_files_skips_scrum_paths(self):
+        """Job 2815: nothing commits under the board's own scrum/ folder, so a brief named in two jobs never clashes."""
+        brief = "/abs/repo/scrum/briefs/x.md"
+        for p in ("scrum/briefs/x.md", brief, "scrum/"):
+            self.assertEqual(board.shared_files({p}, {p}), set(), p)
+        self.assertEqual(board.shared_files({brief}, {"scrum/"}), set())
+        self.assertEqual(board.shared_files({brief}, {brief}), set())
+        self.assertEqual(board.shared_files({"components/x.tsx", brief}, {"components/x.tsx", brief}), {"components/x.tsx"})
+        bp = "skills/trevskills-scrum/board.py"
+        self.assertEqual(board.shared_files({bp, "scrum/a.md"}, {bp}), {bp})
 
     @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
     def test_cmd_ready_project_shared_files(self):
@@ -3339,6 +3412,14 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.jobs()[1]["title"], "L" * 59 + "…")
         self.assertTrue((self.root / "backlog.md").read_text().startswith("# Backlog\n- [ ] Blocked {needs #aaaa}\n"))
 
+    def test_cloud_claim_skips_a_live_chat_item(self):
+        """Job 3290: an interview needs a chat, so its line stays open and the next item is claimed."""
+        ask = "Ask Trevor each gap one at a time"
+        self.cloud_backlog([(ask, ["a.py"]), ("Beta", ["a.py"])])
+        out = board.cmd_cloud_claim(self.root, 1)
+        self.assertEqual(out, {"claimed": [{"id": "001-beta", "feature": "Beta"}]})
+        self.assertEqual((self.root / "backlog.md").read_text(), f"# Backlog\n- [ ] {ask}\n- [x] Beta → 001-beta\n")
+
     def test_cloud_claim_skips_item_parked_on_human_setup(self):
         self.root.mkdir(parents=True)
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] Parked {setup: add the API key}\n- [ ] Free\n")
@@ -3767,7 +3848,7 @@ class BoardTest(unittest.TestCase):
             ("no stage pair", {}, ["reason=x"], "cli", None, False),
             ("manual_run", {"manual_run": True}, ["stage=build"], "cli", None, False),
             ("hand job, feature.md newer than the flag", {"started_by": "hand"}, ["stage=build"], "cli", future, False),
-            ("lilguy lane", {"lane": "lilguy"}, ["stage=build"], "cli", None, False),
+            ("simple lane", {"lane": "simple"}, ["stage=build"], "cli", None, False),
             ("another job's session", {"pid": 999}, ["stage=build"], "cli", None, False),
             ("interactive chat (not claude -p)", {}, ["stage=build"], "chat", None, False),
             ("serve.py itself (in-process cmd_set)", {}, ["stage=build"], "serve", None, False),
@@ -3880,12 +3961,12 @@ class BoardTest(unittest.TestCase):
             ("own lane", [{"stage": "spec", "lane": "fast", "updatedAt": iso(9950)}], med, 10070),
             ("no lane: standard", [{"stage": "spec", "updatedAt": iso(9900)}], med, 10100),
             ("no median for one step", [build, {"stage": "build", "lane": "fast", "updatedAt": iso(9700)}], med, None),
-            ("merging falls back to standard", [{"stage": "merging", "lane": "lilguy", "updatedAt": iso(9900)}],
+            ("merging falls back to standard", [{"stage": "merging", "lane": "simple", "updatedAt": iso(9900)}],
              {**med, ("standard", "merging"): [150]}, 10050),
             ("own merging median wins", [{"stage": "merging", "lane": "fast", "updatedAt": iso(9980)}],
              {**med, ("standard", "merging"): [150], ("fast", "merging"): [60]}, 10040),
-            ("no merging median anywhere", [{"stage": "merging", "lane": "lilguy", "updatedAt": iso(9900)}], med, None),
-            ("other stage never falls back", [{"stage": "build", "lane": "lilguy", "updatedAt": iso(9900)}], med, None),
+            ("no merging median anywhere", [{"stage": "merging", "lane": "simple", "updatedAt": iso(9900)}], med, None),
+            ("other stage never falls back", [{"stage": "build", "lane": "simple", "updatedAt": iso(9900)}], med, None),
             ("plan has no median", [{"stage": "plan", "lane": "standard", "updatedAt": iso(9900)}], med, None),
             ("bad start", [{"stage": "build", "lane": "standard", "updatedAt": "soon"}], med, None),
             ("shop walk", [{"stage": "cloud", "lane": "standard", "shop_at": 9500}], med, 10300),
@@ -3948,10 +4029,10 @@ class BoardTest(unittest.TestCase):
         job("d", 300, lane="fast")
         put("e", "feature.md", 0); put("e", "spec.md", 100); put("e", "build.md", 50); put("e", "round-1/check.md", 240)
         job("e", 340, lane="fast")
-        # L (lilguy): only feature.md and spec.md, so spec 70 and no merging span (no decision.md, so the whole life
+        # L (simple): only feature.md and spec.md, so spec 70 and no merging span (no decision.md, so the whole life
         # to done is not a merge)
         put("l", "feature.md", 0); put("l", "spec.md", 70)
-        job("l", 5000, lane="lilguy")
+        job("l", 5000, lane="simple")
         # skipped: a shop job, an API job, a shop pid with no worker field, and a job not done
         for job_id, fields in (("f", {"worker": "shopmac"}), ("h", {"runner": "api"}), ("i", {"shop": "4242"}),
                                ("g", {"stage": "build"})):
@@ -3964,7 +4045,7 @@ class BoardTest(unittest.TestCase):
                           ("standard", "check"): [300, 350, 400], ("standard", "review"): [50, 100, 300],
                           ("standard", "approve"): [100, 150], ("standard", "merging"): [100, 200],
                           ("fast", "spec"): [60, 100], ("fast", "check"): [140, 140],
-                          ("lilguy", "spec"): [70]})
+                          ("simple", "spec"): [70]})
         with mock.patch.object(board, "STAGE_MEDIAN_JOBS", 2):  # each lane's newest 2 by updatedAt: B and C
             self.assertEqual(board.stage_medians(self.root)[("standard", "spec")], [200, 900])
         self.assertEqual(board.stage_medians(Path(self.tmp.name) / "none"), {}, "no board")
@@ -4118,7 +4199,7 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(board.ram_room(floor=0), 1, "MAX_SESSIONS still caps at ample RAM")
 
     def test_ram_room_light_share(self):
-        """Digest 088: a fast or lilguy job sizes at LIGHT_SESSION_RAM_PCT, so it fits where a standard one waits."""
+        """Digest 088: a fast or simple job sizes at LIGHT_SESSION_RAM_PCT, so it fits where a standard one waits."""
         self.assertEqual(board.LIGHT_SESSION_RAM_PCT, 3)
         with self.machine("24", "1000"):
             self.assertEqual((board.ram_room(floor=0), board.ram_room(floor=0, light=True)), (0, 1))
@@ -4149,7 +4230,7 @@ class BoardTest(unittest.TestCase):
         d = self.root / "jobs" / "5-x"
         d.mkdir(parents=True)
         self.assertTrue(board.light_job(self.root, {"id": "5-x", "lane": "fast"}))
-        self.assertTrue(board.light_job(self.root, {"id": "5-x", "lane": "lilguy"}))
+        self.assertTrue(board.light_job(self.root, {"id": "5-x", "lane": "simple"}))
         for lane in ("standard", "debug", "bigboy"):
             self.assertFalse(board.light_job(self.root, {"id": "5-x", "lane": lane}), lane)
         self.assertFalse(board.light_job(self.root, {"id": "5-x"}), "no feature.md or spec.md")
@@ -4157,7 +4238,7 @@ class BoardTest(unittest.TestCase):
         self.assertFalse(board.light_job(self.root, {"id": "9-missing"}), "no job folder")
         (d / "spec.md").write_text("# T\nLane: fast\n\n## Problem\n")
         self.assertTrue(board.light_job(self.root, {"id": "5-x"}), "spec.md header")
-        (d / "feature.md").write_text("Lane: lilguy\nDo it.\n")
+        (d / "feature.md").write_text("Lane: simple\nDo it.\n")
         self.assertTrue(board.light_job(self.root, {"id": "5-x"}), "feature.md header")
         (d / "feature.md").write_text("Lane: standard\nDo it.\n")
         self.assertFalse(board.light_job(self.root, {"id": "5-x"}), "feature.md's lane wins over spec.md's")
@@ -4165,10 +4246,10 @@ class BoardTest(unittest.TestCase):
         self.assertFalse(board.light_job(self.root, {"id": "5-x", "lane": "standard"}), "the board lane wins")
 
     def test_two_lane_clause_pins_nothing(self):
-        """`Lane: lilguy or fast.` names two lanes: feature_text writes no header line and header_in reads None (job 1560)."""
-        item = "Fix x. Lane: lilguy or fast. Hard stop auth."
+        """`Lane: simple or fast.` names two lanes: feature_text writes no header line and header_in reads None (job 1560)."""
+        item = "Fix x. Lane: simple or fast. Hard stop auth."
         self.assertEqual(board.feature_text(item), item + "\n")
-        self.assertIsNone(board.header_in("Fix x\nLane: lilguy or fast.\n", "Lane", board.LANES))
+        self.assertIsNone(board.header_in("Fix x\nLane: simple or fast.\n", "Lane", board.LANES))
         self.assertEqual(board.header_in("Fix x\nLane: fast, then more.\n", "Lane", board.LANES), "fast")
         self.assertIn("Lane: debug", board.feature_text("Fix x. Lane: debug, cause unknown. Complex: no."))
 
@@ -5263,13 +5344,20 @@ class BoardTest(unittest.TestCase):
                 self.assertEqual(board.header_in(board.feature_text(text), "Runs on", board.RUNS_ON), "main")
 
     def test_requeue_adds_runs_on_main_only_for_a_shop_job_naming_the_main_mac(self):
-        cases = {"shop job, other reason": ("requeue: shop session ended without a PR", 36943),
+        cases = {"shop job, other reason": ("requeue: spec writer produced nothing", 36943),
                  "shop job, main in a longer word": ("requeue: the domain Mac mini and mainland Mac are down", 36943),
                  "local job naming the main Mac": (self.MAIN_MAC, None)}
         for name, (reason, shop) in cases.items():
             with self.subTest(name):
                 _, lines = self.requeued("Sort checks\n", reason, shop)
                 self.assertEqual(lines[-1], "- [ ] Sort checks")
+
+    def test_requeue_shop_ended_sends_a_shop_job_to_main_but_not_a_local_one(self):
+        """Job 2887: messageManager jobs 362, 380 and 387 each failed in the shop (gmail-send.py lives outside the repo)."""
+        _, lines = self.requeued("Sort checks\n", board.SHOP_ENDED, shop=36943)
+        self.assertEqual(lines[-1], "- [ ] Sort checks Runs on: main.")
+        _, lines = self.requeued("Sort checks\n", board.SHOP_ENDED)
+        self.assertEqual(lines[-1], "- [ ] Sort checks")
 
     def test_requeue_for_the_main_mac_never_repeats_runs_on_main(self):
         _, lines = self.requeued("Sort checks Runs on: main. Lane: fast.\n", self.MAIN_MAC, 36943)
@@ -5291,6 +5379,21 @@ class BoardTest(unittest.TestCase):
                                          f"- [ ] [5] Add rora basics {{#rora}} {kept}"])
         key = hashlib.sha1("Add rora basics #ab12".encode()).hexdigest()[:12]  # the loop guard's key counts the copied needs
         self.assertEqual(self.by_id()[job_id]["requeued"], key)
+
+    def test_requeue_keeps_the_header_lane_of_a_multi_line_feature(self):
+        """Job 3135: the header line above a body still pins its lane once the file is joined onto one backlog line."""
+        for lane, line in (("simple \u2014 mechanical", "Lane: simple \u2014 mechanical"), ("task", "Lane: task"),
+                           ("bigboy", "Lane: bigboy")):
+            _, lines = self.requeued(f"# Sort checks\n\nLane: {lane}\nComplex: no\n\n## Why\n\nThey run late\n")
+            self.assertEqual(lines[-1], f"- [ ] # Sort checks. Lane: {lane} Complex: no ## Why They run late")
+            feature = board.feature_text(board.read_backlog(self.root)[1][-1]["text"])
+            self.assertEqual(feature.splitlines()[1:], [line, "Complex: no"], lane)
+
+    def test_requeue_adds_a_stop_only_where_the_lane_needs_one(self):
+        for feature, want in (("Sort checks\nLane: fast\n", "- [ ] Sort checks Lane: fast"),
+                              ("Sort checks.\nLane: fast\nThey run\nLane: task\nlate\n",
+                               "- [ ] Sort checks. Lane: fast They run. Lane: task late")):
+            self.assertEqual(self.requeued(feature)[1][-1], want)
 
     def test_requeue_with_no_claimed_line_adds_no_marker(self):
         _, lines = self.requeued("Add rora basics\n", claimed="- [x] Other item {#othr} {p:4} {by:t} → 999-other")
@@ -5640,6 +5743,50 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.cmd_migrate_paused(self.root), [])
         self.assertEqual((self.root / "board.json").read_text(), once)
         self.assertEqual((self.root / "board.json").stat().st_mtime, 1)  # nothing migrated: not written
+
+    def counting_read_board(self):
+        calls = []
+        real = board.read_board
+
+        def counted(root):
+            calls.append(1)
+            return real(root)
+        return calls, mock.patch.object(board, "read_board", counted)
+
+    def test_migrate_paused_skips_read_on_unchanged_board(self):
+        self.legacy_board({"id": "001-a", "stage": "build"})
+        calls, patch = self.counting_read_board()
+        with patch:
+            self.assertEqual(board.cmd_migrate_paused(self.root), [])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(board.cmd_migrate_paused(self.root), [])
+            self.assertEqual(len(calls), 1)
+
+    def test_migrate_paused_rereads_after_write(self):
+        self.legacy_board({"id": "001-a", "stage": "build"})
+        calls, patch = self.counting_read_board()
+        with patch:
+            board.cmd_migrate_paused(self.root)
+            self.legacy_board({"id": "001-a", "stage": "build"},
+                              {"id": "002-b", "stage": "needs-human",
+                               "reason": "stalled in build: paused by Trevor. Fix: click Play."})
+            self.assertEqual(board.cmd_migrate_paused(self.root), ["002-b"])
+            self.assertEqual(len(calls), 3)  # 1 first read, then the re-read and locked_board's own read
+
+    def test_migrate_paused_no_skip_after_work_done(self):
+        self.legacy_board({"id": "001-a", "stage": "needs-human",
+                           "reason": "stalled in check: paused by Trevor. Fix: click Play."})
+        calls, patch = self.counting_read_board()
+        with patch:
+            self.assertEqual(board.cmd_migrate_paused(self.root), ["001-a"])
+            self.assertEqual(len(calls), 2)  # the read plus locked_board's own read
+            self.assertEqual(board.cmd_migrate_paused(self.root), [])
+            self.assertEqual(len(calls), 3)  # no key stored after work: read again
+
+    def test_migrate_paused_missing_board(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(board.cmd_migrate_paused(self.root), [])
+        self.assertEqual(board.cmd_migrate_paused(self.root), [])
 
     def test_migrate_paused_skips_other_stalled_reasons(self):
         plan = {"id": "002-b", "stage": "needs-human", "reason": "stalled in plan: no board update for 30 min."}
@@ -6533,31 +6680,31 @@ class BoardTest(unittest.TestCase):
         self.assertIsNone(text)
 
     def test_digest_start_escapes_bug_lane_line_outside_debug(self):
-        """Job 1528: a lilguy job whose feature.md, or a fast job whose spec.md, has a `Lane:` line naming bug is traced
+        """Job 1528: a simple job whose feature.md, or a fast job whose spec.md, has a `Lane:` line naming bug is traced
         to its origin job like a debug job."""
         self.round_file("100-origin", 1, "review-code.md", "VERDICT: PASS\nreal\n")
-        self.write("200-lilbug/feature.md", "Fix b\nLane: lilguy — bug, cause pinned: b is wrong\n")
+        self.write("200-lilbug/feature.md", "Fix b\nLane: simple — bug, cause pinned: b is wrong\n")
         self.write("300-fastbug/feature.md", "Fix c\nLane: fast.\n")
         self.write("300-fastbug/spec.md", "Fix c\nLane: fast — Bug, cause pinned: c is wrong\nHard stops: none\n")
         commits = [({"app.py": "a\nb\nc\n"}, "Add app\n\nJob files: scrum/jobs/100-origin/"),
                    ({"app.py": "a\nB\nc\n"}, "Fix b\n\nJob files: scrum/jobs/200-lilbug/"),
                    ({"app.py": "a\nB\nC\n"}, "Fix c\n\nJob files: scrum/jobs/300-fastbug/")]
         jobs = [{"id": "100-origin", "rounds": [{"check": "PASS", "code": "PASS"}]},
-                {"id": "200-lilbug", "lane": "lilguy"}, {"id": "300-fastbug", "lane": "fast"}]
+                {"id": "200-lilbug", "lane": "simple"}, {"id": "300-fastbug", "lane": "fast"}]
         text, _, _ = self.escape_digest(jobs, commits)
         self.assertEqual(text, "- 200-lilbug ← 100-origin · 1 lines in app.py · passed by: code\n"
                                "- 300-fastbug ← 100-origin · 1 lines in app.py · passed by: code\n")
 
     def test_digest_start_escapes_bug_word_off_the_lane_line(self):
-        """Job 1528: bug written outside a `Lane:` line, or only inside a longer word on it, leaves a fast or lilguy job
+        """Job 1528: bug written outside a `Lane:` line, or only inside a longer word on it, leaves a fast or simple job
         untraced."""
         self.write("200-fast/feature.md", "Fix the bug in b\nLane: fast.\n")
-        self.write("300-lil/spec.md", "Fix c\nLane: lilguy — debugger output, bugs list\n")
+        self.write("300-lil/spec.md", "Fix c\nLane: simple — debugger output, bugs list\n")
         commits = [({"app.py": "a\nb\nc\n"}, "Add app\n\nJob files: scrum/jobs/100-origin/"),
                    ({"app.py": "a\nB\nc\n"}, "Fix b\n\nJob files: scrum/jobs/200-fast/"),
                    ({"app.py": "a\nB\nC\n"}, "Fix c\n\nJob files: scrum/jobs/300-lil/")]
         jobs = [{"id": "100-origin", "rounds": [{"check": "PASS", "code": "PASS"}]},
-                {"id": "200-fast", "lane": "fast"}, {"id": "300-lil", "lane": "lilguy"}]
+                {"id": "200-fast", "lane": "fast"}, {"id": "300-lil", "lane": "simple"}]
         text, _, _ = self.escape_digest(jobs, commits)
         self.assertEqual(text, "No bug jobs\n")
 
@@ -7196,7 +7343,7 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(cells[7], "20m")
         self.assertEqual(cells[6], "1h00m")
 
-    def test_timing_no_round_folder_shows_human_wait(self):  # an ops or lilguy job with one answered ask (job 1691)
+    def test_timing_no_round_folder_shows_human_wait(self):  # an ops or simple job with one answered ask (job 1691)
         t0 = 1_700_000_000
         for rel in ("feature.md",):
             p = self.write(f"j/{rel}", "x\n")
@@ -7849,6 +7996,14 @@ class BoardTest(unittest.TestCase):
         put([[1900, 1900]])  # a swap hit inside the second gap, over GATE_HELD_GAP_SECS from both ends: only the first gap is bridged
         self.assertEqual(cell(), "vm_pressure 17m, swap 0m, unnamed 2h48m")  # the first gap, 1000 s
 
+    def test_timing_row_leaves_hits_days_apart_unbridged(self):
+        """Job 1814: two hits of one gate 58h apart are two hits, not a 58h hold."""
+        self.claim_clock_job(1_700_000_000)
+        self.write("j/queue-gates.txt", "reinstalling\n")
+        self.write("j/current-gates.json", json.dumps({"reinstalling": {
+            "at": 1.0, "text": "reinstalling", "spans": [[1000, 1000], [1000 + 58 * 3600] * 2]}}))
+        self.assertIn("reinstalling 0m", board._timing_row(self.root, "j", {}, {})[0][4])
+
     def test_timing_row_bridges_gap_between_alternating_heads(self):
         """Job 1731: gate heads take turns, so their hits land under GATE_HELD_GAP_SECS apart across the whole wait
         (2390-2392 read about 6h unnamed); each such gap is held by the head whose span ends it, even with a third
@@ -7877,6 +8032,25 @@ class BoardTest(unittest.TestCase):
         holds.write_text("cpu_load(212%)\ne2e_queue\n")
         self.assertEqual(row()[10], "? (held: cpu_load(212%), e2e_queue)")
         self.assertEqual(len(row()), 12)  # one cell more would break the table header
+
+    def test_timing_row_stall_holds_held_time(self):
+        """Stall heads print their held time from stall-gates.json, longest first; a head with no entry stays bare."""
+        self.write("j/spec.md", "s\n")
+        (self.root / "jobs/j/stall-holds.txt").write_text("e2e_queue\ncpu_load(212%)\nswap\n")
+        row = lambda: board._timing_row(self.root, "j", {}, {"j": [None]})[0][10]
+        self.assertEqual(row(), "? (held: e2e_queue, cpu_load(212%), swap)")  # only stall-holds.txt: bare names
+        (self.root / "jobs/j/stall-gates.json").write_text(json.dumps({
+            "e2e_queue": {"at": 1.0, "text": "x", "held": 1800, "spans": [[0, 1800]]},
+            "cpu_load": {"at": 1.0, "text": "y", "held": 7200, "spans": [[0, 7200]]}}))
+        self.assertEqual(row(), "? (held: cpu_load 2h00m, e2e_queue 30m, swap)")
+
+    def test_note_stall_hold_stamps_stall_gates(self):
+        (self.root / "jobs/j").mkdir(parents=True)
+        board.note_queue_gate(self.root, "j", "cpu_load(9%)", name="stall-holds.txt")
+        seen = json.loads((self.root / "jobs/j/stall-gates.json").read_text())
+        self.assertEqual(list(seen), ["cpu_load"])
+        self.assertEqual(len(seen["cpu_load"]["spans"]), 1)
+        self.assertFalse((self.root / "jobs/j/current-gates.json").exists())
 
     def test_timing_row_claim_clock(self):
         t0 = 1_700_000_000
@@ -8428,8 +8602,8 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
         self.assertEqual(self.get(cloud)["stage"], "cloud")
 
-    def test_watchdog_never_flags_lilguy_jobs(self):
-        lil = self.aged("Lil change", 45, stage="build", lane="lilguy")
+    def test_watchdog_never_flags_simple_jobs(self):
+        lil = self.aged("Lil change", 45, stage="build", lane="simple")
         std = self.aged("Std build", 45, stage="build", lane="standard")
         old = self.get(lil)["updatedAt"]
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [std])
@@ -8438,9 +8612,9 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
         self.assertEqual((self.get(lil)["stage"], self.get(lil)["updatedAt"]), ("build", old))
 
-    def test_watchdog_flags_pipeline_started_lilguy_without_worktree(self):
-        died = self.aged("Lil died early", 45, stage="spec", lane="lilguy", runlog="runs/x.log")
-        here = self.aged("Lil by hand", 45, stage="spec", lane="lilguy")
+    def test_watchdog_flags_pipeline_started_simple_without_worktree(self):
+        died = self.aged("Lil died early", 45, stage="spec", lane="simple", runlog="runs/x.log")
+        here = self.aged("Lil by hand", 45, stage="spec", lane="simple")
         for jid in (died, here):
             (self.root / "jobs" / jid).mkdir(parents=True, exist_ok=True)
             (self.root / "jobs" / jid / "feature.md").write_text("x\n")
@@ -8449,24 +8623,24 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.get(here)["stage"], "spec")
         self.assertNotIn("stalled", self.get(here))
 
-    def test_watchdog_flags_lilguy_with_worktree(self):
-        wt = self.aged("Lil in worktree", 45, stage="build", lane="lilguy", worktree="/tmp/wt-lil")
-        here = self.aged("Lil in checkout", 45, stage="build", lane="lilguy")
+    def test_watchdog_flags_simple_with_worktree(self):
+        wt = self.aged("Lil in worktree", 45, stage="build", lane="simple", worktree="/tmp/wt-lil")
+        here = self.aged("Lil in checkout", 45, stage="build", lane="simple")
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [wt])
         self.assertEqual((self.get(wt)["stage"], self.get(wt)["stalled"]), ("build", True))
         self.assertEqual(self.get(wt)["reason"], "stalled: no board update for 30 min and no live session")
         self.assertEqual(self.get(here)["stage"], "build")
 
-    def test_watchdog_net_flags_a_day_old_lilguy_job_that_died_in_spec(self):
-        """Job 1498, onewitharts 1510: lilguy, spec, runlog, no worktree, 24 h old, nothing alive."""
-        dead = self.aged("Dead lilguy", 25 * 60, stage="spec", lane="lilguy", runlog="runs/x.log")
-        fresh = self.aged("Fresh lilguy", 23 * 60, stage="spec", lane="lilguy")
+    def test_watchdog_net_flags_a_day_old_simple_job_that_died_in_spec(self):
+        """Job 1498, onewitharts 1510: simple, spec, runlog, no worktree, 24 h old, nothing alive."""
+        dead = self.aged("Dead simple", 25 * 60, stage="spec", lane="simple", runlog="runs/x.log")
+        fresh = self.aged("Fresh simple", 23 * 60, stage="spec", lane="simple")
         for jid in (dead, fresh):
             (self.root / "jobs" / jid).mkdir(parents=True, exist_ok=True)
             (self.root / "jobs" / jid / "feature.md").write_text("x\n")
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [dead])
         self.assertTrue(self.get(dead)["stalled"])
-        by_hand = self.aged("Hand-run", 25 * 60, stage="spec", lane="lilguy")
+        by_hand = self.aged("Hand-run", 25 * 60, stage="spec", lane="simple")
         (self.root / "jobs" / by_hand).mkdir(parents=True, exist_ok=True)
         (self.root / "jobs" / by_hand / "feature.md").write_text("x\n")
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [by_hand])
@@ -8474,17 +8648,18 @@ class BoardTest(unittest.TestCase):
         self.assertNotIn("stalled", self.get(fresh))
 
     def test_watchdog_net_marks_a_day_old_job_under_every_skip_reason_except_the_excused(self):
-        by_hand = self.aged("By hand", 25 * 60, stage="build", lane="lilguy")
+        by_hand = self.aged("By hand", 25 * 60, stage="build", lane="simple")
         ops = self.aged("Ops", 25 * 60, stage="build", lane="ops")
         past = self.aged("Past reset", 25 * 60, stage="review", limitResetAt=1)
         future = self.aged("Future reset", 25 * 60, stage="review", limitResetAt=4_000_000_000)
         paused = self.aged("Paused", 25 * 60, stage="review", paused=True)
-        shop = self.aged("Shop", 25 * 60, stage="review", lane="lilguy", shop="123", worker="shopmac")
+        shop = self.aged("Shop", 25 * 60, stage="review", lane="simple", shop="123", worker="shopmac")
         queued = self.aged("Queued", 25 * 60, stage="check", reason="waiting: E2E queue")
-        live = self.aged("Live", 25 * 60, stage="build", lane="lilguy")
+        live = self.aged("Live", 25 * 60, stage="build", lane="simple")
         got = board.cmd_watchdog(self.root, alive=lambda job: job["id"] == live)
-        self.assertEqual(sorted(got), sorted([by_hand, ops, past]))
-        for jid in (future, paused, shop, queued, live):
+        self.assertEqual(sorted(got), sorted([by_hand, ops, past, queued]))
+        self.assertIn("queue for over 24 h", self.get(queued)["reason"])
+        for jid in (future, paused, shop, live):
             self.assertNotIn("stalled", self.get(jid), jid)
 
     def test_watchdog_net_play_queued_job_is_held_by_the_queue(self):
@@ -8492,26 +8667,30 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
         self.assertNotIn("stalled", self.get(queued))
 
-    def test_watchdog_net_asks_once_for_a_waiting_job_whose_parent_is_done(self):
-        """onewitharts 177: waiting since 10/25 under a parent that is done."""
-        parent = self.aged("Parent", 1, stage="done")
-        kid = self.aged("Kid", 25 * 60, stage="waiting", parent=parent)
-        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
-        got = self.get(kid)
-        self.assertEqual((got["stage"], got["stopTitle"]), ("needs-human", "DEPENDENCY"))
-        self.assertEqual([(o["label"], o["command"]) for o in got["options"]],
-                         [("Put it back on the backlog", f"abort {kid} --requeue"), ("Remove it", f"abort {kid}")])
-        self.assertEqual(got["recommend"]["key"], "a")
-        before = self.jobs()
-        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
-        self.assertEqual(self.jobs(), before, "the second pass asks nothing")
+    def log_lines(self):
+        path = self.root / "questions.log"
+        return [json.loads(x) for x in path.read_text().splitlines() if x.strip()] if path.exists() else []
 
-    def test_watchdog_net_asks_for_a_waiting_job_whose_dependency_is_aborted_or_missing(self):
+    def test_watchdog_dead_wait_requeues_with_no_ask(self):
+        """onewitharts 177: waiting since 10/25 under a parent that is done; a dependency aborted or missing."""
+        parent = self.aged("Parent", 1, stage="done")
         gone = self.aged("Gone dep", 1, stage="aborted")
+        kid = self.aged("Kid", 25 * 60, stage="waiting", parent=parent)
         a = self.aged("On aborted", 25 * 60, stage="waiting", depends_on=[gone])
         b = self.aged("On missing", 25 * 60, stage="waiting", depends_on=["999-nothing"])
-        board.cmd_watchdog(self.root, alive=lambda job: False)
-        self.assertEqual([self.get(j)["stage"] for j in (a, b)], ["needs-human", "needs-human"])
+        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
+        for jid, cause in ((kid, f"its parent {parent} is done"), (a, f"{gone} was aborted or removed"),
+                           (b, "999-nothing was aborted or removed")):
+            got = self.get(jid)
+            self.assertEqual(got["stage"], "aborted", jid)
+            self.assertIn(cause, got["reason"])
+            for key in ("question", "stopTitle", "options"):
+                self.assertNotIn(key, got)
+        lines = [x for x in self.log_lines() if x["job"] in (kid, a, b)]
+        self.assertEqual([(x["kind"], x.get("auto")) for x in lines], [("stall", True)] * 3)
+        before = self.jobs()
+        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: False), [])
+        self.assertEqual(self.jobs(), before, "the second pass changes nothing")
 
     def test_watchdog_net_leaves_a_job_waiting_behind_a_closed_done_aborted_dependency(self):
         """Job 1717: an obsolete: or looks already fixed: aborted sibling satisfies depends_on, as dep_met says."""
@@ -8537,33 +8716,33 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(self.jobs(), before)
         self.assertEqual(len(shapes), 5)
 
-    def test_watchdog_asks_once_for_a_day_old_queue_wait_with_no_session(self):
+    def test_watchdog_stale_queue_wait_stalls_with_no_ask(self):
         """Job 1519: a Check, Build or E2E queue wait held for days was skipped by every watchdog net."""
         parent = self.aged("Parent", 1, stage="running", lane="runall")
-        old = self.aged("Old E2E wait", 25 * 60, stage="check", reason="waiting: E2E queue")
-        kid = self.aged("Old Build wait", 25 * 60, stage="check", reason="waiting: Build queue", parent=parent)
+        e2e = self.aged("Old E2E wait", 25 * 60, stage="check", reason="waiting: E2E queue")
+        build = self.aged("Old Build wait", 25 * 60, stage="check", reason="waiting: Build queue", parent=parent)
+        chk = self.aged("Old Check wait", 25 * 60, stage="check", reason="waiting: Check queue")
         fresh = self.aged("Fresh wait", 23 * 60, stage="check", reason="waiting: Check queue")
         live = self.aged("Live wait", 25 * 60, stage="check", reason="waiting: Check queue")
         other = self.aged("Not queued", 25 * 60, stage="waiting", depends_on=[parent])
-        self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: job["id"] == live), [])
-        got = self.get(old)
-        self.assertEqual((got["stage"], got["stopTitle"]), ("needs-human", "CHECKS_FAILING"))
-        self.assertTrue(got["question"].startswith("blocked: waited on the E2E queue for over 24 h"), got["question"])
-        self.assertIn("dead process", got["question"])
-        self.assertLess(len(got["question"].split()), 40)
-        self.assertEqual([(o["label"], o["command"]) for o in got["options"]],
-                         [("Try again", f"resume {old}"), ("Put it back on the backlog", f"abort {old} --requeue")])
-        self.assertEqual(got["recommend"]["key"], "a")
-        got = self.get(kid)
-        self.assertEqual(got["stage"], "needs-human")
-        self.assertTrue(got["question"].startswith("blocked: waited on the Build queue for over 24 h"), got["question"])
-        self.assertEqual([o["command"] for o in got["options"]], [f"resume {kid}", f"abort {kid}"])
+        self.assertEqual(sorted(board.cmd_watchdog(self.root, alive=lambda job: job["id"] == live)),
+                         sorted([e2e, build, chk]))
+        for jid, name in ((e2e, "E2E"), (build, "Build"), (chk, "Check")):
+            got = self.get(jid)
+            self.assertEqual((got["stage"], got["stalled"]), ("check", True), jid)
+            self.assertTrue(got["reason"].startswith("stalled: "), got["reason"])
+            self.assertIn(f"waited on the {name} queue for over 24 h", got["reason"])
+            for key in ("question", "stopTitle", "options"):
+                self.assertNotIn(key, got)
+        lines = [x for x in self.log_lines() if x["job"] in (e2e, build, chk)]
+        self.assertEqual([(x["kind"], x.get("auto")) for x in lines], [("stall", True)] * 3)
         for jid, stage, reason in ((fresh, "check", "waiting: Check queue"), (live, "check", "waiting: Check queue"),
                                    (other, "waiting", None)):
             self.assertEqual((self.get(jid)["stage"], self.get(jid).get("reason")), (stage, reason), jid)
+            self.assertNotIn("stalled", self.get(jid))
         before = self.jobs()
         self.assertEqual(board.cmd_watchdog(self.root, alive=lambda job: job["id"] == live), [])
-        self.assertEqual(self.jobs(), before, "the second pass asks nothing")
+        self.assertEqual(self.jobs(), before, "the second pass flags nothing")
 
     def test_watchdog_net_runs_ps_only_for_a_candidate(self):
         self.aged("Fresh", 1, stage="build")
@@ -8610,7 +8789,7 @@ class BoardTest(unittest.TestCase):
             board.cmd_set(self.root, c1, stalled, internal=True)
             return c1, out
         for lane, name, free in (("fast", "spec.md", True), ("fast", "feature.md", True),
-                                 ("standard", "spec.md", False), ("lilguy", "spec.md", False)):
+                                 ("standard", "spec.md", False), ("simple", "spec.md", False)):
             with self.subTest(lane=lane, file=name):
                 c1, out = setup(lane, name=name)
                 got = board.resume_blocker(self.root, c1)
@@ -8919,7 +9098,7 @@ class BoardTest(unittest.TestCase):
 
     def test_watchdog_dead_net_spares_short_number_session(self):
         """Job 2706: the board pid of a hand-started `rework 029` session is live, so the 24 h net never flags it."""
-        job_id = self.aged("Hand-run rework", 25 * 60, stage="build", lane="lilguy", pid=29336, tty="ttys001")
+        job_id = self.aged("Hand-run rework", 25 * 60, stage="build", lane="simple", pid=29336, tty="ttys001")
         line = "29336 ttys001 claude -p /trevskills-scrum rework 029\n"
         with mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout=line, returncode=0)):
             self.assertTrue(board.session_alive_fn()({"id": "999-mismatch", "pid": 29336, "tty": None}))
@@ -9083,7 +9262,7 @@ class BoardTest(unittest.TestCase):
         self.edit_jobs(**{c2: {"stage": "build", "stalled": True, "reason": "stalled: no live session"}})
         kid = self.child(c2)
         self.assertTrue(board.idle(kid))
-        self.assertEqual(board.resume_first([kid, dict(kid, lane="lilguy")]), 1)
+        self.assertEqual(board.resume_first([kid, dict(kid, lane="simple")]), 1)
         self.assertEqual(board.resume_first([dict(kid, paused=True)]), 1)
         self.edit_jobs(**{c3: {"stage": "needs-human", "reason": "stalled in check: x"}})
         self.assertIsNone(board.resume_blocker(self.root, c3))  # c3 has no spec: it runs alone beside any busy sibling
@@ -9585,6 +9764,39 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(json.loads(buf.getvalue()), {"id": "002-second", "waiting_on": "001-first"})
         self.assertIn("wait-on <id> <blocker>", board.__doc__)
 
+    def requeued_board(self, item_line):
+        """001-first aborted and requeued with its item on the backlog as `item_line`; 002-second waits on it."""
+        (self.root / "backlog.md").parent.mkdir(parents=True, exist_ok=True)
+        (self.root / "backlog.md").write_text(item_line + "\n")
+        key = board.item_key(board.read_backlog(self.root)[1][0])
+        self.wait_board({"id": "001-first", "stage": "aborted", "reason": "requeue: x", "requeued": key},
+                        {"id": "002-second", "stage": "build", "worktree": "/tmp/wt-002"},
+                        {"id": "003-third", "stage": "waiting", "depends_on": ["001-first"], "reason": "waiting"})
+
+    def test_requeued_blocker_is_waited_on_and_not_lost(self):
+        self.requeued_board("- [ ] Add the ruined shirt section")
+        self.assertEqual(board.cmd_wait_on(self.root, "002-second", "001-first")["waiting_on"], "001-first")
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[2]["stage"], "waiting")
+
+    def test_requeued_blocker_claimed_again_moves_the_wait_to_the_new_job(self):
+        self.requeued_board("- [ ] Add the ruined shirt section")
+        (self.root / "backlog.md").write_text("- [x] Add the ruined shirt section → 004-new\n")
+        data = json.loads((self.root / "board.json").read_text())
+        data["jobs"].append({"id": "004-new", "stage": "build", "updatedAt": "2026-01-01T00:00:00+00:00"})
+        (self.root / "board.json").write_text(json.dumps(data))
+        board.wake_waiting(self.root)
+        self.assertEqual(self.jobs()[2]["depends_on"], ["004-new"])
+
+    def test_requeued_blocker_whose_item_is_gone_is_dropped(self):
+        self.requeued_board("- [ ] Add the ruined shirt section")
+        (self.root / "backlog.md").write_text("")
+        self.assertEqual(board.wake_waiting(self.root)["lost"], [])
+        self.assertEqual(self.jobs()[2]["stage"], "spec")
+        self.assertEqual(self.jobs()[2]["depends_on"], [])
+        with self.assertRaises(SystemExit):
+            board.cmd_wait_on(self.root, "002-second", "001-first")
+
     def test_wake_waiting_claims_when_dependency_done(self):
         self.wait_board({"id": "001-first", "stage": "done"},
                         {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"],
@@ -9594,6 +9806,20 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((job["stage"], job["reason"]), ("spec", None))
         self.assertNotEqual(job["updatedAt"], "2026-01-01T00:00:00+00:00")
         self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+
+    def test_wake_waiting_starts_when_a_blocker_closed_as_obsolete(self):
+        """Job 2887: dep_met accepts an obsolete abort, so `gone` skipped it but the start test needed stage done."""
+        for wake in (False, True):
+            with self.subTest(wake=wake):
+                job = {"id": "003-third", "stage": "waiting", "depends_on": ["001-first", "002-second"]}
+                if wake:
+                    job["wake"] = True
+                self.wait_board({"id": "001-first", "stage": "done"},
+                                {"id": "002-second", "stage": "aborted", "reason": "obsolete: done by job 1"}, job)
+                got = board.wake_waiting(self.root)
+                self.assertEqual((got["ready"], got["lost"], got.get("retry")),
+                                 ([] if wake else ["003-third"], [], ["003-third"] if wake else None))
+                self.assertEqual(self.jobs()[2]["stage"], "needs-human" if wake else "spec")
 
     def test_wake_waiting_claims_no_more_than_room(self):
         self.wait_board({"id": "001-first", "stage": "done"},
@@ -9617,28 +9843,184 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
         self.assertEqual([j["stage"] for j in self.jobs()], [j["stage"] for j in jobs])
 
-    def test_wake_waiting_asks_when_dependency_aborted(self):
-        self.wait_board({"id": "001-first", "stage": "aborted"},
+    def test_wake_waiting_names_the_folder_a_blocker_moved_to(self):
+        self.wait_board({"id": "001-first", "stage": "aborted", "reason": "moved to billmeez backlog"},
                         {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]},
-                        {"id": "003-third", "stage": "waiting", "depends_on": ["009-missing"]})
-        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second", "003-third"]})
-        second, third = self.jobs()[1], self.jobs()[2]
-        self.assertEqual(second["stage"], "needs-human")
-        self.assertEqual(second["question"],
-                         "blocked: 001-first was aborted or removed, so this job has nothing to wait for.")
-        self.assertEqual(second["options"], [
-            {"key": "a", "label": "Put back on the backlog", "command": "abort 002-second --requeue"},
-            {"key": "b", "label": "Remove this job", "command": "abort 002-second --cascade"}])
-        self.assertEqual(third["question"],
-                         "blocked: 009-missing was aborted or removed, so this job has nothing to wait for.")
-        self.assertEqual((second["stopTitle"], third["stopTitle"]), ("DEPENDENCY", "DEPENDENCY"))
+                        {"id": "003-third", "stage": "aborted", "reason": "Aborted by Trevor, moved to billmeez backlog now"},
+                        {"id": "004-fourth", "stage": "waiting", "depends_on": ["003-third"]})
+        self.assertEqual(board.wake_waiting(self.root), {"ready": ["004-fourth"], "lost": ["002-second"]})
+        jobs = self.jobs()
+        self.assertIn("001-first moved to the billmeez backlog", jobs[1]["question"])
+        self.assertEqual((jobs[3]["stage"], jobs[3]["depends_on"]), ("spec", []))
+        self.assertEqual(jobs[1]["options"][0]["command"], "abort 002-second --requeue")
+
+    def test_moved_to_reads_the_folder_from_cloud_moved(self):
+        self.assertEqual(board.moved_to({"reason": "moved to my-repo.v2 backlog"}), "my-repo.v2")
+        for reason in ("moved to a/b backlog", "moved to a b backlog", "moved to x backlog now", "moved to Terminal batch 3", None):
+            self.assertIsNone(board.moved_to({"reason": reason}))
+
+    def moved_board(self, backlog, registered=True):
+        """001-first moved to billmeez; 002-second waits on it (and 003-gone, listed first: done unless a test changes it)."""
+        other = Path(self.tmp.name) / "billmeez"
+        (other / "scrum").mkdir(parents=True)
+        (other / "scrum" / "backlog.md").write_text(backlog)
+        reg = Path(self.tmp.name) / "moved-reg.json"
+        reg.write_text(json.dumps([str(other)] if registered else []))
+        patcher = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(reg)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.wait_board({"id": "001-first", "stage": "aborted", "reason": "moved to billmeez backlog"},
+                        {"id": "003-gone", "stage": "done"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["003-gone", "001-first"]})
+        (self.root / "jobs" / "002-second").mkdir(parents=True)
+        (self.root / "jobs" / "002-second").joinpath("feature.md").write_text("Add the\nsecond thing\n")
+        return other / "scrum" / "backlog.md"
+
+    def test_wake_waiting_moves_a_job_after_its_moved_blocker_with_no_ask(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n- [ ] Other thing\n")
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second"]})
+        lines = path.read_text().splitlines()
+        self.assertTrue(lines[0].startswith("- [ ] Add the second thing (moved from 002-second) {needs #ab12}"), lines)
+        self.assertIn("{p:5}", lines[0])
+        job = self.jobs()[2]
+        self.assertEqual((job["stage"], job["reason"]), ("aborted", "moved to billmeez backlog"))
+        self.assertNotIn("question", job)
         self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
 
-    def test_wake_waiting_asks_when_dependency_aborted_while_held(self):
+    def test_wake_waiting_keeps_the_ask_when_the_blockers_item_is_not_found_there(self):
+        path = self.moved_board("- [ ] Other thing\n")
+        board.wake_waiting(self.root)
+        job = self.jobs()[2]
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertIn("001-first moved to the billmeez backlog", job["question"])
+        self.assertNotIn("002-second", path.read_text())
+
+    def set_dep_stage(self, job_id, **fields):
+        data = json.loads((self.root / "board.json").read_text())
+        next(j for j in data["jobs"] if j["id"] == job_id).update(fields)
+        (self.root / "board.json").write_text(json.dumps(data))
+
+    def test_wake_waiting_moved_job_needs_every_moved_blocker(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n- [ ] Gone thing (moved from 003-gone) {#cd34}\n")
+        self.set_dep_stage("003-gone", stage="aborted", reason="moved to billmeez backlog")
+        board.wake_waiting(self.root)
+        first = path.read_text().splitlines()[0]
+        self.assertIn("(moved from 002-second) {needs #cd34} {needs #ab12}", first)
+        self.assertEqual(self.jobs()[2]["stage"], "aborted")
+
+    def assert_ask_kept_with_blocker(self, backlog="", **fields):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n" + backlog)
+        self.set_dep_stage("003-gone", **fields)
+        board.wake_waiting(self.root)
+        self.assertNotIn("002-second", path.read_text())
+        return self.jobs()[2]
+
+    def test_wake_waiting_moves_the_job_when_its_other_blocker_was_only_aborted(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n")
+        self.set_dep_stage("003-gone", stage="aborted")
+        board.wake_waiting(self.root)
+        self.assertIn("(moved from 002-second) {needs #ab12}", path.read_text().splitlines()[0])
+        self.assertEqual(self.jobs()[2]["stage"], "aborted")
+
+    def test_wake_waiting_keeps_the_ask_when_another_blocker_moved_elsewhere(self):
+        job = self.assert_ask_kept_with_blocker("- [ ] Gone thing (moved from 003-gone) {#cd34}\n",
+                                                 stage="aborted", reason="moved to other backlog")
+        self.assertEqual(job["stage"], "needs-human")
+
+    def test_wake_waiting_keeps_the_ask_when_another_blocker_still_runs(self):
+        self.assertEqual(self.assert_ask_kept_with_blocker(stage="running")["stage"], "needs-human")
+
+    def test_wake_waiting_moved_job_needs_the_blockers_claimed_item(self):
+        path = self.moved_board("- [x] First thing (moved from 001-first) {#ab12} \u2192 005-x\n")
+        board.wake_waiting(self.root)
+        first = path.read_text().splitlines()[0]
+        self.assertIn("(moved from 002-second) {needs #ab12}", first)
+
+    def test_wake_waiting_moved_job_chains_to_its_own_waiters(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n")
+        (self.root / "jobs" / "004-fourth").mkdir()
+        (self.root / "jobs" / "004-fourth" / "feature.md").write_text("Fourth thing\n")
+        data = json.loads((self.root / "board.json").read_text())
+        data["jobs"].append({"id": "004-fourth", "stage": "waiting", "depends_on": ["002-second"],
+                             "updatedAt": "2026-01-01T00:00:00+00:00"})
+        (self.root / "board.json").write_text(json.dumps(data))
+        self.assertEqual(board.wake_waiting(self.root)["lost"], ["002-second"])
+        self.assertEqual(self.jobs()[2]["stage"], "aborted")
+        self.assertEqual(board.wake_waiting(self.root)["lost"], ["004-fourth"])  # next tick: follows its blocker
+        self.assertEqual(self.jobs()[3]["reason"], "moved to billmeez backlog")
+        first = path.read_text().splitlines()[0]
+        self.assertTrue(first.startswith("- [ ] Fourth thing (moved from 004-fourth) {needs #"), first)
+
+    def test_wake_waiting_keeps_the_ask_when_the_moved_folder_is_not_registered(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n", registered=False)
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second"]})
+        job = self.jobs()[2]
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertIn("001-first moved to the billmeez backlog", job["question"])
+        self.assertNotIn("002-second", path.read_text())
+
+    def test_wake_waiting_keeps_the_ask_when_the_backlog_add_fails(self):
+        path = self.moved_board("- [ ] First thing (moved from 001-first) {#ab12}\n")
+        with mock.patch.object(board, "cmd_backlog_add", side_effect=SystemExit("nope")):
+            board.wake_waiting(self.root)
+        job = self.jobs()[2]
+        self.assertEqual(job["stage"], "needs-human")
+        self.assertIn("001-first moved to the billmeez backlog", job["question"])
+        self.assertNotIn("002-second", path.read_text())
+
+    def test_wake_waiting_dropped_dependency_never_stops(self):
         self.wait_board({"id": "001-first", "stage": "aborted"},
                         {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]})
-        self.assertEqual(board.wake_waiting(self.root, hold=lambda j: True), {"ready": [], "lost": ["002-second"]})
-        self.assertEqual(self.jobs()[1]["stage"], "needs-human")
+        self.assertEqual(board.wake_waiting(self.root), {"ready": ["002-second"], "lost": []})
+        job = self.jobs()[1]
+        self.assertEqual((job["stage"], job["depends_on"]), ("spec", []))
+        self.assertIn("001-first", job["reason"])
+        self.assertIn("001-first", (self.root / "jobs" / "002-second" / "dependency.log").read_text())
+        self.assertNotIn("stopTitle", job)
+
+    def test_wake_waiting_held_job_keeps_its_dropped_dependency_until_claimed(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]})
+        self.assertEqual(board.wake_waiting(self.root, hold=lambda j: True), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[1]["depends_on"], ["001-first"])
+        self.assertEqual(board.wake_waiting(self.root), {"ready": ["002-second"], "lost": []})
+        job = self.jobs()[1]
+        self.assertEqual((job["stage"], job["depends_on"]), ("spec", []))
+
+    def test_wake_waiting_over_room_job_keeps_its_dropped_dependency_until_claimed(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"]})
+        self.assertEqual(board.wake_waiting(self.root, room=0), {"ready": [], "lost": []})
+        self.assertEqual(self.jobs()[1]["depends_on"], ["001-first"])
+        self.assertEqual(board.wake_waiting(self.root, room=1), {"ready": ["002-second"], "lost": []})
+
+    def test_wake_waiting_missing_dependency_never_stops(self):
+        self.wait_board({"id": "003-third", "stage": "waiting", "depends_on": ["009-missing"]})
+        self.assertEqual(board.wake_waiting(self.root), {"ready": ["003-third"], "lost": []})
+        job = self.jobs()[0]
+        self.assertEqual((job["stage"], job["depends_on"]), ("spec", []))
+        self.assertIn("009-missing", job["reason"])
+
+    def test_wake_waiting_drops_only_the_gone_dependency(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"}, {"id": "004-busy", "stage": "build"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first", "004-busy"]})
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": []})
+        job = self.jobs()[2]
+        self.assertEqual((job["stage"], job["depends_on"]), ("waiting", ["004-busy"]))
+        self.assertIn("001-first", job["reason"])
+
+    def test_wake_waiting_wake_job_dropped_dependency_retries(self):
+        self.wait_board({"id": "001-first", "stage": "aborted"},
+                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"], "worktree": "/w",
+                         "reason": "waiting on 001-first", "wake": "approve 002-second"})
+        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": [], "retry": ["002-second"]})
+        job = self.jobs()[1]
+        q = "retry: 001-first was aborted or removed, so this job tries again."
+        self.assertEqual((job["stage"], job["question"]), ("needs-human", q))
+        self.assertEqual(job["options"], [
+            {"key": "a", "label": "Try again", "command": "approve 002-second"},
+            {"key": "b", "label": "Remove this job", "command": "abort 002-second --cascade"}])
+        self.assertNotIn("wake", job)
 
     def test_wait_on_then_keeps_worktree_and_records_wake(self):
         self.wait_board({"id": "001-first", "stage": "review"},
@@ -9651,13 +10033,22 @@ class BoardTest(unittest.TestCase):
                          {"id": "002-second", "stage": "waiting", "worktree": "/tmp/wt-002", "branch": "scrum/002-second",
                           "round": 2, "files": ["build.md"], "reason": "waiting on 001-first",
                           "depends_on": ["001-first"], "wake": "approve 002-second"})
-        self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "build"})
+        self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "build", "worktree": "/w"})
         buf = io.StringIO()
         with redirect_stdout(buf):
             board.main(["--dir", str(self.root), "wait-on", "002-second", "001", "--then", "approve 002-second"])
         self.assertEqual(json.loads(buf.getvalue()), {"id": "002-second", "waiting_on": "001-first"})
         self.assertEqual(self.jobs()[1]["wake"], "approve 002-second")
         self.assertIn('wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]', board.__doc__)
+
+    def test_wait_on_then_refuses_a_job_with_no_worktree(self):
+        self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "spec"})
+        before = (self.root / "board.json").read_text()
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_wait_on(self.root, "002-second", "001-first", then="approve 002-second")
+        self.assertIn("no worktree", e.exception.code)
+        self.assertEqual((self.root / "board.json").read_text(), before)
+        self.assertEqual(board.cmd_wait_on(self.root, "002-second", "001-first"), {"id": "002-second", "waiting_on": "001-first"})
 
     def test_wait_on_then_rejects_other_command(self):
         self.wait_board({"id": "001-first", "stage": "review"}, {"id": "002-second", "stage": "approve", "worktree": "/w"})
@@ -9710,23 +10101,81 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(board.cmd_ready(self.root, "001-par")["ready"], [])
         self.assertEqual(self.jobs()[1]["stage"], "waiting")
 
-    def test_wake_waiting_wake_job_blocker_aborted_offers_retry(self):
-        self.wait_board({"id": "001-first", "stage": "aborted"},
-                        {"id": "002-second", "stage": "waiting", "depends_on": ["001-first"], "worktree": "/w",
-                         "reason": "waiting on 001-first", "wake": "approve 002-second"})
-        self.assertEqual(board.wake_waiting(self.root), {"ready": [], "lost": ["002-second"]})
-        job = self.jobs()[1]
-        q = "retry: 001-first was aborted or removed, so this job no longer waits on it."
-        self.assertEqual((job["stage"], job["question"], job["stopTitle"]), ("needs-human", q, "DEPENDENCY"))
-        self.assertNotIn("waiting on", job["reason"])
-        self.assertEqual(job["options"], [
-            {"key": "a", "label": "Try again", "command": "approve 002-second"},
-            {"key": "b", "label": "Remove this job", "command": "abort 002-second --cascade"}])
-        self.assertNotIn("wake", job)
-
     def test_iso_timespec(self):
         self.assertEqual(board._iso(0), "1970-01-01T00:00:00+00:00")
         self.assertEqual(board._iso(0, "minutes"), "1970-01-01T00:00+00:00")
+
+
+class ShopBaseBranchTest(unittest.TestCase):
+    """Job 2949: a `- Base branch:` line no longer keeps a project off the shop Mac."""
+
+    def root(self, profile):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / "project.md").write_text(profile)
+        return Path(tmp.name)
+
+    def test_base_branch_only_project_is_not_excluded_from_the_shop(self):
+        root = self.root("# Project\n- Base branch: dev\n- Test: x\n")
+        self.assertFalse(board.shop_project_excluded(root))
+        self.assertFalse(board.shop_project_excluded(root, shop=True))
+        self.assertTrue(board.shop_project_excluded(root, offload=True), "the cloud offload still opens PRs on the default branch")
+        self.assertEqual(board.base_branch(root), "dev")
+
+    def test_base_branch_reads_only_a_valid_value(self):
+        for profile, want in (("- Test: x\n", None), ("- Base branch:\n", None), ("- Base branch: a b;c\n", None),
+                              ("- Base branch: release/2.x  \n", "release/2.x")):
+            with self.subTest(profile):
+                self.assertEqual(board.base_branch(self.root(profile)), want)
+
+
+class StoredRunsOnCacheTest(unittest.TestCase):
+    def test_unchanged_feature_md_is_read_once(self):
+        """Job 2964: a second stored_runs_on over an unchanged feature.md does not read it; a changed file does."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / "jobs" / "001-a" / "feature.md"
+            f.parent.mkdir(parents=True)
+            f.write_text("Runs on: shop\n\n## Body\n")
+            job = {"id": "001-a"}
+            real = Path.read_text
+            reads = []
+            def counting(p, *a, **k):
+                if p.name == "feature.md":
+                    reads.append(str(p))
+                return real(p, *a, **k)
+            with mock.patch.object(Path, "read_text", counting):
+                self.assertEqual(board.stored_runs_on(root, job), "shop")
+                self.assertEqual(board.stored_runs_on(root, job), "shop")
+                self.assertEqual(len(reads), 1)
+                f.write_text("Runs on: main\n\n## Body\n")
+                os.utime(f, ns=(1, f.stat().st_mtime_ns + 5_000_000_000))
+                self.assertEqual(board.stored_runs_on(root, job), "main")
+                self.assertEqual(len(reads), 2)
+
+
+class StoredRunsOnThreadTest(unittest.TestCase):
+    def test_threads_with_changing_mtime_never_raise(self):
+        """Job 2964 review: threads reading one feature.md while it changes each get a value, never a KeyError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "feature.md"
+            errors = []
+            def work(n):
+                try:
+                    for i in range(40):
+                        f.write_text("Runs on: %s\n\n## B\n" % ("shop", "main")[n % 2])
+                        os.utime(f, ns=(1, 1_000_000_000 * (n * 100 + i + 1)))
+                        self.assertIn(board._header_runs_on(f), (None, "shop", "main"))  # None: a read between truncate and write
+                except Exception as e:  # noqa: BLE001
+                    errors.append(repr(e))
+            ts = [threading.Thread(target=work, args=(n,)) for n in range(4)]
+            [t.start() for t in ts]
+            [t.join(60) for t in ts]
+            self.assertEqual(errors, [])
+            f.write_text("Runs on: any\n\n## B\n")
+            os.utime(f, ns=(1, 999_000_000_000))
+            self.assertEqual(board._header_runs_on(f), "any")
+            self.assertEqual(board._RUNS_ON_CACHE[str(f)], (999_000_000_000, "any"))
 
 
 class HoistHeadersTest(unittest.TestCase):
@@ -9752,6 +10201,25 @@ class HoistHeadersTest(unittest.TestCase):
     def test_feature_text_hoists(self):
         out = board.feature_text("Title\n\n## Notes\nLane: debug\n")
         self.assertEqual(board.header_in(out, "Lane", board.LANES), "debug")
+
+    def test_for_later_marker_reaches_feature_md(self):
+        """Job 2987: a `{for-later}` marker becomes a `For later: yes` header line and is not left in the title."""
+        out = board.feature_text("Lane: task. {for-later} draft a New Year note to Nick")
+        self.assertEqual(out, "Lane: task. draft a New Year note to Nick\nLane: task\nFor later: yes\n")
+        self.assertEqual(board.header_in(out, "For later", ("yes",)), "yes")
+        plain = board.feature_text("Lane: task. draft a New Year note to Nick")
+        self.assertNotIn("For later", plain)
+        self.assertNotIn("for-later", plain)
+
+    def test_for_later_marker_in_quotes_or_backticks_is_kept(self):
+        """Job 3017: a `{for-later}` inside backticks or quotes is task text; only a standalone marker is stripped."""
+        for text in ("Lane: task. keep `{for-later}` in the text", 'Lane: task. keep "{for-later}" in the text'):
+            out = board.feature_text(text)
+            self.assertIn("{for-later}", out)
+            self.assertNotIn("For later", out)
+        out = board.feature_text("Lane: task. {for-later} quote `{for-later}` here")
+        self.assertIn("For later: yes", out)
+        self.assertIn("quote `{for-later}` here", out)
 
     def test_hoist_feature_idempotent(self):
         p = self.write("001-a/feature.md", self.BELOW)
@@ -9817,6 +10285,45 @@ class CurrentGateTextTest(unittest.TestCase):
             hit(1500.0, "sweep_turn")  # no other head since 1400: counted again
             self.assertEqual(read()["sweep_turn"]["held"], 200.0)
 
+    def test_note_current_gate_repeat_inside_restamp_writes_nothing(self):
+        """Job 3203: the same head and text under GATE_RESTAMP_SECS after the last write leaves the file alone and the
+        next write still adds the whole gap; new text, or a sweep_turn with another head in between, writes."""
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "jobs" / "002-x"
+            folder.mkdir(parents=True)
+            read = lambda: json.loads((folder / "current-gates.json").read_text())
+
+            def hit(at, gate="swap", reason=None):
+                with mock.patch("time.time", return_value=at):
+                    board.note_current_gate(t, "002-x", gate, reason)
+            hit(1000.0)
+            with mock.patch.object(board, "_write_json") as write:
+                hit(1030.0)
+                hit(1000.0 + board.GATE_RESTAMP_SECS - 1)
+            write.assert_not_called()
+            hit(1120.0)
+            self.assertEqual(read()["swap"], {"at": 1120.0, "text": "swap", "held": 120.0, "spans": [[1000.0, 1120.0]]})
+            hit(1130.0, reason="swap 3GB")
+            self.assertEqual((read()["swap"]["text"], read()["swap"]["held"]), ("swap 3GB", 130.0))
+            hit(1200.0, "sweep_turn")
+            hit(1210.0, "disk")
+            hit(1220.0, "sweep_turn")
+            self.assertEqual(read()["sweep_turn"]["at"], 1220.0)
+
+    def test_note_current_gate_late_write_adds_seen_time(self):
+        """Job 3266: a write made late with `at` (the time the hold was seen) stamps and adds held seconds from that
+        time, not from when it lands, through note_queue_gate too; an `at` before the last stamp adds nothing."""
+        with tempfile.TemporaryDirectory() as t:
+            folder = Path(t) / "jobs" / "002-x"
+            folder.mkdir(parents=True)
+            read = lambda: json.loads((folder / "current-gates.json").read_text())
+            with mock.patch("time.time", return_value=9000.0):  # every write lands long after the hold was seen
+                board.note_queue_gate(t, "002-x", "swap(5GB)", reason="swap 5GB", at=1000.0)
+                board.note_queue_gate(t, "002-x", "swap(6GB)", reason="swap 6GB", at=1200.0)
+                self.assertEqual(read()["swap"], {"at": 1200.0, "text": "swap 6GB", "held": 200.0, "spans": [[1000.0, 1200.0]]})
+                board.note_queue_gate(t, "002-x", "swap(7GB)", reason="swap 7GB", at=1100.0)
+                self.assertEqual((read()["swap"]["at"], read()["swap"]["held"]), (1100.0, 200.0))
+
     def test_note_current_gate_adds_held_seconds(self):
         """Job 1485: a hit under GATE_HELD_GAP_SECS after the head's last one adds the gap to its "held" seconds; a longer gap,
         a first hit or an old bare-number entry adds nothing, and a malformed "held" starts over."""
@@ -9851,8 +10358,145 @@ class CurrentGateTextTest(unittest.TestCase):
             self.assertEqual((read()["cpu_load"]["held"], read()["swap"]["held"]), (30.0, 60.0))
 
 
+class QuickJobTest(unittest.TestCase):
+    """Job 3106: a quick job is one added with urgency Now whose lane is fast, simple or task."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "repo" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+
+    def job(self, job_id, lane=None, **extra):
+        folder = self.root / "jobs" / job_id
+        folder.mkdir()
+        (folder / "feature.md").write_text("Do it\n" + (f"Lane: {lane}\n" if lane else ""))
+        return {"id": job_id, **extra}
+
+    def test_main_only_reason(self):
+        """Job 3106: why only this Mac can run a job, by shop dispatch's own checks and with no model call."""
+        base = self.root.parent.parent
+        (base / "machine-notes-shopmac.md").write_text("# shopmac\n\n## Cannot run\n- Blender, Xcode\n")
+        env = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(base / "projects.json"))  # no workers.txt: shopmac
+        with env, mock.patch.object(board, "SHOP_NOTES", base), \
+                mock.patch.object(board, "jev_main_only", side_effect=AssertionError("no model call")):
+            cases = [("Fix the typo\nLane: fast", None),
+                     ("Look it up\nLane: task", "task jobs run only here"),
+                     ("Expand digests/3/proposals.json", "it expands a digest's proposals"),
+                     ("Runs on: main\n\nFix the typo", "it is marked Runs on: main"),
+                     ("Cut the clip\nKind: edit-reel", "edit jobs drive apps on this Mac"),
+                     ("Render it in blender", None),  # untagged: dispatch asks Jev, which may send it to the shop
+                     ("Runs on: any\n\nRender it in blender", None),
+                     ("Runs on: any\n\nCut the clip\nKind: edit-reel", None)]  # a tag other than main/none lets an edit kind through
+            for n, (text, want) in enumerate(cases):
+                with self.subTest(text=text):
+                    self.write_board(self.job(f"{n:03d}-j", urgent=True), text)
+                    self.assertEqual(board.main_only_reason(self.root, f"{n:03d}-j"), want)
+            with self.subTest("tagged main, the text names the term"):
+                self.write_board(self.job("019-s", urgent=True, runs_on="main"), "Render it in blender")
+                self.assertEqual(board.main_only_reason(self.root, "019-s"),
+                                 "it needs Blender, which the shop Mac cannot run")
+            with self.subTest("tagged main, the spec names the term"):
+                self.write_board(self.job("020-s", urgent=True, runs_on="main"), "Ship the app")
+                (self.root / "jobs" / "020-s" / "spec.md").write_text("Build it with Xcode\n")
+                self.assertEqual(board.main_only_reason(self.root, "020-s"),
+                                 "it needs Xcode, which the shop Mac cannot run")
+            with self.subTest("a task job shop dispatch lets through"), \
+                    mock.patch.object(board, "shop_excluded", return_value=False):
+                self.write_board(self.job("021-t", "task", urgent=True), "Look it up\nLane: task")
+                self.assertIsNone(board.main_only_reason(self.root, "021-t"))
+            with self.subTest("a simple job held here only for now"):
+                self.write_board(self.job("022-s", "simple"), "Fix it\nLane: simple")
+                self.assertIsNone(board.main_only_reason(self.root, "022-s"))
+            for n, line in enumerate(("- Runs on: main", "- Test: docker compose up")):
+                with self.subTest(project=line):
+                    (self.root / "project.md").write_text(f"# Project\n{line}\n")
+                    self.write_board(self.job(f"03{n}-p", "fast", urgent=True), "Fix the typo")
+                    self.assertEqual(board.main_only_reason(self.root, f"03{n}-p"),
+                                     "the shop Mac does not take this project")
+
+    def test_shop_task_terms(self):
+        """Job 3167: a One With Arts now task may use .env.prod and prod data on the shop Mac; every other listed term,
+        a stored tag and every other job keep the main Mac."""
+        base = self.root.parent.parent
+        self.root = base / "onewitharts" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+        asked = []
+
+        def jev(text, terms, log):  # an unsure Jev: the term fallback decides
+            asked.append(terms)
+            return None
+        gone = "Kind: ops-data"  # asked of tag_runs_on: names the term with no header-only meaning
+        cases = [("lookup", "task", {}, "Look up the order in .env.prod", "any"),
+                 ("prod data", "task", {}, "Read the prod data", "any"),
+                 ("datafix", "task", {}, "Datafix: run /trevskills-datafix on one row", "any"),
+                 ("ops data", "task", {}, f"Fix a row\n{gone}", "any"),
+                 ("printer", "task", {}, "Print it on the printer from .env.prod", "main"),
+                 ("Messages", "task", {}, "Search Messages for Bob", "main"),
+                 ("migrate", "task", {}, "Run /trevskills-migrate", "main"),
+                 ("not a task", "fast", {}, "Read .env.prod", "main"),
+                 ("nobody clicked", "task", {"started_by": "runall", "parent": "001-p"}, "Read .env.prod", "main"),
+                 ("clicked child", "task", {"started_by": "runall", "parent": "001-p", "play_queued_manual": True},
+                  "Read .env.prod", "any"),
+                 ("for later", "task", {}, "For later: yes\nRead .env.prod", "main"),
+                 ("header", "task", {}, "Runs on: main\nLook it up", "main"),
+                 ("stored", "task", {"runs_on": "main"}, "Look it up", "main")]
+        env = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(base / "projects.json"))  # no workers.txt: shopmac, real notes
+        with env, mock.patch.object(board, "jev_main_only", side_effect=jev):
+            for n, (why, lane, extra, text, want) in enumerate(cases):
+                job_id = f"{n:03d}-j"
+                with self.subTest(why):
+                    self.write_board(self.job(job_id, **{"started_by": "hand", "stage": "spec", **extra}),
+                                     f"Lane: {lane}\n{text}")
+                    board.pin_main_only(self.root, job_id)
+                    pinned = board.read_board(self.root)["jobs"][0].get("runs_on")
+                    self.assertEqual(pinned, None if want == "any" or why == "header" else "main")
+                    self.assertEqual(board.tag_runs_on(self.root, job_id), want)
+            with self.subTest("the terms Jev is shown"):
+                self.assertNotIn(".env.prod", asked[0])
+                self.assertIn("printer", asked[0])
+            with self.subTest("the reason shown for a tagged task"):
+                self.write_board(self.job("030-j", started_by="hand", runs_on="main"), "Lane: task\nPrint .env.prod on the printer")
+                self.assertEqual(board.main_only_reason(self.root, "030-j"),
+                                 "it needs printer, which the shop Mac cannot run")
+            with self.subTest("a report already there"):
+                self.write_board(self.job("031-j", started_by="hand"), "Lane: task\nRead .env.prod")
+                (self.root / "jobs" / "031-j" / "report.md").write_text("Sent.\n")
+                self.assertEqual(board.tag_runs_on(self.root, "031-j"), "main")
+            with self.subTest("another project"):
+                self.root = base / "onewitharts-2" / "scrum"
+                (self.root / "jobs").mkdir(parents=True)
+                self.write_board(self.job("032-j", started_by="hand"), "Lane: task\nRead .env.prod")
+                self.assertEqual(board.tag_runs_on(self.root, "032-j"), "main")
+            with self.subTest("the list itself is unchanged"):
+                for term in (".env.prod", "prod data", "/trevskills-datafix", "Datafix:", "Kind: ops-data", "/trevskills-migrate"):
+                    self.assertIn(term, board.main_only_terms())
+
+    def write_board(self, job, feature):
+        (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
+        (self.root / "jobs" / job["id"] / "feature.md").write_text(feature + "\n")
+
+    def test_quick_job_needs_urgent_and_short_lane(self):
+        # a project with no build or UI lowers no lane
+        (self.root / "project.md").write_text("# Project\n- Build: none\n- Has UI: no\n")
+        cases = [("fast", True, True), ("simple", True, True), ("task", True, True), ("standard", True, False),
+                 ("debug", True, False), ("bigboy", True, False), (None, True, False), ("fast", False, False)]
+        for n, (lane, urgent, want) in enumerate(cases):
+            with self.subTest(lane=lane, urgent=urgent):
+                job = self.job(f"{n + 1:03d}-a", lane, **({"urgent": True} if urgent else {}))
+                self.assertIs(board.quick_job(self.root, job), want)
+
+    def test_cmd_new_stores_urgent_only_when_asked(self):
+        first = board.cmd_new(self.root, "One", urgent=True)
+        second = board.cmd_new(self.root, "Two")
+        jobs = {j["id"]: j for j in board.read_board(self.root)["jobs"]}
+        self.assertIs(jobs[first]["urgent"], True)
+        self.assertNotIn("urgent", jobs[second])
+
+
 class SpawnTest(unittest.TestCase):
     """B spawn: the one headless `claude -p` launcher. SCRUM_CLAUDE / board.CLAUDE point at a stub that records how it ran."""
+    WAIT_S = 60  # every wait on the stub or its output: it starts at nice 10, so a loaded run can take far longer than alone
     STUB = """import json, os, sys
 st, null = os.fstat(0), os.stat(os.devnull)
 rec = {"argv": sys.argv[1:], "cwd": os.getcwd(), "notifier": os.environ.get("CLAUDE_NOTIFIER_DISABLE"),
@@ -9883,9 +10527,19 @@ print("stub err", file=sys.stderr)
             patch.start()
             self.addCleanup(patch.stop)
         no_claude_pid(self)
+        # no session reads alive: a real `ps` that times out under load reads every job alive and spawn then refuses
+        dead = mock.patch.object(board, "session_alive_fn", return_value=lambda job: False)
+        dead.start()
+        self.addCleanup(dead.stop)
+
+    def real_liveness(self):
+        """The real session_alive_fn for the rest of this test, which must fake its `ps`."""
+        real = mock.patch.object(board, "session_alive_fn", SESSION_ALIVE_FN)
+        real.start()
+        self.addCleanup(real.stop)
 
     def records(self, n=1):
-        end = time.time() + 30
+        end = time.time() + self.WAIT_S
         lines = []
         while time.time() < end:
             lines = self.out.read_text().splitlines() if self.out.exists() else []
@@ -9906,7 +10560,7 @@ print("stub err", file=sys.stderr)
         """The stub's argv (after the binary) for one in-process spawn."""
         self.out.unlink(missing_ok=True)
         proc, _ = board.spawn(self.root, "999-not-a-job", action, prompt, model=model)
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         return self.records()[0]["argv"]
 
     def mcp_run(self, job_id, home, fields=None, feature=None, flags=None, env=None):
@@ -9917,10 +10571,9 @@ print("stub err", file=sys.stderr)
             (self.root / "jobs" / job_id / "feature.md").write_text(feature)
         self.out.unlink(missing_ok=True)
         extra = {"flags": flags} if flags else {}
-        with mock.patch.dict(os.environ, {"HOME": str(home), **(env or {})}), \
-                mock.patch.object(board, "session_alive_fn", return_value=lambda job: False):
+        with mock.patch.dict(os.environ, {"HOME": str(home), **(env or {})}):
             proc, _ = board.spawn(self.root, job_id, "approve", "/p", model="sonnet", **extra)
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         argv = self.records()[0]["argv"]
         cfg = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text()) if "--mcp-config" in argv and not flags else None
         return argv, cfg
@@ -9994,15 +10647,11 @@ print("stub err", file=sys.stderr)
             default, _ = board.spawn(self.root, "999-not-a-job", "approve", "/p", model="sonnet")
             low, _ = board.spawn(self.root, "999-not-a-job", "ui-sweep", "/p", model="sonnet", nice=19)
         for p in (default, low):
-            p.wait(timeout=10)
+            p.wait(timeout=self.WAIT_S)
         self.assertEqual([c.args for c in prio.call_args_list],
                          [(os.PRIO_PROCESS, default.pid, 10), (os.PRIO_PROCESS, low.pid, 19)])
 
     def hot_job(self, job_id="912-hand", **fields):
-        if not getattr(self, "_dead", None):  # no live session reads alive for these ids
-            self._dead = mock.patch.object(board, "session_alive_fn", return_value=lambda job: False)
-            self._dead.start()
-            self.addCleanup(self._dead.stop)
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec", **fields}]}))
         (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
         return job_id
@@ -10038,6 +10687,42 @@ print("stub err", file=sys.stderr)
         self.assertEqual(current["hot_mac"]["text"], f"job {job_id} queued, not started on this Mac: CPU load 400% of "
                          f"{os.cpu_count()} cores (> 300%); the shop Mac takes it when a worker has room, else it starts "
                          "here once this Mac's guard clears")
+
+    def test_spawn_pace_light_start_passes_cpu_load(self):
+        """Job 3173: a pace-light start is not held on CPU load; memory pressure still holds it."""
+        job_id = self.hot_job()
+        with mock.patch.dict(os.environ, SCRUM_VM_PRESSURE="2", SCRUM_FREE_RAM="30"), self.assertRaises(board.HeldStart):
+            board.spawn(self.root, job_id, "start", "/p start", pace_light=True)
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"):
+            proc, log = board.spawn(self.root, job_id, "start", "/p start", model="sonnet", pace_light=True)
+        proc.wait(timeout=self.WAIT_S)
+        self.assertTrue(log.endswith(f"-start-{job_id}.log"), log)
+
+    def test_pin_main_only(self):
+        """Job 3106: an untagged job naming a main-only term is stored as main; a tagged or headed one, and one naming
+        no term, stay as they are."""
+        with mock.patch.object(board, "main_only_terms", return_value=["Messages"]), \
+                mock.patch.object(board, "jev_main_only", side_effect=AssertionError("no model call")):
+            for text, stored, want in (("Fix the error messages", None, "main"), ("Fix the typo", None, None),
+                                       ("Fix the error messages", "any", "any"),
+                                       ("Runs on: any\n\nFix the error messages", None, None)):
+                with self.subTest(text=text, stored=stored):
+                    job_id = self.hot_job()
+                    (self.root / "jobs" / job_id / "feature.md").write_text(text + "\n")
+                    with board.locked_board(self.root) as b:
+                        if stored:
+                            board.find(b, job_id)["runs_on"] = stored
+                    board.pin_main_only(self.root, job_id)
+                    self.assertEqual(self.job_row(job_id).get("runs_on"), want)
+
+    def test_hot_hold_message_for_main_only_job(self):
+        """Job 3106: the hold on a job only this Mac can run never says the shop Mac takes it."""
+        job_id = self.hot_job(lane="task")
+        with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"), self.assertRaises(board.HeldStart) as cm:
+            board.spawn(self.root, job_id, "start", "/p start")
+        self.assertEqual(str(cm.exception), f"job {job_id} queued, not started on this Mac: CPU load 400% of "
+                         f"{os.cpu_count()} cores (> 300%); Main Mac only (task jobs run only here): it starts here "
+                         "once this Mac's guard clears")
 
     def test_spawn_bare_job_number(self):
         """Job 1846: a bare job number resolves to the one board id that starts `<number>-`, before every later use."""
@@ -10093,7 +10778,7 @@ print("stub err", file=sys.stderr)
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec"}]}))
         with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400"), mock.patch.object(board, "queue_start", return_value=False):
             proc, _ = board.spawn(self.root, job_id, "start", "/p", model="sonnet")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         self.assertEqual(len(self.records()), 1)
 
     def test_spawn_hold_only_spec_starts(self):
@@ -10114,13 +10799,13 @@ print("stub err", file=sys.stderr)
                     (self.root / "board.json").write_text(json.dumps({"jobs": []}))
                 with hot:
                     proc, _ = board.spawn(self.root, job_id, action, "/p", model="sonnet", **kw)
-                proc.wait(timeout=10)
+                proc.wait(timeout=self.WAIT_S)
                 self.assertEqual(len(self.records()), 1)
         job_id = self.hot_job("914-calm")
         self.out.unlink(missing_ok=True)
         with mock.patch.object(board, "hand_hold", return_value=None):
             proc, _ = board.spawn(self.root, job_id, "start", "/p", model="sonnet")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         self.assertEqual(len(self.records()), 1)
         self.assertNotIn("queued_launch", self.job_row(job_id))
 
@@ -10151,14 +10836,14 @@ print("stub err", file=sys.stderr)
                 job_id = self.heavy_board(job_lane=lane)
                 with mock.patch.object(board, "projects", return_value={}):
                     proc, _ = board.spawn(self.root, job_id, action, "/p", model="sonnet")
-                proc.wait(timeout=10)
+                proc.wait(timeout=self.WAIT_S)
                 self.assertEqual(len(self.records()), 1)
 
     def test_heavy_cap_below_cap_starts_heavy(self):
         job_id = self.hot_job("916-solo", lane="standard")
         with mock.patch.object(board, "projects", return_value={}):
             proc, _ = board.spawn(self.root, job_id, "start", "/p", model="sonnet")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         self.assertEqual(len(self.records()), 1)
 
     def test_spawn_cli_never_holds(self):
@@ -10167,7 +10852,7 @@ print("stub err", file=sys.stderr)
         # hold the launch, so only the hot CPU is under test.
         with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400", SCRUM_FREE_RAM="90", SCRUM_SWAP_PCT="0",
                              SCRUM_VM_PRESSURE="1"):
-            # The CLI child scans real `ps` (hot_job's mock does not reach it): under full-suite load that scan times out
+            # The CLI child scans real `ps` (setUp's mock does not reach it): under full-suite load that scan times out
             # (every job then reads alive) or sees another test's process line holding the id. Only the hold is under
             # test, so the child runs with no live session, not on a ps reading that load can change.
             shim = (f"import sys; sys.path.insert(0, {str(BOARD_PY.parent)!r}); import board; "
@@ -10199,7 +10884,7 @@ print("stub err", file=sys.stderr)
         getattr(time, "tzset", lambda: None)()
         with mock.patch.object(board, "datetime", FrozenDatetime):
             proc, log = board.spawn(self.root, "999-not-a-job", "start", "/p")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         self.assertEqual(str(log), "runs/20261206-174605-start-999-not-a-job.log")
 
     def test_spawn_that_never_started_leaves_no_log(self):
@@ -10223,8 +10908,9 @@ print("stub err", file=sys.stderr)
         self.assertTrue(rec["new_session"])
         self.assertTrue(rec["stdin_devnull"])
         log = self.root / line["log"]
-        for _ in range(200):
-            if "stub err" in log.read_text():
+        end = time.time() + self.WAIT_S
+        while time.time() < end:
+            if all(s in log.read_text() for s in ("stub out", "stub err")):  # stdout flushes only at exit
                 break
             time.sleep(0.05)
         self.assertIn("stub out", log.read_text())
@@ -10304,6 +10990,11 @@ print("stub err", file=sys.stderr)
         script = ROOT / "skills" / "trevskills-scrum" / "agent-model-clamp.py"
         self.assertEqual(shlex.split(hook["command"]), ["python3", str(script)])
         self.assertTrue(script.is_file())
+        guard = settings["hooks"]["PreToolUse"][1]  # job 3130: sends to anyone but Trevor are denied
+        self.assertEqual(guard["matcher"], "Bash")
+        script = ROOT / "skills" / "trevskills-scrum" / "send-guard.py"
+        self.assertEqual(shlex.split(guard["hooks"][0]["command"]), ["python3", str(script)])
+        self.assertTrue(script.is_file())
 
     def test_spawn_records_pid_so_short_id_prompt_reads_alive(self):
         """Job 1274: a chat hand-off spawns with a short-id prompt; the recorded pid keeps the session alive for the watchdog."""
@@ -10311,40 +11002,44 @@ print("stub err", file=sys.stderr)
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "build", "lane": "standard"}]}))
         (self.root / "jobs" / job_id).mkdir(parents=True)
         proc, _ = board.spawn(self.root, job_id, "start", "/trevskills-scrum start 1274")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         job = board.find(board.read_board(self.root), job_id)
         self.assertEqual(job.get("pid"), proc.pid)
         ps = subprocess.CompletedProcess([], 0, stdout=f"{proc.pid} ?? claude -p /trevskills-scrum start 1274\n", stderr="")
         with mock.patch.object(board.subprocess, "run", return_value=ps):
-            self.assertTrue(board.session_alive_fn()(job))
+            self.assertTrue(SESSION_ALIVE_FN()(job))
         # a later spawn replaces the pid with the new session's
         proc2, _ = board.spawn(self.root, job_id, "resume", "/trevskills-scrum resume 1274")
-        proc2.wait(timeout=10)
+        proc2.wait(timeout=self.WAIT_S)
         self.assertEqual(board.find(board.read_board(self.root), job_id).get("pid"), proc2.pid)
 
     def test_spawn_lean_start(self):
         """Job 1253: no MCP server, every plugin the account or repo settings name turned off (hookify kept while the
-        repo has hookify rules), and CLAUDE.md off for every lane but lilguy."""
+        repo has hookify rules), and CLAUDE.md off for every lane but simple."""
         (self.account / "settings.json").write_text(json.dumps({"enabledPlugins": {
             "vercel@claude-plugins-official": True, "hookify@claude-plugins-official": True, "claude-seo@seo": False}}))
         (self.repo / ".claude").mkdir()
         (self.repo / ".claude" / "settings.local.json").write_text(json.dumps({"enabledPlugins": {"claude-seo@seo": True}}))
         (self.root / "board.json").write_text(json.dumps({"jobs": [
-            {"id": "001-std", "stage": "build", "lane": "standard"}, {"id": "002-lil", "stage": "build", "lane": "lilguy"},
-            {"id": "003-pinned", "stage": "spec"}]}))
+            {"id": "001-std", "stage": "build", "lane": "standard"}, {"id": "002-lil", "stage": "build", "lane": "simple"},
+            {"id": "003-pinned", "stage": "spec"}, {"id": "004-task", "stage": "spec", "lane": "task"},
+            {"id": "005-task-pin", "stage": "spec"}]}))
         (self.root / "jobs" / "003-pinned").mkdir(parents=True)
-        (self.root / "jobs" / "003-pinned" / "feature.md").write_text("# Tiny\n\nLane: lilguy — one line\n")
+        (self.root / "jobs" / "003-pinned" / "feature.md").write_text("# Tiny\n\nLane: simple — one line\n")
+        (self.root / "jobs" / "005-task-pin").mkdir(parents=True)
+        (self.root / "jobs" / "005-task-pin" / "feature.md").write_text("# Text Nick\nLane: task\n\nText Nick the order is ready\n")
 
         def run(job_id):
             self.out.unlink(missing_ok=True)
             proc, _ = board.spawn(self.root, job_id, "approve", "/p")
-            proc.wait(timeout=10)
+            proc.wait(timeout=self.WAIT_S)
             rec = self.records()[0]
             settings = json.loads(rec["argv"][rec["argv"].index("--settings") + 1])
             return rec, settings
 
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}):  # a Run-all parent's own settings (job 1481)
-            for job_id, mds in (("001-std", "1"), ("999-not-a-job", "1"), ("002-lil", None), ("003-pinned", None)):
+            for job_id, mds in (("001-std", "1"), ("999-not-a-job", "1"), ("002-lil", None), ("003-pinned", None),
+                                ("004-task", None), ("005-task-pin", None)):  # job 2976: a task job runs skills by the global rules
                 rec, settings = run(job_id)
                 self.assertEqual(rec["argv"][:7], ["-p", "/p", "--model", "sonnet", "--permission-mode", "acceptEdits", "--strict-mcp-config"], job_id)
                 self.assertEqual(rec["argv"][7], "--settings", job_id)
@@ -10353,7 +11048,7 @@ print("stub err", file=sys.stderr)
                     "hookify@claude-plugins-official": False, "claude-seo@seo": False}, job_id)
                 self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Agent|Task", job_id)
                 self.assertEqual(rec["claude_mds"], mds, job_id)
-                self.assertEqual(rec["auto_memory"], mds, job_id)  # job 1469: lilguy keeps memory with CLAUDE.md
+                self.assertEqual(rec["auto_memory"], mds, job_id)  # job 1469: simple keeps memory with CLAUDE.md
                 self.assertEqual(rec["argv"][-5:], ["--disallowedTools", *board.UNUSED_TOOLS], job_id)  # job 1469
         with mock.patch.dict(os.environ):
             os.environ.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)
@@ -10382,18 +11077,19 @@ print("stub err", file=sys.stderr)
             self.assertFalse(self.out.exists(), "nothing launched: the stub never ran")
             self.assertEqual(board.find(board.read_board(self.root), job_id), {"id": job_id, "stage": "spec", "pid": 4242})
             proc, _ = board.spawn(self.root, "run-all", "run-all", "/trevskills-scrum run-all")  # not on the board
-            proc.wait(timeout=10)
+            proc.wait(timeout=self.WAIT_S)
         self.assertEqual(self.records()[0]["argv"][:2], ["-p", "/trevskills-scrum run-all"])
         with mock.patch.object(board, "session_alive_fn", return_value=lambda job: False):
             proc, log = board.spawn(self.root, job_id, "start")
-            proc.wait(timeout=10)
+            proc.wait(timeout=self.WAIT_S)
         self.assertEqual(self.records(2)[1]["argv"][:2], ["-p", f"/trevskills-scrum start {job_id}"])
         job = board.find(board.read_board(self.root), job_id)
         self.assertEqual((job["runlog"], job["pid"]), (log, proc.pid))
 
     def test_spawn_lets_the_jobs_own_session_hand_off(self):
-        """Job 1275: `B spawn <id> start` run from the job's own session (a lilguy hand-off from Trevor's chat, a
+        """Job 1275: `B spawn <id> start` run from the job's own session (a simple hand-off from Trevor's chat, a
         cloud-home schema auto-migrate) is not refused for that session; any other live claude line for it still is."""
+        self.real_liveness()
         job_id = "912-handoff"
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec", "pid": 5151}]}))
         (self.root / "jobs" / job_id).mkdir(parents=True)
@@ -10421,6 +11117,7 @@ print("stub err", file=sys.stderr)
 
     def test_spawn_skips_the_callers_whole_process_tree(self):
         """Job 1329: the chat's `zsh -c` line holding the job id (a child of its claude caller) is not a live session."""
+        self.real_liveness()
         job_id = "913-chat-shell"
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec"}]}))
         ps = lambda out: mock.patch.object(board.subprocess, "run", return_value=mock.Mock(stdout=out, returncode=0))
@@ -10429,16 +11126,13 @@ print("stub err", file=sys.stderr)
             with ps(chat + f"6161 ?? claude -p /trevskills-scrum start {job_id}\n"), self.assertRaises(SystemExit):
                 board.spawn(self.root, job_id, "start", caller=5151)
             with ps(chat):
-                board.spawn(self.root, job_id, "start", caller=5151)[0].wait(timeout=10)
+                board.spawn(self.root, job_id, "start", caller=5151)[0].wait(timeout=self.WAIT_S)
 
     def test_spawn_sets_runlog(self):
         job_id = board.cmd_new(self.root, "x")
         board.cmd_set(self.root, job_id, ["tty=ttys004"])
-        alive = mock.patch.object(board, "session_alive_fn", return_value=lambda job: False)  # never this Mac's ttys004
-        alive.start()
-        self.addCleanup(alive.stop)
         proc, log = board.spawn(self.root, job_id, "resume")
-        proc.wait(timeout=10)
+        proc.wait(timeout=self.WAIT_S)
         job = json.loads((self.root / "board.json").read_text())["jobs"][0]
         self.assertEqual(job["runlog"], log)
         self.assertRegex(log, rf"^runs/\d{{8}}-\d{{6}}-resume-{job_id}\.log$")
@@ -10683,7 +11377,7 @@ class GitGuardStubTest(unittest.TestCase):
 
 
 class RetiredCommandsTest(unittest.TestCase):
-    """Job 497 retired digest-verify and rules-check; RULES_RE stays for the Lilguy promotion trigger."""
+    """Job 497 retired digest-verify and rules-check; RULES_RE stays for the Simple scrum promotion trigger."""
 
     def test_rules_re_covers_lane_files(self):
         self.assertTrue(board.RULES_RE.search("skills/trevskills-scrum/lanes/cloud.md"))
@@ -10752,6 +11446,151 @@ class CloudSyncTest(unittest.TestCase):
     def assert_untouched(self, before):
         self.assertEqual(self.get(), before)
 
+    REFUSAL = staticmethod(board.merge_refusal)  # the real one: setUp patches it out
+
+    def test_shop_task_result_home(self):
+        """Job 3167: a shop task whose session ended comes home by its task-result.json, with no PR and no cloud-home."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, SCRUM_ARTIFACTS_PAUSE="0", SCRUM_MUTE="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        base = Path(self.tmp.name)
+        repo, origin, shop = base / "onewitharts", base / "origin.git", base / "shop"
+        root = repo / "scrum"
+
+        def git(cwd, *args):
+            return subprocess.run(["git", "-C", str(cwd), *args], env=env, check=True, capture_output=True, text=True).stdout
+
+        def ended(name, files, subject="[scrum {id}] artifacts", **fields):
+            """A shop task in stage cloud whose session pushed `files`; its id."""
+            job_id = board.cmd_new(root, name)
+            (root / "jobs" / job_id / "feature.md").write_text("Mine\nLane: task\n")
+            board.cmd_set(root, job_id, ["stage=cloud", "shop=4242", "worker=shopmac", "account=owa"])
+            with board.locked_board(root) as b:
+                board.find(b, job_id).update(lane="task", started_by="hand", now_task=True, recommend={"key": "a", "why": "old"}, **fields)
+            git(shop, "checkout", "-q", "--orphan", f"scrum-artifacts/{job_id}")
+            git(shop, "rm", "-rfq", "--ignore-unmatch", ".")
+            for path, text in files.items():
+                p = shop / "scrum" / "jobs" / job_id / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+            git(shop, "add", "-A")
+            git(shop, "commit", "-q", "--allow-empty", "-m", subject.format(id=job_id))
+            git(shop, "push", "-q", "origin", f"scrum-artifacts/{job_id}")
+            return job_id
+
+        def job(job_id):
+            return next(j for j in board.read_board(root)["jobs"] if j["id"] == job_id)
+        git(base, "init", "-q", "--bare", str(origin))
+        for d in (repo, shop):
+            git(base, "init", "-q", "-b", "main", str(d))
+            git(d, "remote", "add", "origin", str(origin))
+        result = '{"outcome": "%s", "reason": "%s"}'
+        files = {"feature.md": "Theirs\n", "report.md": "Looked it up\nDone: 3 orders\n"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(board, "merge_refusal", self.REFUSAL), \
+                mock.patch.object(board, "gh_api", side_effect=board.GhError("offline")) as gh:
+            with self.subTest("done"):
+                done = ended("Look up orders", {**files, "task-result.json": result % ("done", "")})
+                self.assertEqual(board.cmd_cloud_sync(root), {"moved": [], "arrived": [], "error": None})
+                self.assertEqual(job(done)["stage"], "cloud", "still running until its session ended")
+                self.assertEqual(board.cmd_cloud_sync(root, ended=[done]), {"moved": [
+                    {"id": done, "state": "DONE", "pr": None, "reason": None, "worktree": None, "artifacts": False}],
+                    "arrived": [], "error": None})
+                got = job(done)
+                self.assertEqual((got["stage"], got["lane"], got["reason"], got.get("artifactsPending")), ("done", "task", None, None))
+                self.assertEqual((root / "jobs" / done / "report.md").read_text(), "Looked it up\nDone: 3 orders\n")
+                self.assertEqual((root / "jobs" / done / "feature.md").read_text(), "Mine\nLane: task\n")
+                self.assertEqual(git(origin, "branch", "--list", f"scrum-artifacts/{done}"), "")
+            with self.subTest("needs-human"):
+                ask = "Hard stop: schema aside, may I text Dana 'your hats are ready'?"
+                asks = ended("Fix a price", {**files, "task-result.json": result % ("needs-human", ask)})
+                out = board.cmd_cloud_sync(root, ended=[asks])
+                self.assertEqual(out["moved"], [{"id": asks, "state": "NEEDS-HUMAN", "pr": None, "reason": None,
+                                                 "worktree": None, "artifacts": False}])
+                got = job(asks)
+                self.assertEqual((got["stage"], got["lane"], got["reason"], got["question"], got["runs_on"]),
+                                 ("needs-human", "task", ask, ask, "main"))
+                self.assertEqual([o["command"] for o in got["options"]], [f"resume {asks}", f"abort {asks} --cascade"])
+                self.assertFalse({"recommend", "shop", "artifactsPending"} & set(got))  # a recommend would be auto-answered
+                self.assertTrue((root / "jobs" / asks / "report.md").is_file())
+                self.assertFalse(board.shop_task(root, got))
+            with self.subTest("follow-ups"), mock.patch.object(board, "dupe_mark", side_effect=lambda root, text: text):
+                for outcome, reason, stage, item in (("done", "", "done", "hat"), ("needs-human", "Which?", "needs-human", "mug"),
+                                                     ("unknown", "", "needs-human", "bag")):
+                    kept = ended(f"Keep {item}", {**files, "followups/add-1.md": f"Backlog: add\nItem: Fix the {item} label\n",
+                                                  "task-result.json": result % (outcome, reason)})
+                    board.cmd_cloud_sync(root, ended=[kept])
+                    self.assertEqual(job(kept)["stage"], stage)
+                    self.assertEqual((root / "backlog.md").read_text().count(f"Fix the {item} label"), 1)
+            for why, pushed, kw in (("no follow-ups", files, {}), ("not brought home", files, {"subject": "[scrum {id}] done"})):
+                with self.subTest(why), mock.patch("sys.stderr", io.StringIO()) as err:
+                    plain = ended("Plain", {**pushed, "task-result.json": result % ("done", "")}, **kw)
+                    if kw:
+                        old = root / "jobs" / plain / "followups" / "add-1.md"  # an older run's
+                        old.parent.mkdir()
+                        old.write_text("Backlog: add\nItem: Fix the old label\n")
+                    board.cmd_cloud_sync(root, ended=[plain])
+                    self.assertNotIn("follow-ups not filed", err.getvalue())
+                    self.assertNotIn("Fix the old label", (root / "backlog.md").read_text())
+            for error in (None, OSError("disk")):
+                with self.subTest("a follow-up that cannot be filed", error=error):
+                    broken = ended("Broken", {**files, "followups/add-1.md": "no header\n", "task-result.json": result % ("done", "")})
+                    with mock.patch.object(board, "cmd_backlog_spec", side_effect=error or board.cmd_backlog_spec), \
+                            mock.patch("sys.stderr", io.StringIO()) as err:
+                        self.assertEqual([m["state"] for m in board.cmd_cloud_sync(root, ended=[broken])["moved"]], ["DONE"])
+                    self.assertIn(f"cloud-sync: {broken}: follow-ups not filed: ", err.getvalue())
+            lost = ("The task ended on the shop Mac without a result. It may have run some steps: check what it did before "
+                    "running it again.")
+            endings = {"no result file": (files, {}), "not JSON": ({**files, "task-result.json": "done"}, {}),
+                       "a list": ({**files, "task-result.json": "[]"}, {}),
+                       "unknown outcome": ({**files, "task-result.json": result % ("ready", "")}, {}),
+                       "a list outcome": ({**files, "task-result.json": '{"outcome": ["done"], "reason": ""}'}, {}),
+                       "no reason key": ({**files, "task-result.json": '{"outcome": "done"}'}, {}),
+                       "no question": ({**files, "task-result.json": result % ("needs-human", " ")}, {}),
+                       "another subject": ({**files, "task-result.json": result % ("done", "")}, {"subject": "[scrum {id}] done"})}
+            for why, (pushed, kw) in endings.items():
+                with self.subTest(why):
+                    bad = ended("Bad end", pushed, **kw)
+                    (root / "jobs" / bad / "task-result.json").write_text(result % ("done", ""))  # an older run's file
+                    self.assertEqual([m["state"] for m in board.cmd_cloud_sync(root, ended=[bad])["moved"]], ["NEEDS-HUMAN"])
+                    self.assertEqual([job(bad).get(k) for k in ("stage", "reason", "runs_on")], ["needs-human", lost, "main"])
+            with self.subTest("parked while it was read"):
+                parked = ended("Parked", {**files, "task-result.json": result % ("done", "")}, reason=board.COOLDOWN_PARK)
+                self.assertEqual(board.cmd_cloud_sync(root, ended=[parked])["moved"], [])
+                self.assertEqual((job(parked)["stage"], job(parked)["reason"]), ("cloud", board.COOLDOWN_PARK))
+            with self.subTest("paused, then played"):
+                held = ended("Held", {**files, "task-result.json": result % ("done", "")}, paused=True)
+                self.assertEqual(board.cmd_cloud_sync(root, ended=[held])["moved"], [])
+                with board.locked_board(root) as b:
+                    board.find(b, held).pop("paused")
+                board.cmd_cloud_sync(root, ended=[held])
+                self.assertEqual(job(held)["stage"], "done", "its result was not used up while it was paused")
+            with self.subTest("restarted while it was read"):
+                again = ended("Again", {**files, "task-result.json": result % ("done", "")})
+
+                def restarted(*a):
+                    with board.locked_board(root) as b:
+                        board.find(b, again)["shop"] = "5353"
+                    return "artifacts: home"
+                with mock.patch.object(board, "artifacts_home", side_effect=restarted):
+                    self.assertEqual(board.cmd_cloud_sync(root, ended=[again])["moved"], [])
+                self.assertEqual((job(again)["stage"], job(again)["shop"]), ("cloud", "5353"))
+            gh.assert_not_called()  # a board with only shop tasks in cloud asks GitHub nothing
+            with self.subTest("a build beside it, GitHub down"):
+                board.cmd_set(root, board.cmd_new(root, "A build"), ["stage=cloud"])
+                last = ended("Look up more", {**files, "task-result.json": result % ("done", "")})
+                out = board.cmd_cloud_sync(root, ended=[last])
+                self.assertEqual(([m["id"] for m in out["moved"]], out["error"]), ([last], "offline"))
+                self.assertEqual(job(last)["stage"], "done")
+            with self.subTest("GitHub up, a running task with a closed PR"):
+                runs = ended("Still running", files)
+                last = ended("Look up again", {**files, "task-result.json": result % ("done", "")})
+                closed = self.pr(job=runs, state="closed", closed_at="2026-01-01T00:00:00Z")
+                with mock.patch.object(board, "gh_api", return_value=[closed]):
+                    out = board.cmd_cloud_sync(root, ended=[last])
+                self.assertEqual(([m["id"] for m in out["moved"]], out["error"]), ([last], None))
+                self.assertEqual(job(runs)["stage"], "cloud")
+                self.assertNotIn("artifactsPending", job(last))  # a later poll would start a cloud-home session for it
+
     def test_no_cloud_job_calls_no_gh(self):
         board.cmd_set(self.root, self.job, ["stage=needs-human"], internal=True)
         with self.gh([self.pr()]):
@@ -10794,7 +11633,7 @@ class CloudSyncTest(unittest.TestCase):
         return self.pr(state="closed", merged_at="2026-10-01T00:00:00Z", body=body)
 
     def lane_fit_run(self, feature, lane="fast"):
-        """Sync a merged `lane` PR for self.job whose feature.md is `feature`; (lilguy-fit.json or None, process lines)."""
+        """Sync a merged `lane` PR for self.job whose feature.md is `feature`; (simple-fit.json or None, process lines)."""
         folder = self.root / "jobs" / self.job
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "feature.md").write_text(feature)
@@ -10803,13 +11642,13 @@ class CloudSyncTest(unittest.TestCase):
                 mock.patch.object(board, "_append_log", side_effect=lambda p, r, l: log.open("a").write(json.dumps(r) + "\n")), \
                 self.gh([self.merged(f"Summary\n\nScrum lane: {lane}\n")]):
             board.cmd_cloud_sync(self.root)
-        fit = folder / "lilguy-fit.json"
+        fit = folder / "simple-fit.json"
         lines = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
         return (json.loads(fit.read_text()) if fit.exists() else None), lines
 
     def test_merged_fast_job_without_fit_file_records_fit_verdict(self):
-        fit, lines = self.lane_fit_run("Lane: lilguy\nDo it.\n")
-        self.assertEqual((fit["fit"], fit["at"], fit["why"]), (True, "home", "feature.md Lane: lilguy"))
+        fit, lines = self.lane_fit_run("Lane: simple\nDo it.\n")
+        self.assertEqual((fit["fit"], fit["at"], fit["why"]), (True, "home", "feature.md Lane: simple"))
         self.assertEqual([(l["process"], l["result"], l["job"], l["lane"]) for l in lines],
                          [("Cloud jobs", "lane over fit", self.job, "fast")])
 
@@ -10821,12 +11660,12 @@ class CloudSyncTest(unittest.TestCase):
     def test_merged_job_keeps_existing_fit_file_and_other_lanes_write_none(self):
         folder = self.root / "jobs" / self.job
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "lilguy-fit.json").write_text('{"fit": false, "why": "shop"}')
-        fit, lines = self.lane_fit_run("Lane: lilguy\nDo it.\n")
+        (folder / "simple-fit.json").write_text('{"fit": false, "why": "shop"}')
+        fit, lines = self.lane_fit_run("Lane: simple\nDo it.\n")
         self.assertEqual(fit, {"fit": False, "why": "shop"})
         self.assertEqual(lines, [])
-        (folder / "lilguy-fit.json").unlink()
-        fit, lines = self.lane_fit_run("Lane: lilguy\nDo it.\n", lane="debug")
+        (folder / "simple-fit.json").unlink()
+        fit, lines = self.lane_fit_run("Lane: simple\nDo it.\n", lane="debug")
         self.assertEqual((fit, lines), (None, []))
 
     def test_cloud_sync_merged_records_lane(self):
@@ -11854,13 +12693,102 @@ class ReviewPlanTest(unittest.TestCase):
         if wt_merge:
             self.git(self.wt, "merge", "-q", "--no-edit", "main")
 
-    def test_review_plan_behind_main_spawns_code_only(self):
+    def test_review_plan_behind_main_clean_merge_carries_code_forward(self):
         since = self.round_one(self.PASS_ALL)
         self.main_edit("other.py", "o = 1\n")
         out = board.cmd_review_plan(self.root, self.job, behind_main=True)
-        self.assertEqual(out, {"spawn": ["code"], "since": since})
-        for role in ("security", "ux", "ui"):
+        self.assertEqual(out, {"spawn": [], "since": since})
+        for role in ("security", "ux", "ui", "code"):
             self.assertEqual(self.read(2, role), self.CARRIED)
+
+    def job_round_one(self, files):
+        """main holds a 10-line src/c.py; round 1 passes a job commit editing it and adding `files` ({path: text})."""
+        lines = "".join(f"l{i} = {i}\n" for i in range(10))
+        self.main_edit("src/c.py", lines)
+        self.commit("src/c.py", lines.replace("l0 = 0", "l0 = 5"))
+        for rel, text in files.items():
+            self.commit(rel, text)
+        self.round_one(self.PASS_ALL)
+        return lines
+
+    def plan_behind_main(self):
+        return board.cmd_review_plan(self.root, self.job, behind_main=True)["spawn"]
+
+    def test_review_plan_behind_main_merge_elsewhere_in_job_file_carries_code_forward(self):
+        lines = self.job_round_one({})
+        self.main_edit("src/c.py", lines.replace("l9 = 9", "l9 = 99"))
+        self.assertEqual(self.plan_behind_main(), [])
+
+    def test_review_plan_behind_main_changed_job_line_spawns_code(self):
+        self.job_round_one({})
+        self.main_edit("other.py", "o = 1\n")
+        self.commit("src/a.py", "a = 3\n")  # the job's own line differs from what round 1 reviewed
+        self.assertEqual(self.plan_behind_main(), ["code"])
+
+    def test_review_plan_behind_main_changed_binary_job_file_spawns_code(self):
+        self.job_round_one({"logo.bin": "one\0"})
+        self.main_edit("other.py", "o = 1\n")
+        self.commit("logo.bin", "two\0")
+        self.assertEqual(self.plan_behind_main(), ["code"])
+
+    OLD_DIR, NEW_DIR = "prisma/migrations/20260101000000_add_x", "prisma/migrations/20260301000000_add_x"
+    ADD_SQL = 'ALTER TABLE "A" ADD COLUMN "x" TEXT;\n'
+
+    def rename_migration_case(self, sql):
+        """The job adds a migration (and a file naming its folder), round 1 passes it, then main is merged and the folder
+        is renamed to a newer timestamp, with `sql` as the renamed migration's text."""
+        self.job_round_one({f"{self.OLD_DIR}/migration.sql": self.ADD_SQL, "src/m.py": f'M = "{self.OLD_DIR}"\n'})
+        self.main_edit("prisma/migrations/20260201000000_main/migration.sql", 'CREATE TABLE "M" ();\n')
+        self.git(self.wt, "mv", self.OLD_DIR, self.NEW_DIR)
+        (self.wt / self.NEW_DIR / "migration.sql").write_text(sql)
+        (self.wt / "src" / "m.py").write_text(f'M = "{self.NEW_DIR}"\n')
+        self.git(self.wt, "commit", "-q", "-am", "rename migration")
+        return self.plan_behind_main()
+
+    def test_review_plan_behind_main_renamed_migration_folder_carries_code_forward(self):
+        self.assertEqual(self.rename_migration_case(self.ADD_SQL), ["security"])  # the security rule is unchanged
+        self.assertEqual(self.read(2, "code"), self.CARRIED)
+
+    def test_review_plan_behind_main_renamed_migration_with_new_sql_spawns_code(self):
+        self.assertEqual(self.rename_migration_case(self.ADD_SQL.replace("TEXT", "INTEGER")), ["security", "code"])
+
+    def rename_drop_case(self, sql):
+        self.job_round_one({f"{self.OLD_DIR}/migration.sql": sql})
+        self.main_edit("other.py", "o = 1\n")
+        self.assertEqual(self.plan_behind_main(), ["code"])
+
+    def test_review_plan_behind_main_rename_migration_spawns_code(self):
+        self.rename_drop_case('ALTER TABLE "A" RENAME COLUMN "x" TO "y";\n')
+
+    def test_review_plan_behind_main_drop_migration_spawns_code(self):
+        self.rename_drop_case('ALTER TABLE "A" drop column "x";\n')
+
+    def broken_git_case(self, arg):
+        """plan_behind_main on a clean merge, with every git call holding `arg` failing."""
+        self.job_round_one({f"{self.OLD_DIR}/migration.sql": self.ADD_SQL})
+        self.main_edit("other.py", "o = 1\n")
+        real = board._git
+
+        def broken(wt, *args):
+            if arg in args:
+                raise ValueError("git failed")
+            return real(wt, *args)
+
+        with mock.patch.object(board, "_git", broken):
+            self.assertEqual(self.plan_behind_main(), ["code"])
+
+    def test_review_plan_behind_main_unreadable_lines_spawn_code(self):
+        self.broken_git_case("-U0")
+
+    def test_review_plan_behind_main_unreadable_added_migrations_spawn_code(self):
+        self.broken_git_case("--diff-filter=A")
+
+    def test_review_plan_behind_main_unreadable_migration_sql_spawns_code(self):
+        self.broken_git_case("show")
+
+    def test_review_plan_incremental_renamed_migration_off_behind_main_is_full(self):
+        self.rename_migration_case(self.ADD_SQL)
+        self.assertIsNone(board.cmd_review_plan(self.root, self.job, incremental=True)["since"])
 
     def respawn_case(self, rel):
         lines = "".join(f"l{i} = {i}\n" for i in range(10))
@@ -11902,17 +12830,32 @@ class ReviewPlanTest(unittest.TestCase):
         since = self.round_one({"security": "PASS", "ux": "PASS", "ui": "CHANGES", "code": "PASS"})
         self.main_edit("other.py", "o = 1\n")
         out = board.cmd_review_plan(self.root, self.job, behind_main=True)
-        self.assertEqual(out, {"spawn": ["ui", "code"], "since": since})
+        self.assertEqual(out, {"spawn": ["ui"], "since": since})
         (self.rdir(1) / "decision.md").write_text("REWORK\nfix-now: security\n")
         out = board.cmd_review_plan(self.root, self.job, behind_main=True)
-        self.assertEqual(out["spawn"], ["security", "ui", "code"])
+        self.assertEqual(out["spawn"], ["security", "ui"])
+
+    def test_review_plan_behind_main_inferred_from_rework_md_and_approve(self):
+        since = self.round_one(self.PASS_ALL)
+        self.main_edit("other.py", "o = 1\n")
+        (self.root / "jobs" / self.job / "rework.md").write_text("Auto-rework: behind main\n")
+        (self.rdir(1) / "decision.md").write_text("APPROVE\nok\n")
+        out = board.cmd_review_plan(self.root, self.job)  # no --behind-main flag
+        self.assertEqual(out, {"spawn": [], "since": since})
+        with self.subTest("no APPROVE in round 1"):
+            (self.rdir(1) / "decision.md").write_text("REWORK\n")
+            self.assertIsNone(board.cmd_review_plan(self.root, self.job)["since"])
+        with self.subTest("no marker line"):
+            (self.rdir(1) / "decision.md").write_text("APPROVE\n")
+            (self.root / "jobs" / self.job / "rework.md").write_text("fix the thing\n")
+            self.assertIsNone(board.cmd_review_plan(self.root, self.job)["since"])
 
     def test_review_plan_behind_main_cli(self):
         since = self.round_one(self.PASS_ALL)
         self.main_edit("other.py", "o = 1\n")
         r = run_board("--dir", str(self.root), "review-plan", self.job, "--behind-main")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"spawn": ["code"], "since": since})
+        self.assertEqual(json.loads(r.stdout), {"spawn": [], "since": since})
 
     def test_review_plan_full_fallback_without_prev_head(self):
         self.round_one(self.MIXED, head=False)
@@ -12052,8 +12995,8 @@ class ReviewPlanTest(unittest.TestCase):
         out = board.cmd_review_plan(self.root, self.job)
         self.assertNotIn("ui", out["spawn"])
         self.assertNotIn("ux", out["spawn"])
-        self.assertEqual(self.read(1, "ui"), self.NOMARKUP_SKIP)
-        self.assertEqual(self.read(1, "ux"), self.NOMARKUP_SKIP)
+        self.assertEqual(self.read(1, "ui"), self.UI_SKIP)
+        self.assertEqual(self.read(1, "ux"), self.UI_SKIP)
 
     MOVED = ("import { y } from './y';\nimport { z } from './z';\n\nexport function Card({ a }) {\n"
              "  return <div className=\"card\">Save your changes {a}</div>;\n}\n\nexport const n = 1;\n")
@@ -12701,6 +13644,96 @@ class DevMigrateSafeTest(unittest.TestCase):
             self.assertEqual(board.cmd_dev_migrate_safe("root", "1"), {"ok": False, "needs_sql": True})
 
 
+class E2eDirTest(unittest.TestCase):
+    """board._e2e_dir reads testDir as _tests_only_since does: no comments, no concatenation (job 2918)."""
+
+    def e2e_dir(self, config, folders=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in folders:
+                (root / folder).mkdir()
+            if config is not None:
+                (root / "playwright.config.ts").write_text(config)
+            return board._e2e_dir(root)
+
+    def test_plain_literal_is_read(self):
+        self.assertEqual(self.e2e_dir("export default { testDir: './specs/' }\n"), "specs")
+
+    def test_commented_test_dir_is_ignored(self):
+        for cfg in ("export default {\n  // testDir: './unit',\n}\n", "export default { /* testDir: 'unit' */ }\n"):
+            self.assertEqual(self.e2e_dir(cfg, ["e2e"]), "e2e", cfg)
+        self.assertEqual(self.e2e_dir("// testDir: './unit'\nexport default { testDir: './real' }\n"), "real")
+
+    def test_concatenated_test_dir_falls_back(self):
+        for cfg in ("export default { testDir: './e2e' + '/x' }\n", "export default { testDir: `./e2e` + sub }\n"):
+            self.assertEqual(self.e2e_dir(cfg), "tests", cfg)
+
+    def test_no_config_falls_back(self):
+        self.assertEqual(self.e2e_dir(None, ["e2e"]), "e2e")
+        self.assertEqual(self.e2e_dir(None), "tests")
+
+
+class PlaywrightConfigFormsTest(unittest.TestCase):
+    """_tests_only_since and _e2e_dir on every playwright.config form seen in digest 221 plus untried ones (job 2930): a
+    changed spec under the real test folder is never tests-only, and _e2e_dir names the real folder or its fallback."""
+
+    FORMS = {
+        "plain": ("export default { testDir: './specs' }\n", "specs"),
+        "double quotes": ('export default { testDir: "./specs" }\n', "specs"),
+        "template literal": ("export default { testDir: `./specs` }\n", "specs"),
+        "line comment first": ("// testDir: './unit'\nexport default { testDir: './specs' }\n", "specs"),
+        "block comment first": ("/* testDir: './unit' */\nexport default { testDir: './specs' }\n", "specs"),
+        "url before it": ("export default { use: { baseURL: 'http://x' }, testDir: './specs' }\n", "specs"),
+        "slashes in a string": ("export default { use: { a: '/*' }, testDir: './specs' } // */\n", "specs"),
+        "slash-star in a string then comment": ("const a = '/*'\nexport default { testDir: './specs' }\n// end */\n", "specs"),
+        "regex with slashes": ("export default { testIgnore: /a\\/\\//, testDir: './specs' }\n", "specs"),
+        "shorthand": ("const testDir = './specs'\nexport default { testDir }\n", "specs"),
+        "spread": ("import base from './base'\nexport default { ...base, testDir: './specs' }\n", "specs"),
+        "spread only": ("import base from './base'\nexport default { ...base }\n", "specs"),
+        "path.join": ("export default { testDir: path.join(__dirname, 'specs') }\n", "specs"),
+        "concatenated": ("export default { testDir: './sp' + 'ecs' }\n", "specs"),
+        "dirname template": ("export default { testDir: `${__dirname}/specs` }\n", "specs"),
+        "inside projects": ("export default { projects: [{ name: 'a', testDir: './specs' }] }\n", "specs"),
+        "top level and projects": ("export default { testDir: './specs', projects: [{ name: 'a' }] }\n", "specs"),
+    }
+
+    def run_form(self, cfg, real):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*a):
+                return subprocess.run(["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            (root / "playwright.config.ts").write_text(cfg)
+            git("add", "-A")
+            git("commit", "-q", "-m", "cfg")
+            head = git("rev-parse", "HEAD")
+            (root / real).mkdir()
+            (root / real / "a.spec.ts").write_text("x\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "spec")
+            return board._tests_only_since(root, head), board._e2e_dir(root)
+
+    def test_forms(self):
+        for name, (cfg, real) in self.FORMS.items():
+            only, e2e = self.run_form(cfg, real)
+            self.assertFalse(only, name)
+            self.assertIn(e2e, (real, "e2e", "tests"), name)
+
+
+class StripJsCommentsRegexClassTest(unittest.TestCase):
+    """board._strip_js_comments: a `/` inside a regex literal's `[...]` class does not close it (job 2920)."""
+
+    def test_slash_in_class_keeps_scanning(self):
+        for rx in ("/[///]/", "/[/]x/", "/[\\]/]/", "/a[/]b/"):
+            cfg = "x = {\n  ignore: %s, // note\n  testDir: './e2e',\n}\n" % rx
+            self.assertEqual(board._strip_js_comments(cfg), "x = {\n  ignore: %s, \n  testDir: './e2e',\n}\n" % rx, rx)
+
+    def test_slash_outside_class_still_closes(self):
+        self.assertEqual(board._strip_js_comments("a = /x/ // c\n"), "a = /x/ \n")
+
+
 class E2eSpecsTest(unittest.TestCase):
     """board.py e2e-specs: the diff's UI files mapped to the E2E specs that cover their routes (job 613)."""
 
@@ -13336,6 +14369,197 @@ class CheckReuseTest(unittest.TestCase):
         board.cmd_set(self.root, self.job, ["round=1"])
         self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
 
+    PARTIAL = ("CHECK: PASS\nTest: exit 0\n```\nOK\n```\nBuild: exit 0\n```\nbuilt\n```\n"
+               "E2E: exit 0\n```\n3 passed\n```\nE2E specs: all\nLint: exit 0\n")
+
+    def commit(self, rel, text="x = 1\n"):
+        f = self.wt / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        self.git(self.wt, "add", rel)
+        self.git(self.wt, "commit", "-q", "-m", rel)
+
+    def test_tests_only_change_reuses_build_and_e2e(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None, "partial": 1})
+        self.assertFalse(self.r2().exists())
+        self.assertEqual((self.r2().parent / "check-reused.md").read_text(),
+                         "Check: reused Build and E2E from round 1, tests-only change\nBuild: exit 0\n```\nbuilt\n```\n"
+                         "E2E: exit 0\n```\n3 passed\n```\nE2E specs: all\n")
+
+    def test_source_file_in_the_change_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("tests/test_a.py")
+        self.commit("b.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+        self.assertFalse((self.r2().parent / "check-reused.md").exists())
+
+    def test_e2e_folder_file_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("e2e/home.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_playwright_test_dir_file_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("playwright.config.ts", "export default { testDir: './specs' }\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        self.commit("specs/a.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_source_file_renamed_into_tests_runs_everything(self):
+        self.commit("lib.py", "def f():\n    return 1\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        (self.wt / "tests").mkdir(exist_ok=True)
+        self.git(self.wt, "mv", "lib.py", "tests/lib.py")
+        self.git(self.wt, "commit", "-q", "-m", "move")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_playwright_test_dir_at_root_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("playwright.config.ts", "export default { testDir: '.' }\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        self.commit("a.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_playwright_config_without_test_dir_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("playwright.config.ts", "export default { use: { baseURL: 'http://localhost:3000' } }\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        for spec in ("home.spec.ts", "src/x.spec.ts"):
+            self.commit(spec)
+            self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, spec)
+            self.assertFalse((self.r2().parent / "check-reused.md").exists())
+
+    def test_untracked_root_playwright_config_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        (self.wt / "playwright.config.ts").write_text("export default {}\n")
+        self.commit("home.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_unknown_head_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        (self.r1 / "head.txt").write_text("0123456789abcdef0123456789abcdef01234567\n")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_option_like_head_is_not_read_as_a_git_option(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        out = Path(self.tmp.name) / "diff-out.txt"
+        (self.r1 / "head.txt").write_text(f"--output={out}\n")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+        self.assertFalse(out.exists())
+
+    def test_nested_e2e_folder_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("apps/web/e2e/a.spec.ts")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+        self.assertFalse((self.r2().parent / "check-reused.md").exists())
+
+    def test_nested_playwright_config_runs_everything_under_it(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("apps/web/playwright.config.ts", "export default { testDir: './specs' }\n")
+        self.commit("apps/admin/playwright.config.ts", "export default {}\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        for spec in ("apps/web/specs/home.spec.ts", "apps/admin/src/x.spec.ts"):
+            self.commit(spec)
+            self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, spec)
+
+    def test_playwright_projects_with_a_test_dir_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        for cfg in ("export default { projects: [{ testDir: './browser-tests' }, { name: 'default' }] }\n",
+                    "const projects = [{ testDir: './browser-tests' }, { name: 'default' }]\nexport default { projects }\n"):
+            self.commit("playwright.config.ts", cfg)
+            self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+            self.commit("tests/login.spec.ts", cfg)
+            self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, cfg)
+            self.assertFalse((self.r2().parent / "check-reused.md").exists())
+
+    def test_unreadable_test_dir_runs_everything(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        for test_dir in ("`${__dirname}/specs`", "'/srv/specs'", "'../specs'"):
+            self.commit("playwright.config.ts", f"export default {{ testDir: {test_dir} }}\n")
+            self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+            self.commit("specs/a.spec.ts", test_dir)
+            self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, test_dir)
+
+    def _reuse_with_config(self, cfg, changed, path="apps/web/playwright.config.ts"):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit(path, cfg + f"// {time.time_ns()}\n")  # a new line each call, so the commit is never empty
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        self.commit(changed, str(time.time_ns()))
+        return board.cmd_check_reuse(self.root, self.job)
+
+    def test_commented_test_dir_is_ignored(self):
+        for cfg in ("export default {\n  // testDir: './unit',\n}\n", "export default { /* testDir: 'unit' */ }\n"):
+            self.assertEqual(self._reuse_with_config(cfg, "apps/web/x.spec.ts"), {"reused": None}, cfg)
+
+    def test_commented_test_dir_beside_computed_one_runs_everything(self):
+        cfg = "export default {\n  // testDir: './unit',\n  testDir: path.join(__dirname, 'specs'),\n}\n"
+        self.assertEqual(self._reuse_with_config(cfg, "apps/web/specs/a.spec.ts"), {"reused": None})
+
+    def test_concatenated_test_dir_runs_everything(self):
+        for cfg in ("export default { testDir: './e2e' + '/x' }\n", "export default { testDir: `./e2e` + sub }\n"):
+            self.assertEqual(self._reuse_with_config(cfg, "apps/web/other/a.spec.ts"), {"reused": None}, cfg)
+
+    def test_regex_literal_with_escaped_slash_keeps_projects_guard(self):
+        cfg = "export default { testDir: './specs', testIgnore: /fixtures\\//, projects: [{}, {}] }\n"
+        self.assertEqual(self._reuse_with_config(cfg, "apps/web/other/a.spec.ts"), {"reused": None})
+
+    def test_url_slashes_do_not_hide_test_dir(self):
+        cfg = "export default { use: { baseURL: 'http://localhost:3000' }, testDir: './specs' }\n"
+        self.assertEqual(self._reuse_with_config(cfg, "specs/a.spec.ts", "playwright.config.ts"), {"reused": None})
+        self.assertEqual(self._reuse_with_config(cfg, "tests/test_a.py", "playwright.config.ts"),
+                         {"reused": None, "partial": 1})
+
+    def test_nested_playwright_config_leaves_other_tests_reusable(self):
+        (self.r1 / "check.md").write_text(self.PARTIAL)
+        self.commit("apps/admin/playwright.config.ts", "export default {}\n")
+        self.commit("old-playwright.config.ts", "export default {}\n")
+        self.r1.joinpath("head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None, "partial": 1})
+
+    def test_build_criteria_line_is_not_carried(self):
+        (self.r1 / "check.md").write_text("CHECK: PASS\n\nBuild criteria: passed (no gaps).\n\n"
+                                          + self.PARTIAL.split("\n", 1)[1])
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None, "partial": 1})
+        self.assertEqual((self.r2().parent / "check-reused.md").read_text(),
+                         "Check: reused Build and E2E from round 1, tests-only change\nBuild: exit 0\n```\nbuilt\n```\n"
+                         "E2E: exit 0\n```\n3 passed\n```\nE2E specs: all\n")
+
+    def test_build_criteria_is_not_a_build_result(self):
+        (self.r1 / "check.md").write_text("CHECK: PASS\nBuild criteria: passed\nE2E: exit 0\n```\n3 passed\n```\n"
+                                          "## npm run build (exit 0)\n```\nbuilt\n```\n")
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+        self.assertFalse((self.r2().parent / "check-reused.md").exists())
+
+    def test_heading_sections_are_carried(self):
+        (self.r1 / "check.md").write_text("CHECK: PASS\n\n## test (exit 0)\n```\nOK\n```\n## Build (exit 0)\n\n```\n"
+                                          "built\n```\n## E2E (exit 0)\n```\n3 passed\n```\n")
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None, "partial": 1})
+        self.assertEqual((self.r2().parent / "check-reused.md").read_text(),
+                         "Check: reused Build and E2E from round 1, tests-only change\n## Build (exit 0)\n\n```\nbuilt\n"
+                         "```\n## E2E (exit 0)\n```\n3 passed\n```\n")
+
+    def test_one_section_missing_runs_everything(self):
+        self.commit("tests/test_a.py")
+        for text in ("CHECK: PASS\nBuild: exit 0\nE2E specs: all\n", "CHECK: PASS\nE2E: exit 0\n"):
+            (self.r1 / "check.md").write_text(text)
+            self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None}, text)
+
+    def test_failed_round_is_not_partly_reused(self):
+        (self.r1 / "check.md").write_text("CHECK: FAIL\n" + self.PARTIAL.split("\n", 1)[1])
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
+    def test_no_build_or_e2e_section_runs_everything(self):
+        self.commit("tests/test_a.py")
+        self.assertEqual(board.cmd_check_reuse(self.root, self.job), {"reused": None})
+
 
 class RelatedTestsTest(unittest.TestCase):
     """board.py related-tests: the test files a fast-lane Check gate runs for a non-jest Test (job 1534)."""
@@ -13429,8 +14653,173 @@ class RelatedTestsTest(unittest.TestCase):
         self.assertIn("board.py related-tests <id>", board.__doc__)
 
 
-class LilguyTestsTest(unittest.TestCase):
-    """board.py lilguy-tests: the test files a lilguy Check runs, mechanically (job 2073)."""
+class GuardTestsTest(unittest.TestCase):
+    """board.py guard-tests: the tracked test files naming `.baseline.json`, whatever the diff holds (job 2774)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.repo, self.wt = base / "repo", base / "wt"
+        self.root = self.repo / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(base / "no-projects.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        files = {"src/app/aGuard.test.ts": "read('aGuard.baseline.json')\n", "src/lib/a.ts": "export const a = 1\n",
+                 "src/lib/b.test.ts": "expect(1).toBe(1)\n", "src/app/aGuard.baseline.json": "{}\n"}
+        for f, text in files.items():
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text(text)
+        self.git(self.repo, "init", "-q", "-b", "main")
+        self.git(self.repo, "add", "-A")
+        self.git(self.repo, "commit", "-q", "-m", "base")
+        self.job = board.cmd_new(self.root, "Guard")
+        self.git(self.repo, "worktree", "add", "-q", "-b", f"scrum/{self.job}", str(self.wt))
+        board.cmd_set(self.root, self.job, [f"worktree={self.wt}", "base=main"])
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_prints_the_guard_test_for_a_diff_touching_only_a_source_file(self):
+        (self.wt / "src/lib/a.ts").write_text("export const a = 2\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "change")
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "src/app/aGuard.test.ts\n")
+
+    def test_prints_a_test_reading_the_changed_file_by_path(self):
+        """Jobs 3283 and 3304: a test reading a changed file by path ran in neither jest related-only Test."""
+        (self.wt / "src/a.tsx").write_text("export const A = 1\n")
+        (self.wt / "src/b.usage.test.ts").write_text("const src = readFileSync('src/a.tsx', 'utf8')\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "fixture")
+        board.cmd_set(self.root, self.job, [f"base={self.git(self.wt, 'rev-parse', 'HEAD')}"])
+        (self.wt / "src/a.tsx").write_text("export const A = 2\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "change")
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "src/app/aGuard.test.ts\nsrc/b.usage.test.ts\n")
+
+    def test_lists_a_test_naming_the_e2e_folder_as_a_path_piece(self):
+        """Jobs 1770 and 1775: a spec added to e2e/ after Check left a test reading that folder red on main."""
+        (self.wt / "scripts").mkdir()
+        (self.wt / "scripts/e2e-fixtures.test.ts").write_text("const dir = path.join(REPO, 'e2e')\n")
+        (self.wt / "scripts/plain.test.ts").write_text("const dir = path.join(REPO, 'docs')\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "fixture")
+        board.cmd_set(self.root, self.job, [f"base={self.git(self.wt, 'rev-parse', 'HEAD')}"])
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "scripts/e2e-fixtures.test.ts\nsrc/app/aGuard.test.ts\n")
+
+    def test_lists_a_test_scanning_all_of_src(self):
+        """Job 1494: a fast job left a test that walks src/ red on main."""
+        (self.wt / "src/order.test.ts").write_text("fs.readdirSync(path.join(ROOT, 'src'))\n")
+        (self.wt / "src/glob.test.ts").write_text("globSync('**/*.ts', { cwd: path.join(ROOT, 'src') })\n")
+        (self.wt / "src/docs.test.ts").write_text("fs.readdirSync(path.join(ROOT, 'docs'))\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "fixture")
+        board.cmd_set(self.root, self.job, [f"base={self.git(self.wt, 'rev-parse', 'HEAD')}"])
+        (self.wt / "src/lib/a.ts").write_text("export const a = 2\n")
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-q", "-m", "change")
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "src/app/aGuard.test.ts\nsrc/glob.test.ts\nsrc/order.test.ts\n")
+
+    def test_prints_nothing_without_a_guard(self):
+        self.git(self.wt, "rm", "-q", "src/app/aGuard.test.ts")
+        r = run_board("--dir", str(self.root), "guard-tests", self.job)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_usage_names_the_command(self):
+        self.assertIn("board.py guard-tests <id>", board.__doc__)
+
+
+class GuardMutantsTest(unittest.TestCase):
+    """board.py guard-mutants: an added `and`/`or` operand or `except` no related test fails without (job 3334)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        (self.repo / "tests").mkdir(parents=True)
+        (self.repo / "mod.py").write_text("def ok(a, b):\n    return a\n\n\ndef load(x):\n    return int(x)\n")
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.git("checkout", "-q", "-b", "work")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def change(self, mod, test):
+        (self.repo / "mod.py").write_text(mod)
+        (self.repo / "tests/test_mod.py").write_text(test)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+
+    GUARD = "def ok(a, b):\n    return a and b\n\n\ndef load(x):\n    return int(x)\n"
+    HEAD = "import sys, unittest\nsys.path.insert(0, '.')\nimport mod\n\n\nclass T(unittest.TestCase):\n"
+
+    def test_lists_an_untested_half_and_not_a_tested_one(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:2 dropped operand 1 of `and`"])
+
+    def test_lists_nothing_when_every_half_is_tested(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n"
+                    "        self.assertEqual(mod.ok(0, 1), 0)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+
+    def test_lists_an_added_except_no_test_needs(self):
+        mod = self.GUARD.replace("    return int(x)\n", "    try:\n        return int(x)\n    except ValueError:\n"
+                                 "        return 0\n")
+        self.change(mod, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n"
+                    "        self.assertEqual(mod.ok(0, 1), 0)\n        self.assertEqual(mod.load('4'), 4)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:8 dropped `except`"])
+        (self.repo / "tests/test_mod.py").write_text(
+            (self.repo / "tests/test_mod.py").read_text() + "        self.assertEqual(mod.load('x'), 0)\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "test the except")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+
+    def test_lists_every_half_when_no_test_is_related(self):
+        (self.repo / "mod.py").write_text(self.GUARD)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:2 dropped operand 1 of `and`",
+                                                                  "mod.py:2 dropped operand 2 of `and`"])
+
+    def test_a_test_importing_a_sibling_by_bare_name_runs(self):
+        (self.repo / "tests/test_helper.py").write_text("X = 1\n")
+        self.change(self.GUARD, "import sys, unittest\nsys.path.insert(0, '.')\nimport mod\nimport test_helper\n\n\n"
+                    "class T(unittest.TestCase):\n    def test_b(self):\n        self.assertEqual(test_helper.X, 1)\n"
+                    "        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:2 dropped operand 1 of `and`"])
+
+    def test_a_stubbed_gh_is_never_the_real_one(self):
+        real = Path(self.tmp.name) / "realbin"
+        real.mkdir()
+        marker = Path(self.tmp.name) / "real-gh-ran"
+        (real / "gh").write_text(f"#!/bin/sh\ntouch {marker}\n")
+        (real / "gh").chmod(0o755)
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        import subprocess\n"
+                    "        self.assertEqual(subprocess.run(['gh', 'pr', 'merge']).returncode, 0)\n"
+                    "        self.assertEqual(mod.ok(1, 0), 0)\n        self.assertEqual(mod.ok(0, 1), 0)\n")
+        with mock.patch.dict(os.environ, {"PATH": f"{real}{os.pathsep}{os.environ['PATH']}"}):
+            self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+        self.assertFalse(marker.exists())
+
+    def test_usage_names_the_command(self):
+        self.assertIn("board.py guard-mutants <id>", board.__doc__)
+
+
+class SimpleTestsTest(unittest.TestCase):
+    """board.py simple-tests: the test files a simple Check runs, mechanically (job 2073)."""
 
     FILES = {"app/store.py": "x = 1\n", "app/dashboard.html": "<p>\n", "README.md": "doc\n",
              "tests/test_a.py": "import store\n", "tests/test_b.py": "reads dashboard.html\n",
@@ -13456,7 +14845,7 @@ class LilguyTestsTest(unittest.TestCase):
         self.git(self.repo, "init", "-q", "-b", "main")
         self.git(self.repo, "add", "-A")
         self.git(self.repo, "commit", "-q", "-m", "base")
-        self.job = board.cmd_new(self.root, "Lilguy tests")
+        self.job = board.cmd_new(self.root, "Simple scrum tests")
         self.git(self.repo, "worktree", "add", "-q", "-b", f"scrum/{self.job}", str(self.wt))
         board.cmd_set(self.root, self.job, [f"worktree={self.wt}", "base=main"])
 
@@ -13471,7 +14860,7 @@ class LilguyTestsTest(unittest.TestCase):
         self.git(self.wt, "commit", "-q", "-m", "change")
 
     def listed(self):
-        r = run_board("--dir", str(self.root), "lilguy-tests", self.job)
+        r = run_board("--dir", str(self.root), "simple-tests", self.job)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
@@ -13507,10 +14896,10 @@ class LilguyTestsTest(unittest.TestCase):
 
     def test_base_starting_with_a_dash_is_refused(self):
         with self.assertRaises(SystemExit):
-            board.lilguy_tests(self.wt, "-x")
+            board.simple_tests(self.wt, "-x")
 
     def test_usage_names_the_command(self):
-        self.assertIn("board.py lilguy-tests <id>", board.__doc__)
+        self.assertIn("board.py simple-tests <id>", board.__doc__)
 
 
 class MoveRatioTest(unittest.TestCase):
@@ -13954,12 +15343,12 @@ class RouteCheckTest(unittest.TestCase):
     def test_route_check_promotes_on_more_than_10_files(self):
         self.assertEqual(self.promote({f"src/f{i}.py": "x\n" for i in range(11)}), "more than 10 files (11)")
 
-    def test_route_check_5_files_20_lines_stays_fast_and_lilguy(self):
+    def test_route_check_5_files_20_lines_stays_fast_and_simple(self):
         self.assertIsNone(self.promote({f"src/f{i}.py": "x\n" * 4 for i in range(5)}))
         self.git("reset", "-q", "--hard", "main")
-        self.assertIsNone(self.lilguy({f"src/f{i}.py": "x\n" * 4 for i in range(5)}))
+        self.assertIsNone(self.simple({f"src/f{i}.py": "x\n" * 4 for i in range(5)}))
         self.git("reset", "-q", "--hard", "main")
-        self.assertIsNone(self.lilguy({f"src/f{i}.py": "x\n" for i in range(10)}))
+        self.assertIsNone(self.simple({f"src/f{i}.py": "x\n" for i in range(10)}))
         self.git("reset", "-q", "--hard", "main")
         self.assertIsNone(self.promote({f"src/f{i}.py": "x\n" for i in range(10)}))
 
@@ -14229,47 +15618,47 @@ class RouteCheckTest(unittest.TestCase):
         self.round(1, check="FAIL")
         self.assertFalse(self.route(clean_start=True)["approver_sonnet"])
 
-    # --- lilguy promotion (job 244) ---
-    def lilguy(self, files, feature="Tiny change\n", **kw):
-        board.cmd_set(self.root, self.job, ["lane=lilguy"])
+    # --- simple promotion (job 244) ---
+    def simple(self, files, feature="Tiny change\n", **kw):
+        board.cmd_set(self.root, self.job, ["lane=simple"])
         (self.jd / "feature.md").write_text(feature)
         if files:
             self.commit(files)
         return self.route(**kw)["promote"]
 
-    def test_route_check_lilguy_30_lines_stays(self):
-        self.assertIsNone(self.lilguy({"src/a.py": "x\n" * 20, "src/b.py": "y\n" * 5, "src/c.py": "z\n" * 5}))
+    def test_route_check_simple_30_lines_stays(self):
+        self.assertIsNone(self.simple({"src/a.py": "x\n" * 20, "src/b.py": "y\n" * 5, "src/c.py": "z\n" * 5}))
 
-    def test_route_check_lilguy_31_lines_promotes(self):
-        self.assertEqual(self.lilguy({"src/a.py": "x\n" * 31}), "diff over 30 added lines (31)")
+    def test_route_check_simple_31_lines_promotes(self):
+        self.assertEqual(self.simple({"src/a.py": "x\n" * 31}), "diff over 30 added lines (31)")
 
-    def test_route_check_lilguy_cause_pinned_excludes_test_files(self):
+    def test_route_check_simple_cause_pinned_excludes_test_files(self):
         files = {"src/a.py": "x\n" * 20, "tests/test_a.py": "y\n" * 40}
-        self.assertIsNone(self.lilguy(files, feature="Bug\nLane: lilguy — bug, cause pinned: x\n"))
+        self.assertIsNone(self.simple(files, feature="Bug\nLane: simple — bug, cause pinned: x\n"))
 
-    def test_route_check_lilguy_plain_counts_test_files(self):
+    def test_route_check_simple_plain_counts_test_files(self):
         files = {"src/a.py": "x\n" * 20, "tests/test_a.py": "y\n" * 40}
-        self.assertEqual(self.lilguy(files), "diff over 30 added lines (60)")
+        self.assertEqual(self.simple(files), "diff over 30 added lines (60)")
 
-    def test_route_check_lilguy_11_files_promotes(self):
-        self.assertEqual(self.lilguy({f"src/f{i}.py": "x\n" for i in range(11)}),
+    def test_route_check_simple_11_files_promotes(self):
+        self.assertEqual(self.simple({f"src/f{i}.py": "x\n" for i in range(11)}),
                          "more than 10 files with added lines (11)")
 
-    def test_route_check_lilguy_mechanical_ignores_size(self):
-        feature = "Rename\nLane: lilguy — mechanical rename\n"
-        self.assertIsNone(self.lilguy({f"src/f{i}.py": "x\n" * 5 for i in range(11)}, feature=feature))
-        self.assertEqual(self.lilguy({"skills/trevskills-scrum/SKILL.md": "x\n"}, feature=feature),
+    def test_route_check_simple_mechanical_ignores_size(self):
+        feature = "Rename\nLane: simple — mechanical rename\n"
+        self.assertIsNone(self.simple({f"src/f{i}.py": "x\n" * 5 for i in range(11)}, feature=feature))
+        self.assertEqual(self.simple({"skills/trevskills-scrum/SKILL.md": "x\n"}, feature=feature),
                          "rules file skills/trevskills-scrum/SKILL.md not in feature.md")
 
-    def test_route_check_lilguy_deletions_dont_count(self):
+    def test_route_check_simple_deletions_dont_count(self):
         self.big_base({f"src/f{i}.py": "x\n" * 50 for i in range(5)})
         self.git("rm", "-q", "src/f0.py", "src/f1.py", "src/f2.py")
         self.commit({"src/f3.py": "y\n" * 5 + "x\n" * 45, "src/f4.py": "z\n" * 5 + "x\n" * 10})
         # +10 -200 over 5 files, 2 with added lines
-        self.assertIsNone(self.lilguy({}))
+        self.assertIsNone(self.simple({}))
 
-    def test_route_check_lilguy_rules_file_outside_ticket_promotes(self):
-        self.assertEqual(self.lilguy({"skills/trevskills-scrum/SKILL.md": "x\n"}),
+    def test_route_check_simple_rules_file_outside_ticket_promotes(self):
+        self.assertEqual(self.simple({"skills/trevskills-scrum/SKILL.md": "x\n"}),
                          "rules file skills/trevskills-scrum/SKILL.md not in feature.md")
         (self.jd / "feature.md").write_text("Edit skills/trevskills-scrum/SKILL.md wording\n")
         self.assertIsNone(self.route()["promote"])
@@ -14286,37 +15675,37 @@ class RouteCheckTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("Edit merge.md wording\n")
         self.assertEqual(self.route()["promote"], "rules file skills/trevskills-scrum/lanes/merge.md not in feature.md")
 
-    def lilguy_lint(self, project_lint, check_lint):
+    def simple_lint(self, project_lint, check_lint):
         (self.root / "project.md").write_text(f"# Project profile\n- Test: none\n- Lint: {project_lint}\n")
         self.jd.mkdir(parents=True, exist_ok=True)
         (self.jd / "check.md").write_text(f"CHECK: PASS\nLint: {check_lint}\n")
-        return self.lilguy({} if (self.wt / "src/a.py").exists() else {"src/a.py": "x\n"})
+        return self.simple({} if (self.wt / "src/a.py").exists() else {"src/a.py": "x\n"})
 
-    def test_route_check_lilguy_narrowed_npm_run_lint_promotes(self):
-        self.assertEqual(self.lilguy_lint("npm run lint", "pass (eslint on the 3 changed files)"), "lint narrowed")
+    def test_route_check_simple_narrowed_npm_run_lint_promotes(self):
+        self.assertEqual(self.simple_lint("npm run lint", "pass (eslint on the 3 changed files)"), "lint narrowed")
 
-    def test_route_check_lilguy_whole_npm_run_lint_stays(self):
-        self.assertIsNone(self.lilguy_lint("npm run lint", "pass (npm run lint)"))
+    def test_route_check_simple_whole_npm_run_lint_stays(self):
+        self.assertIsNone(self.simple_lint("npm run lint", "pass (npm run lint)"))
 
-    def test_route_check_lilguy_lint_read_from_latest_round(self):
+    def test_route_check_simple_lint_read_from_latest_round(self):
         self.round(1)
         (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nLint: pass (eslint on the 3 changed files)\n")
-        self.assertEqual(self.lilguy_lint("npm run lint", "pass (npm run lint)"), "lint narrowed")
+        self.assertEqual(self.simple_lint("npm run lint", "pass (npm run lint)"), "lint narrowed")
 
-    def test_route_check_lilguy_narrowed_eslint_dot_stays(self):
-        self.assertIsNone(self.lilguy_lint("eslint .", "pass (eslint on the 3 changed files)"))
-        self.assertIsNone(self.lilguy_lint("npx eslint .", "pass (eslint on the 3 changed files)"))
+    def test_route_check_simple_narrowed_eslint_dot_stays(self):
+        self.assertIsNone(self.simple_lint("eslint .", "pass (eslint on the 3 changed files)"))
+        self.assertIsNone(self.simple_lint("npx eslint .", "pass (eslint on the 3 changed files)"))
 
-    def test_route_check_lilguy_test_narrowed_by_filter_promotes(self):
+    def test_route_check_simple_test_narrowed_by_filter_promotes(self):
         # job 2607's check.md: `tests/test_board.py -k route_check_` is the only mention of the test file
         (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: none\n")
         self.jd.mkdir(parents=True, exist_ok=True)
         check = self.jd / "check.md"
         check.write_text("CHECK: PASS\nTypecheck: none\nLint: none\nTest: related only\n"
                          "- tests/test_board.py -k route_check_: 77 tests OK; new case fails without the fix\n"
-                         "Build: skipped, lilguy lane\nE2E: skipped, lilguy lane\nProof: none — no UI glob match\n"
+                         "Build: skipped, simple lane\nE2E: skipped, simple lane\nProof: none — no UI glob match\n"
                          "Test: related only (66 files OK + test_board -k route_check_ 77 OK)\n")
-        self.assertEqual(self.lilguy({"src/a.py": "x\n"}), "test narrowed")
+        self.assertEqual(self.simple({"src/a.py": "x\n"}), "test narrowed")
         check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py::RouteTest::test_a: OK\n")
         self.assertEqual(self.route()["promote"], "test narrowed")
         check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py -k route_check_: OK\n- tests/test_board.py: OK\n")
@@ -14327,23 +15716,38 @@ class RouteCheckTest(unittest.TestCase):
         check.write_text("CHECK: PASS\nTest: pre-existing, tests/test_serve.py -k a fails on origin/main\n")
         self.assertIsNone(self.route()["promote"])
 
-    def test_route_check_lilguy_check_fails_3(self):
+    def test_route_check_simple_test_skipped_on_code_diff_promotes(self):
+        # mygirlfriendsbox job 034: `Test: skipped` on a footer change left 2 tests red on main
+        (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: none\n")
+        self.jd.mkdir(parents=True, exist_ok=True)
+        check = self.jd / "check.md"
+        check.write_text("CHECK: PASS\nLint: none\nTest: skipped, footer copy only\n")
+        self.assertEqual(self.simple({"src/a.py": "x\n"}), "test skipped")
+        check.write_text("CHECK: FAIL\nTest: skipped\n")
+        self.assertIsNone(self.route()["promote"])
+        check.write_text("CHECK: PASS\nTest: related only\n- tests/test_board.py: OK\n")
+        self.assertIsNone(self.route()["promote"])
+        check.write_text("CHECK: PASS\nTest: skipped, docs only\n")
+        self.git("reset", "-q", "--hard", "main")
+        self.assertIsNone(self.simple({"docs/a.md": "x\n"}))
+
+    def test_route_check_simple_check_fails_3(self):
         self.round(1, check="FAIL")
-        self.assertIsNone(self.lilguy({"src/a.py": "x\n"}, check_fails=2))
+        self.assertIsNone(self.simple({"src/a.py": "x\n"}, check_fails=2))
         self.assertEqual(self.route(check_fails=3)["promote"], "check failed 3 times")
         board.cmd_set(self.root, self.job, ["worktree="])
         self.assertEqual(self.route(check_fails=3)["promote"], "worktree unset")
 
-    def test_route_check_lilguy_worktree_unset_no_folder_promotes(self):
+    def test_route_check_simple_worktree_unset_no_folder_promotes(self):
         self.round(1)
-        self.lilguy({"src/a.py": "x\n"})
+        self.simple({"src/a.py": "x\n"})
         board.cmd_set(self.root, self.job, ["worktree="])
         self.assertEqual(self.route()["promote"], "worktree unset")
         self.assertFalse(board.find(board.read_board(self.root), self.job).get("worktree"))
 
-    def test_route_check_lilguy_worktree_unset_reads_repo_worktree_folder(self):
+    def test_route_check_simple_worktree_unset_reads_repo_worktree_folder(self):
         self.round(1)
-        self.lilguy({"src/a.py": "x\n" * 31})
+        self.simple({"src/a.py": "x\n" * 31})
         board.cmd_set(self.root, self.job, ["worktree="])
         folder = Path(self.tmp.name) / ".claude" / "worktrees" / f"scrum-{self.job}"
         folder.parent.mkdir(parents=True)
@@ -14494,13 +15898,17 @@ class BuildCriteriaTest(unittest.TestCase):
         return board.cmd_build_criteria(self.root, self.job)
 
     def test_all_answered(self):
-        r = self.build("1. a - `cmd` - PASS\n2. b - PASS\n3. c - rendered by reviewers\n4. d - NOT RUN: `npm start` failed")
+        r = self.build("1. a - `cmd` - PASS\n2. b - PASS\n3. c - rendered by reviewers\n4. d - NOT RUN: `npm start` failed with \"EADDRINUSE\"")
         self.assertEqual(r, {"missing": []})
 
     def test_missing_partial_and_not_run(self):
         r = self.build("1. a - PASS\n2. b - partial PASS\n4. d - NOT RUN, no time")
         self.assertEqual(r, {"missing": [{"n": 2, "why": "partial"}, {"n": 3, "why": "no build.md line"},
-                                          {"n": 4, "why": "NOT RUN without a command"}]})
+                                          {"n": 4, "why": "NOT RUN without a quoted error"}]})
+
+    def test_not_run_with_backticked_name_only_is_missing(self):
+        r = self.build("1. a - PASS\n2. b - PASS\n3. c - PASS\n4. d - NOT RUN in a browser; code only (column `status`)")
+        self.assertEqual(r, {"missing": [{"n": 4, "why": "NOT RUN without a quoted error"}]})
 
     def test_no_build_md_lists_every_criterion(self):
         r = board.cmd_build_criteria(self.root, self.job)
@@ -14541,8 +15949,8 @@ class BuildCriteriaTest(unittest.TestCase):
         self.assertNotEqual(run_board("--dir", str(self.root), "build-criteria", "999-nope").returncode, 0)
 
 
-class LilguyPromptTest(unittest.TestCase):
-    """board.lilguy_prompt (job 1927): the slim lilguy prompt serve.slim_prompt and `B spawn <id> start` both run."""
+class SimplePromptTest(unittest.TestCase):
+    """board.simple_prompt (job 1927): the slim simple prompt serve.slim_prompt and `B spawn <id> start` both run."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -14551,7 +15959,7 @@ class LilguyPromptTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
         env.start()
         self.addCleanup(env.stop)
-        read = mock.patch.object(board, "lilguy_read", return_value="sed -n '1,9p' /lanes/newjob.md")
+        read = mock.patch.object(board, "simple_read", return_value="sed -n '1,9p' /lanes/newjob.md")
         read.start()
         self.addCleanup(read.stop)
 
@@ -14567,30 +15975,30 @@ class LilguyPromptTest(unittest.TestCase):
 
     def prompt_for(self, title, feature, parent=None):
         job_id = self.make(title, feature, parent)
-        return job_id, board.lilguy_prompt(self.root, board.find(board.read_board(self.root), job_id))
+        return job_id, board.simple_prompt(self.root, board.find(board.read_board(self.root), job_id))
 
     def test_relative_dir_is_embedded_absolute(self):
         """Job 1944: a relative --dir would resolve against the session's cwd (root.parent), so F= and REPO= embed absolute paths."""
-        job_id = self.make("Rel dir", "# Rel\nLane: lilguy\n\nFix a typo in README.md\n")
+        job_id = self.make("Rel dir", "# Rel\nLane: simple\n\nFix a typo in README.md\n")
         job = board.find(board.read_board(self.root), job_id)
         old = os.getcwd()
         os.chdir(self.tmp.name)
         self.addCleanup(os.chdir, old)
-        prompt = board.lilguy_prompt(Path("scrum"), job)
+        prompt = board.simple_prompt(Path("scrum"), job)
         want = os.path.abspath("scrum")
         self.assertTrue(os.path.isabs(want))
         self.assertIn(f"REPO={shlex.quote(os.path.dirname(want))}; F={shlex.quote(want)}; ID={job_id}; ", prompt)
         self.assertNotIn("F=scrum;", prompt)
 
-    def test_start_of_a_lilguy_fit_job_gets_the_slim_prompt(self):
-        """Job 1869: fit: true starts the session on a slim prompt (lilguy.md and its read parts), not the whole SKILL.md."""
-        job_id, prompt = self.prompt_for("Slim fit", "# Slim\nLane: lilguy\n\nFix a typo in README.md\n")
+    def test_start_of_a_simple_fit_job_gets_the_slim_prompt(self):
+        """Job 1869: fit: true starts the session on a slim prompt (simple.md and its read parts), not the whole SKILL.md."""
+        job_id, prompt = self.prompt_for("Slim fit", "# Slim\nLane: simple\n\nFix a typo in README.md\n")
         self.assertFalse(prompt.startswith("/trevskills-scrum"), prompt)
         self.assertIn(f"/trevskills-scrum start {job_id}", prompt)  # the leftover-session scan still names the job
-        self.assertIn("lanes/lilguy.md", prompt)
+        self.assertIn("lanes/simple.md", prompt)
         self.assertIn("sed -n '1,9p' /lanes/newjob.md", prompt)
         self.assertIn(f"ID={job_id}; ", prompt)
-        self.assertIn("(1) `B lilguy-fit $ID`; (2) `cat ", prompt)  # separate Bash calls, no 30k preview cut
+        self.assertIn("(1) `B simple-fit $ID`; (2) `cat ", prompt)  # separate Bash calls, no 30k preview cut
         self.assertIn("never read SKILL.md", prompt)
         self.assertIn("/^## Merge/{f=1}", prompt)  # Merge steps 1-2 (Schema guard, Main checkout guard) come from SKILL.md
         self.assertIn("Schema guard", prompt)
@@ -14602,7 +16010,7 @@ class LilguyPromptTest(unittest.TestCase):
         self.assertNotIn("## Migrate", out)
         self.assertIn("five Bash calls", prompt)
         self.assertIn("(5) `grep ", prompt)
-        grep = prompt[prompt.index("(5) `") + 5:].split("`")[0]  # the real SKILL.md paragraph lilguy.md step 3 waits on
+        grep = prompt[prompt.index("(5) `") + 5:].split("`")[0]  # the real SKILL.md paragraph simple.md step 3 waits on
         out = subprocess.run(["sh", "-c", grep], capture_output=True, text=True).stdout
         self.assertTrue(out.startswith("**Headless sessions block.**"), out)
         self.assertEqual(out.count("\n"), 1)
@@ -14611,7 +16019,7 @@ class LilguyPromptTest(unittest.TestCase):
     def test_start_keeps_the_full_prompt_when_not_slim(self):
         """Not fit, or a BigBoy child (a parent that is not a Run-all), keeps the /trevskills-scrum prompt."""
         cases = (("Slim fast", "# x\nLane: fast\n\nChange README.md\n", None),
-                 ("Slim child", "# x\nLane: lilguy\n\nChange README.md\n", "900-parent"))
+                 ("Slim child", "# x\nLane: simple\n\nChange README.md\n", "900-parent"))
         for title, feature, parent in cases:
             with self.subTest(title):
                 job_id, prompt = self.prompt_for(title, feature, parent)
@@ -14621,19 +16029,19 @@ class LilguyPromptTest(unittest.TestCase):
         """An ops-data or ops-content job is fit by the verdict but runs New job step 1d (Ops route) in the full skill."""
         for kind in ("ops-data", "ops-content"):
             with self.subTest(kind):
-                job_id, prompt = self.prompt_for(f"Slim {kind}", f"# x\nKind: {kind}\nLane: lilguy\n\nChange README.md\n")
+                job_id, prompt = self.prompt_for(f"Slim {kind}", f"# x\nKind: {kind}\nLane: simple\n\nChange README.md\n")
                 self.assertEqual(prompt, f"/trevskills-scrum start {job_id}")
 
     def test_run_all_child_gets_the_slim_prompt(self):
         """A child of a Run-all parent is fit like a top-level job."""
         parent = self.make("Run all parent", "# p\n", lane="runall")
-        job_id, prompt = self.prompt_for("Slim runall child", "# x\nLane: lilguy\n\nFix a typo in README.md\n", parent)
+        job_id, prompt = self.prompt_for("Slim runall child", "# x\nLane: simple\n\nFix a typo in README.md\n", parent)
         self.assertIn("never read SKILL.md", prompt)
 
     def test_spawn_cli_start_without_a_prompt_gets_the_slim_prompt(self):
         """Job 1927: `B spawn <id> start` with no prompt passes board.spawn the slim prompt; an explicit prompt, or a
         resume, passes through as given (None, so spawn builds the plain one)."""
-        job_id = self.make("Slim cli", "# Slim\nLane: lilguy\n\nFix a typo in README.md\n")
+        job_id = self.make("Slim cli", "# Slim\nLane: simple\n\nFix a typo in README.md\n")
         proc = mock.Mock(pid=1)
         with mock.patch.object(board, "spawn", return_value=(proc, "runs/x.log")) as sp, \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -14703,8 +16111,8 @@ class SpawnCooldownTest(unittest.TestCase):
         self.assertEqual(len(sp.call_args_list), 1)
 
 
-class LilguyFitTest(unittest.TestCase):
-    """board.py lilguy-fit: whether a new job is tiny and safe enough for Lilguy Worktree mode."""
+class SimpleFitTest(unittest.TestCase):
+    """board.py simple-fit: whether a new job is tiny and safe enough for Simple scrum Worktree mode."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -14724,32 +16132,32 @@ class LilguyFitTest(unittest.TestCase):
         (self.jd / "jev.log").write_text("".join(f"2026-10-23T10:00:00\tmodel\tHow hard\t{r}\tsonnet\t0.10\n" for r in raws))
 
     def fit(self):
-        return board.cmd_lilguy_fit(self.root, self.job)
+        return board.cmd_simple_fit(self.root, self.job)
 
     def touch(self, *names):
-        """Create each repo-relative file under the repo (the scrum dir's parent), so lilguy_estimate counts it."""
+        """Create each repo-relative file under the repo (the scrum dir's parent), so simple_estimate counts it."""
         for name in names:
             p = self.root.parent / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("")
 
-    def test_lilguy_fit_writes_and_overwrites_verdict_file(self):
+    def test_simple_fit_writes_and_overwrites_verdict_file(self):
         self.points(1)
         out = self.fit()
         self.assertEqual(out, {"fit": True, "why": "backlog item is 1 point"})
-        self.assertEqual({k: json.loads((self.jd / "lilguy-fit.json").read_text())[k] for k in out}, out)
+        self.assertEqual({k: json.loads((self.jd / "simple-fit.json").read_text())[k] for k in out}, out)
         (self.jd / "feature.md").write_text("Lane: standard\n")
         out = self.fit()
         self.assertEqual(out, {"fit": False, "why": "feature.md Lane: standard"})
-        self.assertEqual({k: json.loads((self.jd / "lilguy-fit.json").read_text())[k] for k in out}, out)
+        self.assertEqual({k: json.loads((self.jd / "simple-fit.json").read_text())[k] for k in out}, out)
 
-    def test_lilguy_fit_hand_started_outside_spawn_hands_off(self):
+    def test_simple_fit_hand_started_outside_spawn_hands_off(self):
         self.points(1)
         with mock.patch.dict(os.environ):
             os.environ.pop("SCRUM_SPAWN")
             out = self.fit()
             self.assertEqual(out["hand off"], f"B spawn {self.job} start")
-            self.assertEqual(board.find(board.read_board(self.root), self.job).get("lane"), "lilguy")
+            self.assertEqual(board.find(board.read_board(self.root), self.job).get("lane"), "simple")
             job_file = self.root / "board.json"
             data = json.loads(job_file.read_text())
             data["jobs"][0]["started_by"] = "runall"
@@ -14757,14 +16165,24 @@ class LilguyFitTest(unittest.TestCase):
             self.assertNotIn("hand off", self.fit())
         self.assertNotIn("hand off", self.fit())  # inside a spawn session
 
-    def test_lilguy_fit_no_folder_writes_nothing(self):
+    def test_simple_fit_on_shop_never_hands_off(self):
+        """Job 3121: a shop session (SCRUM_SHOP set) is no Opus hand-start: no `hand off`, and lane simple is not set."""
+        self.points(1)
+        with mock.patch.dict(os.environ, SCRUM_SHOP="1"):
+            os.environ.pop("SCRUM_SPAWN", None)
+            out = self.fit()
+        self.assertTrue(out["fit"])
+        self.assertNotIn("hand off", out)
+        self.assertIsNone(board.find(board.read_board(self.root), self.job).get("lane"))
+
+    def test_simple_fit_no_folder_writes_nothing(self):
         shutil.rmtree(self.jd)
         out = self.fit()
         self.assertIs(out["fit"], False)
         self.assertFalse(self.jd.exists())
 
-    def test_lilguy_fit_refuses_ask_trevor_line(self):
-        """Job 2494: a request that asks Trevor a question first needs the spec step, which Lilguy has not got."""
+    def test_simple_fit_refuses_ask_trevor_line(self):
+        """Job 2494: a request that asks Trevor a question first needs the spec step, which Simple scrum has not got."""
         self.points(1)
         (self.jd / "feature.md").write_text("Add a cache. Ask Trevor: which TTL should it use?\n")
         self.assertEqual(self.fit(), {"fit": False, "why": "feature.md asks Trevor a question first"})
@@ -14777,6 +16195,30 @@ class LilguyFitTest(unittest.TestCase):
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
         (self.jd / "feature.md").write_text("An 'Ask Trevor' line in feature.md stops the job\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
+
+    def test_needs_live_chat(self):
+        """Job 3290: an unanswered `Ask Trevor ... one at a time` request is a conversation, which needs a chat."""
+        line = ("Ask Trevor each OPEN: line in global/skills/trevskills-screenprint/onboarding.md one at a time, the ink "
+                "conflicts included, and replace each with his answer. (from 418-kind-ops-finalize-the-new-employee-onboa)")
+        for text in (line + "\n", "Fill the gaps. Ask Trevor each gap ONE AT A TIME.\n", "- Ask Trevor each gap One at a time\n"):
+            self.assertTrue(board.needs_live_chat(text), text)
+        for text in ("Ask Trevor which TTL to use.\n",
+                     line + "\n\n## Q&A\n- Q: the ink conflict\n  A: plastisol wins\n",
+                     'Evidence: job 422 says "Ask Trevor each OPEN: line in onboarding.md one at a time".\n',
+                     "Review the drafts one at a time.\n",
+                     "Ask Trevor which TTL to use.\nThen review the drafts one at a time.\n"):
+            self.assertFalse(board.needs_live_chat(text), text)
+
+    def test_simple_fit_flags_live_chat(self):
+        """Job 3290: an interview request never fits, whatever its points, Lane line or paths; a promoted job is not re-flagged."""
+        self.points(1)
+        ask = "Ask Trevor each gap one at a time.\n"
+        want = {"fit": False, "why": "feature.md asks Trevor questions one at a time", "live_chat": True}
+        for text in (ask, ask + "Lane: simple\n", ask + "Edit .claude/settings.json.\n"):
+            (self.jd / "feature.md").write_text(text)
+            self.assertEqual(self.fit(), want, text)
+        board.cmd_set(self.root, self.job, ["lane=fast"])
+        self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
 
     def test_spec_question_ask_parks_needs_human(self):
         board.cmd_set(self.root, self.job, ["stage=spec"])
@@ -14791,22 +16233,23 @@ class LilguyFitTest(unittest.TestCase):
         row = json.loads((self.root / "questions.log").read_text().splitlines()[-1])
         self.assertEqual(row["stopTitle"], "SPEC_QUESTION")
 
-    def test_lilguy_fit_points_1_passes(self):
+    def test_simple_fit_points_1_passes(self):
         self.points(1)
         out = io.StringIO()
         with redirect_stdout(out):
-            code = board.main(["--dir", str(self.root), "lilguy-fit", self.job])
+            code = board.main(["--dir", str(self.root), "simple-fit", self.job])
         self.assertIn(code, (0, None))
         got = json.loads(out.getvalue())
         self.assertEqual(set(got), {"fit", "why", "read"})
         self.assertIs(got["fit"], True)
         self.assertEqual(out.getvalue().count("\n"), 1)
-        self.assertNotIn("read", json.loads((self.jd / "lilguy-fit.json").read_text()))
+        self.assertNotIn("read", json.loads((self.jd / "simple-fit.json").read_text()))
         lane = str(board.LANE_DIR)
-        self.assertEqual(got["read"].count("sed -n "), 2)
+        self.assertEqual(got["read"].count("sed -n "), 3)
         self.assertIn("; sed -n ", got["read"])
         self.assertTrue(got["read"].startswith("sed -n ") and shlex.quote(lane + "/newjob.md") in got["read"]
-                        and got["read"].endswith(shlex.quote(lane + "/merge.md")))
+                        and got["read"].endswith(shlex.quote(lane + "/prodcheck.md")))
+        self.assertIn(shlex.quote(lane + "/merge.md"), got["read"])
 
     def _parts(self, read):
         out = []
@@ -14815,53 +16258,56 @@ class LilguyFitTest(unittest.TestCase):
             out += [(Path(toks[3]).name, *map(int, r[:-1].split(","))) for r in toks[2].split(";")]
         return out
 
-    def test_lilguy_read_ranges_start_at_headings(self):
+    def test_simple_read_ranges_start_at_headings(self):
         want = [("newjob.md", r"2\. \*\*Base:\*\*", r"3\. \*\*Spec:\*\*"), ("newjob.md", r"4\. \*\*Worktree:\*\*", r"5\. \*\*Build:\*\*"),
-                ("newjob.md", r"2\. \*\*Runtime files\*\*", r"4\. "), ("merge.md", r"3\. \*\*PR\.\*\*", r"## Migrate")]
-        parts = self._parts(board.lilguy_read())
-        self.assertEqual(len(parts), 4)
+                ("newjob.md", r"2\. \*\*Runtime files\*\*", r"4\. "), ("merge.md", r"3\. \*\*PR\.\*\*", r"## Resuming the builder"),
+                ("prodcheck.md", r"# Prod check", None)]
+        parts = self._parts(board.simple_read())
+        self.assertEqual(len(parts), 5)
         for (name, a, b), (wname, ws, we) in zip(parts, want):
             lines = (board.LANE_DIR / name).read_text().splitlines()
             self.assertEqual(name, wname)
             self.assertRegex(lines[a - 1], "^" + ws)
-            self.assertRegex(lines[b], "^" + we)
+            self.assertRegex(lines[b], "^" + we) if we else self.assertEqual(b, len(lines))
 
-    def test_lilguy_read_prints_only_lilguy_parts(self):
-        read = board.lilguy_read()
+    def test_simple_read_prints_only_simple_parts(self):
+        read = board.simple_read()
         res = subprocess.run(read, shell=True, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0)
         for want in ("2. **Base:**", "4. **Worktree:**", "2. **Runtime files**", "Write `round-$N/check.md`", "3. **PR.**",
-                     "7. **Clean up:**"):
+                     "7. **Clean up:**", "1. **Deploy.**", "5. On any failure, run `B ask $ID 'prod check:"):
             self.assertIn(want, res.stdout)
-        for bad in ("3. **Spec:**", "## Fast lane", "5. If it says PASS", "## Migrate", "Cool-down park", "## Dev migrate", "## Resuming the builder"):
+        for bad in ("3. **Spec:**", "## Fast lane", "5. If it says PASS", "## Migrate", "Steps 0-7 only", "Cool-down park", "## Dev migrate", "## Resuming the builder"):
             self.assertNotIn(bad, res.stdout)
-        whole = sum(len((board.LANE_DIR / n).read_text()) for n in ("newjob.md", "merge.md"))
-        self.assertLess(len(res.stdout), whole * 2 / 3)
+        whole = sum(len((board.LANE_DIR / n).read_text()) for n in ("newjob.md", "merge.md", "prodcheck.md"))
+        self.assertLess(len(res.stdout), whole * 3 / 4)  # job 2992: Fast lane left newjob.md, so the simple parts are a larger share
 
-    def test_lilguy_fit_false_prints_no_read(self):
+    def test_simple_fit_false_prints_no_read(self):
         for setup in (lambda: self.points(3), lambda: (self.points(1), (self.jd / "feature.md").write_text("Lane: fast\n"))):
             setup()
             out = io.StringIO()
             with redirect_stdout(out):
-                board.main(["--dir", str(self.root), "lilguy-fit", self.job])
+                board.main(["--dir", str(self.root), "simple-fit", self.job])
             got = json.loads(out.getvalue())
             self.assertIs(got["fit"], False)
             self.assertNotIn("read", got)
 
-    def test_lilguy_read_missing_heading_prints_none(self):
+    def test_simple_read_missing_heading_prints_none(self):
         tmp = Path(self.tmp.name) / "lanes"
         tmp.mkdir()
-        self.assertIsNone(board.lilguy_read(tmp))
+        self.assertIsNone(board.simple_read(tmp))
         for n in ("newjob.md", "merge.md"):
             shutil.copy(board.LANE_DIR / n, tmp / n)
-        self.assertIsNotNone(board.lilguy_read(tmp))
+        self.assertIsNone(board.simple_read(tmp))  # prodcheck.md missing
+        shutil.copy(board.LANE_DIR / "prodcheck.md", tmp / "prodcheck.md")
+        self.assertIsNotNone(board.simple_read(tmp))
         text = (tmp / "newjob.md").read_text()
         (tmp / "newjob.md").write_text(text.replace("4. **Worktree:**", "4. **Tree:**"))
-        self.assertIsNone(board.lilguy_read(tmp))
+        self.assertIsNone(board.simple_read(tmp))
         self.points(1)
         out = io.StringIO()
         with mock.patch.object(board, "LANE_DIR", tmp), redirect_stdout(out):
-            code = board.main(["--dir", str(self.root), "lilguy-fit", self.job])
+            code = board.main(["--dir", str(self.root), "simple-fit", self.job])
         self.assertIn(code, (0, None))
         got = json.loads(out.getvalue())
         self.assertIs(got["fit"], True)
@@ -14873,22 +16319,45 @@ class LilguyFitTest(unittest.TestCase):
         self.assertEqual(start.count("sed -n "), 2)
         res = subprocess.run(start, shell=True, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0)
-        for want in ("2. **Base:**", "## Fast lane", "## Check gate", "## Approve", "## Visual diff (Check gate)"):
+        for want in ("2. **Base:**", "## Check gate", "## Approve", "## Visual diff (Check gate)"):
             self.assertIn(want, res.stdout)
-        for bad in ("1c. **Askme**", "3. **PR.**", "7. **Clean up:**", "## Resuming the builder"):
+        for bad in ("## Fast lane", "Applies only while the job's `lane` is `fast`", "1c. **Askme**", "3. **PR.**", "7. **Clean up:**", "## Resuming the builder"):
             self.assertNotIn(bad, res.stdout)
         merge = board.pipeline_read("merge")
-        self.assertEqual(merge.count("sed -n "), 1)
+        self.assertEqual(merge.count("sed -n "), 2)
         res = subprocess.run(merge, shell=True, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0)
-        for want in ("3. **PR.**", "7. **Clean up:**", "## Migrate", "## Resuming the builder"):
+        for want in ("3. **PR.**", "7. **Clean up:**", "1. **Deploy.**", "## Resuming the builder"):
             self.assertIn(want, res.stdout)
-        for bad in ("# Merge\n", "2. **Base:**", "## Fast lane", "## Approve"):
+        for bad in ("## Migrate", "## Dev migrate", "# Merge\n", "2. **Base:**", "## Fast lane", "## Approve"):
             self.assertNotIn(bad, res.stdout)
+
+    def test_pipeline_read_cloud_job_part(self):
+        """Job 2815: a cloud-job session reads only lanes/cloud.md step 2, never Dispatch or Sync."""
+        cmd = board.pipeline_read("cloud-job")
+        self.assertIsNotNone(cmd)
+        res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0)
+        for want in ("2. **Cloud job**", "**Needs-human:**", "**Artifacts:**", "**API job:**"):
+            self.assertIn(want, res.stdout)
+        for bad in ("1. **Dispatch**", "3. **Sync**"):
+            self.assertNotIn(bad, res.stdout)
+        tmp = Path(self.tmp.name) / "lanes3"
+        tmp.mkdir()
+        text = (board.LANE_DIR / "cloud.md").read_text()
+        for old in ("2. **Cloud job**", "3. **Sync**"):
+            (tmp / "cloud.md").write_text(text.replace(old, "X. **Other**"))
+            self.assertIsNone(board.pipeline_read("cloud-job", tmp), old)
+            out = io.StringIO()
+            with mock.patch.object(board, "LANE_DIR", tmp), redirect_stdout(out):
+                board.main(["--dir", str(self.root), "lane-read", "cloud-job"])
+            self.assertEqual(out.getvalue(), "read: none\n", old)
+        (tmp / "cloud.md").write_text(text)
+        self.assertIsNotNone(board.pipeline_read("cloud-job", tmp))
 
     def test_pipeline_read_ranges_start_at_headings(self):
         want = {"start": [("newjob.md", r"2\. \*\*Base:\*\*"), ("review.md", r"# Review")],
-                "merge": [("merge.md", r"3\. \*\*PR\.\*\*")]}
+                "merge": [("merge.md", r"3\. \*\*PR\.\*\*"), ("prodcheck.md", r"# Prod check")]}
         for part, wants in want.items():
             parts = self._parts(board.pipeline_read(part))
             self.assertEqual(len(parts), len(wants), part)
@@ -14903,7 +16372,7 @@ class LilguyFitTest(unittest.TestCase):
         tmp.mkdir()
         for part in ("start", "merge"):
             self.assertIsNone(board.pipeline_read(part, tmp), part)
-        for n in ("newjob.md", "review.md", "merge.md"):
+        for n in ("newjob.md", "review.md", "merge.md", "prodcheck.md"):
             shutil.copy(board.LANE_DIR / n, tmp / n)
         for part in ("start", "merge"):
             self.assertIsNotNone(board.pipeline_read(part, tmp), part)
@@ -14922,7 +16391,7 @@ class LilguyFitTest(unittest.TestCase):
 
     def test_lane_read_prints_read_line(self):
         shape = {"start": r"^read: sed -n \S+ \S+/lanes/newjob\.md; sed -n \S+ \S+/lanes/review\.md\n$",
-                 "merge": r"^read: sed -n \S+ \S+/lanes/merge\.md\n$"}
+                 "merge": r"^read: sed -n \S+ \S+/lanes/merge\.md; sed -n \S+ \S+/lanes/prodcheck\.md\n$"}
         for part, pattern in shape.items():
             out = io.StringIO()
             with redirect_stdout(out):
@@ -14937,24 +16406,24 @@ class LilguyFitTest(unittest.TestCase):
                 board.main(["--dir", str(self.root), *argv])
             self.assertEqual(cm.exception.code, 2, argv)
 
-    def test_lilguy_fit_points_1_naming_skill_md_passes(self):
+    def test_simple_fit_points_1_naming_skill_md_passes(self):
         self.points(1)
-        (self.jd / "feature.md").write_text("Reword SKILL.md, agents/scrum-builder.md and lanes/lilguy.md\n")
+        (self.jd / "feature.md").write_text("Reword SKILL.md, agents/scrum-builder.md and lanes/simple.md\n")
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_reads_feature_points_header_without_backlog_item(self):
+    def test_simple_fit_reads_feature_points_header_without_backlog_item(self):
         """job 1586: a shop run's throwaway board has no backlog item naming the job; feature.md's Points: line decides."""
         (self.root / "backlog.md").write_text("# Backlog\n")
         (self.jd / "feature.md").write_text(board.feature_text("Tweak the dashboard label text", 1))
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
-        self.assertEqual(json.loads((self.jd / "lilguy-fit.json").read_text())["points"], 1)
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["points"], 1)
         (self.jd / "feature.md").write_text(board.feature_text("Tweak the dashboard label text", 2))
-        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 2 points, estimate within lilguy limits"})
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 2 points, estimate within simple limits"})
         (self.jd / "feature.md").write_text(board.feature_text("Tweak the dashboard label text", 13))
         self.assertEqual(self.fit(), {"fit": False, "why": "not tiny: 13 points, no Jev model answer"})
-        self.assertEqual(json.loads((self.jd / "lilguy-fit.json").read_text())["points"], 13)
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["points"], 13)
 
-    def test_lilguy_fit_backlog_points_win_over_header(self):
+    def test_simple_fit_backlog_points_win_over_header(self):
         self.points(1)
         (self.jd / "feature.md").write_text(board.feature_text("Tweak the dashboard label text", 8))
         self.assertEqual(self.fit()["why"], "backlog item is 1 point")
@@ -14973,11 +16442,11 @@ class LilguyFitTest(unittest.TestCase):
         feats = [(self.root / "jobs" / k / "feature.md").read_text() for k in out["children"]]
         self.assertEqual(feats, ["Reword the legend again\nPoints: 3\n", "Unsized item\n"])
 
-    def test_lilguy_fit_points_2_within_estimate_passes(self):
+    def test_simple_fit_points_2_within_estimate_passes(self):
         self.points(2)
-        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 2 points, estimate within lilguy limits"})
-        self.touch("board.py", "serve.py", "dashboard.html", "lanes/lilguy.md")
-        (self.jd / "feature.md").write_text("Edit board.py, serve.py, dashboard.html and lanes/lilguy.md\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 2 points, estimate within simple limits"})
+        self.touch("board.py", "serve.py", "dashboard.html", "lanes/simple.md")
+        (self.jd / "feature.md").write_text("Edit board.py, serve.py, dashboard.html and lanes/simple.md\n")
         got = self.fit()
         self.assertIs(got["fit"], False)
         self.assertIn("about 40 added lines in 4 files", got["why"])
@@ -14985,26 +16454,26 @@ class LilguyFitTest(unittest.TestCase):
         self.points(3)
         self.assertEqual(self.fit(), {"fit": False, "why": "not tiny: 3 points, no Jev model answer"})
 
-    def test_lilguy_fit_jev_confident_low_score_passes(self):
+    def test_simple_fit_jev_confident_low_score_passes(self):
         self.jev('{"type":"score","score":2.8,"confidence":0.9}', '{"type":"score","score":1.2,"confidence":0.79}')
         self.assertIs(self.fit()["fit"], True)
         self.jev('{"type":"score","score":1.2,"confidence":0.79}', '{"type":"score","score":2.8,"confidence":0.9}')
         self.assertIs(self.fit()["fit"], False)  # the last model line decides
 
-    def test_lilguy_fit_counts_only_repo_paths(self):
+    def test_simple_fit_counts_only_repo_paths(self):
         self.touch("skills/trevskills-scrum/board.py")
         (self.jd / "feature.md").write_text(
             "Fix skills/trevskills-scrum/board.py; examples named: promoted.md, feature.md, SKILL.md, scrum-builder.md, "
             "lanes/merge.md and nowhere/x.py\n")
         self.jev('{"type":"score","score":1.2,"confidence":0.79}')
         self.assertIs(self.fit()["fit"], True)
-        self.assertEqual(json.loads((self.jd / "lilguy-fit.json").read_text())["estimate"], {"files": 1, "lines": 10})
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["estimate"], {"files": 1, "lines": 10})
 
-    def test_lilguy_fit_jev_low_confidence_fails(self):
+    def test_simple_fit_jev_low_confidence_fails(self):
         self.jev('{"type":"score","score":1.2,"confidence":0.69}')
         self.assertIs(self.fit()["fit"], False)
 
-    def test_lilguy_fit_missing_confidence_fails(self):
+    def test_simple_fit_missing_confidence_fails(self):
         for raw in ('{"type":"score","score":1.2}', '{"type":"score","score":1.2,"confidence":"0.9"}', "JevError", "-"):
             with self.subTest(raw):
                 self.jev(raw)
@@ -15034,24 +16503,24 @@ class LilguyFitTest(unittest.TestCase):
         self.jev_lines(("spec-model", "JevError"))
         self.assertIsNone(board._jev_model(self.jd))
 
-    def test_lilguy_fit_uses_spec_model_rating(self):
+    def test_simple_fit_uses_spec_model_rating(self):
         self.jev_lines(("spec-model", '{"score":0.26,"confidence":0.75}'))
         self.assertEqual(self.fit(), {"fit": True, "why": "Jev score 0.26 at confidence 0.75"})
 
-    def test_lilguy_fit_missing_jevlog_fails(self):
+    def test_simple_fit_missing_jevlog_fails(self):
         self.assertIs(self.fit()["fit"], False)
         self.points(1)
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_promoted_job_stays_put(self):
+    def test_simple_fit_promoted_job_stays_put(self):
         self.points(1)
         board.cmd_set(self.root, self.job, ["lane=fast"])
         self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
-        self.assertEqual(json.loads((self.jd / "lilguy-fit.json").read_text())["why"], "already on fast lane")
-        board.cmd_set(self.root, self.job, ["lane=lilguy"])
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "already on fast lane")
+        board.cmd_set(self.root, self.job, ["lane=simple"])
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_hard_stop_word_fails(self):
+    def test_simple_fit_hard_stop_word_fails(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Show the Payment total on the receipt\n")
         got = self.fit()
@@ -15062,36 +16531,36 @@ class LilguyFitTest(unittest.TestCase):
                 (self.jd / "feature.md").write_text(text + "\n")
                 self.assertIs(self.fit()["fit"], False)
 
-    def test_lilguy_fit_hard_stop_word_leaves_verdict_file(self):
+    def test_simple_fit_hard_stop_word_leaves_verdict_file(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Show the Payment total on the receipt\n")
         self.fit()
-        saved = json.loads((self.jd / "lilguy-fit.json").read_text())
+        saved = json.loads((self.jd / "simple-fit.json").read_text())
         self.assertIs(saved["fit"], False)
         self.assertEqual(saved["why"], "hard-stop word 'Payment' in feature.md")
         self.assertEqual(saved["hard_stop"], "Payment")
 
-    def test_lilguy_fit_logs_check_inputs(self):
+    def test_simple_fit_logs_check_inputs(self):
         self.points(2)
         self.touch("src/a.ts")
         (self.jd / "feature.md").write_text("Fix mergeLeads in src/a.ts (from 016-x)\n")
         self.jev('{"score":1.2,"confidence":0.8}')
         self.fit()
-        saved = json.loads((self.jd / "lilguy-fit.json").read_text())
+        saved = json.loads((self.jd / "simple-fit.json").read_text())
         self.assertEqual((saved["parent"], saved["points"], saved["hard_stop"]), ("016-x", 2, None))
         self.assertEqual(saved["estimate"], {"files": 1, "lines": 10})
         self.assertEqual(saved["jev"], {"score": 1.2, "confidence": 0.8})
 
-    def test_lilguy_fit_keeps_first_refusal(self):
+    def test_simple_fit_keeps_first_refusal(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Show the Payment total\n")
         self.fit()
         board.cmd_set(self.root, self.job, ["lane=fast"])
         self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
-        saved = json.loads((self.jd / "lilguy-fit.json").read_text())
+        saved = json.loads((self.jd / "simple-fit.json").read_text())
         self.assertEqual((saved["why"], saved["hard_stop"]), ("hard-stop word 'Payment' in feature.md", "Payment"))
 
-    def test_lilguy_fit_session_word_only_with_auth(self):
+    def test_simple_fit_session_word_only_with_auth(self):
         self.points(1)
         for text, fit in (("Rework the single session flow in src/a.ts", True), ("Fix the login session expiry", False),
                           ("Change the session token", False), ("Read the session cookie", False)):
@@ -15099,12 +16568,12 @@ class LilguyFitTest(unittest.TestCase):
                 (self.jd / "feature.md").write_text(text + "\n")
                 self.assertIs(self.fit()["fit"], fit)
 
-    def test_lilguy_refuses_session_word(self):
+    def test_simple_refuses_session_word(self):
         (self.jd / "feature.md").write_text("Reword the fresh session note in a.md\n")
-        self.assertIs(board._lilguy_refuses(self.jd), False)
+        self.assertIs(board._simple_refuses(self.jd), False)
         self.assertIs(board._fit_excluded(self.jd, "fast", None), False)
 
-    def test_lilguy_fit_from_suffix_ignored(self):
+    def test_simple_fit_from_suffix_ignored(self):
         self.points(2)
         self.touch("src/services/leadService.ts")
         (self.jd / "feature.md").write_text("Fix mergeLeads in src/services/leadService.ts (from 1287-fix-login-schema)\n")
@@ -15116,25 +16585,31 @@ class LilguyFitTest(unittest.TestCase):
         self.assertIs(got["fit"], False)
         self.assertIn("login", got["why"])
 
-    def test_lilguy_refuses_ignores_from_suffix(self):
+    def test_simple_refuses_ignores_from_suffix(self):
         (self.jd / "feature.md").write_text("Fix mergeLeads in src/a.ts (from 1287-fix-login-schema)\n")
-        self.assertIs(board._lilguy_refuses(self.jd), False)
+        self.assertIs(board._simple_refuses(self.jd), False)
         self.assertIs(board._fit_excluded(self.jd, "fast", None), False)
         (self.jd / "feature.md").write_text("Fix login in src/a.ts (from 1287-fix-things)\n")
-        self.assertIs(board._lilguy_refuses(self.jd), True)
+        self.assertIs(board._simple_refuses(self.jd), True)
         self.assertIs(board._fit_excluded(self.jd, "fast", None), True)
 
-    def test_lilguy_fit_delete_cascade_description_passes(self):
+    def test_simple_fit_delete_cascade_description_passes(self):
         self.points(2)
         self.touch("src/services/leadService.ts")
         (self.jd / "feature.md").write_text("mergeLeads in src/services/leadService.ts deletes rows by cascade\n")
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_claude_path_fails(self):
+    def test_simple_fit_home_claude_script_fails(self):
+        self.points(1)
+        (self.jd / "feature.md").write_text("Strip the waiter from `~/.claude/scripts/imsg-send-at.sh`.\n")
+        self.assertEqual(self.fit(), {"fit": False, "why": "names a ~/.claude file outside the repo"})
+        self.assertIs(board._simple_refuses(self.jd), True)
+
+    def test_simple_fit_claude_path_fails(self):
         self.points(1)
         for text in ("Edit `.claude/skills/scrum-code-map/SKILL.md`", ".claude/settings.json gets a line"):
             with self.subTest(text):
-                (self.jd / "feature.md").write_text(f"# Tweak\nLane: lilguy — tiny\n\n{text}\n")
+                (self.jd / "feature.md").write_text(f"# Tweak\nLane: simple — tiny\n\n{text}\n")
                 self.assertEqual(self.fit(), {"fit": False, "why": "names a .claude/ path"})
         (self.jd / "feature.md").write_text("Tweak the label\n")
         (self.jd / "spec.md").write_text("## Likely files\n- `.claude/rules/x.md`\n")
@@ -15142,22 +16617,22 @@ class LilguyFitTest(unittest.TestCase):
         board.cmd_set(self.root, self.job, ["lane=fast"])
         self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
 
-    def test_lilguy_fit_home_claude_path_passes(self):
+    def test_simple_fit_home_claude_path_passes(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Edit ~/.claude/CLAUDE.md, $HOME/.claude/x, ${HOME}/.claude/y, "
                                             "/Users/t/.claude/z, foo.claude/a, x/.claude/b and .claude/worktrees/c\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
 
-    def test_lilguy_fit_feature_lane_lilguy_overrides(self):
+    def test_simple_fit_feature_lane_simple_overrides(self):
         self.points(2)
-        (self.jd / "feature.md").write_text("# Show the payment total\n\nLane: lilguy — one label\n\nShow the Payment total\n")
-        self.assertEqual(self.fit(), {"fit": True, "why": "feature.md Lane: lilguy"})
-        board.cmd_set(self.root, self.job, ["lane=lilguy"])
-        self.assertEqual(self.fit(), {"fit": True, "why": "feature.md Lane: lilguy"})
+        (self.jd / "feature.md").write_text("# Show the payment total\n\nLane: simple — one label\n\nShow the Payment total\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "feature.md Lane: simple"})
+        board.cmd_set(self.root, self.job, ["lane=simple"])
+        self.assertEqual(self.fit(), {"fit": True, "why": "feature.md Lane: simple"})
         board.cmd_set(self.root, self.job, ["lane=fast"])
         self.assertEqual(self.fit(), {"fit": False, "why": "already on fast lane"})
 
-    def test_lilguy_fit_feature_lane_other_skips_fit(self):
+    def test_simple_fit_feature_lane_other_skips_fit(self):
         self.points(1)
         for lane in ("fast", "standard", "debug", "bigboy"):
             with self.subTest(lane):
@@ -15168,18 +16643,18 @@ class LilguyFitTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("# Tweak\nlane: STANDARD — case does not matter\n")
         self.assertEqual(self.fit(), {"fit": False, "why": "feature.md Lane: standard"})
 
-    def test_lilguy_fit_feature_lane_ignored_when_malformed_or_below_heading(self):
+    def test_simple_fit_feature_lane_ignored_when_malformed_or_below_heading(self):
         self.points(1)
         for text in ("# Tweak\nLane: weird — not a lane\n", "# Tweak\n\n## Q&A\nLane: standard — quoted\n",
                      "# Tweak\nSee Lane: standard below\n"):
             with self.subTest(text):
                 (self.jd / "feature.md").write_text(text)
                 self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
-        (self.jd / "feature.md").write_text("# Tweak\n\n## Q&A\nLane: lilguy — quoted\nShow the Payment total\n")
+        (self.jd / "feature.md").write_text("# Tweak\n\n## Q&A\nLane: simple — quoted\nShow the Payment total\n")
         self.points(2)
         self.assertIs(self.fit()["fit"], False)
 
-    def test_lilguy_fit_author_is_not_auth(self):
+    def test_simple_fit_author_is_not_auth(self):
         self.points(1)
         (self.jd / "feature.md").write_text("Show the author name and the OAuthor badge\n")
         self.assertIs(self.fit()["fit"], True)
@@ -15188,10 +16663,10 @@ class LilguyFitTest(unittest.TestCase):
         self.assertIs(got["fit"], False)
         self.assertIn("auth", got["why"])
 
-    def test_lilguy_fit_over_estimate_refused(self):
+    def test_simple_fit_over_estimate_refused(self):
         self.points(1)
-        self.touch("board.py", "serve.py", "dashboard.html", "lanes/lilguy.md")
-        (self.jd / "feature.md").write_text("Edit board.py, serve.py, dashboard.html and lanes/lilguy.md\n")
+        self.touch("board.py", "serve.py", "dashboard.html", "lanes/simple.md")
+        (self.jd / "feature.md").write_text("Edit board.py, serve.py, dashboard.html and lanes/simple.md\n")
         got = self.fit()
         self.assertIs(got["fit"], False)
         self.assertIn("about 40 added lines in 4 files", got["why"])
@@ -15199,7 +16674,7 @@ class LilguyFitTest(unittest.TestCase):
         self.jev('{"type":"score","score":0.5,"confidence":0.95}')
         self.assertIs(self.fit()["fit"], False)  # a confident Jev answer does not override it either
 
-    def test_lilguy_fit_names_file_passes(self):
+    def test_simple_fit_names_file_passes(self):
         self.touch("skills/trevskills-scrum/dashboard.html", "board.py", "tests/test_board.py", "README.md")
         (self.jd / "feature.md").write_text("Reword the hint in skills/trevskills-scrum/dashboard.html\n")
         self.assertEqual(self.fit(), {"fit": True, "why": "names 1 file(s), estimate about 10 added lines"})
@@ -15209,7 +16684,7 @@ class LilguyFitTest(unittest.TestCase):
         self.assertTrue(got["why"].startswith("names "), got["why"])
         self.assertIn("about 30 added lines", got["why"])
 
-    def test_lilguy_fit_five_points_naming_file_refused(self):  # job 2225
+    def test_simple_fit_five_points_naming_file_refused(self):  # job 2225
         self.touch("board.py")
         (self.jd / "feature.md").write_text("Reword the hint in board.py\n")
         self.points(5)
@@ -15219,7 +16694,7 @@ class LilguyFitTest(unittest.TestCase):
         self.points(3)
         self.assertIs(self.fit()["fit"], True)
 
-    def test_lilguy_fit_names_file_still_refused(self):
+    def test_simple_fit_names_file_still_refused(self):
         self.touch("dashboard.html", "a.py", "b.py", "c.md", "d.html")
         for text in ("Fix the login copy in dashboard.html", "Edit .claude/rules/x.md",
                      "Edit a.py, b.py, c.md and d.html"):
@@ -15229,15 +16704,86 @@ class LilguyFitTest(unittest.TestCase):
         (self.jd / "feature.md").write_text("Tweak the dashboard label text\n")
         self.assertTrue(self.fit()["why"].startswith("not tiny"))
 
-    def test_lilguy_fit_estimate_counts_distinct_paths(self):
+    def test_simple_fit_estimate_counts_distinct_paths(self):
         self.touch("board.py", "x.md")
         repo = self.root.parent
-        self.assertEqual(board.lilguy_estimate("Edit board.py, then board.py again and `board.py`; also x.md\n", repo),
+        self.assertEqual(board.simple_estimate("Edit board.py, then board.py again and `board.py`; also x.md\n", repo),
                          (2, 20))
-        self.assertEqual(board.lilguy_estimate("No paths here\n", repo), (0, 0))
-        self.assertEqual(board.lilguy_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (0, 0))
+        self.assertEqual(board.simple_estimate("No paths here\n", repo), (0, 0))
+        self.assertEqual(board.simple_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (0, 0))
         self.touch("src/a.ts")
-        self.assertEqual(board.lilguy_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (1, 10))
+        self.assertEqual(board.simple_estimate("Add src/new.ts; see SKILL.md and lanes/merge.md\n", repo), (1, 40))
+        self.assertEqual(board.simple_estimate("Add src/a.ts and src/new.md\n", repo), (2, 20))
+
+    def test_simple_fit_new_code_file_estimated_over_limit(self):
+        """Job 2962: a new non-.md file is built at about 4x the per-file lines (job 1623: 10 estimated, +123 built)."""
+        self.points(1)
+        self.touch("src/a.ts")
+        (self.jd / "feature.md").write_text("Add src/new.ts that reads the cookie jar\n")
+        self.assertEqual(board.simple_estimate("Add src/new.ts\n", self.root.parent)[1], 40)
+        out = self.fit()
+        self.assertIs(out["fit"], False)
+        self.assertIn("about 40 added lines", out["why"])
+        (self.jd / "feature.md").write_text("Edit src/a.ts to read the jar\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
+
+    def test_simple_estimate_bare_name_without_test(self):
+        self.tracked({"src/ui/LineItemRow-Mobile.tsx": "x\n"})
+        self.assertEqual(board.simple_estimate("Fix LineItemRow-Mobile.tsx\n", self.root.parent), (2, 50))
+
+    def test_simple_estimate_bare_name_with_test(self):
+        for test in ("LineItemRow-Mobile.test.tsx", "LineItemRow-Mobile.viewBlank.test.tsx"):
+            with self.subTest(test):
+                self.tracked({"src/ui/LineItemRow-Mobile.tsx": "x\n", "src/ui/" + test: "t\n"})
+                self.assertEqual(board.simple_estimate("Fix LineItemRow-Mobile.tsx\n", self.root.parent), (1, 10))
+                subprocess.run(["git", "-C", str(self.root.parent), "rm", "-qf", "src/ui/" + test], check=True)
+
+    def test_simple_estimate_bare_name_sibling_test_is_not_its_own(self):
+        self.tracked({"src/Row.tsx": "x\n", "src/RowDetails.test.tsx": "t\n"})
+        self.assertEqual(board.simple_estimate("Fix Row.tsx\n", self.root.parent), (2, 50))
+
+    def test_simple_estimate_bare_and_full_path_count_once(self):
+        self.tracked({"src/Row.tsx": "x\n", "src/Row.test.tsx": "t\n", "src/Zed.tsx": "x\n", "src/Zed.test.tsx": "t\n"})
+        repo = self.root.parent
+        for text in ("Fix src/Row.tsx and Row.tsx\n", "Fix Row.tsx and src/Row.tsx\n", "Fix Row.tsx and ./src/Row.tsx\n"):
+            with self.subTest(text):
+                self.assertEqual(board.simple_estimate(text, repo), (1, 10))
+        self.assertEqual(board.simple_estimate("Fix Zed.tsx, src/Row.tsx and Row.tsx, src/Zed.tsx\n", repo), (2, 20))
+
+    def test_simple_estimate_bare_name_ambiguous(self):
+        self.tracked({"a/Row.tsx": "x\n", "b/Row.tsx": "x\n"})
+        self.assertEqual(board.simple_estimate("Fix Row.tsx\n", self.root.parent), (0, 0))
+
+    def test_simple_estimate_bare_name_unknown_and_md(self):
+        self.tracked({"docs/guide/NOTES.md": "x\n"})
+        repo = self.root.parent
+        self.assertEqual(board.simple_estimate("Fix Missing.tsx\n", repo), (0, 0))
+        self.assertEqual(board.simple_estimate("Fix NOTES.md\n", repo), (1, 10))
+
+    def test_simple_estimate_bare_name_without_git(self):
+        repo = self.root.parent
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src" / "Row.tsx").write_text("x\n")
+        self.assertEqual(board.simple_estimate("Fix Row.tsx\n", repo), (0, 0))
+
+    def test_simple_fit_bare_name_over_limit(self):
+        self.points(1)
+        (self.jd / "feature.md").write_text("Fix the spacing in LineItemRow-Mobile.tsx\n")
+        self.tracked({"src/ui/LineItemRow-Mobile.tsx": "x\n"})
+        out = self.fit()
+        self.assertIs(out["fit"], False)
+        self.assertIn("about 50 added lines", out["why"])
+
+    def test_simple_fit_refuses_critical_item(self):
+        """Job 2962: a Critical: security fix ships its cross-shop test, so it is never a 1-point simple fit."""
+        self.points(1)
+        self.touch("src/route.ts")
+        (self.jd / "feature.md").write_text("Critical: scope the lookup in src/route.ts to the shop\n")
+        self.assertEqual(self.fit(), {"fit": False, "why": "request starts Critical:"})
+        (self.jd / "feature.md").write_text("Lane: simple\nCritical: scope the lookup in src/route.ts\n")
+        self.assertEqual(self.fit()["fit"], True)  # the header Lane: pin is checked first
+        (self.jd / "feature.md").write_text("Scope the lookup in src/route.ts; Critical: no\n")
+        self.assertEqual(self.fit(), {"fit": True, "why": "backlog item is 1 point"})
 
     def tracked(self, files):
         """Write each repo-relative path -> text under the repo (the scrum dir's parent), then make it a git repo that
@@ -15250,8 +16796,8 @@ class LilguyFitTest(unittest.TestCase):
         for args in (("init", "-q"), ("add", "-A")):
             subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
-    def test_lilguy_fit_price_change_naming_no_file_passes(self):
-        """Job 017 (the-ritzy-mist-google): a price change that names no file fits when 1 to LILGUY_MAX_FILES repo
+    def test_simple_fit_price_change_naming_no_file_passes(self):
+        """Job 017 (the-ritzy-mist-google): a price change that names no file fits when 1 to SIMPLE_MAX_FILES repo
         files hold the price it changes from; the job's own tracked feature.md is not counted."""
         (self.jd / "feature.md").write_text("on the services page the mobile spray tan needs to change from starting at "
                                             "$75 to starting at $90 (Weslee text 2026-11-21)\n")
@@ -15259,19 +16805,19 @@ class LilguyFitTest(unittest.TestCase):
                       "src/lib/prices.ts": 'export const spray = "$75";\n', "src/lib/lash.ts": 'export const lash = "$90";\n'})
         self.assertEqual(self.fit(), {"fit": True, "why": "names no file; changes '$75', held by 2 repo file(s)"})
 
-    def test_lilguy_fit_quoted_copy_change_passes(self):
+    def test_simple_fit_quoted_copy_change_passes(self):
         (self.jd / "feature.md").write_text('Change the hero button from "Book now" to "Get a quote"\n')
         self.tracked({"src/Hero.tsx": "<button>Book now</button>\n", "src/Footer.tsx": "<a>Get a quote</a>\n"})
         self.assertEqual(self.fit(), {"fit": True, "why": "names no file; changes 'Book now', held by 1 repo file(s)"})
         (self.jd / "feature.md").write_text('Change the hero button “Book now” to “Get a quote” in src/Hero.tsx\n')
         self.assertEqual(self.fit(), {"fit": True, "why": "names 1 file(s), estimate about 10 added lines"})
 
-    def test_lilguy_fit_copy_change_with_leading_dash_is_text(self):
+    def test_simple_fit_copy_change_with_leading_dash_is_text(self):
         (self.jd / "feature.md").write_text('Change the sale badge "-10% off" to "-15% off"\n')
         self.tracked({"src/Badge.tsx": "<b>-10% off</b>\n", "src/Other.tsx": "<b>sale</b>\n"})
         self.assertEqual(self.fit(), {"fit": True, "why": "names no file; changes '-10% off', held by 1 repo file(s)"})
 
-    def test_lilguy_fit_copy_change_file_count_limits(self):
+    def test_simple_fit_copy_change_file_count_limits(self):
         (self.jd / "feature.md").write_text("Change the spray tan from $75 to $90\n")
         self.assertEqual(self.fit(), {"fit": False, "why": "not tiny: no points, no Jev model answer"})  # not a git repo
         self.tracked({"src/a.ts": "price $60\n"})
@@ -15298,12 +16844,12 @@ class LilguyFitTest(unittest.TestCase):
             with self.subTest(text):
                 self.assertEqual(board.copy_from_literals(text), want)
 
-    def test_lilguy_fit_unknown_job_exits(self):
-        r = run_board("--dir", str(self.root), "lilguy-fit", "999-nope")
+    def test_simple_fit_unknown_job_exits(self):
+        r = run_board("--dir", str(self.root), "simple-fit", "999-nope")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("999-nope", r.stderr)
         with self.assertRaises(SystemExit):
-            board.cmd_lilguy_fit(self.root, "999-nope")
+            board.cmd_simple_fit(self.root, "999-nope")
 
 
 class ClaudePathsTest(unittest.TestCase):
@@ -15342,6 +16888,32 @@ class ClaudePathsTest(unittest.TestCase):
         self.assertIn(code, (0, None))
         self.assertEqual(json.loads(out.getvalue()),
                          {"paths": [".claude/hooks/c.sh"], "headless": True})
+
+    def test_lists_home_claude_files_outside_the_repo(self):
+        self.spec.write_text("## Likely files\n- `~/.claude/scripts/imsg-send-at.sh`\n- `~/.claude/scrum-map.md`\n")
+        self.assertEqual(self.paths(), ["~/.claude/scripts/imsg-send-at.sh"])
+        self.assertIs(board.claude_split(self.root, {"id": self.job, "title": "x"})[2], False)
+
+    def test_home_claude_file_inside_the_repo_is_not_outside(self):
+        repo = Path(self.tmp.name).resolve()
+        (repo / "home" / ".claude").mkdir(parents=True)
+        (repo / "scripts").mkdir()
+        (repo / "home" / ".claude" / "scripts").symlink_to(repo / "scripts")
+        with mock.patch.dict(os.environ, {"HOME": str(repo / "home")}):
+            self.assertIs(board.is_outside_claude_path("~/.claude/scripts/a.sh", repo), False)
+            self.assertIs(board.is_outside_claude_path("$HOME/.claude/scripts/a.sh", repo / "other"), True)
+            self.assertIs(board.is_outside_claude_path("~/.claude/hooks/x.sh", repo / "other"), True)
+            self.assertIs(board.is_outside_claude_path("~/.claude/settings.json", repo / "other"), True)
+            self.assertIs(board.is_outside_claude_path("/Users/otheruser/.claude/scripts/a.sh", repo), False)
+
+    def test_spec_copied_from_feature_lists_home_claude_files(self):
+        # The fast lane's `cp feature.md spec.md` leaves no Likely files section.
+        self.spec.write_text("Lane: fast\nStrip the waiter from ~/.claude/scripts/imsg-send-at.sh; "
+                             "`~/.claude/scripts/imsg-send-at.sh` and /Users/otheruser/.claude/scripts/b.sh stay.\n"
+                             "Hard stops: none\n")
+        self.assertEqual(self.paths(), ["~/.claude/scripts/imsg-send-at.sh"])
+        self.spec.write_text("Run ~/.claude/scripts/imsg-send-at.sh after.\n## Likely files\n- `src/a.py`\n")
+        self.assertEqual(self.paths(), [])
 
     def test_ignores_worktrees_and_other_sections(self):
         self.spec.write_text("## Scope\n- `.claude/skills/x/SKILL.md`\n## Likely files\n- `.claude/worktrees/scrum-1/a.py`\n"
@@ -15429,12 +17001,12 @@ class ClaudeBatchTest(unittest.TestCase):
         self.assertEqual(job["reason"], board.TERMINAL_BATCH_QUESTION)
         self.assertEqual(job["question"], board.TERMINAL_BATCH_QUESTION)
         self.assertEqual(job["options"], [
-            {"key": "a", "label": "Run it in a Terminal window", "command": f"lilguy {bid}"},
+            {"key": "a", "label": "Run it in a Terminal window", "command": f"simple {bid}"},
             {"key": "b", "label": "Remove this job", "command": f"abort {bid} --cascade"}])
         self.assertEqual(job["recommend"]["key"], "a")
         feature = self.feature(bid)
-        self.assertTrue(feature.startswith("Lane: lilguy\nComplex: no\n"), feature)
-        self.assertEqual(board.header_value(self.root / "jobs" / bid / "feature.md", "Lane", board.LANES), "lilguy")
+        self.assertTrue(feature.startswith("Lane: simple\nComplex: no\n"), feature)
+        self.assertEqual(board.header_value(self.root / "jobs" / bid / "feature.md", "Lane", board.LANES), "simple")
         self.assertIn(f"## From {self.job}: Edit a skill\n- `.claude/hooks/c.md`: add the line `- Never X.`\n", feature)
         self.assertNotIn("for the full requirements", feature)
         spec = self.spec.read_text()
@@ -15472,6 +17044,27 @@ class ClaudeBatchTest(unittest.TestCase):
         self.assertIn(f"## From {self.job}: Edit a skill\n", feature)
         self.assertIn(f"## From {other}: Another skill edit\n- `.claude/hooks/x.md`: say Y\n", feature)
         self.assertEqual([j["title"] for j in board.read_board(self.root)["jobs"]].count(board.TERMINAL_BATCH_TITLE), 1)
+
+    def test_spec_copied_from_feature_moves_home_claude_file(self):
+        self.spec.write_text("Lane: fast\nStrip the waiter from ~/.claude/scripts/imsg-send-at.sh.\nHard stops: none\n")
+        out = self.batch()
+        self.assertEqual((out["only"], out["created"]), (False, True))
+        self.assertIn(f"## From {self.job}: Edit a skill\n", self.feature(out["batch"]))
+        self.assertIn("\n- `~/.claude/scripts/imsg-send-at.sh`\n", self.feature(out["batch"]))
+        self.assertIn("Paths: `~/.claude/scripts/imsg-send-at.sh`.", self.spec.read_text())
+        self.assertEqual(self.batch(), {"batch": out["batch"], "only": False, "created": False})
+
+    def test_home_claude_file_appended_to_open_batch_says_edit_in_place(self):
+        bid = self.batch()["batch"]
+        self.assertNotIn("edit that file in place", self.feature(bid))
+        other = board.cmd_new(self.root, "Home script edit")
+        (self.root / "jobs" / other / "spec.md").write_text(
+            "# B\n## Likely files\n- `~/.claude/scripts/a.sh`\n## Claude edits\n- `~/.claude/scripts/a.sh`: say Y\n")
+        self.assertEqual(self.batch(other), {"batch": bid, "only": True, "created": False})
+        section = self.feature(bid).split(f"## From {other}: Home script edit\n")[1]
+        self.assertIn("edit that file in place, never in the worktree", section)
+        self.assertIn("looks already fixed: <the files> edited in place", section)
+        self.assertIn("- `~/.claude/scripts/a.sh`: say Y\n", section)
 
     def test_only_when_all_likely_files_are_claude(self):
         self.spec.write_text("# A\n## Likely files\n- `.claude/hooks/c.md`\n- `.claude/hooks/b.md`: x\n")
@@ -15634,7 +17227,7 @@ class ClaudeMigrateTest(unittest.TestCase):
     def parked(self, title, likely):
         job_id = board.cmd_new(self.root, title)
         (self.root / "jobs" / job_id / "spec.md").write_text(f"# {title}\n## Likely files\n{likely}")
-        board.cmd_ask(self.root, job_id, self.OLD, [f"Run it in a Terminal window=lilguy {job_id}",
+        board.cmd_ask(self.root, job_id, self.OLD, [f"Run it in a Terminal window=simple {job_id}",
                       f"Remove this job=abort {job_id} --cascade"], title="BUILDER_BLOCKED")
         return job_id
 
@@ -15700,8 +17293,8 @@ class ClaudeMigrateTest(unittest.TestCase):
         self.assertEqual(board_json.stat().st_mtime_ns, mtime)
 
 
-class RunAllLilguyTest(unittest.TestCase):
-    """A Run all child crosses lilguy-fit routing, then the lilguy-with-worktree done guard (needs a merged PR)."""
+class RunAllSimpleTest(unittest.TestCase):
+    """A Run all child crosses simple-fit routing, then the simple-with-worktree done guard (needs a merged PR)."""
 
     PR = "https://github.com/o/r/pull/7"
 
@@ -15726,31 +17319,31 @@ class RunAllLilguyTest(unittest.TestCase):
                                  return_value=subprocess.CompletedProcess(["gh"], 0, state + "\n", ""))
 
     def worktree_child(self):
-        board.cmd_set(self.root, self.one, ["lane=lilguy", "worktree=/tmp/wt-one"])
+        board.cmd_set(self.root, self.one, ["lane=simple", "worktree=/tmp/wt-one"])
         return self.job(self.one)
 
-    def test_runall_child_points_1_fits_lilguy(self):
-        self.assertEqual(board.cmd_lilguy_fit(self.root, self.one), {"fit": True, "why": "backlog item is 1 point"})
-        self.assertIs(board.cmd_lilguy_fit(self.root, self.three)["fit"], False)
+    def test_runall_child_points_1_fits_simple(self):
+        self.assertEqual(board.cmd_simple_fit(self.root, self.one), {"fit": True, "why": "backlog item is 1 point"})
+        self.assertIs(board.cmd_simple_fit(self.root, self.three)["fit"], False)
         for kid in (self.one, self.three):
             self.assertEqual(self.job(kid)["parent"], self.parent)
             self.assertNotIn("lane", self.job(kid))
 
-    def test_runall_child_hard_stop_word_not_lilguy(self):
+    def test_runall_child_hard_stop_word_not_simple(self):
         (self.root / "jobs" / self.one / "feature.md").write_text("Fix the login button\n")
-        got = board.cmd_lilguy_fit(self.root, self.one)
+        got = board.cmd_simple_fit(self.root, self.one)
         self.assertIs(got["fit"], False)
         self.assertIn("login", got["why"])
 
-    def test_runall_lilguy_worktree_child_needs_pr_for_done(self):
+    def test_runall_simple_worktree_child_needs_pr_for_done(self):
         job = self.worktree_child()
-        self.assertIs(board.lilguy_in_checkout(job), False)
+        self.assertIs(board.simple_in_checkout(job), False)
         self.assertEqual(board.merge_refusal(job), "not done: no PR recorded")
         with self.assertRaises(SystemExit):
             board.cmd_set(self.root, self.one, ["stage=done"])
         self.assertEqual(self.job(self.one)["stage"], "waiting")
 
-    def test_runall_lilguy_worktree_child_done_after_merged_pr(self):
+    def test_runall_simple_worktree_child_done_after_merged_pr(self):
         self.worktree_child()
         board.cmd_set(self.root, self.one, [f"pr={self.PR}"])
         with self.gh("OPEN"), self.assertRaises(SystemExit):
@@ -15760,7 +17353,7 @@ class RunAllLilguyTest(unittest.TestCase):
             board.cmd_set(self.root, self.one, ["stage=done"])
         job = self.job(self.one)
         self.assertEqual((job["stage"], job["lane"], job["worktree"], job["pr"]),
-                         ("done", "lilguy", "/tmp/wt-one", self.PR))
+                         ("done", "simple", "/tmp/wt-one", self.PR))
 
 
 JEV_STUB = """import json, sys
@@ -15833,11 +17426,11 @@ class DigestTrevorTest(unittest.TestCase):
         """Job 1551: under a ## Chat entry, one `  matched:` line per job whose feature.md holds 6 words of the quote in
         a row, case and punctuation folded; the line comes after the context line and is not counted as a quote."""
         self.digest("001")
-        ask = "For digitizing why not have some kind of lilguy set up so we dont need a reviewer at the end"
+        ask = "For digitizing why not have some kind of simple set up so we dont need a reviewer at the end"
         self.job(self.root, "101-a", "done",
-                 'Trevor 2026-11-25: "for Digitizing, WHY not have some kind of lilguy set-up"\n')
+                 'Trevor 2026-11-25: "for Digitizing, WHY not have some kind of simple set-up"\n')
         self.job(self.root, "102-b", "done", "Trevor says so we don't need a reviewer at all.\n")
-        self.job(self.root, "103-c", "done", "A lilguy set up for small edits.\n")
+        self.job(self.root, "103-c", "done", "A simple set up for small edits.\n")
         self.transcript("a.jsonl", self.user("scrum ask"), {"type": "assistant", "message": {"content": "ok"}},
                         self.user(ask))
         got, text = self.run_trevor("001")
@@ -16015,6 +17608,21 @@ class DigestTrevorTest(unittest.TestCase):
         _, text = self.run_trevor("003")
         self.assertEqual(self.section(text, "## Backlog"), ["None"])
 
+    def test_backlog_matched_job_in_other_project(self):
+        """Job 3072: a new backlog line whose words match a done job's feature.md in another registered project gets
+        a `  matched:` line, and the line is not counted as a second backlog entry."""
+        today = datetime.now(timezone.utc).date().isoformat()
+        ask = "the same self-text was filed to the skills repo twice"
+        other = self.repo.parent / "other" / "scrum"
+        self.registry.write_text(json.dumps([str(self.repo), str(other.parent)]))
+        self.job(other, "411-a", "done", f"Trevor: {ask.upper()}, so drop one.\n")
+        (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] {ask} (Trevor {today})\n- [ ] Unrelated (Trevor {today})\n")
+        self.digest("001")
+        got, text = self.run_trevor("001")
+        self.assertEqual(self.section(text, "## Backlog"), [f"- [ ] {ask} (Trevor {today})", "  matched: other/411-a (done)",
+                                                           f"- [ ] Unrelated (Trevor {today})"])
+        self.assertEqual(got["backlog"], 2)
+
     def test_answer_notes(self):
         self.digest("001")
         old = (self.day - timedelta(days=10)).isoformat(timespec="seconds")
@@ -16134,6 +17742,16 @@ class DigestQuestionsTest(unittest.TestCase):
         first = self.run_q()
         self.assertEqual(self.run_q(), first)
         self.assertEqual(first[0], {"id": "138", "questions": 2, "stops": 6})
+
+    def test_auto_machine_wait_labelled_auto_not_unanswered(self):
+        # run-all's self-clearing machine waits have no pick and no resume run: they read `auto`, never `unanswered`
+        self.since("2026-11-15T00:00:00+00:00")
+        self.write(*[self.stop(job, "machine", "waiting: memory pressure warn", auto=True)
+                     for job in ("101-a", "102-b", "103-c")])
+        _, text = self.run_q()
+        stops = self.section(text, "## Stops")
+        self.assertEqual(stops[2:], ["| waiting: memory pressure warn | 3 | 101-a, 102-b, 103-c | auto 3 | no |"])
+        self.assertNotIn("unanswered", text)
 
     def test_unknown_digest_refused(self):
         self.write(self.ask("101-a", "Ship it?"))
@@ -16316,7 +17934,7 @@ class DigestQuestionsTest(unittest.TestCase):
         got, text = self.run_q()
         self.assertEqual(self.section(text, "## Stops"), self.HEADER + [
             "| Stalled: waiting on the E2E queue | 5 | 404-d, 405-e, 402-b | unanswered 5 | no |",
-            "| waiting: swap used | 2 | 407-g, 408-h | unanswered 2 | no |",
+            "| waiting: swap used | 2 | 407-g, 408-h | auto 2 | no |",
             "| Deploy now? | 1 | 411-k | unanswered 1 | no |",
             "| Fallback question? | 1 | 412-l | unanswered 1 | no |",
             "| Old style question? | 1 | 401-a | unanswered 1 | no |",
@@ -16603,7 +18221,7 @@ class PipelineFitTest(unittest.TestCase):
         j = self.fit()["jobs"][0]
         self.assertEqual((j["added"], j["deleted"], j["files"]), (20, 0, 2))
         self.assertEqual(j["agents"], ["spec", "builder", "review-ux", "review-ui", "review-code", "approver"])
-        self.assertEqual((j["over_routed"], j["fit"]), (True, "lilguy"))
+        self.assertEqual((j["over_routed"], j["fit"]), (True, "simple"))
         self.assertIs(j["sensitive"], False)
 
     def test_pipeline_fit_bumped_lane_not_over_routed(self):
@@ -16679,7 +18297,7 @@ class PipelineFitTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("repos/acme/app/pulls/42/files", calls[1])
         self.assertEqual((j["added"], j["deleted"], j["files"], j["over_routed"], j["fit"]),
-                         (20, 5, 2, True, "lilguy"))
+                         (20, 5, 2, True, "simple"))
         j, calls = run_with(small, renamed)
         self.assertEqual(len(calls), 2)
         self.assertEqual((j["added"], j["over_routed"], j["fit"]), (20, False, "standard"))
@@ -16762,10 +18380,10 @@ class PipelineFitTest(unittest.TestCase):
         j = self.fit()["jobs"][0]
         return j["over_routed"], j["fit"]
 
-    def test_pipeline_fit_fast_job_fits_lilguy(self):
-        self.assertEqual(self.fast_fit(), (False, "lilguy"))
-        self.assertEqual(self.fast_fit(lines=30, files=2), (False, "lilguy"))
-        self.assertEqual(self.fast_fit(lines=31), (False, "fast"))  # over LILGUY_MAX_LINES
+    def test_pipeline_fit_fast_job_fits_simple(self):
+        self.assertEqual(self.fast_fit(), (False, "simple"))
+        self.assertEqual(self.fast_fit(lines=30, files=2), (False, "simple"))
+        self.assertEqual(self.fast_fit(lines=31), (False, "fast"))  # over SIMPLE_MAX_LINES
         self.assertEqual(self.fast_fit(rounds=2), (False, "fast"))  # a fix round: not a cheap job
         self.assertEqual(self.fast_fit(code="VERDICT: CHANGES\nfix\n"), (False, "fast"))
         board.cmd_set(self.root, self.fit()["jobs"][0]["id"], ["worktree="])  # unreadable diff
@@ -16773,7 +18391,7 @@ class PipelineFitTest(unittest.TestCase):
 
     def test_pipeline_fit_promoted_on_purpose_stays_fast(self):
         for line, fit in (("Promoted to fast: measured run", "fast"), ("Promoted to fast: new E2E test", "fast"),
-                          ("Promoted to fast: binary file", "lilguy")):
+                          ("Promoted to fast: binary file", "simple")):
             with self.subTest(line=line):
                 self.git("checkout", "-q", "main")
                 self.git("checkout", "-q", "-B", "work")
@@ -16788,14 +18406,14 @@ class PipelineFitTest(unittest.TestCase):
         board.cmd_set(self.root, job, ["lane=fast"])
         self.put(job, "api-result.json", "{}\n")
         self.digest(job)
-        self.assertEqual(self.fit()["jobs"][0]["fit"], "fast")  # the API runner has no lilguy route
+        self.assertEqual(self.fit()["jobs"][0]["fit"], "fast")  # the API runner has no simple route
 
     def test_pipeline_fit_fast_ui_job_stays_fast(self):
         self.root.mkdir()
         (self.root / "project.md").write_text("- UI globs: src/f0.py\n")
         self.assertEqual(self.fast_fit(), (False, "fast"))
         (self.root / "project.md").write_text("- UI globs: web/*.html\n")
-        self.assertEqual(self.fast_fit(), (False, "lilguy"))
+        self.assertEqual(self.fast_fit(), (False, "simple"))
 
     def fit_and_cheaper(self):
         """(pipeline-fit's only row, cheaper_lane_jobs ids) for digest 001, health read from that pipeline-fit.json."""
@@ -16813,7 +18431,7 @@ class PipelineFitTest(unittest.TestCase):
                 self.digest(job)
                 j, cheaper = self.fit_and_cheaper()
                 self.assertEqual((j["excluded"], j["over_routed"], j["fit"]),
-                                 (True, False, "standard") if excluded else (False, True, "lilguy"))
+                                 (True, False, "standard") if excluded else (False, True, "simple"))
                 self.assertEqual(cheaper, [] if excluded else [job])
 
     def test_fit_excludes_hard_stop(self):
@@ -16835,7 +18453,7 @@ class PipelineFitTest(unittest.TestCase):
         board.cmd_set(self.root, job, ["lane=debug"])
         self.digest(job)
         j, cheaper = self.fit_and_cheaper()
-        self.assertEqual((j["excluded"], j["over_routed"], j["fit"], cheaper), (False, True, "lilguy", [job]))
+        self.assertEqual((j["excluded"], j["over_routed"], j["fit"], cheaper), (False, True, "simple", [job]))
         self.put(job, "assessment.md", "# a\n")
         j, cheaper = self.fit_and_cheaper()
         self.assertEqual((j["excluded"], j["over_routed"], j["fit"], cheaper), (True, False, "debug", []))
@@ -16918,12 +18536,12 @@ class ProcessHealthTest(unittest.TestCase):
         self.digest("001", *ids)
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
             {"id": "101-a", "lane": "fast", "fit": "fast", "added": 10, "files": 1, "over_routed": False},
-            {"id": "102-b", "lane": "fast", "fit": "lilguy", "added": 10, "files": 1, "over_routed": False},
+            {"id": "102-b", "lane": "fast", "fit": "simple", "added": 10, "files": 1, "over_routed": False},
             {"id": "103-c", "lane": "debug", "fit": "fast", "over_routed": True},
             {"id": "104-d", "lane": "standard", "added": 5, "files": 1},
-            {"id": "105-e", "lane": "bigboy", "fit": "lilguy"},
+            {"id": "105-e", "lane": "bigboy", "fit": "simple"},
             {"id": "106-f", "lane": "runall", "fit": "fast"},
-            {"id": "107-g", "lane": "lilguy", "fit": "lilguy"},
+            {"id": "107-g", "lane": "simple", "fit": "simple"},
             {"id": "108-h", "lane": "standard", "fit": "debug"}]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual((m["value"], m["jobs"]), (2, ["102-b", "103-c"]))
@@ -16937,6 +18555,88 @@ class ProcessHealthTest(unittest.TestCase):
             {"id": "102-b", "lane": "standard", "added": 5, "files": 1, "over_routed": True, "fit": "fast"},
             {"id": "103-c", "lane": "fast", "added": 5, "files": 1}]}))
         self.assertEqual(self.run_health("001")["metrics"]["cheaper_lane_jobs"]["jobs"], ["102-b"])
+
+    def test_process_health_question_titles_not_resume_abort(self):
+        ids = ("101-a", "102-b", "103-c", "104-d")
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        titles = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", None)
+        self.lines("questions.log", [
+            {"job": j, "kind": "ask", "question": "Which one?", **({"stopTitle": t} if t else {}),
+             "options": [{"command": f"resume {j}"}, {"command": f"abort {j}"}]} for j, t in zip(ids, titles)])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual(m["resume_abort_stops"]["jobs"], ["104-d"])
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-a", "102-b", "103-c", "104-d"])
+
+    def test_process_health_planned_first_ask(self):
+        ids = ("101-a", "102-b")
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        self.lines("questions.log", [
+            {"job": "101-a", "kind": "ask", "question": "Apply the proposal?", "stopTitle": "DIGEST",
+             "options": [{"command": "resume 101-a"}]},
+            {"job": "102-b", "kind": "ask", "question": "Apply the proposal?", "stopTitle": "DIGEST"},
+            {"job": "102-b", "pick": "Apply"},
+            {"job": "102-b", "kind": "ask", "question": "The edit failed, retry?", "stopTitle": "DIGEST"}])
+        m = self.run_health("001")["metrics"]["stops_per_job"]
+        self.assertEqual((m["value"], m["jobs"]), (0.5, ["102-b"]))
+        planned = {"201-pick": "PICK", "202-product": "PRODUCT_QUESTION", "203-wrapped": "PICK"}
+        counted = {"301-later": "PICK", "302-blocked": "BUILDER_BLOCKED", "303-nofile": "PICK",
+                   "304-nowords": "PRODUCT_QUESTION", "305-never": "PICK", "306-not": "PRODUCT_QUESTION"}
+        ids = (*planned, *counted)
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("002", *ids)
+        for job, text in (("201-pick", "Build options, then Stop At Needs-Human.\n"),
+                          ("202-product", "## Notes\nNever merge alone; stop at needs-human with the hosts.\n"),
+                          ("203-wrapped", "Never stop at needs-human for CI. For the layout, stop at needs-human.\n"),
+                          ("301-later", "stop at needs-human\n"), ("302-blocked", "stop at needs-human\n"),
+                          ("304-nowords", "stop and ask\n"), ("305-never", "NEVER stop at needs-human.\n"),
+                          ("306-not", "Do not\nstop at needs-human.\n")):
+            self.put(f"jobs/{job}/feature.md", text)
+        rows = [{"job": j, "kind": "ask", "question": "Which one?", "stopTitle": t} for j, t in (planned | counted).items()]
+        self.lines("questions.log", rows + [{"job": "301-later", "pick": "A"},
+                   {"job": "301-later", "kind": "ask", "question": "Which colour?", "stopTitle": "PICK"}])
+        got = self.run_health("002")["metrics"]["stops_per_job"]
+        self.assertEqual(got["jobs"], ["301-later", "302-blocked", "303-nofile", "304-nowords", "305-never", "306-not"])
+        self.assertEqual(got["value"], 0.67)  # one stop each for those six of the nine: 301-later's first ask is planned
+
+    def test_process_health_repeated_ask_once(self):
+        ids = ("101-a", "102-b", "103-c", "104-d", "105-e")
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        ask = lambda job, title="BLOCKED", question="Go on?": {"job": job, "kind": "ask", "question": question, "stopTitle": title,
+                                                              "options": [{"command": f"resume {job}"}, {"command": f"abort {job}"}]}
+        self.lines("questions.log", [
+            ask("101-a"), {"job": "101-a", "kind": "stall", "reason": "stalled: no update", "auto": True},
+            {"job": "102-b", "pick": "Go on"}, ask("101-a"),
+            ask("102-b"), {"job": "102-b", "pick": "Go on"}, ask("102-b"),
+            ask("103-c"), ask("103-c", title="PICK"),
+            ask("104-d"), ask("104-d", question="And now?"),
+            ask("105-e", title=None), ask("105-e", title=None)])
+        counts = {}
+        for job in ids:  # one job per digest run, so value is that job's own stop count
+            self.digest("001", job)
+            counts[job] = self.run_health("001")["metrics"]["stops_per_job"]["value"]
+        self.assertEqual(counts, {"101-a": 1, "102-b": 2, "103-c": 2, "104-d": 2, "105-e": 1})
+        self.digest("001", "101-a")
+        self.assertEqual(self.run_health("001")["metrics"]["resume_abort_stops"]["value"], 2)
+
+        # a previous ask that was never a stop does not suppress the next one
+        self.put("jobs/106-f/run.log", "Not logged in \u00b7 Please run /login\n")
+        spent = {"job": "106-f", "kind": "ask", "question": "auto-resume spent in build: retry?",
+                 "runlog": "jobs/106-f/run.log"}
+        self.lines("questions.log", [ask("101-a") | {"auto": True}, ask("101-a"),
+                                     spent, {k: v for k, v in spent.items() if k != "runlog"}])
+        for job in ("101-a", "106-f"):
+            self.digest("001", job)
+            self.assertEqual(self.run_health("001")["metrics"]["stops_per_job"]["value"], 1, job)
+
+        # the first copy was counted by digest 001: its repeat adds nothing to digest 002
+        self.digest("001", "101-a")
+        self.digest("002", "101-a")
+        self.lines("questions.log", [ask("101-a") | {"date": "2020-01-01T00:00:00+00:00"},
+                                     ask("101-a") | {"date": "2099-01-01T00:00:00+00:00"}])
+        self.assertEqual(self.run_health("002")["metrics"]["stops_per_job"]["value"], 0)
 
     def test_process_health_auto_stalls_own_line(self):
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))
@@ -17006,7 +18706,7 @@ class ProcessHealthTest(unittest.TestCase):
         self.put("board.json", json.dumps({"jobs": jobs}))
         self.digest("001", *ids)
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
-            {"id": i, "lane": "fast", "fit": "lilguy"} for i in ids]}))
+            {"id": i, "lane": "fast", "fit": "simple"} for i in ids]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual((m["value"], m["jobs"]), (2, ["102-b", "104-d"]))
 
@@ -17032,11 +18732,11 @@ class ProcessHealthTest(unittest.TestCase):
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
             {"id": "101-a", "lane": "standard", "fit": "fast", "over_routed": True, "sensitive": True},
             {"id": "102-b", "lane": "standard", "fit": "fast", "over_routed": True, "sensitive": False},
-            {"id": "103-c", "lane": "standard", "fit": "lilguy", "over_routed": True}]}))
+            {"id": "103-c", "lane": "standard", "fit": "simple", "over_routed": True}]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual((m["value"], m["jobs"]), (2, ["102-b", "103-c"]))
 
-    def test_process_health_cheaper_skips_lilguy_refused(self):
+    def test_process_health_cheaper_skips_simple_refused(self):
         ids = ("101-a", "102-b", "103-c", "104-d", "105-e")
         self.board(*((i, "done", "fast", "", "merged") for i in ids))
         self.digest("001", *ids)
@@ -17046,35 +18746,35 @@ class ProcessHealthTest(unittest.TestCase):
         self.put("jobs/104-d/feature.md", "Tweak the label, see ~/.claude/CLAUDE.md\n")
         self.put("jobs/105-e/feature.md", "Fix the auth redirect\n")
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
-            {"id": "101-a", "lane": "fast", "fit": "lilguy"},
-            {"id": "102-b", "lane": "fast", "fit": "lilguy"},
-            {"id": "103-c", "lane": "fast", "fit": "lilguy"},
-            {"id": "104-d", "lane": "fast", "fit": "lilguy"},
-            {"id": "105-e", "lane": "standard", "fit": "lilguy", "over_routed": True}]}))
+            {"id": "101-a", "lane": "fast", "fit": "simple"},
+            {"id": "102-b", "lane": "fast", "fit": "simple"},
+            {"id": "103-c", "lane": "fast", "fit": "simple"},
+            {"id": "104-d", "lane": "fast", "fit": "simple"},
+            {"id": "105-e", "lane": "standard", "fit": "simple", "over_routed": True}]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual((m["value"], m["jobs"]), (2, ["104-d", "105-e"]))
 
-    def test_process_health_cheaper_uses_recorded_lilguy_fit(self):
+    def test_process_health_cheaper_uses_recorded_simple_fit(self):
         ids = ("101-a", "102-b", "103-c", "104-d")
         self.board(*((i, "done", "fast", "", "merged") for i in ids))
         self.digest("001", *ids)
         self.put("jobs/101-a/feature.md", "Tweak the label\n")
-        self.put("jobs/101-a/lilguy-fit.json", json.dumps({"fit": False, "why": "x"}))
+        self.put("jobs/101-a/simple-fit.json", json.dumps({"fit": False, "why": "x"}))
         self.put("jobs/102-b/feature.md", "Edit `.claude/rules/x.md`\n")
-        self.put("jobs/102-b/lilguy-fit.json", json.dumps({"fit": True, "why": "x"}))
+        self.put("jobs/102-b/simple-fit.json", json.dumps({"fit": True, "why": "x"}))
         self.put("jobs/103-c/feature.md", "Edit `.claude/rules/x.md`\n")
-        self.put("jobs/103-c/lilguy-fit.json", "[1]")
+        self.put("jobs/103-c/simple-fit.json", "[1]")
         self.put("jobs/104-d/feature.md", "Tweak the label\n")
-        self.put("jobs/104-d/lilguy-fit.json", "not json")
+        self.put("jobs/104-d/simple-fit.json", "not json")
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
-            {"id": i, "lane": "fast", "fit": "lilguy"} for i in ids]}))
+            {"id": i, "lane": "fast", "fit": "simple"} for i in ids]}))
         m = self.run_health("001")["metrics"]["cheaper_lane_jobs"]
         self.assertEqual(m["jobs"], ["102-b", "104-d"])
 
     def test_test_waste_fast_ui(self):
         ui, other = "skills/trevskills-scrum/dashboard.html", "skills/trevskills-scrum/board.py"
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"),
-                   ("103-c", "done", "lilguy", "", "merged"))
+                   ("103-c", "done", "simple", "", "merged"))
         self.digest("001", "101-a", "102-b", "103-c")
         for job, path in (("101-a", ui), ("102-b", other), ("103-c", ui)):
             self.put(f"jobs/{job}/spec.md", f"# s\n## Likely files\n- `{path}`\n")
@@ -17224,7 +18924,7 @@ class ProcessHealthTest(unittest.TestCase):
         self.board(("101-alpha", "done", "standard", "", "merged"),
                    ("102-beta", "done", "fast", "https://github.com/x/y/pull/1", "merged, not live: deploy failed"),
                    ("103-gamma", "done", "standard", "https://github.com/x/y/pull/2", "merged"),
-                   ("104-delta", "done", "lilguy", None, "merged"),
+                   ("104-delta", "done", "simple", None, "merged"),
                    ("199-other", "done", "standard", None, "merged"))
         self.digest("001", "101-alpha", "102-beta", "103-gamma", "104-delta")
         self.put("jobs/101-alpha/spec.md", "# a\n## Likely files\n- `skills/trevskills-scrum/board.py`\n")
@@ -17264,9 +18964,9 @@ class ProcessHealthTest(unittest.TestCase):
              "options": [{"command": "resume 199-other"}, {"command": "abort 199-other"}]}, "garbage"])
         self.put("digests/001/pipeline-fit.json", json.dumps({"digest": "001", "jobs": [
             {"id": "101-alpha", "lane": "standard", "fit": "fast", "added": 50, "files": 3, "over_routed": True},
-            {"id": "102-beta", "lane": "fast", "fit": "lilguy", "added": 20, "files": 2},
+            {"id": "102-beta", "lane": "fast", "fit": "simple", "added": 20, "files": 2},
             {"id": "103-gamma", "lane": "standard", "added": 500, "files": 4, "over_routed": False},
-            {"id": "104-delta", "lane": "lilguy", "added": 5, "files": 1},
+            {"id": "104-delta", "lane": "simple", "added": 5, "files": 1},
             {"id": "199-other", "lane": "standard", "added": 1, "files": 1, "over_routed": True}]}))
         self.put("digests/001/windows.json", json.dumps([
             {"window": "five_hour", "resets_at": 1000000,
@@ -17313,6 +19013,15 @@ class ProcessHealthTest(unittest.TestCase):
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "Fix thing (#948)")
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.assertEqual(flagged(), ["102-beta"])  # #948 on main; the job with no pr stays flagged
+
+    def test_not_shipped_skips_task_and_ops_jobs(self):
+        """Job 2976 round 3: a done Lilguy lane (task) or ops job has no PR by design, so it is never not_shipped."""
+        self.board(("101-alpha", "done", "task", None, "done"), ("102-beta", "done", "ops", None, "done"),
+                   ("103-gamma", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha", "102-beta", "103-gamma")
+        (self.root / "jobs" / "101-alpha").mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / "101-alpha" / "report.md").write_text("- Sent: Nick, iMessage, \"Your order is ready\"\nDone: sent\n")
+        self.assertEqual(self.run_health("001")["metrics"]["not_shipped"]["jobs"], ["103-gamma"])
 
     def test_auto_lines_not_stops(self):
         # Job 825: self-resumed stalls and CPU-load waits carry "auto": true and count for no metric.
@@ -17385,11 +19094,89 @@ class ProcessHealthTest(unittest.TestCase):
         self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])
 
-    def stops_flag(self, stops):
-        """stops_per_job's (value, flag) in digest 002 for `stops` stopped jobs out of 3, after a 0.01 previous."""
+    def test_mac_permission_ask_not_resume_abort_stop(self):
+        self.board(("101-alpha", "done", "standard", None, "merged"), ("102-beta", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha", "102-beta")
+        self.lines("questions.log", [
+            {"job": j, "kind": "ask", "question": q,
+             "options": [{"command": f"resume {j}"}, {"command": f"abort {j}"}]}
+            for j, q in (("101-alpha", board.MAC_PERMISSION + "Terminal needs access."), ("102-beta", "something else broke"))])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (1, ["102-beta"]))
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha", "102-beta"])
+
+    def test_for_later_planned_approval_is_not_a_stop(self):
+        ids = ("101-a", "102-b", "103-c", "104-d", "105-e", "106-f", "107-g")
+        self.board(*[(i, "done", "standard", None, "merged") for i in ids])
+        self.digest("001", *ids)
+        later = "# T\nFor later: yes\n\n## Problem\nx\n"
+        for i, text in (("101-a", later), ("102-b", "# T\nLane: fast\n"), ("103-c", later), ("104-d", later),
+                        ("105-e", "# T\n\n## Problem\nFor later: yes\n"), ("106-f", later)):
+            self.put(f"jobs/{i}/feature.md", text)
+        appr = lambda i, *extra: {"job": i, "kind": "ask", "question": "Approve the plan?",
+                                  "options": [{"command": f"approve {i}"}, {"command": f"abort {i} --cascade"},
+                                              *({"command": c} for c in extra)]}
+        blocked = lambda i: {"job": i, "kind": "ask", "question": "blocked: x",
+                             "options": [{"command": f"resume {i}"}, {"command": f"abort {i}"}]}
+        self.lines("questions.log", [
+            appr("101-a"), blocked("101-a"),          # first skipped, later counted
+            appr("102-b"),                            # no header
+            blocked("103-c"), appr("103-c"),          # approve ask is not first
+            appr("104-d", "rework 104-d"),            # third option
+            appr("105-e"),                            # header below heading
+            appr("107-g"),                            # no feature.md
+            {**appr("106-f"), "auto": True}, appr("106-f")])  # auto line is first ask, second counts
+        m = self.run_health("001")["metrics"]
+        self.assertEqual(m["stops_per_job"]["jobs"], ["101-a", "102-b", "103-c", "104-d", "105-e", "106-f", "107-g"])
+        self.assertEqual(m["stops_per_job"]["value"], 1.14)  # 8 hits over 7 jobs: 103-c counts twice
+
+    def test_spent_ask_after_sign_out_is_not_a_stop(self):
+        """Digest 076's jobs 105 and 713: a spent ask whose run log holds only the sign-out line is no stop."""
         ids = ("101-a", "102-b", "103-c")
         self.board(*[(i, "done", "standard", None, "merged") for i in ids])
-        self.lines("questions.log", [{"job": i, "kind": "stall", "reason": "stalled in build"} for i in ids[:stops]])
+        self.digest("001", *ids)
+        self.put("logs/out.log", "Not logged in \u00b7 Please run /login\n")
+        self.put("logs/ok.log", "built the thing\n")
+        for i, log in (("101-a", "logs/out.log"), ("102-b", "logs/ok.log"), ("103-c", "logs/gone.log")):
+            self.put(f"jobs/{i}/stop.md", f"# Stop\n- Last run log: {log}\n- Last reason: x\n")
+        self.lines("questions.log", [
+            {"job": i, "kind": "ask", "question": "auto-resume spent in check: its retries ran out.",
+             "options": [{"command": f"resume {i}"}, {"command": f"abort {i}"}]} for i in ids])
+        self.assertEqual(self.run_health("001")["metrics"]["stops_per_job"]["jobs"], ["102-b", "103-c"])
+
+    def test_spent_ask_uses_its_own_runlog_not_stop_md(self):
+        """Job 2797: an ask line's runlog beats stop.md; a legacy line (no runlog) still reads stop.md."""
+        ids = ("101-a", "102-b", "103-c")
+        self.board(*[(i, "done", "standard", None, "merged") for i in ids])
+        self.digest("001", *ids)
+        self.put("logs/out.log", "Not logged in \u00b7 Please run /login\n")
+        self.put("logs/ok.log", "built the thing\n")
+        for i, log in (("101-a", "logs/ok.log"), ("102-b", "logs/out.log"), ("103-c", "logs/out.log")):
+            self.put(f"jobs/{i}/stop.md", f"# Stop\n- Last run log: {log}\n- Last reason: x\n")
+        own = {"101-a": "logs/out.log", "102-b": "logs/ok.log"}
+        self.lines("questions.log", [
+            dict({"job": i, "kind": "ask", "question": "auto-resume spent in check: its retries ran out.",
+                  "options": [{"command": f"resume {i}"}, {"command": f"abort {i}"}]},
+                 **({"runlog": own[i]} if i in own else {})) for i in ids])
+        self.assertEqual(self.run_health("001")["metrics"]["stops_per_job"]["jobs"], ["102-b"])
+
+    def test_park_records_runlog_only_when_given(self):
+        for given, want in (("logs/a.log", "logs/a.log"), (None, None)):
+            with tempfile.TemporaryDirectory() as d:
+                job = {"id": "101-a", "stage": "build"}
+                (Path(d) / "scrum").mkdir()
+                board.park(Path(d) / "scrum", job, "q?", [], "T", runlog=given)
+                line = json.loads((Path(d) / "scrum" / "questions.log").read_text().splitlines()[-1])
+                self.assertEqual(line.get("runlog"), want)
+                self.assertEqual("runlog" in line, given is not None)
+
+    def stops_flag(self, stops):
+        """stops_per_job's (value, flag) in digest 002 after 0.01, for `stops` stalled jobs of 3, or one ask per id."""
+        ids = ("101-a", "102-b", "103-c")
+        self.board(*[(i, "done", "standard", None, "merged") for i in ids])
+        self.lines("questions.log", [{"job": i, "kind": "stall", "reason": "stalled in build"} for i in ids[:stops]]
+                   if isinstance(stops, int) else [{"job": i, "kind": "ask", "question": f"q{n}?"}
+                                                   for n, i in enumerate(stops)])
         self.digest("001", *ids)
         self.put("digests/001/health.json", json.dumps({"digest": "001", "previous": None, "metrics": {
             "stops_per_job": {"value": 0.01}}}))
@@ -17399,6 +19186,9 @@ class ProcessHealthTest(unittest.TestCase):
 
     def test_stops_per_job_one_stop_is_not_worse(self):
         self.assertEqual(self.stops_flag(1), (0.33, None))
+
+    def test_stops_per_job_one_job_stopped_twice_is_not_worse(self):
+        self.assertEqual(self.stops_flag(["101-a", "101-a"]), (0.67, None))
 
     def test_stops_per_job_two_stops_are_worse(self):
         self.assertEqual(self.stops_flag(2), (0.67, "worse"))
@@ -17435,7 +19225,7 @@ class ProcessHealthTest(unittest.TestCase):
             self.assertEqual((got["metrics"][name]["previous"], got["metrics"][name]["flag"]), (None, None), name)
 
     def test_missing_inputs_give_zero(self):
-        self.board(("101-alpha", "done", "lilguy", None, "merged"))
+        self.board(("101-alpha", "done", "simple", None, "merged"))
         self.digest("001")
         for name, text in (("pipeline-fit.json", "not json"), ("windows.json", "{"), ("questions.log", "garbage")):
             self.put(f"digests/001/{name}" if name.endswith(".json") else name, text)
@@ -17659,6 +19449,18 @@ class WindowReportTest(unittest.TestCase):
         self.assertEqual(c["cache_hit_rate"], 0.706)
         self.assertEqual(c["model_mix"], {"main": {"claude-opus": 500, "claude-sonnet": 100},
                                           "scrum-review-code": {"claude-opus": 100}})
+
+    def test_window_report_band_split(self):
+        self.scoring_fixture()
+        self.board(("101-a", "done", self.R - 100, {"band": True}), ("102-b", "done", self.R - 200, {"lane": "fast", "band": True}),
+                   ("103-c", "done", self.R - 300))
+        b = self.card()["band"]
+        self.assertEqual(b["band"], {"jobs": 2, "rework_rounds": 1, "first_pass_rate": 0.5})
+        self.assertEqual(b["rest"], {"jobs": 1, "rework_rounds": 0, "first_pass_rate": 1.0})
+        self.assertTrue(b["worse"])
+        none = board._band_split([{"id": "x", "fix_rounds": 2}], {"x": {}})  # no band job: nothing to compare
+        self.assertEqual(none["band"], {"jobs": 0, "rework_rounds": 0, "first_pass_rate": None})
+        self.assertFalse(none["worse"])
 
     def test_window_report_cost_usd(self):
         self.scoring_fixture()
@@ -18029,6 +19831,173 @@ class HeldWindowsTest(unittest.TestCase):
         self.assertEqual(board.held_windows({"rate_limits": {"five_hour": "x"}}, USAGE_NOW), [])
 
 
+class PaceBehindTest(unittest.TestCase):
+    """Job 3173: board.pace_behind reads the primary account's seven_day pace only."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.dirs = {n: Path(t.name) / n for n in ("main", "owa")}
+        for d in self.dirs.values():
+            d.mkdir()
+        env = mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([[n, str(d), None] for n, d in self.dirs.items()]),
+                              SCRUM_FREE_RESETS=str(Path(t.name) / "free-resets.json"))
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("SCRUM_USAGE", None)  # patch.dict restores it
+        self.now = 1_800_000_000
+        self.week = 7 * 24 * 3600
+
+    def write(self, account, used, left, age=0, window=None):
+        """A usage.json whose seven_day window has `left` seconds to go (half a week: 50% elapsed)."""
+        w = {"used_percentage": used, "resets_at": self.now + left} if window is None else window
+        (self.dirs[account] / "usage.json").write_text(
+            json.dumps({"written_at": None if age is None else self.now - age, "rate_limits": {"seven_day": w}}))
+
+    def test_cases(self):
+        half = self.week // 2  # 50% elapsed
+        for name, args, want in (
+                ("lead 15.0", dict(used=35.0, left=half), True),
+                ("lead 14.9", dict(used=35.1, left=half), False),
+                ("on pace", dict(used=50, left=half), False),
+                ("ahead of pace", dict(used=80, left=half), False),
+                ("stale", dict(used=0, left=half, age=301), False),
+                ("no window", dict(used=0, left=half, window={}), False),
+                ("malformed", dict(used=0, left=half, window={"used_percentage": "x", "resets_at": "y"}), False),
+                ("not a dict", dict(used=0, left=half, window=[1]), False),
+                ("used not a number", dict(used="x", left=half), False),
+                ("no used", dict(used=None, left=half), False),
+                ("reset not a number", dict(used=0, left=half, window={"used_percentage": 0, "resets_at": "y"}), False),
+                ("no written_at", dict(used=0, left=half, age=None), False),
+                ("reset past", dict(used=0, left=-1), False)):
+            with self.subTest(name):
+                self.write("main", **args)
+                self.assertIs(board.pace_behind(self.now), want)
+
+    def test_missing_file(self):
+        self.assertIs(board.pace_behind(self.now), False)
+        (self.dirs["main"] / "usage.json").write_text(json.dumps({"written_at": self.now, "rate_limits": []}))
+        self.assertIs(board.pace_behind(self.now), False)
+
+    def test_limited_primary(self):
+        self.write("main", used=0, left=self.week // 2)
+        (self.dirs["main"] / "limit_until").write_text(str(self.now + 100))
+        self.assertIs(board.pace_behind(self.now), False)
+        (self.dirs["main"] / "limit_until").write_text(str(self.now - 100))
+        self.assertIs(board.pace_behind(self.now), True)
+
+    def test_reads_primary_only(self):
+        self.write("main", used=50, left=self.week // 2)  # soonest reset: primary, on pace
+        self.write("owa", used=2, left=self.week * 3 // 5)  # later reset, 38 points behind
+        self.assertEqual(board.primary_account(self.now), "main")
+        self.assertIs(board.pace_behind(self.now), False)
+
+
+class PaceLightTest(unittest.TestCase):
+    """Job 3173: board.pace_light, the token-heavy low-CPU work."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root = Path(t.name) / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+
+    def job(self, job_id, feature="# x\n", likely=None, log=None, **fields):
+        d = self.root / "jobs" / job_id
+        d.mkdir()
+        (d / "feature.md").write_text(feature)
+        if likely:
+            (d / "spec.md").write_text("# x\n## Likely files\n" + "".join(f"- `{p}`\n" for p in likely))
+        if log:
+            (d / "jev.log").write_text("".join(f"t\tlow-cpu\tq\traw\t{v}\t0.10\n" for v in log))
+        return {"id": job_id, "stage": "waiting", **fields}
+
+    def test_rules(self):
+        cases = {
+            "light lane": (self.job("001-a", lane="fast", likely=["src/a.py"]), True),
+            "ops-content board kind": (self.job("002-a", kind="ops-content"), True),
+            "ops-content feature line": (self.job("003-a", "# x\nKind: ops-content\n"), True),
+            "docs only": (self.job("004-a", likely=["docs/research/a.md", "b.txt", "c.MDX"]), True),
+            "queued review": (self.job("005-a", likely=["src/a.py"], queued_launch={"stage": "review"}), True),
+            "queued approve": (self.job("006-a", queued_launch={"stage": "approve"}), True),
+            "jev yes": (self.job("007-a", log=["no", "yes"]), True),
+            "jev last no": (self.job("008-a", log=["yes", "no"]), False),
+            "code waiting": (self.job("009-a", likely=["src/a.py"], lane="standard"), False),
+            "code spec": (self.job("010-a", likely=["src/a.py"], lane="standard", stage="spec"), False),
+            "code build": (self.job("011-a", likely=["src/a.py"], lane="standard", stage="build",
+                                    queued_launch={"stage": "build"}), False),
+            "mixed files": (self.job("012-a", likely=["docs/a.md", "src/a.py"]), False),
+            "no files": (self.job("013-a"), False),
+            "no folder": ({"id": "999-gone", "lane": "fast"}, False),
+            "no id": ({"lane": "fast"}, False),
+        }
+        for name, (job, want) in cases.items():
+            with self.subTest(name):
+                self.assertIs(board.pace_light(self.root, job), want)
+
+    def test_unreadable_is_false(self):
+        job = self.job("001-a", likely=["a.md"])
+        with mock.patch.object(board, "child_files", side_effect=OSError("denied")):
+            self.assertIs(board.pace_light(self.root, job), False)
+
+    def ask(self):
+        return lambda state, qs, timeout=None, key=None: {q: {"type": "noul", "noul": 0.9} for q in qs}
+
+    def test_tag_low_cpu_asks_once(self):
+        self.job("001-a", "# Audit\nAudit the pricing pages.\n")
+        gate = board.jev_gate()
+        with mock.patch.object(board, "jev_gate", return_value=gate), \
+                mock.patch.object(gate.jev, "ask", side_effect=self.ask()) as sent, \
+                mock.patch.dict(os.environ, TYPESAFE_API_KEY="k"):
+            self.assertIs(board.tag_low_cpu(self.root, "001-a"), True)
+            self.assertIs(board.tag_low_cpu(self.root, "001-a"), True)
+        self.assertEqual(sent.call_count, 1)
+        self.assertIs(board.low_cpu_answer(self.root, "001-a"), True)
+
+    def test_tag_low_cpu_error_answers_no(self):
+        self.job("001-a", "# Audit\nAudit the pricing pages.\n")
+        self.assertIsNone(board.low_cpu_answer(self.root, "001-a"))
+        gate = board.jev_gate()
+        with mock.patch.object(board, "jev_gate", return_value=gate), \
+                mock.patch.object(gate.jev, "ask", side_effect=RuntimeError("boom")):
+            self.assertIs(board.tag_low_cpu(self.root, "001-a"), False)
+        with mock.patch.object(board, "jev_gate", side_effect=ImportError("gone")):
+            self.job("002-a")
+            self.assertIs(board.tag_low_cpu(self.root, "002-a"), False)
+
+    def test_low_cpu_answer_without_folder_is_false(self):
+        self.assertIs(board.low_cpu_answer(self.root, "999-gone"), False)
+
+
+class PaceLightMachineTest(unittest.TestCase):
+    """Job 3173: machine_ok(pace_light=True) skips the two CPU checks and nothing else."""
+
+    def test_machine_ok_pace_light_skips_cpu_only(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ps = Path(tmp) / "ps.txt"
+        ps.write_text("claude -p /trevskills-scrum start 1-a --model sonnet\n" * 14)
+        flag = Path(tmp) / "cooldown"
+        flag.write_text("")
+        cpu = {"SCRUM_CPU_BUSY_PCT": "95", "SCRUM_CPU_LOAD_PCT": "400"}
+        for name, value in cpu.items():
+            with self.subTest(name), mock.patch.dict(os.environ, {name: value}):
+                self.assertTrue(board.machine_ok(tmp).startswith("CPU "))
+                self.assertIsNone(board.machine_ok(tmp, pace_light=True))
+        for name, env, kw, starts in (
+                ("ram", {"SCRUM_FREE_RAM": "14"}, {}, "free RAM 14%"),
+                ("pressure", {"SCRUM_VM_PRESSURE": "4"}, {}, "memory pressure"),
+                ("swap", {"SCRUM_SWAP_PCT": "30", "SCRUM_FREE_RAM": "30"}, {}, "swap"),
+                ("disk", {"SCRUM_FREE_DISK_GB": "6.2"}, {}, "free disk 6.2 GB"),
+                ("sessions", {"SCRUM_PS": str(ps)}, {}, "14 sessions running"),
+                ("cool down", {"SCRUM_COOLDOWN": str(flag)}, {"claim": True}, "cooling")):
+            with self.subTest(name), mock.patch.dict(os.environ, env):
+                base = board.machine_ok(tmp, **kw)
+                self.assertIn(starts, base)
+                with mock.patch.dict(os.environ, cpu):
+                    self.assertEqual(board.machine_ok(tmp, pace_light=True, **kw), base)
+
+
 class UsageAllowanceTest(unittest.TestCase):
     def setUp(self):
         hold = mock.patch.object(board, "USAGE_HOLD_PCT", 101)  # the 90 % hold has its own tests: here the ladder alone
@@ -18112,6 +20081,27 @@ class UsageAllowanceTest(unittest.TestCase):
         self.assertEqual((int(a), a.reason[:8]), (0, "pace 5h "))
         a = board.usage_allowance(usage(five=(20, 5 * 3600 + 600)), USAGE_NOW, 0)  # reset past a full window: 0 % elapsed
         self.assertEqual((int(a), a.reason[:8]), (0, "pace 5h "))
+
+    def test_elapsed_pct_clamps_and_spans(self):
+        """Job 3129: the share of a window already gone, 0 to 100, which the pace hold and the dashboard pace line share."""
+        now = USAGE_NOW
+        self.assertEqual(board.elapsed_pct("seven_day", now + 3.5 * 86400, now), 50.0)
+        self.assertEqual(board.elapsed_pct("seven_day", now + 86400, now), 600 / 7)  # 6 of 7 days gone: 85.71...
+        self.assertEqual(round(board.elapsed_pct("seven_day", now + 86400, now), 1), 85.7)
+        self.assertEqual(board.elapsed_pct("seven_day", now, now), 100)
+        self.assertEqual(board.elapsed_pct("seven_day", now - 3600, now), 100, "a reset already past never reads over 100")
+        self.assertEqual(board.elapsed_pct("seven_day", now + 8 * 86400, now), 0, "a reset over a week away never reads under 0")
+        self.assertEqual(board.elapsed_pct("five_hour", now + 2.5 * 3600, now), 50.0)
+        self.assertEqual(board.elapsed_pct("five_hour", now + 3600, now), 80.0)
+        self.assertEqual(board.elapsed_pct("five_hour", now + 3.5 * 86400, now), 0, "the 5-hour span, not the week's")
+
+    def test_usage_allowance_pace_hold_reads_elapsed_pct(self):
+        """Job 3129: the pace hold takes its elapsed % from board.elapsed_pct, so the dashboard's number is the gate's."""
+        u = usage(seven=(60, 5 * 86400))  # 2 of 7 days gone (29 %): 60 % used leads by 31 points
+        self.assertEqual(str(board.usage_allowance(u, USAGE_NOW, 0).reason)[:36], "pace 7d 60% used at 29% elapsed, res")
+        with mock.patch.object(board, "elapsed_pct", return_value=55) as shared:
+            self.assertIsNone(board.usage_allowance(u, USAGE_NOW, 0), "60 % used at 55 % elapsed is under the lead")
+        shared.assert_called_once_with("seven_day", USAGE_NOW + 5 * 86400, USAGE_NOW)
 
     def test_pace_lead_holds_seven_day(self):
         a = board.usage_allowance(usage(seven=(90, 78 * 3600)), USAGE_NOW, 0)
@@ -18688,15 +20678,15 @@ class FableTest(unittest.TestCase):
         self.assertEqual(board.fable_state(usage(five=(10, 3600), seven=(10, 86400), written_at=USAGE_NOW - 300),
                                            USAGE_NOW), "ok", "exactly 300 s old is still fresh")
 
-    def write_usage(self, five, seven):
+    def write_usage(self, five, seven, week_left=86400):
         now = time.time()
         self.usage_file.write_text(json.dumps({"written_at": now, "rate_limits": {
             "five_hour": {"used_percentage": five, "resets_at": now + 3600},
-            "seven_day": {"used_percentage": seven, "resets_at": now + 86400}}}))
+            "seven_day": {"used_percentage": seven, "resets_at": now + week_left}}}))
 
     def setup_jobs(self):
         lanes = {"001-std": None, "002-empty": "", "003-standard": "standard", "004-fast": "fast", "005-debug": "debug",
-                 "006-lil": "lilguy", "007-cloud": "cloud", "008-bigboy": "bigboy", "009-road": "roadmap",
+                 "006-lil": "simple", "007-cloud": "cloud", "008-bigboy": "bigboy", "009-road": "roadmap",
                  "010-small": None, "011-unlinked": None, "012-simple": None, "013-noline": None,
                  "014-speconly": None, "015-below": None, "016-featureno": None, "017-weird": None}
         headers = {"012-simple": ("Complex: no — rule change\n", None), "013-noline": ("", None),
@@ -18725,15 +20715,17 @@ class FableTest(unittest.TestCase):
     def test_fable_ok_cli_gating(self):
         self.setup_jobs()
         self.write_usage(10, 10)
-        spec_fable = ("001-std", "002-empty", "003-standard", "010-small", "011-unlinked", "014-speconly")
+        spec_fable = ("001-std", "002-empty", "003-standard", "010-small", "011-unlinked")
         spec_none = ("004-fast", "005-debug", "006-lil", "007-cloud", "008-bigboy", "009-road", "012-simple",
-                     "013-noline", "015-below", "016-featureno", "017-weird", "099-gone")
+                     "013-noline", "014-speconly", "015-below", "016-featureno", "017-weird", "099-gone")
         for job_id in spec_fable:
             out = self.cli(job_id, "spec-writer")
             self.assertEqual((out.returncode, out.stdout), (0, "fable\n"), (job_id, out.stderr))
         for job_id in spec_none:
             out = self.cli(job_id, "spec-writer")
             self.assertEqual((out.returncode, out.stdout), (0, "none\n"), (job_id, out.stderr))
+        # spec.md is the file the spec writer is about to rewrite, so its `Complex: yes` does not count for that role
+        self.assertFalse((self.root / "jobs" / "014-speconly" / "fable.log").exists(), "not complex: no log (014-speconly)")
         for job_id in ("008-bigboy", "011-unlinked", "014-speconly", "004-fast"):
             self.assertEqual(self.cli(job_id, "planner").stdout, "fable\n", job_id)
         for job_id in ("012-simple", "013-noline", "015-below", "016-featureno", "017-weird", "099-gone"):
@@ -18743,10 +20735,17 @@ class FableTest(unittest.TestCase):
         (self.root / "jobs" / "018-offboard").mkdir()
         (self.root / "jobs" / "018-offboard" / "feature.md").write_text("# Off\nComplex: yes\n")
         self.assertEqual(self.cli("018-offboard", "planner").stdout, "none\n", "not on the board")
-        for bad in ("builder", "approver", "", "Planner"):
+        for bad in ("approver", "", "Planner"):
             out = self.cli("001-std", bad)
             self.assertNotEqual(out.returncode, 0, bad)
             self.assertEqual(out.stdout, "", bad)
+        self.assertEqual(self.cli("004-fast", "builder").stdout, "none\n", "weekly reset a day away: Opus")
+        self.write_usage(10, 10, week_left=3600)
+        self.assertEqual(self.cli("004-fast", "builder").stdout, "fable\n", "complex, any lane, reset within 12 h")
+        self.assertEqual(self.cli("014-speconly", "builder").stdout, "fable\n", "builder still reads spec.md")
+        self.assertEqual(self.cli("012-simple", "builder").stdout, "none\n", "not complex")
+        self.write_usage(10, 10, week_left=-3600)
+        self.assertEqual(self.cli("004-fast", "builder").stdout, "none\n", "stale reset (a shop Mac): Opus")
         self.write_usage(70, 10)
         self.assertEqual(self.cli("008-bigboy", "planner").stdout, "none\n", "warn: Opus")
         self.assertEqual(self.cli("001-std", "spec-writer").stdout, "none\n", "warn: Opus")
@@ -19089,6 +21088,87 @@ class ParkedBigboyTest(unittest.TestCase):
             (root / "board.json").write_text(json.dumps({"jobs": jobs}))
             with mock.patch.object(board, "session_alive_fn", return_value=lambda k: True):
                 self.assertIsNotNone(board.resume_blocker(root, "108"))
+
+
+
+class ReviewCleanTest(unittest.TestCase):
+    """`review-clean <id>` (lanes/review.md): leftovers of a reviewer's dev server in the job worktree."""
+    TSCONFIG = '{\n  "include": [\n    "next-env.d.ts",\n    "**/*.ts"\n  ]\n}\n'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.wt = Path(os.path.realpath(self.tmp.name)) / "wt"
+        self.wt.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        (self.wt / "tsconfig.json").write_text(self.TSCONFIG)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+
+    def git(self, *a):
+        subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True)
+
+    def edit(self, old, new):
+        f = self.wt / "tsconfig.json"
+        f.write_text(f.read_text().replace(old, new))
+
+    def test_include_only_diff_is_restored(self):
+        self.edit('"**/*.ts"\n', '"**/*.ts",\n    ".next-ui/types/**/*.ts"\n')
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": ["tsconfig.json"], "removed": [], "kept": []})
+        self.assertEqual((self.wt / "tsconfig.json").read_text(), self.TSCONFIG)
+
+    def test_real_tsconfig_edit_is_kept_and_reported(self):
+        self.edit('"**/*.ts"\n', '"**/*.ts",\n    ".next-ui/types/**/*.ts"\n')
+        self.edit('"next-env.d.ts"', '"next-env.d.ts",\n    "extra.d.ts"')
+        edited = (self.wt / "tsconfig.json").read_text()
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": [], "removed": [], "kept": ["tsconfig.json"]})
+        self.assertEqual((self.wt / "tsconfig.json").read_text(), edited)
+
+    def test_tsconfig_line_removal_is_kept(self):
+        self.edit('    "next-env.d.ts",\n', '')
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res["kept"], ["tsconfig.json"])
+
+    def test_untracked_next_folder_is_removed(self):
+        (self.wt / ".next-ui" / "cache").mkdir(parents=True)
+        (self.wt / ".next-ui" / "cache" / "a").write_text("x")
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": [], "removed": [".next-ui/"], "kept": []})
+        self.assertFalse((self.wt / ".next-ui").exists())
+
+    def test_next_folder_in_use_is_kept(self):
+        (self.wt / ".next-ui").mkdir()
+        (self.wt / ".next-ui" / "a").write_text("x")
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: True)
+        self.assertEqual(res["removed"], [])
+        self.assertEqual(res["kept"], [".next-ui/ (in use)"])
+        self.assertTrue((self.wt / ".next-ui" / "a").exists())
+
+    def test_other_untracked_file_is_kept_and_reported(self):
+        (self.wt / "notes.txt").write_text("keep")
+        (self.wt / "sub" / ".next-x").mkdir(parents=True)
+        (self.wt / "sub" / ".next-x" / "f").write_text("y")
+        res = board.cmd_review_clean(self.wt, in_use=lambda p: False)
+        self.assertEqual(res, {"restored": [], "removed": [], "kept": ["notes.txt", "sub/"]})
+        self.assertEqual((self.wt / "notes.txt").read_text(), "keep")
+        self.assertTrue((self.wt / "sub" / ".next-x" / "f").exists())
+
+    def test_cli_exits_nonzero_naming_kept_file(self):
+        root = self.wt.parent / "scrum"
+        root.mkdir()
+        job_id = board.cmd_new(root, "Clean me")
+        board.cmd_set(root, job_id, [f"worktree={self.wt}"])
+        r = run_board("--dir", str(root), "review-clean", job_id)
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"restored": [], "removed": [], "kept": []}))
+        (self.wt / "notes.txt").write_text("keep")
+        r = run_board("--dir", str(root), "review-clean", job_id)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("notes.txt", r.stderr)
+        self.assertIn("review-clean <id>", board.__doc__)
 
 
 class StopWorktreeServersTest(unittest.TestCase):
@@ -19512,12 +21592,18 @@ class ScratchBoardCase(unittest.TestCase):
 
 
 class DevOrphansTest(ScratchBoardCase):
-    def run_orphans(self, text, trees):
+    def run_orphans(self, text, trees, on_base=None):
         self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"},
-                 {"id": "020-open", "stage": "review"}, {"id": "030-done", "stage": "done"},
-                 {"id": "040-gone", "stage": "aborted"})
+                 {"id": "020-open", "stage": "review"}, {"id": "030-done", "stage": "done", "base": "origin/main"},
+                 {"id": "040-gone", "stage": "aborted", "base": "abc123"})
+        self.on_ref_calls = []
+
+        def fake_on_ref(wt, ref, path):
+            self.on_ref_calls.append((wt, ref, path))
+            return (on_base or {}).get(path, False)
         with mock.patch.object(board, "migrate_status_text", return_value=text), \
-                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: trees.get(i)):
+                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: trees.get(i)), \
+                mock.patch.object(board, "_on_ref", side_effect=fake_on_ref):
             return board.cmd_dev_orphans(self.root, "010-me")
 
     def test_parse_missing_migrations(self):
@@ -19528,12 +21614,12 @@ class DevOrphansTest(ScratchBoardCase):
 
     def test_single_folder_owner(self):
         out = self.run_orphans(STATUS_MISSING_ONE, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
-        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"}])
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open", "gone": None, "down": None, "waits_on_me": False}])
 
     def test_owner_and_none(self):
         out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"]})
-        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open"},
-                               {"folder": "20270102000000_add_blank_cost_history", "job": None}])
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open", "gone": None, "down": None, "waits_on_me": False},
+                               {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None, "waits_on_me": False}])
 
     def test_done_owner_is_none(self):
         out = self.run_orphans(STATUS_MISSING, {"030-done": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"],
@@ -19600,7 +21686,7 @@ class DevOrphansTest(ScratchBoardCase):
         text = STATUS_MISSING_ONE.replace("20261218000000_shop_notes_order_target", "20261218000000_add-shop-notes")
         self.assertEqual(board.parse_missing_migrations(text), ["20261218000000_add-shop-notes"])
         out = self.run_orphans(text, {"020-open": ["prisma/migrations/20261218000000_add-shop-notes/migration.sql"]})
-        self.assertEqual(out, [{"folder": "20261218000000_add-shop-notes", "job": "020-open"}])
+        self.assertEqual(out, [{"folder": "20261218000000_add-shop-notes", "job": "020-open", "gone": None, "down": None, "waits_on_me": False}])
 
     def test_unreadable_list_line_is_an_error(self):
         text = STATUS_MISSING.replace("20270102000000_add_blank_cost_history", "odd name folder")
@@ -19630,6 +21716,392 @@ class DevOrphansTest(ScratchBoardCase):
     def test_substring_folder_is_not_matched(self):
         out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/X20261218000000_shop_notes_order_target/migration.sql"]})
         self.assertEqual(out[0]["job"], None)
+
+    GONE_TREE = ["prisma/migrations/20270102000000_add_blank_cost_history/migration.sql",
+                 "prisma/migrations/20270102000000_add_blank_cost_history/down.sql"]
+
+    def test_aborted_owner_is_gone_with_down(self):
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"],
+                                                "040-gone": self.GONE_TREE})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open", "gone": None, "down": None, "waits_on_me": False},
+                               {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": "040-gone",
+                                "down": "scrum/040-gone:prisma/migrations/20270102000000_add_blank_cost_history/down.sql", "waits_on_me": False}])
+        self.assertEqual(self.on_ref_calls, [("/w", "abc123", "prisma/migrations/20270102000000_add_blank_cost_history/migration.sql")])
+
+    def test_aborted_owner_without_down_sql(self):
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE[:1]})
+        self.assertEqual(out[1], {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": "040-gone", "down": None, "waits_on_me": False})
+
+    def test_aborted_owner_applied_on_prod_is_not_gone(self):
+        (self.root / "jobs" / "040-gone").mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / "040-gone" / "migrated.md").write_text("abc123\n")
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE})
+        self.assertEqual(out[1], {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None, "waits_on_me": False})
+
+    def job_dir_marker(self, name):
+        (self.root / "jobs" / "040-gone").mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / "040-gone" / name).write_text("abc123\n")
+
+    def test_aborted_without_markers_is_gone(self):
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE})
+        self.assertEqual((out[1]["gone"], out[1]["down"]), ("040-gone",
+                         "scrum/040-gone:prisma/migrations/20270102000000_add_blank_cost_history/down.sql"))
+
+    def test_prod_started_marker_leaves_gone_null(self):
+        self.job_dir_marker("prod-migrate-started.md")
+        out = self.run_orphans(STATUS_MISSING, {"020-open": ["prisma/migrations/20261218000000_shop_notes_order_target/migration.sql"],
+                                                "040-gone": self.GONE_TREE})
+        self.assertEqual(out, [{"folder": "20261218000000_shop_notes_order_target", "job": "020-open", "gone": None, "down": None, "waits_on_me": False},
+                               {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None, "waits_on_me": False}])
+
+    def test_migrated_marker_leaves_gone_null(self):
+        self.job_dir_marker("migrated.md")
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE})
+        self.assertEqual((out[1]["gone"], out[1]["down"]), (None, None))
+
+    def test_aborted_without_job_folder_is_not_gone(self):
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"},
+                 {"id": "040-gone", "stage": "aborted", "base": "abc123"})
+        (self.root / "jobs" / "040-gone").rmdir()
+        with mock.patch.object(board, "migrate_status_text", return_value=STATUS_MISSING), \
+                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: {"040-gone": self.GONE_TREE}.get(i)), \
+                mock.patch.object(board, "_on_ref", return_value=False):
+            out = board.cmd_dev_orphans(self.root, "010-me")
+        self.assertEqual((out[1]["gone"], out[1]["down"]), (None, None))
+
+    def test_folder_on_base_is_not_gone(self):
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE},
+                               on_base={"prisma/migrations/20270102000000_add_blank_cost_history/migration.sql": True})
+        self.assertEqual(out[1], {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None, "waits_on_me": False})
+
+    def test_done_job_is_never_gone(self):
+        out = self.run_orphans(STATUS_MISSING, {"030-done": self.GONE_TREE})
+        self.assertEqual(out[1], {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None, "waits_on_me": False})
+
+    def test_gone_lookup_git_failure_is_null(self):
+        none = {"folder": "20270102000000_add_blank_cost_history", "job": None, "gone": None, "down": None, "waits_on_me": False}
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(self.run_orphans(STATUS_MISSING, {})[1], none)  # branch_paths None: the tree cannot be read
+        out = self.run_orphans(STATUS_MISSING, {"040-gone": self.GONE_TREE},
+                               on_base={"prisma/migrations/20270102000000_add_blank_cost_history/migration.sql": None})
+        self.assertEqual(out[1], none)  # git failed while reading the base
+        repo = self.root / "repo"
+        repo.mkdir()
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "prisma" / "migrations" / "a").mkdir(parents=True)
+        (repo / "prisma" / "migrations" / "a" / "migration.sql").write_text("SELECT 1;\n")
+        subprocess.run(git + ["add", "-A"], check=True)
+        subprocess.run(git + ["commit", "-qm", "x"], check=True)
+        self.assertIs(board._on_ref(repo, "HEAD", "prisma/migrations/a/migration.sql"), True)
+        self.assertIs(board._on_ref(repo, "HEAD", "prisma/migrations/b/migration.sql"), False)
+        self.assertIsNone(board._on_ref(repo, "no-such-ref", "prisma/migrations/a/migration.sql"))
+        self.assertIsNone(board._on_ref(repo, "-HEAD", "prisma/migrations/a/migration.sql"))
+        self.assertIsNone(board._on_ref(self.root / "not-a-repo", "HEAD", "prisma/migrations/a/migration.sql"))
+
+    def test_owner_waiting_on_me_direct_and_transitive(self):
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"},
+                 {"id": "020-open", "stage": "waiting", "depends_on": ["010-me"]},
+                 {"id": "030-far", "stage": "waiting", "depends_on": ["025-mid"]},
+                 {"id": "025-mid", "stage": "waiting", "depends_on": ["010-me"]},
+                 {"id": "050-free", "stage": "review"})
+        tree = lambda n: [f"prisma/migrations/{n}/migration.sql"]
+        trees = {"020-open": tree("20261218000000_a"), "030-far": tree("20261218000001_b"),
+                 "050-free": tree("20261218000002_c")}
+        out = self.run_orphans_board(trees, ["20261218000000_a", "20261218000001_b", "20261218000002_c", "20261218000003_d"])
+        self.assertEqual([(o["job"], o["waits_on_me"]) for o in out],
+                         [("020-open", True), ("030-far", True), ("050-free", False), (None, False)])
+
+    def test_owner_not_waiting_on_me_with_loop(self):
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main"},
+                 {"id": "020-a", "stage": "waiting", "depends_on": ["030-b"]},
+                 {"id": "030-b", "stage": "waiting", "depends_on": ["020-a"]})
+        out = self.run_orphans_board({"020-a": ["prisma/migrations/20261218000000_a/migration.sql"]}, ["20261218000000_a"])
+        self.assertEqual([(o["job"], o["waits_on_me"]) for o in out], [("020-a", False)])
+
+    def run_orphans_board(self, trees, folders):
+        with mock.patch.object(board, "migrate_status_text", return_value="x"), \
+                mock.patch.object(board, "parse_missing_migrations", return_value=folders), \
+                mock.patch.object(board, "DEV_ORPHANS_PROBE", "x"), \
+                mock.patch.object(board, "branch_paths", side_effect=lambda wt, i: trees.get(i)), \
+                mock.patch.object(board, "_on_ref", return_value=False):
+            return board.cmd_dev_orphans(self.root, "010-me")
+
+    def test_usage_names_gone_and_down(self):
+        doc = board.__doc__
+        para = doc[doc.index("board.py dev-orphans <id>"):]
+        para = para[:para.index("\n  board.py ", 1)]
+        self.assertIn('"gone"', para)
+        self.assertIn('"down"', para)
+        self.assertIn('"waits_on_me"', para)
+        self.assertIn("aborted", para)
+
+
+class OwnedDevDriftAskTest(ScratchBoardCase):
+    """cmd_ask refuses a DATABASE_CHANGE ask when every dev-only migration belongs to an open job."""
+
+    def ask(self, orphans, accepted=None, parent=None, title="DATABASE_CHANGE"):
+        self.put({"id": "010-me", "stage": "merging", "worktree": "/w", "base": "origin/main", "parent": parent},
+                 {"id": "020-open", "stage": "review"}, {"id": "030-open", "stage": "review"})
+        if accepted:
+            (self.root / "jobs" / "010-me" / "drift-accepted.md").write_text(accepted)
+        kw = {"side_effect": orphans} if isinstance(orphans, BaseException) else {"return_value": orphans}
+        with mock.patch.object(board, "cmd_dev_orphans", **kw), mock.patch.object(board, "play"):
+            board.cmd_ask(self.root, "010-me", "Drift?", ["Resume=resume 010-me", "Abort=abort 010-me"], title=title)
+
+    def refused(self, *a, **kw):
+        with self.assertRaises(SystemExit) as cm:
+            self.ask(*a, **kw)
+        self.assertEqual(self.jobs()[0]["stage"], "merging")
+        return str(cm.exception)
+
+    def parked(self, *a, **kw):
+        self.ask(*a, **kw)
+        self.assertEqual(self.jobs()[0]["stage"], "needs-human")
+
+    def row(self, folder, job, waits=False):
+        return {"folder": folder, "job": job, "gone": None, "down": None, "waits_on_me": waits}
+
+    def test_owned_folders_name_wait_on(self):
+        why = self.refused([self.row("1_a", "020-open"), self.row("2_b", "030-open", waits=True)])
+        self.assertIn('wait-on 010-me 020-open --then "approve 010-me"', why)
+
+    def test_owners_all_waiting_on_me_name_accept_drift(self):
+        why = self.refused([self.row("1_a", "020-open", waits=True)])
+        self.assertIn("accept-drift", why)
+        self.assertIn("1_a 020-open", why)
+
+    def test_unowned_folder_asks(self):
+        self.parked([self.row("1_a", "020-open"), self.row("2_b", None)], parent="090-other")
+
+    def test_empty_list_asks(self):
+        self.parked([])
+
+    def test_failed_dev_orphans_asks(self):
+        self.parked(SystemExit("prisma migrate status gave no recognisable output"))
+
+    def test_already_accepted_drift_asks(self):
+        self.parked([self.row("1_a", "020-open", waits=True)], accepted="1_a 020-open\n")
+
+    def test_owner_is_parent_asks(self):
+        self.parked([self.row("1_a", "020-open")], parent="020-open")
+
+    def test_other_title_is_not_checked(self):
+        self.parked([self.row("1_a", "020-open")], title="MERGE_CONFLICT")
+
+
+class MigrationOrderTest(ScratchBoardCase):
+    """board.py migration-order: a branch migration folder must sort after the base branch's newest at origin."""
+
+    BASE_NEWEST = "20300101000000_base_new"
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+    def commit(self, repo, files, msg="c"):
+        for rel, text in files.items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text)
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", msg)
+
+    def make(self, added=("20290101000000_mine",), extra=None, first="20280101000000_first"):
+        """origin with one base folder; wt branches before base gets BASE_NEWEST, so only a fetch can see it."""
+        origin, other, wt = self.root / "origin.git", self.root / "other", self.root / "wt"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+        for clone in (other, wt):
+            if clone == wt:
+                self.git(other, "push", "-q", "origin", "HEAD:main")
+            subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
+            self.git(clone, "config", "user.name", "t")
+            self.git(clone, "config", "user.email", "t@t")
+            if clone == other:
+                self.commit(other, {"prisma/schema.prisma": "//\n", f"prisma/migrations/{first}/migration.sql": "SELECT 1;\n"})
+        self.git(wt, "checkout", "-q", "-b", "job")
+        files = {f"prisma/migrations/{f}/migration.sql": "SELECT 2;\n" for f in added}
+        self.commit(wt, {**files, **(extra or {})})
+        self.commit(other, {f"prisma/migrations/{self.BASE_NEWEST}/migration.sql": "SELECT 3;\n"})
+        self.git(other, "push", "-q", "origin", "HEAD:main")
+        self.put({"id": "010-me", "stage": "check", "worktree": str(wt), "base": "origin/main"})
+        return wt
+
+    def run_order(self, fix=False, state="free"):
+        with mock.patch.object(board, "dev_migration_state", return_value=state):
+            return board.cmd_migration_order(self.root, "010-me", fix)
+
+    def folders(self, wt):
+        return sorted(p.name for p in (wt / "prisma" / "migrations").iterdir())
+
+    def test_stale_folder_fails(self):
+        wt = self.make()
+        out = self.run_order()
+        self.assertEqual((out["ok"], out["stale"], out["newest"]), (False, ["20290101000000_mine"], self.BASE_NEWEST))
+        self.assertIn("20290101000000_mine", self.folders(wt))
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit) as e:
+            board.main(["--dir", str(self.root), "migration-order", "010-me"])
+        self.assertEqual((e.exception.code, json.loads(buf.getvalue())["ok"]), (1, False))
+
+    def test_newest_folder_passes(self):
+        self.make(added=("20310101000000_mine",))
+        self.assertEqual(self.run_order(), {"ok": True})
+
+    def test_no_migration_passes_without_origin(self):
+        wt = self.root / "plain"
+        subprocess.run(["git", "init", "-q", str(wt)], check=True)
+        self.put({"id": "010-me", "stage": "check", "worktree": str(wt), "base": "origin/main"})
+        self.assertEqual(self.run_order(), {"ok": True})
+
+    def test_failed_fetch_fails(self):
+        wt = self.make()
+        self.git(wt, "remote", "set-url", "origin", str(self.root / "gone.git"))
+        out = self.run_order()
+        self.assertEqual(out["ok"], False)
+        self.assertIn("fetch", out["why"])
+
+    def test_fix_renames_updates_references_and_commits(self):
+        wt = self.make(extra={"docs/n.md": "see 20290101000000_mine\n",
+                              "prisma/migrations/20290101000000_mine/migration.sql": "-- 20290101000000_mine\n"})
+        out = self.run_order(fix=True)
+        self.assertEqual(out, {"ok": True, "renamed": {"20290101000000_mine": "20300101000001_mine"}})
+        self.assertEqual(self.folders(wt), ["20280101000000_first", "20300101000001_mine"])
+        self.assertEqual((wt / "docs" / "n.md").read_text(), "see 20300101000001_mine\n")
+        self.assertEqual((wt / "prisma/migrations/20300101000001_mine/migration.sql").read_text(), "-- 20300101000001_mine\n")
+        self.assertEqual(self.git(wt, "status", "--porcelain"), "")
+        self.assertEqual(self.run_order(), {"ok": True})
+
+    def test_fix_keeps_branch_folder_order(self):
+        self.make(added=("20290101000000_one", "20300101000000_two"))
+        out = self.run_order(fix=True)
+        self.assertEqual(out["renamed"], {"20290101000000_one": "20300101000001_one", "20300101000000_two": "20300101000002_two"})
+
+    def test_fix_refuses_applied_marker(self):
+        for marker in ("migrated.md", "dev-migrated.md"):
+            with self.subTest(marker):
+                self.tearDown_repos()
+                wt = self.make()
+                (self.root / "jobs" / "010-me" / marker).write_text("x")
+                out = self.run_order(fix=True)
+                self.assertEqual(out["ok"], False)
+                self.assertIn(marker, out["why"])
+                self.assertIn("20290101000000_mine", self.folders(wt))
+                (self.root / "jobs" / "010-me" / marker).unlink()
+
+    def test_fix_renames_after_migrate_started(self):
+        """The behind-main merge runs --fix after Migrate step 1 wrote prod-migrate-started.md; only dev decides."""
+        wt = self.make()
+        (self.root / "jobs" / "010-me" / "prod-migrate-started.md").write_text("x")
+        out = self.run_order(fix=True, state="held")
+        self.assertEqual(out["ok"], False)
+        self.assertIn("20290101000000_mine", self.folders(wt))
+        self.assertEqual(self.run_order(fix=True), {"ok": True, "renamed": {"20290101000000_mine": "20300101000001_mine"}})
+        self.assertEqual(self.folders(wt), ["20280101000000_first", "20300101000001_mine"])
+
+    def tearDown_repos(self):
+        for name in ("origin.git", "other", "wt"):
+            shutil.rmtree(self.root / name, ignore_errors=True)
+
+    def test_fix_refuses_dev_held_or_unreadable(self):
+        for state, word in (("held", "holds"), ("unreadable", "cannot read")):
+            with self.subTest(state):
+                self.tearDown_repos()
+                wt = self.make()
+                out = self.run_order(fix=True, state=state)
+                self.assertEqual(out["ok"], False)
+                self.assertIn(word, out["why"])
+                self.assertIn("20290101000000_mine", self.folders(wt))
+
+    def test_fix_refuses_dirty_worktree(self):
+        wt = self.make()
+        (wt / "prisma" / "schema.prisma").write_text("// edit\n")
+        out = self.run_order(fix=True)
+        self.assertEqual(out["ok"], False)
+        self.assertIn("uncommitted", out["why"])
+        self.assertIn("20290101000000_mine", self.folders(wt))
+
+
+    def test_folder_already_on_base_passes(self):
+        self.make()
+        self.commit(self.root / "other", {"prisma/migrations/20290101000000_mine/migration.sql": "SELECT 2;\n"})
+        self.git(self.root / "other", "push", "-q", "origin", "HEAD:main")
+        self.assertEqual(self.run_order(), {"ok": True})
+
+    def test_sha_base_compares_with_origin_default_branch(self):
+        wt = self.make()
+        sha = self.git(wt, "rev-parse", "origin/main").strip()
+        self.put({"id": "010-me", "stage": "check", "worktree": str(wt), "base": sha})
+        self.assertEqual(self.run_order()["newest"], self.BASE_NEWEST)
+
+    def test_no_origin_fails(self):
+        wt = self.make()
+        self.git(wt, "remote", "remove", "origin")
+        self.put({"id": "010-me", "stage": "check", "worktree": str(wt), "base": "main"})
+        out = self.run_order()
+        self.assertEqual(out, {"ok": False, "why": "no base branch at origin to compare with"})
+
+    def test_fix_uses_the_current_time_when_later_than_base(self):
+        self.BASE_NEWEST = "20290101000000_base_new"
+        self.make(added=("20000101000000_mine",))
+        out = self.run_order(fix=True)
+        self.assertEqual(out["renamed"], {"20000101000000_mine": "20290101000001_mine"})
+        self.BASE_NEWEST = "20010101000000_base_new"
+        self.tearDown_repos()
+        self.make(added=("20000101000000_mine",), first="20000601000000_first")
+        before = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        new = self.run_order(fix=True)["renamed"]["20000101000000_mine"]
+        self.assertGreaterEqual(new, before)
+
+    def test_fix_leaves_a_symlink_alone(self):
+        outside = self.root / "outside.md"
+        outside.write_text("20290101000000_mine")
+        wt = self.make()
+        (wt / "link.md").symlink_to(outside)
+        self.git(wt, "add", "-A")
+        self.git(wt, "commit", "-q", "-m", "link")
+        self.assertTrue(self.run_order(fix=True)["ok"])
+        self.assertEqual(outside.read_text(), "20290101000000_mine")
+
+
+    def test_fix_reports_a_failed_commit(self):
+        wt = self.make()
+        hook = wt / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        out = self.run_order(fix=True)
+        self.assertEqual(out["ok"], False)
+        self.assertIn("git commit", out["why"])
+
+
+class DevMigrationStateTest(unittest.TestCase):
+    """board.dev_migration_state reads _prisma_migrations on dev with one read-only DO block."""
+
+    def state(self, code, output=""):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(cmd=cmd, sql=kw["input"], cwd=kw["cwd"])
+            return subprocess.CompletedProcess(cmd, code, "", output)
+        with tempfile.TemporaryDirectory() as wt:
+            (Path(wt) / ".env.local").write_text("X=1")
+            with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+                out = board.dev_migration_state(wt, ["20290101000000_mine"])
+        return out, seen
+
+    def test_states(self):
+        out, seen = self.state(0)
+        self.assertEqual(out, "free")
+        self.assertEqual(seen["cmd"], ["npx", "dotenv", "-e", ".env.local", "--", "npx", "prisma", "db", "execute",
+                                       "--stdin", "--schema", "prisma/schema.prisma"])
+        self.assertIn("""FROM "_prisma_migrations" WHERE migration_name IN ('20290101000000_mine')""", seen["sql"])
+        self.assertEqual(self.state(1, "Error: ERROR: scrum_migration_held")[0], "held")
+        self.assertEqual(self.state(1, "Error: P1001 can't reach database")[0], "unreadable")
+
+    def test_spawn_failure_and_odd_name_are_unreadable(self):
+        with mock.patch.object(board.subprocess, "run", side_effect=subprocess.TimeoutExpired("npx", 1)):
+            self.assertEqual(board.dev_migration_state("/nowhere", ["20290101000000_mine"]), "unreadable")
+        with mock.patch.object(board.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.assertEqual(board.dev_migration_state("/nowhere", ["a'); DROP TABLE x;--"]), "unreadable")
 
 
 class WaitOnManyTest(ScratchBoardCase):
@@ -19809,6 +22281,38 @@ class StuckEscalateTest(_StuckBase):
         self.assertIn(f"parked as stuck ({'w' * 120}); name the repo files it changes", self.items()[0])
         self.assertNotIn("w" * 121, self.items()[0])
 
+    def test_item_names_project_and_unblock_excerpt(self):
+        job_id = self.parked()
+        board.cmd_stuck_start(self.root, job_id)
+        d = self.root / "jobs" / job_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "unblock-1.md").write_text("VERDICT: ESCALATE\n{odd} cause \u2192 migration drift " + "Q" * 700)
+        (d / "stop.md").write_text("STOPFILE")
+        board.cmd_stuck_escalate(self.root, job_id)
+        item = self.items()[0]
+        self.assertIn(f"stop DATABASE_CHANGE on job {job_id} parked as stuck (", item)
+        self.assertIn(f". Project: {self.root.resolve().parent.name}", item)
+        self.assertIn("Evidence (unblock-1.md): VERDICT: ESCALATE odd cause migration drift QQQ", item)
+        self.assertNotIn("STOPFILE", item)
+        self.assertEqual(item.count("Q"), 600 - len("VERDICT: ESCALATE\n{odd} cause \u2192 migration drift "))
+        self.assertNotIn("\u2192", item)
+        self.assertNotIn("{odd}", item)
+
+    def test_item_falls_back_to_stop_md(self):
+        job_id = self.parked()
+        d = self.root / "jobs" / job_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "stop.md").write_text("STOPFILE body")
+        board.cmd_stuck_escalate(self.root, job_id)
+        self.assertIn("Evidence (stop.md): STOPFILE body", self.items()[0])
+
+    def test_item_with_no_evidence_file_has_project_only(self):
+        job_id = self.parked()
+        board.cmd_stuck_escalate(self.root, job_id)
+        item = self.items()[0]
+        self.assertIn(f"; name the repo files it changes. Project: {self.root.resolve().parent.name} {{", item)
+        self.assertNotIn("Evidence", item)
+
     def test_item_goes_to_the_trevskills_scrum_board(self):
         pipe = Path(self.tmp.name) / "pipe"
         (pipe / "scrum").mkdir(parents=True)
@@ -19877,6 +22381,423 @@ class StuckClearTest(_StuckBase):
         self.assertNotIn("stuck", job)
         self.assertNotIn("unblocks", job)
         self.assertEqual(self.items(), [])
+
+
+
+class HeldFreeResetTest(unittest.TestCase):
+    """board.held_free_reset: Claude's cedar_ember answer to the held free weekly reset epoch (jobs 3095)."""
+    NOW = 1_798_000_000.0  # 2026-12-23
+    TOKEN = "sk-ant-oat01-FAKETOKEN"
+    MAIN = {"cedar_ember": {"eligible": True, "grants": [
+        {"id": "full-reset-2612", "resets_left": 1, "ends_at": "2026-12-25T07:59:00+00:00",
+         "clears": ["seven_day", "seven_day_overage_included"], "type": "weekly", "gives_back_weekly": False},
+        {"id": "launch-2610-fable", "resets_left": 1, "ends_at": "2027-03-09T07:59:00+00:00",
+         "clears": ["seven_day_overage_included"], "type": "full", "gives_back_weekly": True}]}}
+
+    def setUp(self):
+        self.acc = board.Account("main", Path("/x/.claude"), None)
+        self.calls = []
+
+    def cred(self, **kw):
+        return json.dumps({"claudeAiOauth": {"accessToken": self.TOKEN, "expiresAt": (self.NOW + 3600) * 1000, **kw}})
+
+    def run_it(self, body, status=200, raw="", fetch_raises=None):
+        def fetch(url, headers):
+            self.calls.append((url, headers))
+            if fetch_raises:
+                raise fetch_raises
+            return status, body
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([["main", "/x/.claude", None]])):
+            return board.held_free_reset(self.acc, self.NOW, fetch=fetch, read=lambda a: raw or self.cred())
+
+    def test_main_answer_gives_the_weekly_grant_epoch(self):
+        self.assertEqual(self.run_it(self.MAIN), datetime(2026, 12, 25, 7, 59, tzinfo=timezone.utc).timestamp())
+        url, h = self.calls[0]
+        self.assertEqual(url, "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1")
+        self.assertEqual((h["anthropic-beta"], h["x-app"]), ("oauth-2025-04-20", "cli"))
+        self.assertTrue(h["User-Agent"].startswith("claude-cli/") and h["User-Agent"].endswith(" (external, cli)"))
+
+    def test_used_grant_is_none_held(self):
+        body = json.loads(json.dumps(self.MAIN))
+        body["cedar_ember"]["grants"][0]["resets_left"] = 0
+        self.assertEqual(self.run_it(body), 0)
+
+    def test_model_only_grants_are_none_held(self):
+        body = {"cedar_ember": {"eligible": True, "grants": [self.MAIN["cedar_ember"]["grants"][1]]}}
+        self.assertEqual(self.run_it(body), 0)
+
+    def test_unknown_cases(self):
+        self.assertIsNone(self.run_it({"cedar_ember": {"eligible": False, "grants": []}}))
+        self.assertIsNone(self.run_it(self.MAIN, fetch_raises=OSError("down")))
+        for code in (401, 403):
+            self.assertIsNone(self.run_it({}, status=code))
+        self.assertIsNone(self.run_it(self.MAIN, raw=self.cred(expiresAt=(self.NOW - 1) * 1000)))
+        self.assertIsNone(self.run_it(self.MAIN, raw=json.dumps({"mcpOAuth": {}})))
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([["main", "/x/.claude", None]])):
+            self.assertIsNone(board.held_free_reset(self.acc, self.NOW, fetch=lambda u, h: (200, self.MAIN), read=lambda a: None))
+
+    def test_real_keychain_and_network_refused_under_unittest(self):
+        with mock.patch.object(board.subprocess, "run") as run:
+            self.assertIsNone(board.held_free_reset(self.acc, self.NOW))
+        run.assert_not_called()
+
+    def test_keychain_service_and_argv_hold_no_token(self):
+        import getpass, hashlib
+        other = board.Account("owa", Path("/x/.claude-owa"), None)
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([["main", "/x/.claude", None], ["owa", "/x/.claude-owa", None]])), \
+                mock.patch.object(board.Path, "is_dir", return_value=True):
+            self.assertEqual(board.keychain_service(self.acc), "Claude Code-credentials")
+            self.assertEqual(board.keychain_service(other), "Claude Code-credentials-" + hashlib.sha256(b"/x/.claude-owa").hexdigest()[:8])
+            argv = board.keychain_argv(other)
+        self.assertEqual(argv, ["security", "find-generic-password", "-s", "Claude Code-credentials-" + hashlib.sha256(b"/x/.claude-owa").hexdigest()[:8],
+                                "-a", getpass.getuser(), "-w"])
+        self.assertNotIn(self.TOKEN, " ".join(argv))
+
+    def test_token_never_in_error_or_log(self):
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(err):
+            self.assertIsNone(self.run_it(self.MAIN, fetch_raises=RuntimeError("bad Bearer " + self.TOKEN)))
+        self.assertNotIn(self.TOKEN, err.getvalue())
+        self.assertNotIn(self.TOKEN, board.FREE_RESET_WHY["main"])
+
+
+class TopCpuStepsTest(unittest.TestCase):
+    """Job 3175: write_waste lists the 5 heavy-steps.log runs with the most cpu seconds since the last digest."""
+    S = 1_700_000_000  # 2023-11-14T22:13:20Z
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "app" / "scrum"
+        (self.root / "digests").mkdir(parents=True)
+        self.steps = Path(self.tmp.name) / "machine" / "heavy-steps.log"
+        self.steps.parent.mkdir()
+        env = mock.patch.dict(os.environ, {"SCRUM_PULSE": str(self.steps.with_name("pulse.log")),
+                                           "SCRUM_REGISTRY": str(self.steps.with_name("projects.json")),
+                                           "SCRUM_HEAVY_STEPS_LOG": str(self.steps)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def digest(self, name, at):
+        d = self.root / "digests" / name
+        d.mkdir()
+        (d / "jobs.txt").write_text("")
+        os.utime(d / "jobs.txt", (at, at))
+
+    def line(self, at, stem="check", cwd="work", cpu="1.0", wait="2.0", run="3.0", load="4.50", cores=8):
+        t = datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return f"{t} {stem} {cwd} wait={wait}s run={run}s cpu={cpu}s load5={load} cores={cores}"
+
+    def waste(self, *lines, catches=()):
+        self.steps.write_text("".join(l + "\n" for l in lines))
+        self.steps.with_name("waste.log").write_text("".join(json.dumps(c) + "\n" for c in catches))
+        (self.root / "digests" / "002").mkdir(exist_ok=True)
+        board.write_waste(self.root, "002")
+        return (self.root / "digests" / "002" / "waste.md").read_text()
+
+    def test_lists_five_most_cpu_seconds(self):
+        S = self.S
+        out = self.waste(
+            self.line(S, cpu="5.0", cwd="a"), self.line(S + 60, cpu="9.5", cwd="my work", stem="e2e", wait="0.0", run="40.2",
+                                                          load="25.10", cores=8),
+            self.line(S + 120, cpu="5.0", cwd="b"), self.line(S + 180, cpu="7.0", cwd="c"),
+            self.line(S + 240, cpu="0.5", cwd="d"), self.line(S + 300, cpu="6.0", cwd="e"),
+            self.line(S + 360, cpu="5.0", cwd="f"))
+        self.assertEqual(out, (
+            "No catches since the last digest\n\n## Top CPU steps\n"
+            "- 2023-11-14T22:14+00:00 e2e my work cpu=9.5s wait=0.0s run=40.2s load5=25.10 cores=8\n"
+            "- 2023-11-14T22:16+00:00 check c cpu=7.0s wait=2.0s run=3.0s load5=4.50 cores=8\n"
+            "- 2023-11-14T22:18+00:00 check e cpu=6.0s wait=2.0s run=3.0s load5=4.50 cores=8\n"
+            "- 2023-11-14T22:13+00:00 check a cpu=5.0s wait=2.0s run=3.0s load5=4.50 cores=8\n"
+            "- 2023-11-14T22:15+00:00 check b cpu=5.0s wait=2.0s run=3.0s load5=4.50 cores=8\n"))
+
+    def test_only_since_last_digest(self):
+        S = self.S
+        self.digest("001", S)
+        out = self.waste(self.line(S - 60, cpu="99.0", cwd="old"), self.line(S, cpu="1.0", cwd="at"),
+                         self.line(S + 60, cpu="2.0", cwd="new"))
+        self.assertIn("check new cpu=2.0s", out)
+        self.assertIn("check at cpu=1.0s", out)
+        self.assertNotIn("old", out)
+
+    def test_with_and_without_catches(self):
+        S = self.S
+        catch = {"t": S, "kind": "leftover", "project": "app", "jobs": ["1-a"], "pids": [1], "cpu_min": 1}
+        out = self.waste(self.line(S, cwd="w"), catches=[catch])
+        head, _, tail = out.partition("## Catches\n")
+        self.assertIn("- 2023-11-14T22:13+00:00 leftover", tail)
+        self.assertTrue(tail.endswith("\n\n## Top CPU steps\n- 2023-11-14T22:13+00:00 check w cpu=1.0s wait=2.0s "
+                                      "run=3.0s load5=4.50 cores=8\n"), tail)
+        self.assertEqual(self.waste(self.line(S, cwd="w")).splitlines()[:3],
+                         ["No catches since the last digest", "", "## Top CPU steps"])
+
+    def test_skips_old_and_bad_lines(self):
+        S = self.S
+        old = "2023-11-14T22:13:20Z check w wait=1.0s run=2.0s load5=1.00 cores=8"
+        out = self.waste(old, "garbage", self.line(S, cwd="ok", cpu="1.0").replace("2023-11-14T22:13:20Z", "not-a-time"),
+                         self.line(S, cwd="bad", cpu="x"))
+        self.assertEqual(out, "No catches since the last digest\n")
+        self.steps.unlink()
+        board.write_waste(self.root, "002")
+        self.assertEqual((self.root / "digests" / "002" / "waste.md").read_text(), "No catches since the last digest\n")
+
+
+class WeeklyStopsTest(unittest.TestCase):
+    """board.py weekly-stops: weekly/<NNN>/stops.md counts recommended-option answers per stop type."""
+
+    RESETS = 1_800_000_000  # window = [RESETS - 7 days, now]
+    NOW = RESETS - 3600
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name).resolve()
+        self.reg = base / "projects.json"
+        self.repos = []
+        for name in ("alpha", "beta"):
+            (base / name / "scrum").mkdir(parents=True)
+            self.repos.append(base / name)
+        self.reg.write_text(json.dumps([str(r) for r in self.repos]))
+        self.w = base / "weekly" / "001"
+        self.w.mkdir(parents=True)
+        (self.w / "window").write_text(f"{self.RESETS}\n")
+        patcher = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(self.reg)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.n = 0
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def iso(self, secs):
+        return datetime.fromtimestamp(secs, timezone.utc).isoformat()
+
+    def stamp(self):
+        self.n += 1
+        return self.iso(self.RESETS - 86400 + self.n)
+
+    def ask(self, job, title="Stop A", recommend="a", date=None, kind="ask", **extra):
+        q = {"date": date or self.stamp(), "job": job, "kind": kind, "question": "q", "stopTitle": title,
+             "options": [{"key": "a", "label": "Build it"}, {"key": "b", "label": "Skip it"}], **extra}
+        if title is None:
+            q.pop("stopTitle")
+        if recommend:
+            q["recommend"] = {"key": recommend, "why": "w"}
+        return q
+
+    def pick(self, job, label, date=None, **extra):
+        return {"date": date or self.stamp(), "job": job, "pick": label, **extra}
+
+    def log(self, repo, *lines):
+        (self.repos[repo] / "scrum" / "questions.log").write_text("".join(json.dumps(l) + "\n" for l in lines))
+
+    def rows(self):
+        out = board.weekly_stops("001", now=self.NOW)
+        text = (self.w / "stops.md").read_text()
+        return out, [[c.strip() for c in l.strip("|").split("|")] for l in text.splitlines()[6:] if l.startswith("|")], text
+
+    def test_counts_per_stop_type(self):
+        self.log(0, self.ask("001-x"), self.pick("001-x", "Build it"), self.ask("002-x"), self.pick("002-x", "Skip it"),
+                 self.ask("003-x", title=None), self.pick("003-x", "Build it"))
+        self.log(1, self.ask("001-x"), self.pick("001-x", "Build it"))
+        out, rows, _ = self.rows()
+        self.assertEqual(out, {"id": "001", "stops": 2})
+        self.assertEqual(rows, [["Stop A", "3", "3", "2", "no"], ["(none)", "1", "1", "1", "no"]])
+
+    def test_excludes_auto_and_unrecommended(self):
+        self.log(0, self.ask("001-x"), self.pick("001-x", "Build it", auto=True),
+                 self.ask("002-x"), self.pick("002-x", "Build it", by="auto-answer"),
+                 self.ask("003-x", auto=True), self.pick("003-x", "Build it"),
+                 self.ask("004-x", recommend=None), self.pick("004-x", "Build it"),
+                 self.ask("005-x"),
+                 *[self.ask(f"00{i}-y", kind=k) for i, k in enumerate(("stall", "machine", "refused", "bigboy", "note"), 6)],
+                 *[self.pick(f"00{i}-y", "Build it") for i in range(6, 11)])
+        _, rows, _ = self.rows()
+        self.assertEqual(rows, [["Stop A", "5", "1", "0", "no"]])
+
+    def test_window_and_project_join(self):
+        old = self.iso(self.RESETS - 7 * 86400 - 60)
+        self.log(0, self.ask("001-x", date=old), self.pick("001-x", "Build it", date=old), self.ask("002-x"))
+        self.log(1, self.pick("002-x", "Build it"))
+        _, rows, _ = self.rows()
+        self.assertEqual(rows, [["Stop A", "1", "0", "0", "no"]])
+
+    def test_candidate_rule_and_empty(self):
+        self.log(0, *[l for i in range(3) for l in (self.ask(f"00{i}-x"), self.pick(f"00{i}-x", "Build it"))],
+                 *[l for i in range(3, 5) for l in (self.ask(f"00{i}-x", title="B"), self.pick(f"00{i}-x", "Build it"))],
+                 *[l for i in range(5, 9) for l in (self.ask(f"00{i}-x", title="C"), self.pick(f"00{i}-x", "Build it" if i < 8 else "Skip it"))])
+        _, rows, text = self.rows()
+        self.assertEqual(rows, [["C", "4", "4", "3", "no"], ["Stop A", "3", "3", "3", "yes"], ["B", "2", "2", "2", "no"]])
+        self.assertEqual(board.weekly_stops("001", now=self.NOW), {"id": "001", "stops": 3})
+        self.assertEqual((self.w / "stops.md").read_text(), text)
+        self.log(0)
+        self.assertEqual(board.weekly_stops("001", now=self.NOW)["stops"], 0)
+        self.assertTrue((self.w / "stops.md").read_text().endswith("## Stops by type\n\nNone\n"))
+        out = run_board("weekly-stops", "001")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_unknown_digest(self):
+        (self.w / "window").unlink()
+        out = run_board("weekly-stops", "001")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("no weekly digest", out.stderr)
+        self.assertFalse((self.w / "stops.md").exists())
+        self.assertNotEqual(run_board("weekly-stops", "999").returncode, 0)
+
+
+class PhoneAuditTest(unittest.TestCase):
+    """Job 3140: digest-start's write_phone writes phone.md from mcp-actions.log and the chat-filed jobs."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        tmp = Path(self.tmp.name)
+        self.repo = tmp / "alpha"
+        self.root = self.repo / "scrum"
+        self.other = tmp / "beta"
+        for r in (self.root, self.other / "scrum"):
+            r.mkdir(parents=True)
+        (tmp / "projects.json").write_text(json.dumps([str(self.repo), str(self.other)]))
+        self.log = tmp / "mcp-actions.log"
+        env = mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(tmp / "projects.json"), "SCRUM_MCP_ACTIONS_LOG": str(self.log)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.now = time.time()
+        (self.root / "digests" / "001").mkdir(parents=True)
+        (self.root / "digests" / "002").mkdir(parents=True)
+
+    def rules(self):
+        f = self.repo / "skills" / "trevskills-scrum" / "phone-chat-rules.md"
+        f.parent.mkdir(parents=True)
+        f.write_text("rules\n")
+
+    def iso(self, t):
+        return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+
+    def phone(self, digest="002"):
+        return (self.root / "digests" / digest / "phone.md").read_text()
+
+    def calls(self, lines, name="mcp-actions.log"):
+        (self.log.parent / name).write_text("".join((l if isinstance(l, str) else json.dumps(l)) + "\n" for l in lines))
+
+    def job(self, root, job_id, feature, stage="done", updated=None, reason=None, files=None):
+        d = root / "jobs" / job_id
+        d.mkdir(parents=True)
+        (d / "feature.md").write_text(feature)
+        for name in files or ():
+            (d / name).write_text("x")
+        board_file = root / "board.json"
+        data = json.loads(board_file.read_text()) if board_file.exists() else {"jobs": []}
+        data["jobs"].append({"id": job_id, "stage": stage, "reason": reason,
+                             "updatedAt": self.iso(updated if updated is not None else self.now - 100)})
+        board_file.write_text(json.dumps(data))
+
+    def test_gate_and_window(self):
+        board.write_phone(self.root, "002")
+        self.assertFalse((self.root / "digests" / "002" / "phone.md").exists())  # no rules file in the repo
+        self.rules()
+        board.write_phone(self.root, "002")
+        text = self.phone()
+        self.assertTrue(text.startswith("# Phone chat\nSince: "), text)
+        m = re.match(r"# Phone chat\nSince: (\S+)\nUntil: (\S+)\n", text)
+        since, until = board._epoch(m.group(1)), board._epoch(m.group(2))
+        self.assertAlmostEqual(since, self.now - 7 * 86400, delta=60)
+        self.assertAlmostEqual(until, self.now, delta=60)
+        board.write_phone(self.root, "003")  # a second run inside 24 h writes nothing
+        self.assertFalse((self.root / "digests" / "003").exists() and (self.root / "digests" / "003" / "phone.md").exists())
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        old = self.iso(self.now - 2 * 86400)
+        (self.root / "digests" / "001" / "phone.md").write_text(f"# Phone chat\nSince: x\nUntil: {old}\n")
+        board.write_phone(self.root, "002")
+        self.assertIn(f"Since: {old}\n", self.phone())
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        (self.root / "digests" / "001" / "phone.md").write_text(f"# Phone chat\nSince: x\nUntil: {self.iso(self.now - 20 * 86400)}\n")
+        board.write_phone(self.root, "002")
+        self.assertAlmostEqual(board._epoch(re.search(r"Since: (\S+)", self.phone()).group(1)), self.now - 7 * 86400, delta=60)
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        (self.root / "digests" / "001" / "phone.md").write_text(f"# Phone chat\nSince: x\nUntil: {self.iso(self.now - 3600)}\n")
+        (self.root / "digests" / "001" / "error.md").write_text("failed\n")  # an errored digest does not count
+        board.write_phone(self.root, "002")
+        self.assertAlmostEqual(board._epoch(re.search(r"Since: (\S+)", self.phone()).group(1)), self.now - 7 * 86400, delta=60)
+
+    def test_failure_prints_one_line(self):
+        self.rules()
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "9-j", "stage": "done", "updatedAt": self.iso(self.now)}]}))
+        with mock.patch.object(board, "write_phone", side_effect=OSError("disk full")), \
+                mock.patch.object(board, "caller_claude_pid", return_value=None), \
+                mock.patch.object(board, "merge_refusal", return_value=None), \
+                mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json")}), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            out = board.cmd_digest_start(self.root)
+        self.assertIsNotNone(out["id"])
+        self.assertEqual([l for l in err.getvalue().splitlines() if "phone" in l], ["digest-start: phone: disk full"])
+
+    def test_calls_section(self):
+        self.rules()
+        t = self.now - 3600
+        board.write_phone(self.root, "002")
+        self.assertIn("## Calls\nNo calls logged\n", self.phone())
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        self.calls([{"t": t - 5, "action": "scrum_add", "outcome": "ok", "chars": 900}, "{not json",
+                    {"t": t, "action": "scrum_add", "outcome": "ok", "chars": 120},
+                    {"t": self.now - 30 * 86400, "action": "scrum_add", "outcome": "ok", "chars": 99999},  # outside the window
+                    {"t": t + 1, "action": "scrum_board", "outcome": "refused", "chars": 40, "project": "alpha"}])
+        self.calls([{"t": t - 9, "action": "scrum_add", "outcome": "error", "chars": 5, "job": "7-x"}], "mcp-actions.log.1")
+        board.write_phone(self.root, "002")
+        text = self.phone()
+        self.assertIn("- scrum_add: error 1, ok 2; largest reply 900 chars\n", text)
+        self.assertIn("- scrum_board: refused 1; largest reply 40 chars\n", text)
+        self.assertNotIn("99999", text)
+        self.assertNotIn("No calls logged", text)
+        bad = [l for l in text.split("## Jobs")[0].splitlines() if " project " in l]
+        self.assertEqual(len(bad), 2)
+        self.assertIn("scrum_board refused project alpha job None chars 40", bad[0])  # newest first
+        self.assertIn("scrum_add error project None job 7-x chars 5", bad[1])
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        self.calls([{"t": t + i, "action": "a", "outcome": "refused", "chars": i} for i in range(60)])
+        (self.log.parent / "mcp-actions.log.1").unlink()
+        board.write_phone(self.root, "002")
+        lines = [l for l in self.phone().split("## Jobs")[0].splitlines() if " project " in l]
+        self.assertEqual(len(lines), 50)
+        self.assertIn("chars 59", lines[0])
+        self.assertIn("chars 10", lines[-1])
+
+    def test_jobs_section(self):
+        self.rules()
+        n = self.now
+        self.job(self.root, "10-tag", "Fix the thing (via phone chat)\nmore\n")
+        self.job(self.root, "11-save", "Lane: simple \u2014 knowledge save.\nbody\n", stage="aborted", reason="moved to the home repo")
+        self.job(self.root, "12-human", "x" * 250 + " (via phone chat)\n", stage="needs-human", updated=n - 10, files=["promoted.md"])
+        self.job(self.root, "13-logged", "Plain request\n")
+        self.job(self.root, "14-plain", "Not from chat\n")
+        self.job(self.root, "15-old", "Old (via phone chat)\n", updated=n - 30 * 86400)
+        self.job(self.root, "16-nofile", "")
+        self.job(self.other / "scrum", "20-other", "Other repo (via phone chat)\n")
+        (self.root / "jobs" / "16-nofile" / "feature.md").unlink()
+        asks = [{"date": self.iso(n - 7200), "job": "12-human", "kind": "ask", "question": "q"},
+                {"date": self.iso(n - 20000), "job": "10-tag", "kind": "ask", "question": "q"},
+                {"date": self.iso(n - 20000 + 600), "job": "10-tag", "pick": "a"},
+                {"date": self.iso(n - 9000), "job": "11-save", "kind": "ask", "question": "q"},
+                {"date": self.iso(n - 1000), "job": "11-save", "pick": "a"}]
+        (self.root / "questions.log").write_text("".join(json.dumps(a) + "\n" for a in asks))
+        self.calls([{"t": n - 50, "action": "scrum_add", "outcome": "ok", "job": "13-logged", "project": "alpha"},
+                    {"t": n - 50, "action": "scrum_add", "outcome": "refused", "job": "14-plain", "project": "alpha"},
+                    {"t": n - 50, "action": "scrum_add", "outcome": "ok", "job": "16-nofile", "project": "alpha"}])
+        board.write_phone(self.root, "002")
+        jobs = self.phone().split("## Jobs\n")[1].splitlines()
+        by = {l.split()[2]: l for l in jobs}
+        self.assertEqual(sorted(by), ["10-tag", "11-save", "12-human", "13-logged", "16-nofile", "20-other"])
+        self.assertEqual(by["10-tag"], "- alpha 10-tag [done] no flags; reason: None; feature: Fix the thing (via phone chat)")
+        self.assertEqual(by["11-save"], "- alpha 11-save [aborted] aborted, parked over 1 h, wrong lane; reason: moved to the home repo; "
+                                        "feature: Lane: simple \u2014 knowledge save.")
+        self.assertEqual(by["12-human"], f"- alpha 12-human [needs-human] parked over 1 h, wrong lane; reason: None; feature: {'x' * 200}")
+        self.assertEqual(by["13-logged"], "- alpha 13-logged [done] no flags; reason: None; feature: Plain request")
+        self.assertEqual(by["16-nofile"], "- alpha 16-nofile [done] no flags; reason: None; feature: None")
+        self.assertTrue(by["20-other"].startswith("- beta 20-other [done]"))
+        (self.root / "digests" / "002" / "phone.md").unlink()
+        shutil.rmtree(self.root / "jobs")
+        (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+        (self.other / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        board.write_phone(self.root, "002")
+        self.assertTrue(self.phone().endswith("## Jobs\nNone\n"))
 
 
 if __name__ == "__main__":
@@ -19976,6 +22897,34 @@ class BacklogUnlessOpenTest(unittest.TestCase):
                                                unless_open="(sig abc1234567)"), ["Prod error on /a: back (sig abc1234567)"])
         self.assertIn("- [ ] Prod error on /a: back (sig abc1234567)", (self.root / "backlog.md").read_text())
         self.assertEqual(board.cmd_backlog_add(self.root, ["plain"]), ["plain"], "no unless_open adds as before")
+
+
+class MainRedHeldTest(unittest.TestCase):
+    """Job 2965: a `fails on main` item is not filed again while an open or in-flight claimed item names its test file."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.new = "tests/test_x.py:88 fails on main again (from 009-y)"
+
+    def test_skips_beside_an_open_item(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] tests/test_x.py::A.b fails on main {#aaaa}\n")
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.new]), [])
+        self.assertNotIn("again", (self.root / "backlog.md").read_text())
+
+    def test_skips_beside_an_in_flight_claim_and_adds_when_done(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [x] tests/test_x.py::A.b fails on main {#aaaa} → 001-a\n")
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "001-a", "stage": "build"}]}))
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.new]), [])
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "001-a", "stage": "done"}]}))
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.new]), [self.new])
+
+    def test_other_file_or_wording_is_added(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] tests/test_x.py::A.b fails on main {#aaaa}\n")
+        other = "tests/test_z.py fails on main (from 009-y)"
+        self.assertEqual(board.cmd_backlog_add(self.root, [other]), [other])
+        plain = "tidy tests/test_x.py names (from 009-y)"
+        self.assertEqual(board.cmd_backlog_add(self.root, [plain]), [plain])
 
 
 class ObsoleteFeaturesToTest(unittest.TestCase):
@@ -20223,6 +23172,53 @@ class TestDbUp(unittest.TestCase):
         self.assertEqual(seen[1:], [["docker", "info"], ["open", "-a", "Docker"], ["docker", "info"],
                                     ["docker", "compose", "up", "-d"]])
 
+    def test_npm_db_up_script_runs_before_compose_check(self):
+        """A package.json with a db:up script starts the database with `npm run db:up` in cwd, even with no compose file."""
+        (self.dir / "package.json").write_text(json.dumps({"scripts": {"db:up": "docker compose up -d"}}))
+        seen = []
+
+        def fake_run(argv, **kw):
+            seen.append((argv, kw.get("cwd")))
+            return subprocess.CompletedProcess(argv, 0, "Name Status\nredis none\n" if argv[0] == "brew" else "", "")
+        with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+            self.assertIsNone(board.start_local_db(cwd=self.dir, sleep=lambda s: None))
+        self.assertEqual(seen[1:], [(["npm", "run", "db:up"], self.dir)])
+
+    def test_npm_db_up_failure_is_reported(self):
+        (self.dir / "package.json").write_text(json.dumps({"scripts": {"db:up": "x"}}))
+
+        def fake_run(argv, **kw):
+            return subprocess.CompletedProcess(argv, 3 if argv[0] == "npm" else 0, "Name Status\n", "boom")
+        with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(board.start_local_db(cwd=self.dir, sleep=lambda s: None),
+                             "npm run db:up exited 3: boom")
+
+    def test_npm_db_up_failure_falls_through_to_compose_wait(self):
+        """A failed `npm run db:up` still reaches the compose path, so its Docker wait runs."""
+        (self.dir / "package.json").write_text(json.dumps({"scripts": {"db:up": "x"}}))
+        (self.dir / "docker-compose.yml").write_text("services: {}\n")
+        seen = []
+
+        def fake_run(argv, **kw):
+            seen.append(argv)
+            if argv[:3] == ["brew", "services", "list"]:
+                return subprocess.CompletedProcess(argv, 0, "Name Status\n", "")
+            if argv[0] == "npm":
+                return subprocess.CompletedProcess(argv, 3, "", "boom")
+            ok = argv != ["docker", "info"] or seen.count(["docker", "info"]) > 1
+            return subprocess.CompletedProcess(argv, 0 if ok else 1, "", "")
+        with mock.patch.object(board.subprocess, "run", side_effect=fake_run):
+            self.assertIsNone(board.start_local_db(cwd=self.dir, sleep=lambda s: None))
+        self.assertEqual(seen[2:], [["docker", "info"], ["open", "-a", "Docker"], ["docker", "info"],
+                                    ["docker", "compose", "up", "-d"]])
+
+    def test_package_json_without_db_up_script_falls_through(self):
+        (self.dir / "package.json").write_text(json.dumps({"scripts": {"dev": "next dev"}}))
+        with mock.patch.object(board.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "Name Status\n", "")):
+            self.assertEqual(board.start_local_db(cwd=self.dir, sleep=lambda s: None),
+                             "no postgres brew service and no compose file")
+
 
 class HeavyCapBase(unittest.TestCase):
     """Job 1314: this Mac runs at most HEAVY_PER_MAC heavy jobs; a root with a board of hand-written jobs."""
@@ -20337,9 +23333,9 @@ class HeavyCapReasonTest(HeavyCapBase):
 
     def test_light_job_never_held(self):
         self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "standard"},
-                  {"id": "003-f", "stage": "spec", "lane": "fast"}, {"id": "004-l", "stage": "spec", "lane": "lilguy"})
+                  {"id": "003-f", "stage": "spec", "lane": "fast"}, {"id": "004-l", "stage": "spec", "lane": "simple"})
         self.assertIsNotNone(board.heavy_cap_reason(self.root))
-        for lane in ("fast", "lilguy"):
+        for lane in ("fast", "simple"):
             self.assertIsNone(board.heavy_cap_reason(self.root, {"id": "009-x", "stage": "spec", "lane": lane}))
         self.assertIsNotNone(board.heavy_cap_reason(self.root, {"id": "009-x", "stage": "spec", "lane": "standard"}))
         self.assertIsNone(board.heavy_cap_reason(self.root, {"text": "Fix it", "points": 2, "done": False}))
@@ -20421,7 +23417,7 @@ class HeavyCapReasonTest(HeavyCapBase):
         self.assertTrue(board.heavy_job(self.root, line("Normal thing Lane: standard", None)))
         spec = board.spec_path(self.root, "Specced thing")
         spec.parent.mkdir(exist_ok=True)
-        spec.write_text("# Spec\nLane: lilguy\n## Likely files\n")
+        spec.write_text("# Spec\nLane: simple\n## Likely files\n")
         self.assertFalse(board.heavy_job(self.root, line("Specced thing", None)), "the pre-written spec's Lane")
 
 
@@ -20501,6 +23497,68 @@ class HeavyCapReadyTest(HeavyCapBase):
         with mock.patch.object(board, "machine_ok", return_value=None), mock.patch.object(board, "ram_room", return_value=5), \
                 mock.patch.object(board, "pick_account", return_value=(None, None)):
             self.assertEqual(board.cmd_ready(self.root, "010-p")["ready"], ["011-h", "012-h"])
+
+
+class MacLimitsTest(HeavyCapBase):
+    """Job 3138: this Mac's adaptive session and heavy job limits (mac-limit.json, written by serve.py mac_limit_tick)."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = Path(self.tmp.name) / "mac-limit.json"
+        env = mock.patch.dict(os.environ, SCRUM_MAC_LIMIT=str(self.path))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def store(self, sessions, heavy):
+        self.path.write_text(json.dumps({"sessions": {"limit": sessions}, "heavy": {"limit": heavy}}))
+
+    def test_mac_limits_default_and_clamp(self):
+        with mock.patch.dict(os.environ, SCRUM_REGISTRY=str(Path(self.tmp.name) / "projects.json")):
+            os.environ.pop("SCRUM_MAC_LIMIT")
+            self.assertEqual(board.mac_limit_path(), Path(self.tmp.name) / "mac-limit.json", "beside projects.json")
+        self.assertEqual((board.session_limit(), board.heavy_limit()), (14, 2), "no file: today's numbers")
+        for text in ("{not json", "[1, 2]", '{"sessions": "five", "heavy": 3}', '{"sessions": {"limit": true}}',
+                     '{"sessions": {"limit": 0}, "heavy": {"limit": "3"}}'):
+            with self.subTest(text=text):
+                self.path.write_text(text)
+                self.assertEqual((board.session_limit(), board.heavy_limit()), (14, 2))
+        for stored, want in (((6, 3), (6, 3)), ((1, 9), (3, 4)), ((99, 1), (14, 1)), ((3, 4), (3, 4))):
+            with self.subTest(stored=stored):
+                self.store(*stored)
+                self.assertEqual((board.session_limit(), board.heavy_limit()), want)
+        self.path.unlink()
+        with mock.patch.object(board, "HEAVY_PER_MAC", 99):
+            self.assertEqual(board.heavy_limit(), 99)
+        self.store(5, 1)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SCRUM_MAC_LIMIT")
+            os.environ.pop("SCRUM_REGISTRY", None)
+            with mock.patch.object(board, "mac_limit_path", return_value=self.path):
+                self.assertEqual((board.mac_limits(), board.session_limit(), board.heavy_limit()), ({}, 14, 2),
+                                 "under unittest with no SCRUM_REGISTRY no file is read")
+
+    def test_gates_use_adaptive_limits(self):
+        self.store(5, 3)
+        self.live.return_value = 5
+        self.assertEqual(board.machine_ok(self.root), "5 sessions running (ceiling 5)")
+        self.live.return_value = 4
+        self.assertIsNone(board.machine_ok(self.root))
+        with mock.patch.object(board, "session_ages", return_value=[10 ** 6] * 4), \
+                mock.patch.object(board, "MAX_YOUNG_SESSIONS", 28):
+            self.assertEqual(board.ram_room(floor=0), 1, "one under the session limit of 5")
+            self.assertEqual(board.ram_room(floor=0, light=True), 1)
+            self.assertTrue(board.ram_room_reason().endswith(",sessions=4/5)"), board.ram_room_reason())
+        jobs = [{"id": f"00{i}-a", "stage": "build", "lane": "standard"} for i in (1, 2, 3)]
+        self.jobs(*jobs[:2])
+        self.assertIsNone(board.heavy_cap_reason(self.root), "2 heavy jobs under a heavy limit of 3")
+        self.jobs(*jobs)
+        self.assertEqual(board.heavy_cap_reason(self.root), "heavy_cap(3/3): 3 heavy jobs on this Mac (001-a, 002-a, 003-a)")
+        HeavyCapReadyTest.runall(self, {"id": "011-h"})
+        self.assertEqual(board.cmd_ready(self.root, "010-p")["ready"], ["011-h"], "cmd_ready claims a third heavy child")
+        self.store(14, 1)
+        self.assertTrue(board.heavy_cap_reason(self.root).startswith("heavy_cap(3/1):"))
+        self.live.return_value = 20
+        self.assertEqual(board.machine_ok(self.root), "20 sessions running (ceiling 14)")
 
 
 class ProjectNoteTest(unittest.TestCase):
@@ -20685,8 +23743,8 @@ class RewriteProjectMdTest(unittest.TestCase):
         self.assertEqual([p.name for p in self.root.iterdir() if p.name.endswith(".tmp")], [])
 
 
-class ShopLilguyRouteGuardTest(unittest.TestCase):
-    """Digest 113: a shop run (SCRUM_SHOP set) cannot set lane=fast or standard before B lilguy-fit has run."""
+class ShopSimpleRouteGuardTest(unittest.TestCase):
+    """Digest 113: a shop run (SCRUM_SHOP set) cannot set lane=fast or standard before B simple-fit has run."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -20704,26 +23762,26 @@ class ShopLilguyRouteGuardTest(unittest.TestCase):
         for lane in ("fast", "standard"):
             with self.assertRaises(SystemExit) as e:
                 board.cmd_set(self.root, self.id, [f"lane={lane}"])
-            self.assertEqual(str(e.exception), f"run B lilguy-fit {self.id} first (New job step 3 Lilguy route)")
+            self.assertEqual(str(e.exception), f"run B simple-fit {self.id} first (New job step 3 Simple scrum route)")
             self.assertIsNone(self.lane(self.id))
-        (self.root / "jobs" / self.id / "lilguy-fit.json").write_text('{"fit": false}')
+        (self.root / "jobs" / self.id / "simple-fit.json").write_text('{"fit": false}')
         board.cmd_set(self.root, self.id, ["lane=fast"])
         board.cmd_set(self.root, self.id, ["lane=standard"])
         self.assertEqual(self.lane(self.id), "standard")
 
-    def test_fit_true_refuses_fast_and_standard_until_lilguy_lane(self):
-        (self.root / "jobs" / self.id / "lilguy-fit.json").write_text('{"fit": true}')
+    def test_fit_true_refuses_fast_and_standard_until_simple_lane(self):
+        (self.root / "jobs" / self.id / "simple-fit.json").write_text('{"fit": true}')
         for lane in ("fast", "standard"):
             with self.assertRaises(SystemExit) as e:
                 board.cmd_set(self.root, self.id, [f"lane={lane}"])
-            self.assertIn("Lilguy lane", str(e.exception))
+            self.assertIn("Simple scrum lane", str(e.exception))
             self.assertIsNone(self.lane(self.id))
-        board.cmd_set(self.root, self.id, ["lane=lilguy"])
-        board.cmd_set(self.root, self.id, ["lane=fast"])  # a Lilguy-lane Promotion
+        board.cmd_set(self.root, self.id, ["lane=simple"])
+        board.cmd_set(self.root, self.id, ["lane=fast"])  # a Simple scrum-lane Promotion
         self.assertEqual(self.lane(self.id), "fast")
 
     def test_other_lanes_and_non_shop_runs_pass(self):
-        board.cmd_set(self.root, self.id, ["lane=lilguy"])
+        board.cmd_set(self.root, self.id, ["lane=simple"])
         board.cmd_set(self.root, self.id, ["lane=debug"])
         with mock.patch.dict(os.environ):
             os.environ.pop("SCRUM_SHOP")
@@ -20847,6 +23905,17 @@ class WriteJsonTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 board._write_json(self.path, {"new": 1})
         self.assertEqual(self.path.read_text(), "old\n")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
+
+    def test_write_text_atomic_and_removes_tmp_on_error(self):
+        board._write_text(self.path, "one\n")
+        board._write_text(self.path, "two\n")
+        self.assertEqual(self.path.read_text(), "two\n")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
+        with mock.patch.object(board.os, "replace", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                board._write_text(self.path, "three\n")
+        self.assertEqual(self.path.read_text(), "two\n")
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
 
 
@@ -21121,6 +24190,44 @@ class MainHealTest(unittest.TestCase):
     def dirty(self):
         return self.git("status", "--porcelain", "--untracked-files=no").stdout
 
+    def test_two_heals_one_minute_keep_both_patches(self):
+        """Job 2815: a second heal in the same minute never overwrites the first patch."""
+        fixed = mock.Mock(wraps=datetime)
+        fixed.now.return_value = datetime(2026, 1, 2, 3, 4, 5)
+        with mock.patch.object(board, "datetime", fixed):
+            (self.repo / "a.txt").write_text("two\n")
+            self.age("a.txt")
+            code1, out1 = self.heal()
+            (self.repo / "a.txt").write_text("three\n")
+            self.age("a.txt")
+            code2, out2 = self.heal()
+            self.assertEqual((code1, code2), (0, 0), (out1, out2))
+            att = self.root / "attachments"
+            first, second = att / "stray-20260102-0304-2758-x.patch", att / "stray-20260102-0304-2758-x-2.patch"
+            self.assertIn("+two", first.read_text())
+            self.assertIn("+three", second.read_text())
+            self.assertRegex(out1, r"^HEALED \S+stray-20260102-0304-2758-x\.patch ")
+            self.assertRegex(out2, r"^HEALED \S+stray-20260102-0304-2758-x-2\.patch ")
+            items = (self.root / "backlog.md").read_text()
+            self.assertIn("attachments/stray-20260102-0304-2758-x.patch:", items)
+            self.assertIn("attachments/stray-20260102-0304-2758-x-2.patch:", items)
+            # a third heal whose check fails removes only its own patch
+            before = (first.read_bytes(), second.read_bytes())
+            (self.repo / "a.txt").write_text("four\n")
+            self.age("a.txt")
+            real = board.subprocess.run
+
+            def run(cmd, *a, **k):
+                if "--check" in cmd and "-R" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"nope")
+                return real(cmd, *a, **k)
+
+            with mock.patch.object(board.subprocess, "run", run):
+                code3, out3 = self.heal()
+            self.assertEqual(code3, 1, out3)
+            self.assertFalse((att / "stray-20260102-0304-2758-x-3.patch").exists())
+            self.assertEqual((first.read_bytes(), second.read_bytes()), before)
+
     def test_stale_edit_heals(self):
         (self.repo / "a.txt").write_text("two\n")
         self.age("a.txt")
@@ -21133,7 +24240,7 @@ class MainHealTest(unittest.TestCase):
         self.assertEqual(self.dirty(), "")
         self.assertEqual(self.git("apply", "--check", str(patches[0])).returncode, 0)
         first = (self.root / "backlog.md").read_text().splitlines()[0]
-        for want in ("{p:5}", "Lane: lilguy", patches[0].name, "a.txt"):
+        for want in ("{p:5}", "Lane: simple", patches[0].name, "a.txt"):
             self.assertIn(want, first)
 
     def test_fresh_edit_waits(self):
@@ -21216,3 +24323,1073 @@ class MainHealTest(unittest.TestCase):
         self.assertFalse((self.root / "attachments").exists())
         self.assertEqual((self.root / "backlog.md").read_text(), "")
 
+
+
+class LegacyLilguyLaneTest(unittest.TestCase):
+    """Job 2976: data written before the rename (`lilguy`) still reads as Simple scrum, never as the task lane."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.id = board.cmd_new(self.root, "Tweak a label")
+        self.jd = self.root / "jobs" / self.id
+
+    def feature(self, text):
+        (self.jd / "feature.md").write_text(text)
+
+    def test_legacy_lane_maps_only_lilguy(self):
+        self.assertEqual(board.legacy_lane("lilguy"), "simple")
+        self.assertEqual(board.legacy_lane("task"), "task")
+        self.assertEqual(board.legacy_lane("fast"), "fast")
+        self.assertIsNone(board.legacy_lane(None))
+
+    def test_board_lane_lilguy_reads_as_simple(self):
+        job = {"id": self.id, "lane": "lilguy"}
+        self.assertEqual(board.job_lane(self.root, job), "simple")
+        self.assertTrue(board.simple_in_checkout(job))
+        self.assertTrue(board.light_job(self.root, job))
+        self.assertIsNone(board.merge_refusal(job))
+        self.assertFalse(board.no_pr_job(job))
+        self.assertTrue(board.shop_excluded(self.root, job, [job]))
+
+    def test_board_json_lilguy_job_reads_as_simple(self):
+        b = json.loads((self.root / "board.json").read_text())
+        b["jobs"][0]["lane"] = "lilguy"
+        (self.root / "board.json").write_text(json.dumps(b))
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["lane"], "simple")
+
+    def test_feature_header_lilguy_forms_read_as_simple(self):
+        for header in ("Lane: lilguy", "Lane: lilguy — mechanical", "Lane: lilguy — bug, cause pinned: x"):
+            with self.subTest(header=header):
+                self.feature(f"{header}\nTweak the label\n")
+                self.assertEqual(board.job_lane(self.root, {"id": self.id}), "simple")
+                self.assertEqual(board.header_value(self.jd / "feature.md", "Lane", board.LANES), "simple")
+                self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_feature_lilguy_qualifiers_keep_their_triggers(self):
+        rows = [(40, 0, "a.py")]
+        self.assertEqual(board._simple_trigger(rows, ["a.py"], "Lane: simple\n"), "diff over 30 added lines (40)")
+        self.assertIsNone(board._simple_trigger(rows, ["a.py"], "Lane: lilguy — mechanical\n"))
+        tests = [(40, 0, "tests/test_a.py"), (2, 0, "a.py")]
+        self.assertIsNone(board._simple_trigger(tests, ["a.py"], "Lane: lilguy — bug, cause pinned: x\n"))
+
+    def test_simple_fit_reads_lilguy_header_as_simple(self):
+        self.feature("Lane: lilguy\nTweak the dashboard label text\n")
+        self.assertEqual(board.cmd_simple_fit(self.root, self.id), {"fit": True, "why": "feature.md Lane: simple"})
+
+    def test_folder_with_only_lilguy_fit_json_reads_as_simple(self):
+        self.feature("Tweak the label\n")
+        (self.jd / "lilguy-fit.json").write_text(json.dumps({"fit": True, "why": "backlog item is 1 point"}))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+        self.assertEqual(board.fit_file(self.jd), self.jd / "lilguy-fit.json")
+        (self.jd / "simple-fit.json").write_text(json.dumps({"fit": False, "why": "feature.md Lane: standard"}))
+        self.assertEqual(board.fit_file(self.jd), self.jd / "simple-fit.json")
+        self.assertFalse(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_set_lane_lilguy_stores_simple(self):
+        board.cmd_set(self.root, self.id, ["lane=lilguy"])
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["lane"], "simple")
+        self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["lane"], "simple")
+
+    def test_ask_option_lilguy_id_still_accepted(self):
+        board.cmd_ask(self.root, self.id, "Run it?", [f"Run it=lilguy {self.id}", f"Drop it=abort {self.id}"],
+                      title="BUILDER_BLOCKED")
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["options"][0]["command"], f"lilguy {self.id}")
+
+    def test_cloud_pr_body_lilguy_lane_line(self):
+        self.assertEqual(board.CLOUD_LANE.search("- Scrum lane: lilguy\n")[1], "lilguy")
+        self.assertEqual(board.CLOUD_LANE.search("Scrum lane: simple\n")[1], "simple")
+
+    def test_cli_lilguy_fit_alias_matches_simple_fit(self):
+        (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] [1] Tweak a label → {self.id}\n")
+        self.feature("Tweak the dashboard label text\n")
+        new = run_board("--dir", str(self.root), "simple-fit", self.id)
+        old = run_board("--dir", str(self.root), "lilguy-fit", self.id)
+        self.assertEqual((old.returncode, json.loads(old.stdout)["fit"]), (0, True))
+        self.assertEqual(old.stdout, new.stdout)
+        self.assertEqual(json.loads((self.jd / "simple-fit.json").read_text())["why"], "backlog item is 1 point")
+        self.assertFalse((self.jd / "lilguy-fit.json").exists())
+
+    def test_shop_excluded_live_chat_job(self):
+        """Job 3290: an interview never goes to the shop or cloud, a quick job included, until its `## Q&A` is there."""
+        ask = "Ask Trevor each gap one at a time.\n"
+        self.feature(ask)
+        job = {"id": self.id}
+        with mock.patch.object(board, "quick_job", return_value=True):
+            self.assertTrue(board.shop_excluded(self.root, job, []))
+        with mock.patch.object(board, "shop_project_excluded", return_value=False):
+            self.assertEqual(board.main_only_reason(self.root, self.id), "it asks Trevor questions one at a time")
+        self.feature(ask + "\n## Q&A\n- Q: gap one\n  A: yes\n")
+        self.assertIsNone(board.shop_never(self.root, job, (self.jd / "feature.md").read_text()))
+        self.assertFalse(board.shop_excluded(self.root, job, []))
+
+    def test_shop_excluded_reads_a_pinned_lilguy_header(self):
+        self.feature("Tweak the label\nLane: lilguy\n\n## Notes\nbody\n")
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+
+    def test_shop_excluded_ignores_prose_lane_mention(self):  # job 3150
+        for text in ("Tweak the label\n\n## Notes\nLane: lilguy\n", "Tweak the label, the feature.md Lane: simple line\n"):
+            self.feature(text)
+            self.assertFalse(board.shop_excluded(self.root, {"id": self.id}, []), text)
+
+    def test_heavy_job_item_ignores_prose_lane_mention(self):  # job 3150
+        self.assertTrue(board.heavy_job(self.root, {"text": "Fix the feature.md Lane: simple line in board.py"}), "prose: no lane")
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: simple, fix the typo in a.md"}), "pinned")
+
+    def test_backlog_item_lane_lilguy_is_light(self):
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: lilguy, fix the typo in a.md"}))
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: lilguy — mechanical. rename x in a.md"}))
+        self.assertTrue(board.heavy_job(self.root, {"text": "Lane: standard, fix the typo in a.md"}), "control")
+
+    def test_shop_set_fast_reads_legacy_fit_file(self):
+        (self.jd / "lilguy-fit.json").write_text(json.dumps({"fit": True, "why": "backlog item is 1 point"}))
+        with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}), self.assertRaises(SystemExit) as e:
+            board.cmd_set(self.root, self.id, ["lane=fast"])
+        self.assertTrue(str(e.exception).startswith(f"simple-fit says fit: true for {self.id}"), str(e.exception))
+
+
+class TaskLaneTest(unittest.TestCase):
+    """Job 2976: the Lilguy lane (board lane `task`): one session does a non-code task, with no PR and nothing to resume."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.id = board.cmd_new(self.root, "Text Nick")
+        self.jd = self.root / "jobs" / self.id
+
+    def test_lanes_pin_task_and_simple(self):
+        for lane in ("simple", "task"):
+            self.assertIn(lane, board.LANES)
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        self.assertEqual(board.job_lane(self.root, {"id": self.id}), "task")
+
+    def test_task_job_has_no_pr_and_nothing_resumes_it(self):
+        job = {"id": self.id, "lane": "task", "stage": "spec"}
+        self.assertTrue(board.no_pr_job(job))
+        bare = {"id": self.id, "stage": "needs-human"}  # job 3107: no board lane, feature.md's header says Lane: task
+        self.assertFalse(board.no_pr_job(bare, self.root))
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        self.assertTrue(board.no_pr_job(bare, self.root))
+        self.assertFalse(board.no_pr_job(bare))
+        self.assertIsNone(board.merge_refusal(job))
+        self.assertFalse(board.simple_in_checkout(job))
+        self.assertEqual(board.merge_refusal({"id": self.id, "lane": "fast"}), board.NO_PR_REFUSAL)
+        stuck = {"id": self.id, "stage": "spec", "stalled": "2026-01-01T00:00:00Z"}  # job 3265: callers pass root too
+        self.assertTrue(board.resume_waits(stuck, {}))
+        self.assertFalse(board.resume_waits(stuck, {}, self.root))
+        self.assertEqual(board.resume_first([stuck]), 1)
+        self.assertEqual(board.resume_first([stuck], self.root), 0)
+
+    def test_set_lane_task_and_done_without_pr(self):
+        board.cmd_set(self.root, self.id, ["lane=task"])
+        board.cmd_set(self.root, self.id, ["stage=done"])
+        job = board.find(board.read_board(self.root), self.id)
+        self.assertEqual((job["lane"], job["stage"]), ("task", "done"))
+
+    def test_task_job_stays_home_even_when_held(self):
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        (self.jd / "queue-gates.txt").write_text("cpu_load(95%)\n")
+        (self.jd / board.CURRENT_GATES).write_text(json.dumps({"cpu_load": {"at": 1.0, "held": 99999}}))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id}, []))
+        self.assertTrue(board.shop_excluded(self.root, {"id": self.id, "lane": "task"}, []))
+        (self.jd / "feature.md").write_text("Lane: simple\nFix a typo\n")
+        self.assertFalse(board.shop_excluded(self.root, {"id": self.id}, []), "control: a long-held simple job may go")
+
+    def test_cloud_claim_skips_task_item(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Lane: task. text Nick that the order is ready\n- [ ] Free\n")
+        (self.root / "backlog-specs").mkdir()
+        for text, f in (("Lane: task. text Nick that the order is ready", "n.py"), ("Free", "f.py")):
+            (self.root / "backlog-specs" / (hashlib.sha1(text.encode()).hexdigest()[:12] + ".md")).write_text(
+                f"## Likely files\n- `{f}`\n")
+        out = board.cmd_cloud_claim(self.root, 5)
+        self.assertEqual([c["feature"] for c in out["claimed"]], ["Free"])
+        self.assertTrue((self.root / "backlog.md").read_text().startswith(
+            "# Backlog\n- [ ] Lane: task. text Nick that the order is ready\n"))
+
+    def test_task_job_and_item_are_light(self):
+        self.assertTrue(board.light_job(self.root, {"id": self.id, "lane": "task"}))
+        self.assertFalse(board.heavy_job(self.root, {"text": "Lane: task. text Nick that the order is ready"}))
+
+    def test_cloud_claim_skips_item_whose_spec_pins_task(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Text Nick that the order is ready\n- [ ] Free\n")
+        (self.root / "backlog-specs").mkdir()
+        for text, head in (("Text Nick that the order is ready", "Lane: task\n"), ("Free", "")):
+            (self.root / "backlog-specs" / (hashlib.sha1(text.encode()).hexdigest()[:12] + ".md")).write_text(
+                f"# {text}\n{head}\n## Likely files\n- `{text[0].lower()}.py`\n")
+        self.assertEqual([c["feature"] for c in board.cmd_cloud_claim(self.root, 5)["claimed"]], ["Free"])
+
+    def test_start_of_a_task_job_gets_the_task_prompt(self):
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        prompt = board.simple_prompt(self.root, board.find(board.read_board(self.root), self.id))
+        self.assertIn(str(board.LANE_DIR / "task.md"), prompt)
+        self.assertIn(f"Lilguy lane session for /trevskills-scrum start {self.id}", prompt)
+        self.assertNotIn("simple.md", prompt)
+        self.assertNotIn("simple-fit", prompt)
+
+
+class ApprovalCheckTest(unittest.TestCase):
+    """Job 2983: approval-check reads jobs/<id>/approval.json, which serve.py writes from scrum_add's approved_by_trevor."""
+
+    DRAFT = "0123456789abcdef"
+    WORDS = "Your order is ready for pickup."
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.job = "419-text-nick"
+        (self.root / "jobs" / self.job).mkdir(parents=True)
+        self.drafts = self.root / "drafts"
+        self.drafts.mkdir()
+        patch = mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": str(self.drafts)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.draft()
+
+    def draft(self, **over):
+        record = {"person": "Nick Poma", "channel": "text", "text": self.WORDS, "created": time.time(), "sent": None,
+                  **over}
+        (self.drafts / f"{self.DRAFT}.json").write_text(json.dumps(record))
+
+    def store(self, raw):
+        (self.root / "jobs" / self.job / "approval.json").write_text(raw)
+
+    def approve(self, **over):
+        self.store(json.dumps({"draft_id": self.DRAFT, "person": "Nick Poma", "channel": "text", "message": self.WORDS,
+                               "approved_by": "trevor", "at": "2026-12-21T10:00:00+00:00", **over}))
+
+    def cli(self, to, message):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "approval-check", self.job, "--to", to, "--message", message])
+        return json.loads(buf.getvalue())
+
+    def test_approval_check_exact_match_only(self):
+        self.approve()
+        ok = {"approved": True, "reason": "matches the approval", "draft_id": self.DRAFT, "person": "Nick Poma",
+              "channel": "text", "message": self.WORDS}
+        self.assertEqual(self.cli("  Nick Poma ", "Your order is ready  for pickup.\n"), ok)
+        self.assertTrue(board.cmd_approval_check(self.root, self.job, "Nick\tPoma", " Your  order is\nready for pickup. ")["approved"])
+        for to, message in (("Nick Poma", "Your order is ready for collection."), ("Nick Pomas", self.WORDS),
+                            ("nick poma", self.WORDS), ("Nick Poma", "your order is ready for pickup."),
+                            ("", self.WORDS), ("Nick Poma", "  ")):
+            with self.subTest(to=to, message=message):
+                out = self.cli(to, message)
+                self.assertIs(out["approved"], False)
+                self.assertTrue(out["reason"].strip())
+        self.assertIn("recipient", self.cli("Nick Pomas", self.WORDS)["reason"])
+        self.assertIn("message", self.cli("Nick Poma", "Your order is ready.")["reason"])
+
+    def test_approval_check_rereads_draft(self):
+        args = ("Nick Poma", self.WORDS)
+        self.approve()
+        self.assertTrue(self.cli(*args)["approved"])
+        for why, over in (("already sent", {"sent": time.time()}), ("60 minutes", {"created": time.time() - 3601}),
+                          ("words", {"text": "Something else now."}), ("person", {"person": "Nick Pomas"}),
+                          ("channel", {"channel": "gmail"})):
+            with self.subTest(why):
+                self.draft(**over)
+                out = self.cli(*args)
+                self.assertEqual(set(out), {"approved", "reason"})
+                self.assertIs(out["approved"], False)
+                self.assertIn(why, out["reason"])
+        (self.drafts / f"{self.DRAFT}.json").unlink()
+        self.assertIn("no draft", self.cli(*args)["reason"])
+        self.draft()
+        self.store(json.dumps({"recipient": "Nick Poma", "message": self.WORDS}))  # the shape before drafts
+        out = self.cli(*args)
+        self.assertIs(out["approved"], False)
+        self.assertIn("no Message Helper draft", out["reason"])
+
+    def test_approval_check_missing_or_malformed(self):
+        args = ("Nick Poma", "Your order is ready.")
+        out = self.cli(*args)
+        self.assertEqual(out["approved"], False)
+        self.assertIn("no approval", out["reason"])
+        for raw in ("", "{not json", "[]", '"Nick Poma"', '{"person": "Nick Poma"}',
+                    '{"draft_id": "%s", "person": "Nick Poma", "channel": "text"}' % self.DRAFT,
+                    '{"draft_id": "%s", "person": 3, "channel": "text", "message": "Your order is ready."}' % self.DRAFT,
+                    '\xff'):
+            with self.subTest(raw=raw):
+                self.store(raw)
+                out = self.cli(*args)
+                self.assertIs(out["approved"], False)
+                self.assertTrue(out["reason"].strip())
+        (self.root / "jobs" / self.job / "approval.json").write_bytes(b"\xff\xfe{")
+        self.assertIs(board.cmd_approval_check(self.root, self.job, *args)["approved"], False)
+        (self.root / "approval.json").write_text(json.dumps({"person": args[0], "message": args[1]}))  # outside any job folder
+        self.assertEqual(board.cmd_approval_check(self.root, "..", *args), {"approved": False, "reason": "bad job id '..'"})
+
+
+class ForLaterSendsTest(unittest.TestCase):
+    """Job 3143: a For later task job's Approve records the words its ask snapshotted from pending-send.json."""
+
+    SENDS = [{"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+             {"recipient": "Callie", "message": "Happy New Year, Callie."}]
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()) / "scrum"
+        self.addCleanup(shutil.rmtree, self.root.parent, True)
+        self.root.mkdir()
+        patch = mock.patch.object(board, "play")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def job(self, lane="task", header="For later: yes\n"):
+        jid = board.cmd_new(self.root, "new year texts")
+        d = self.root / "jobs" / jid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "feature.md").write_text(f"New year texts\n{header}\n## Request\nSend them.\n")
+        data = json.loads((self.root / "board.json").read_text())
+        next(j for j in data["jobs"] if j["id"] == jid)["lane"] = lane
+        (self.root / "board.json").write_text(json.dumps(data))
+        return jid
+
+    def pending(self, jid, sends=SENDS, raw=None):
+        path = self.root / "jobs" / jid / "pending-send.json"
+        path.write_bytes(json.dumps(sends).encode() if raw is None else raw)
+        return path
+
+    def ask(self, jid, first=None):
+        return board.cmd_ask(self.root, jid, "Drafts are ready. Send them?",
+                             [first or f"Approve=approve {jid}", f"Remove this job=abort {jid} --cascade"],
+                             title="BUILDER_BLOCKED")
+
+    def lines(self, jid):
+        log = self.root / "questions.log"
+        text = log.read_text() if log.exists() else ""
+        return [q for q in map(json.loads, text.splitlines()) if q["job"] == jid]
+
+    def test_ask_snapshots_pending_sends(self):
+        jid = self.job()
+        self.pending(jid)
+        self.ask(jid)
+        self.assertEqual(self.lines(jid)[-1]["sends"], [
+            {"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+            {"recipient": "Callie", "message": "Happy New Year, Callie."}])
+        for why, kw, option, write in (("other lane", {"lane": "standard"}, None, True),
+                                       ("no For later line", {"header": ""}, None, True),
+                                       ("For later: no", {"header": "For later: no\n"}, None, True),
+                                       ("no approve option", {}, "Carry on=resume {}", True),
+                                       ("approves another job", {}, "Approve=approve 999-other", True),
+                                       ("no file", {}, None, False)):
+            with self.subTest(why):
+                jid = self.job(**kw)
+                if write:
+                    self.pending(jid)
+                self.ask(jid, option and option.format(jid))
+                self.assertNotIn("sends", self.lines(jid)[-1])
+
+    def test_ask_refuses_malformed_pending_sends(self):
+        good = {"recipient": "Nick Poma", "message": "Hi."}
+        cases = {"not JSON": b"{nope", "not UTF-8": b"\xff\xfe[", "an object": json.dumps(good).encode(),
+                 "a string": b'"hi"', "empty list": b"[]", "entry not an object": b'["hi"]',
+                 "no recipient": b'[{"message": "Hi."}]', "blank recipient": b'[{"recipient": " ", "message": "Hi."}]',
+                 "no message": b'[{"recipient": "Nick Poma"}]', "blank message": b'[{"recipient": "Nick Poma", "message": ""}]',
+                 "message not a string": b'[{"recipient": "Nick Poma", "message": 3}]',
+                 "one bad entry after a good one": json.dumps([good, {"recipient": "Callie"}]).encode(),
+                 "unreadable": None}
+        jid = self.job()
+        before = (self.root / "board.json").read_text()
+        for why, raw in cases.items():
+            with self.subTest(why):
+                path = self.root / "jobs" / jid / "pending-send.json"
+                if raw is None:
+                    path.unlink()
+                    path.mkdir()
+                else:
+                    self.pending(jid, raw=raw)
+                with self.assertRaises(SystemExit) as caught:
+                    self.ask(jid)
+                self.assertIn("pending-send.json", str(caught.exception))
+                self.assertEqual((self.root / "board.json").read_text(), before)
+                self.assertEqual(self.lines(jid), [])
+
+    def record(self, jid):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "approve-sends", jid])
+        return json.loads(buf.getvalue())
+
+    def approval(self, jid):
+        return json.loads((self.root / "jobs" / jid / "approval.json").read_text())
+
+    def test_approve_sends_records_the_asked_words(self):
+        jid = self.job()
+        self.pending(jid)
+        self.ask(jid)
+        self.pending(jid, [{"recipient": "Mallory", "message": "Edited after the ask."}])
+        board.cmd_answer(self.root, jid, "a")
+        other = self.job()  # another job asks later: its ask is never read as this one's
+        self.pending(other, [{"recipient": "Mallory", "message": "Not yours."}])
+        self.ask(other)
+        with mock.patch.object(board, "now", return_value="2026-12-26T10:00:00+00:00"):
+            out = self.record(jid)
+        self.assertEqual(out["recorded"], 2)
+        self.assertTrue(out["reason"].strip())
+        self.assertEqual(self.approval(jid), {"sends": [
+            {"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+            {"recipient": "Callie", "message": "Happy New Year, Callie."}],
+            "approved_by": "trevor", "at": "2026-12-26T10:00:00+00:00"})
+        self.assertEqual(list((self.root / "jobs" / jid).glob("*.tmp")), [])
+        self.pending(jid, [{"recipient": "Mayela", "message": "Second ask."}])  # sent back, asked again
+        self.ask(jid)
+        self.assertEqual(self.record(jid)["recorded"], 1)
+        self.assertEqual(self.approval(jid)["sends"], [{"recipient": "Mayela", "message": "Second ask."}])
+
+    def test_approve_sends_records_nothing(self):
+        def parked(write=True):
+            jid = self.job()
+            if write:
+                self.pending(jid)
+            self.ask(jid)
+            return jid
+
+        def log(jid, **entry):
+            with board.locked_board(self.root):
+                board.questions_log(self.root, {"job": jid, **entry})
+
+        def lane_changed():
+            jid = parked()
+            data = json.loads((self.root / "board.json").read_text())
+            next(j for j in data["jobs"] if j["id"] == jid)["lane"] = "standard"
+            (self.root / "board.json").write_text(json.dumps(data))
+            return jid
+
+        def header_gone():
+            jid = parked()
+            (self.root / "jobs" / jid / "feature.md").write_text("New year texts\n\n## Request\nSend them.\n")
+            return jid
+
+        def never_asked():
+            jid = self.job()
+            self.pending(jid)
+            return jid
+
+        def asked_again_without_sends():
+            jid = parked()
+            (self.root / "jobs" / jid / "pending-send.json").unlink()
+            self.ask(jid)
+            return jid
+
+        def no_approve_option():
+            jid = parked()
+            log(jid, options=[{"key": "a", "command": f"resume {jid}"}], sends=self.SENDS)
+            return jid
+
+        def picked(**entry):
+            jid = parked()
+            log(jid, pick="Approve", **entry)
+            return jid
+
+        cases = {"lane not task": lane_changed, "no For later line": header_gone, "never asked": never_asked,
+                 "latest ask has no sends": asked_again_without_sends, "latest ask has no approve": no_approve_option,
+                 "picked by auto-answer": lambda: picked(by="auto-answer"), "auto pick": lambda: picked(auto=True)}
+        old = '{"sends": [{"recipient": "Old", "message": "Old words."}]}'
+        for why, make in cases.items():
+            with self.subTest(why):
+                jid = make()
+                (self.root / "jobs" / jid / "approval.json").write_text(old)
+                out = self.record(jid)
+                self.assertEqual(out["recorded"], 0)
+                self.assertTrue(out["reason"].strip())
+                self.assertEqual((self.root / "jobs" / jid / "approval.json").read_text(), old)
+        for jid in ("..", "no good", "999-unknown"):
+            with self.subTest(jid=jid):
+                self.assertEqual(self.record(jid)["recorded"], 0)
+                self.assertFalse((self.root / "jobs" / jid / "approval.json").exists())
+        jid = picked(by="auto-answer")  # an auto pick on an older ask does not spoil the next ask
+        self.ask(jid)
+        self.assertEqual(self.record(jid)["recorded"], 2)
+
+class ApprovalCheckSendsTest(unittest.TestCase):
+    """Job 3143: approval-check over approve-sends' `sends` list, where each entry approves only its own pair."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.job = "486-new-year-texts"
+        (self.root / "jobs" / self.job).mkdir(parents=True)
+
+    def store(self, sends):
+        (self.root / "jobs" / self.job / "approval.json").write_text(
+            json.dumps({"sends": sends, "approved_by": "trevor", "at": "2026-12-26T10:00:00+00:00"}))
+
+    def check(self, to, message):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "approval-check", self.job, "--to", to, "--message", message])
+        return json.loads(buf.getvalue())
+
+    def test_approval_check_sends_list(self):
+        self.store([{"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+                    {"recipient": "Callie", "message": "Happy New Year, Callie."}])
+        ok = {"approved": True, "reason": "matches the approval"}
+        self.assertEqual(self.check("  Nick  Poma ", "Happy New\nYear, Nick. "), ok)
+        self.assertEqual(self.check("Callie", "Happy New Year, Callie."), ok)
+        for to, message in (("Nick Poma", "Happy New Year, Callie."), ("Callie", "Happy New Year, Nick."),
+                            ("callie", "Happy New Year, Callie."), ("Callie", "happy new year, Callie."),
+                            ("Mayela", "Happy New Year, Callie."), ("", "")):
+            with self.subTest(to=to, message=message):
+                out = self.check(to, message)
+                self.assertIs(out["approved"], False)
+                self.assertTrue(out["reason"].strip())
+        good = {"recipient": "Callie", "message": "Hi."}
+        for sends in (None, 3, "Callie Hi.", good, [], ["Callie"], [None], [{"recipient": "Callie"}],
+                      [{"recipient": 3, "message": "Hi."}], [{"recipient": "Callie", "message": ["Hi."]}],
+                      [good, {"recipient": "Nick Poma", "message": " "}]):
+            with self.subTest(sends=sends):
+                self.store(sends)
+                out = self.check("Callie", "Hi.")
+                self.assertIs(out["approved"], False)
+                self.assertIn("sends", out["reason"])
+
+
+class ApprovalAuditTest(unittest.TestCase):
+    """Job 3130: approval-audit checks every filed send approval against its Message Helper draft."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        (self.repo / "scrum" / "jobs").mkdir(parents=True)
+        self.drafts = self.tmp / "drafts"
+        self.drafts.mkdir()
+        registry = self.tmp / "projects.json"
+        registry.write_text(json.dumps([str(self.repo)]))
+        patch = mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": str(self.drafts), "SCRUM_REGISTRY": str(registry)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def job(self, name, at="2026-12-24T10:00:00+00:00", **over):
+        folder = self.repo / "scrum" / "jobs" / name
+        folder.mkdir()
+        record = {"draft_id": "0123456789abcdef", "person": "Nick Poma", "channel": "text", "message": "Ready for pickup.",
+                  "approved_by": "trevor", "at": at, **over}
+        (folder / "approval.json").write_text(json.dumps({k: v for k, v in record.items() if v is not None}))
+
+    def audit(self, since="2026-12-23"):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                board.main(["approval-audit", "--since", since])
+                code = 0
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue() + err.getvalue()
+
+    def test_approval_audit_exit_codes(self):
+        draft = {"person": "Nick Poma", "channel": "text", "text": "Ready for pickup.", "created": 1.0, "sent": 2.0}
+        (self.drafts / "0123456789abcdef.json").write_text(json.dumps(draft))
+        self.assertEqual(self.audit()[0], 75)  # none yet
+        self.job("100-old", at="2026-12-22T10:00:00+00:00", draft_id=None)  # before --since
+        self.assertEqual(self.audit()[0], 75)
+        self.job("101-ok", message="Ready  for pickup.")  # a sent, expired draft still counts
+        before = sorted((str(f), f.read_bytes()) for f in self.tmp.rglob("*") if f.is_file())
+        self.assertEqual(self.audit()[0], 0)
+        self.assertEqual(sorted((str(f), f.read_bytes()) for f in self.tmp.rglob("*") if f.is_file()), before)
+        for name, over in (("102-nodraft", {"draft_id": None}), ("103-words", {"message": "Words the chat wrote."}),
+                           ("104-person", {"person": "Mike"}), ("105-channel", {"channel": "gmail"}),
+                           ("106-gone", {"draft_id": "4444444444444444"})):
+            with self.subTest(name):
+                self.job(name, **over)
+                code, said = self.audit()
+                self.assertEqual(code, 1)
+                self.assertIn(name, said)
+                self.assertNotIn("101-ok", said)
+                shutil.rmtree(self.repo / "scrum" / "jobs" / name)
+        self.assertEqual(self.audit("2026-12-25")[0], 75)
+
+    def test_approval_audit_skips_an_approve_sends_file(self):
+        """Job 3143: approve-sends' file has no draft to compare; it is neither a finding nor a counted approval."""
+        folder = self.repo / "scrum" / "jobs" / "108-for-later"
+        folder.mkdir()
+        (folder / "approval.json").write_text(json.dumps({"sends": [{"recipient": "Callie", "message": "Hi."}],
+                                                          "approved_by": "trevor", "at": "2026-12-24T10:00:00+00:00"}))
+        code, said = self.audit()
+        self.assertEqual(code, 75, said)
+        self.assertNotIn("108-for-later", said)
+
+    def test_approval_audit_dates_are_local(self):
+        """messageManager 487 was filed the evening of 12-22 Pacific, stamped 12-23 UTC: it predates a 12-23 audit.
+        A child process takes TZ at start: the shop Mac's Python has no time.tzset (job 3204)."""
+        self.job("487-evening", at="2026-12-23T04:06:18+00:00", draft_id=None)
+        for since, code in (("2026-12-23", 75), ("2026-12-22", 1)):
+            run = subprocess.run([sys.executable, board.__file__, "approval-audit", "--since", since],
+                                 env={**os.environ, "TZ": "America/Los_Angeles"}, capture_output=True, text=True)
+            self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+
+
+class ChatOnlyTest(unittest.TestCase):
+    """Job 3014: a `Lane: task` text that reads Messages or Gmail goes to a Claude chat."""
+
+    def test_read_tasks_refused(self):
+        for text in ("Lane: task. run the skill /trevskills-owa-message-check urgent, send nothing, report the top messages",
+                     "Lane: task. read my unread Gmail and summarize it",
+                     "Lane: task. scan the inbox\nthen text Nick that it is done"):
+            why = board.chat_only_reason(text)
+            self.assertIn("Claude chat", why or "", text)
+            self.assertIn("not as a background job", why)
+
+    def test_send_led_read_refused(self):
+        for text in ("Lane: task. email Dana a summary after you read my Gmail",
+                     "Lane: task. text Nick what is in my inbox after you check the inbox",
+                     "Lane: task. tell Dana the summary once you scan my Messages"):
+            self.assertIn("Claude chat", board.chat_only_reason(text) or "", text)
+
+    def test_send_and_non_task_allowed(self):
+        for text in ("Lane: task. text Nick Poma that the quote is ready",
+                     "Lane: task. add a dark mode toggle",
+                     "Lane: task. text Nick to check the quote",
+                     "Lane: task. email Dana to confirm and show the invoice",
+                     "Lane: task. text Nick to find me at 5",
+                     "Lane: task. read the docs. text Nick that it is done",
+                     "Lane: fast. summarize the Gmail threads the sync code reads",
+                     "summarize the Gmail threads the sync code reads", ""):
+            self.assertIsNone(board.chat_only_reason(text), text)
+
+
+class FeatureLaneClauseTest(unittest.TestCase):
+    """Job 3135: only a `Lane:` clause of its own pins a header line, never a mention inside a sentence."""
+
+    @staticmethod
+    def lanes(text):
+        """The `Lane:` header lines feature_text adds to text."""
+        return [ln for ln in board.feature_text(text).splitlines()
+                if ln.startswith("Lane:") and ln not in text.splitlines()]
+
+    def test_prose_mention_pins_nothing(self):
+        for item in ("Board reads the feature.md Lane: task line, not only the board lane.",
+                     "A lane mentioned mid-sentence (Lane: task in prose) is not a pin.",
+                     "It was pinned Lane: simple, then ran elsewhere."):
+            self.assertEqual(board.feature_text(item), item + "\n", item)
+
+    def test_prose_never_overrides_real_clause(self):
+        for item in ("Read the Lane: task line in board.py. Lane: fast.",
+                     "Lane: fast. Then read the Lane: task line in board.py."):
+            self.assertEqual(self.lanes(item + "\nmore"), ["Lane: fast"], item)
+
+    def test_clause_starting_a_line_or_sentence_pins(self):
+        for item, line in (("Lane: task. text Nick", "Lane: task"),
+                           ("Fix it. Lane: debug, re-report of job 583", "Lane: debug"),
+                           ("Fix it! Lane: fast, then more", "Lane: fast"),
+                           ("Is it? Lane: fast, then more", "Lane: fast"),
+                           ("Fix it; Lane: fast, then more", "Lane: fast"),
+                           ("Critical: Lane: fast. Fix it.", "Lane: fast")):
+            self.assertEqual(self.lanes(item), [line], item)
+        out = board.feature_text("Title\n\n## Notes\nLane: debug\n")
+        self.assertEqual(out.splitlines()[:2], ["Title", "Lane: debug"])
+
+    def test_trailing_clause_pins(self):
+        for item, line in (("Sort checks Lane: standard. Runs on: main.", "Lane: standard"),
+                           ("Never a fixed sleep (from 2634) Lane: lilguy Points: 1", "Lane: lilguy"),
+                           ("Sort checks Lane: fast", "Lane: fast"),
+                           ("Sort checks Lane: simple \u2014 mechanical rename. Complex: no \u2014 one file. (from 1-a)",
+                            "Lane: simple \u2014 mechanical rename"),
+                           ("Sort checks Lane: simple \u2014 bug, cause pinned: e.py keeps old gates (from 1-a)",
+                            "Lane: simple \u2014 bug, cause pinned: e.py keeps old gates"),
+                           ("Sort checks Lane: debug (merged: digest 3 (from 2-b); more) (via phone chat)", "Lane: debug"),
+                           ("Sort checks Lane: simple \u2014 rename (merged: digest 3. more)", "Lane: simple \u2014 rename")):
+            self.assertEqual(self.lanes(item), [line], item)
+        for item in ("Sort checks Lane: standard. Then rename it.",
+                     "Sort the Lane: simple \u2014 mechanical kind. Then rename it.",
+                     "Sort checks Lane: fast (feature.md) reads it.",
+                     "Sort checks Lane: fast \u2014 x Complex: no and then rename.",
+                     "Sort the Lane: simple \u2014 kind\nThen rename it"):
+            self.assertEqual(self.lanes(item), [], item)
+
+
+class SyncLaneHealTest(unittest.TestCase):
+    """Job 3135: cmd_sync fills a missing board `lane` (a cloud PR body with no `Scrum lane:` line, jobs 2428, 3084)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+
+    def job(self, feature="Do it\n", promoted=None):
+        job_id = board.cmd_new(self.root, "Cloud thing")
+        d = self.root / "jobs" / job_id
+        (d / "feature.md").write_text(feature)
+        if promoted is not None:
+            (d / "promoted.md").write_bytes(promoted if isinstance(promoted, bytes) else promoted.encode())
+        return job_id
+
+    def synced_lane(self, job_id):
+        board.cmd_sync(self.root, job_id)
+        return board.find(board.read_board(self.root), job_id).get("lane")
+
+    def test_promoted_md_sets_lane(self):
+        feature = "Do it\nLane: simple\n"
+        fast = self.job(feature, "Promoted to fast: more than 30 added lines\n")
+        self.assertEqual(self.synced_lane(fast), "fast")
+        twice = self.job(feature, "Promoted to fast: binary file\nPromoted to standard: sensitive path\n")
+        self.assertEqual(self.synced_lane(twice), "standard")
+
+    def test_header_lane_fills_missing_lane(self):
+        for promoted in (None, "Kept in simple lane: line count\n", b"\xff\xfe"):
+            self.assertEqual(self.synced_lane(self.job("Do it\nLane: lilguy\n", promoted)), "simple", promoted)
+        job_id = self.job()
+        (self.root / "jobs" / job_id / "promoted.md").mkdir()  # unreadable
+        (self.root / "jobs" / job_id / "spec.md").write_text("# Spec\nLane: debug\n")
+        self.assertEqual(self.synced_lane(job_id), "debug")
+
+    def test_no_header_leaves_lane_unset(self):
+        job_id = self.job()
+        board.cmd_sync(self.root, job_id)
+        self.assertNotIn("lane", board.find(board.read_board(self.root), job_id))
+
+    def test_set_lane_is_left_unchanged(self):
+        job_id = self.job("Do it\nLane: simple\n", "Promoted to standard: sensitive path\n")
+        board.cmd_set(self.root, job_id, ["lane=debug"])
+        self.assertEqual(self.synced_lane(job_id), "debug")
+        healed = self.job("Do it\nLane: fast\n")
+        self.assertEqual(self.synced_lane(healed), "fast")
+        (self.root / "jobs" / healed / "promoted.md").write_text("Promoted to standard: later\n")
+        self.assertEqual(self.synced_lane(healed), "fast")
+
+
+class ConfirmTagTest(unittest.TestCase):
+    """Job 3087: a `{confirm: <question> | <safe choice> | <other>}` tag on a backlog line, a job's feature.md or
+    project.md raises one CONFIRM needs-human card per question, lets work go on, and its answer fills every place."""
+
+    LINE = "- [ ] Order spatulas {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo | none} {by:t}"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.root.mkdir()
+        no_claude_pid(self)
+
+    def backlog(self, *lines):
+        (self.root / "backlog.md").write_text("# Backlog\n\n" + "\n".join(lines) + "\n")
+
+    def test_marker_round_trip(self):
+        plain = "- [ ] Plain item {#cd34} {by:t}"
+        self.backlog(self.LINE, plain)
+        _, items = board.read_backlog(self.root)
+        tagged, other = items
+        self.assertEqual(tagged["confirm"], ["Which spatulas do we own? | the 3 in the photo | none"])
+        self.assertEqual(tagged["text"], "Order spatulas")
+        self.assertEqual((tagged["id"], tagged["by"]), ("ab12", "t"))
+        self.assertEqual(board.format_item(tagged), self.LINE)
+        self.assertEqual(other["confirm"], [])
+        self.assertEqual(board.format_item(other), plain)
+
+    def feature(self, job_id, text):
+        d = self.root / "jobs" / job_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "feature.md").write_text(text)
+
+    def cards(self):
+        return [j for j in board.read_board(self.root)["jobs"] if j.get("stopTitle") == "CONFIRM"]
+
+    def stop_md(self, job_id):
+        return (self.root / "jobs" / job_id / "stop.md").read_text()
+
+    def test_unknown_product_makes_one_card(self):
+        self.backlog(self.LINE)
+        self.feature("050-order-spatulas", "Order spatulas.\nWe own {confirm:  which SPATULAS   do we own? | the 3 in the photo | none}.\n")
+        out = board.cmd_confirm_scan(self.root)
+        cards = self.cards()
+        self.assertEqual(len(cards), 1)
+        card = cards[0]
+        self.assertEqual(out, {"new": [card["id"]], "updated": []})
+        self.assertEqual(card["title"], "Confirm: Which spatulas do we own?")
+        self.assertEqual((card["stage"], card["stopTitle"]), ("needs-human", "CONFIRM"))
+        self.assertEqual(card["files"], ["stop.md"])  # the dashboard's stop.md tab
+        stop = self.stop_md(card["id"])
+        self.assertIn("- backlog.md {#ab12}", stop)
+        self.assertIn("- jobs/050-order-spatulas/feature.md", stop)
+        before = board.read_board(self.root)["jobs"]
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": []})
+        self.assertEqual(board.read_board(self.root)["jobs"], before)  # nothing new, nothing rewritten
+        (self.root / "project.md").write_text("# Project\n- Kitchen: {confirm: Which spatulas do we own?}\n")
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": [card["id"]]})
+        self.assertEqual(len(self.cards()), 1)
+        self.assertIn("- project.md", self.stop_md(card["id"]))
+        self.assertEqual(self.cards()[0]["confirm"]["places"],
+                         ["backlog.md {#ab12}", "jobs/050-order-spatulas/feature.md", "project.md"])
+
+    def test_scan_tells_questions_and_closed_cards_apart(self):
+        self.backlog(self.LINE, "- [ ] Order spoons {#ef56} {confirm: Which spoons do we own?}")
+        board.cmd_confirm_scan(self.root)
+        self.assertEqual(sorted(c["title"] for c in self.cards()),
+                         ["Confirm: Which spatulas do we own?", "Confirm: Which spoons do we own?"])
+        first = next(c for c in self.cards() if c["title"].endswith("spatulas do we own?"))
+        with board.locked_board(self.root) as b:  # a card Trevor removed by hand no longer holds its question
+            board.find(b, first["id"]).update(stage="aborted")
+        out = board.cmd_confirm_scan(self.root)
+        self.assertEqual(len(out["new"]), 1)
+        self.assertNotEqual(out["new"][0], first["id"])
+
+    def test_card_choices_and_recommend(self):
+        self.backlog(self.LINE, "- [ ] Paint the sign {#gh78} {confirm: What colour is the sign?}",
+                     "- [ ] Buy pans {#ij90} {confirm: Which pans? | small | medium | large | huge}")
+        long_q = " ".join(f"word{n}" for n in range(50)) + "?"
+        (self.root / "project.md").write_text(f"# Project\n- Note: {{confirm: {long_q} | yes | no}}\n")
+        board.cmd_confirm_scan(self.root)
+        by_title = {c["title"]: c for c in self.cards()}
+        spat = by_title["Confirm: Which spatulas do we own?"]
+        self.assertEqual([o["label"] for o in spat["options"]], ["the 3 in the photo", "none", "Type my own answer"])
+        self.assertEqual(spat["recommend"]["key"], "a")
+        self.assertEqual(spat["confirm"]["answers"], {"a": "the 3 in the photo", "b": "none", "c": None})
+        bare = by_title["Confirm: What colour is the sign?"]
+        self.assertEqual([o["label"] for o in bare["options"]], ["Keep the safe option", "Type my own answer"])
+        self.assertEqual(bare["recommend"]["key"], "a")
+        pans = by_title["Confirm: Which pans?"]
+        self.assertEqual([o["label"] for o in pans["options"]], ["small", "medium", "large"])  # no room for a typed answer
+        self.assertIn("- huge", self.stop_md(pans["id"]))  # the 4th choice is still listed, and a typed note can pick it
+        for card in self.cards():
+            self.assertLessEqual(len(card["question"].split()), 40, card["question"])
+        long_card = next(c for c in self.cards() if c["title"].startswith("Confirm: word0"))
+        self.assertIn(long_q, self.stop_md(long_card["id"]))
+
+    def small_lines(self, n):
+        return [f"- [ ] Buy item {i} {{#a{i}b{i}}} {{confirm: Which item {i}? | safe {i} | other {i}}}" for i in range(n)]
+
+    def test_small_questions_share_one_card(self):
+        """Job 3088: three small questions are one stop, not three; two stay separate cards."""
+        self.backlog(*self.small_lines(2))
+        self.assertEqual(len(board.cmd_confirm_scan(self.root)["new"]), 2)
+        self.backlog(*self.small_lines(3), "- [ ] Paint {#zz99} {confirm: What colour?}")  # no safe choice: its own card
+        for c in self.cards():
+            with board.locked_board(self.root) as b:
+                board.find(b, c["id"]).update(stage="aborted")
+        out = board.cmd_confirm_scan(self.root)
+        self.assertEqual(len(out["new"]), 2)
+        titles = sorted(c["title"] for c in self.cards())
+        self.assertEqual(titles, ["Confirm: 3 small questions", "Confirm: What colour?"])
+        batch = next(c for c in self.cards() if c["title"].startswith("Confirm: 3"))
+        self.assertEqual([o["label"] for o in batch["options"]], ["Keep the safe option for all 3", "Ask each on its own card"])
+        self.assertEqual(batch["recommend"]["key"], "a")
+        self.assertLessEqual(len(batch["question"].split()), 40)
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": []})  # a re-scan adds nothing
+        self.assertIn("Which item 2?", self.stop_md(batch["id"]))
+
+    def test_batch_card_takes_a_new_small_question(self):
+        self.backlog(*self.small_lines(3))
+        batch = board.cmd_confirm_scan(self.root)["new"][0]
+        self.backlog(*self.small_lines(4))
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": [batch]})
+        card = board.find(board.read_board(self.root), batch)
+        self.assertEqual(len(card["confirm"]["batch"]), 4)
+        self.assertEqual(card["options"][0]["label"], "Keep the safe option for all 4")
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_batch_answer_keeps_every_safe_option(self):
+        self.backlog(*self.small_lines(3))
+        self.feature("050-x", "Use {confirm: which ITEM 1? | safe 1 | other 1} here.\n")
+        batch = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, batch, "c")
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, batch, "a", literal=True)
+        out = board.cmd_confirm_answer(self.root, batch, "a")
+        self.assertEqual(len(out["places"]), 4)
+        text = (self.root / "backlog.md").read_text()
+        self.assertIn("Buy item 0 safe 0", text)
+        self.assertIn("Buy item 2 safe 2", text)
+        self.assertNotIn("{confirm:", text)
+        self.assertEqual((self.root / "jobs" / "050-x" / "feature.md").read_text(), "Use safe 1 here.\n")
+        self.assertEqual(board.find(board.read_board(self.root), batch)["stage"], "done")
+        self.assertEqual(board.confirm_places(self.root), [])
+
+    def test_batch_answer_split_makes_one_card_each(self):
+        self.backlog(*self.small_lines(3))
+        batch = board.cmd_confirm_scan(self.root)["new"][0]
+        board.cmd_confirm_answer(self.root, batch, "b")
+        self.assertEqual(sorted(c["title"] for c in self.cards() if c["stage"] == "needs-human"),
+                         [f"Confirm: Which item {i}?" for i in range(3)])
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": []})  # the new cards hold the questions
+        self.assertIn("{confirm:", (self.root / "backlog.md").read_text())
+
+    def test_tagged_item_still_claimable(self):
+        self.backlog(self.LINE)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.assertEqual(board.backlog_items(self.root)[0]["waits"], [])
+        out = board.cmd_next(self.root)
+        self.assertEqual(out["feature"], "Order spatulas {confirm: Which spatulas do we own? | the 3 in the photo | none}")
+        job = board.find(board.read_board(self.root), out["id"])
+        self.assertEqual((job["title"], job["stage"]), ("Order spatulas", "spec"))
+        self.assertNotIn("stopTitle", job)
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_answer_fills_every_place(self):
+        self.backlog(self.LINE, "- [ ] Plain item {#cd34} {by:t}")
+        self.feature("050-order-spatulas", "We own {confirm:  which SPATULAS do we own? | the 3 in the photo | none}.\n")
+        (self.root / "project.md").write_text("# Project\n- Kitchen: {confirm: Which spatulas do we own?} {confirm: Which spoons? | wood}\n")
+        spec = board.spec_path(self.root, "Order spatulas")
+        spec.parent.mkdir(parents=True)
+        spec.write_text("# Spec\n")
+        board.cmd_confirm_scan(self.root)
+        by_title = {c["title"]: c["id"] for c in self.cards()}
+        card, spoons = by_title["Confirm: Which spatulas do we own?"], by_title["Confirm: Which spoons?"]
+        out = board.cmd_confirm_answer(self.root, card, "b")
+        self.assertEqual(out["answer"], "none")
+        self.assertEqual((self.root / "backlog.md").read_text(),
+                         "# Backlog\n\n- [ ] Order spatulas none {#ab12} {by:t}\n- [ ] Plain item {#cd34} {by:t}\n")
+        self.assertEqual((self.root / "jobs" / "050-order-spatulas" / "feature.md").read_text(), "We own none.\n")
+        self.assertEqual((self.root / "project.md").read_text(), "# Project\n- Kitchen: none {confirm: Which spoons? | wood}\n")
+        self.assertEqual(board.spec_path(self.root, "Order spatulas none").read_text(), "# Spec\n")
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "done")
+        logged = json.loads((self.root / "questions.log").read_text().splitlines()[-1])
+        self.assertEqual((logged["job"], logged["pick"], logged["stopTitle"]), (card, "none", "CONFIRM"))
+        self.assertEqual(board.cmd_confirm_scan(self.root), {"new": [], "updated": []})  # only the spoons card, still open
+        self.assertEqual([c["title"] for c in board.read_board(self.root)["jobs"] if c.get("confirm")
+                          and c["stage"] == "needs-human"], ["Confirm: Which spoons?"])
+        with self.assertRaises(SystemExit):  # the typed option needs his words
+            board.cmd_confirm_answer(self.root, spoons, "b")
+        board.cmd_confirm_answer(self.root, spoons, "metal {p:5}")
+        self.assertEqual((self.root / "project.md").read_text(), "# Project\n- Kitchen: none metal p:5\n")
+        self.assertEqual(board.confirm_places(self.root), [])
+
+    def test_answer_after_tag_removed(self):
+        self.backlog(self.LINE)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.backlog("- [ ] Order spatulas {#ab12} {by:t}")  # Trevor took the tag out by hand
+        before = (self.root / "backlog.md").read_text()
+        out = board.cmd_confirm_answer(self.root, card, "a")
+        self.assertEqual(out["places"], [])
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "done")
+
+    def test_cli_scan_and_answer(self):
+        self.backlog(self.LINE)
+        res = run_board("--dir", str(self.root), "confirm-scan")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        card = json.loads(res.stdout)["new"][0]
+        res = run_board("--dir", str(self.root), "confirm-answer", card, "a")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["answer"], "the 3 in the photo")
+        self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", (self.root / "backlog.md").read_text())
+
+    def test_marker_after_prose_keeps_every_position(self):
+        g = board.loose_item("- [ ] Text {#abcd} prose {confirm: Q? | yes} {by:t} <!-- why -->")  # ITEM_RE decides
+        self.assertEqual((g[2], g[3], g[8], g[11], g[12]), ("Text {#abcd} prose", None, "t", "why", "Q? | yes"))
+
+    def test_inline_tag_and_other_markers(self):
+        self.backlog("- [ ] Ask {confirm: Which glue?} then buy it {#ab12} {p:4} {needs #cd34} {by:t}",
+                     "- [ ] Buy glue {p:3} {confirm: Which glue? | wood glue}", "- [ ] Glue stand-in {#cd34}")
+        self.assertEqual([p["where"] for p in board.confirm_places(self.root)], ["backlog.md {#ab12}", "backlog.md line 4"])
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.assertEqual(board.find(board.read_board(self.root), card)["confirm"]["answers"], {"a": "wood glue", "b": None})
+        board.cmd_confirm_answer(self.root, card, "a")
+        self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n\n"
+                         "- [ ] Ask wood glue then buy it {#ab12} {p:4} {needs #cd34} {by:t}\n"
+                         "- [ ] Buy glue wood glue {p:3}\n- [ ] Glue stand-in {#cd34}\n")
+
+    def test_bare_tag_safe_answer_says_not_confirmed(self):
+        self.backlog("- [ ] Paint the sign {#gh78} {confirm: What colour is the sign?}")
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        board.cmd_confirm_answer(self.root, card, "a")
+        self.assertIn("- [ ] Paint the sign not confirmed: What colour is the sign? {#gh78}", (self.root / "backlog.md").read_text())
+        self.assertEqual(board.confirm_places(self.root), [])
+
+    def test_answer_refusals(self):
+        self.backlog(self.LINE)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        plain = board.cmd_new(self.root, "Plain job")
+        for job_id, answer in ((plain, "x"), (card, "   "), (card, "x" * (board.ITEM_MAX + 1))):
+            with self.subTest(job_id=job_id, answer=answer[:5]), self.assertRaises(SystemExit):
+                board.cmd_confirm_answer(self.root, job_id, answer)
+        self.assertIn(self.LINE, (self.root / "backlog.md").read_text())
+        board.cmd_confirm_answer(self.root, card, "a")
+        with self.assertRaises(SystemExit):  # already closed: a second answer writes nothing
+            board.cmd_confirm_answer(self.root, card, "b")
+        self.assertIn("- [ ] Order spatulas the 3 in the photo {#ab12} {by:t}", (self.root / "backlog.md").read_text())
+        (self.root / "project.md").write_text("# Project\n- Pans: {confirm: Which pans?}\n")
+        pans = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):  # too long for any place: refused, never cut
+            board.cmd_confirm_answer(self.root, pans, "y" * (board.ITEM_MAX + 1))
+        self.assertEqual((self.root / "project.md").read_text(), "# Project\n- Pans: {confirm: Which pans?}\n")
+
+    def test_backlog_add_and_edit_raise_the_card(self):
+        self.backlog("- [ ] Plain item {#cd34}")
+        board.backlog_op(self.root, "add", text="Plain two")
+        self.assertEqual(self.cards(), [])
+        board.backlog_op(self.root, "edit", id="cd34", text="Plain item {confirm: Which one is it?}")
+        self.assertEqual([c["title"] for c in self.cards()], ["Confirm: Which one is it?"])
+        board.cmd_backlog_add(self.root, ["Order spoons {confirm: Which spoons do we own? | wood}"])
+        self.assertEqual(len(self.cards()), 2)
+
+    def test_scan_failure_never_fails_the_add(self):
+        self.backlog()
+        err = io.StringIO()
+        with mock.patch.object(board, "cmd_confirm_scan", side_effect=SystemExit("board.json is broken")), redirect_stderr(err):
+            board.backlog_op(self.root, "add", text="Order spoons {confirm: Which spoons?}")
+        self.assertIn("Order spoons {confirm: Which spoons?}", (self.root / "backlog.md").read_text())
+        self.assertIn("confirm-scan: board.json is broken", err.getvalue())
+
+    def test_answer_never_cuts_a_long_item(self):
+        long_line = "- [ ] " + "x" * (board.ITEM_MAX - 5) + " {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo}"
+        self.backlog(long_line)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, card, "a")
+        self.assertIn(long_line, (self.root / "backlog.md").read_text())
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_answer_never_cuts_a_long_inline_item(self):
+        long_line = "- [ ] Order {confirm: Which spatulas?} " + "x" * (board.ITEM_MAX - 40) + " {#ab12}"
+        self.backlog(long_line)
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):
+            board.cmd_confirm_answer(self.root, card, "y" * 100)
+        self.assertIn(long_line, (self.root / "backlog.md").read_text())
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_later_long_item_leaves_earlier_spec_in_place(self):
+        first = "- [ ] Order spatulas {#ab12} {confirm: Which spatulas do we own? | the 3 in the photo}"
+        second = "- [ ] " + "x" * (board.ITEM_MAX - 5) + " {#cd34} {confirm: Which spatulas do we own?}"
+        self.backlog(first, second)
+        spec = board.spec_path(self.root, "Order spatulas")
+        spec.parent.mkdir(parents=True)
+        spec.write_text("# Spec\n")
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        with self.assertRaises(SystemExit):  # the second item has no room: nothing is written, nothing moves
+            board.cmd_confirm_answer(self.root, card, "a")
+        self.assertEqual((self.root / "backlog.md").read_text(), "# Backlog\n\n" + first + "\n" + second + "\n")
+        self.assertEqual(spec.read_text(), "# Spec\n")
+        self.assertFalse(board.spec_path(self.root, "Order spatulas the 3 in the photo").exists())
+        self.assertEqual(board.find(board.read_board(self.root), card)["stage"], "needs-human")
+
+    def test_two_tags_on_one_line_both_kept(self):
+        line = "- [ ] Order pans {#ab12} {confirm: Which pans? | steel} {confirm: How many pans? | 2} {by:t}"
+        self.backlog(line)
+        _, items = board.read_backlog(self.root)
+        self.assertEqual(board.format_item(items[0]), line)
+        board.cmd_confirm_scan(self.root)
+        cards = {c["title"]: c["id"] for c in self.cards()}
+        self.assertEqual(sorted(cards), ["Confirm: How many pans?", "Confirm: Which pans?"])
+        board.cmd_confirm_answer(self.root, cards["Confirm: Which pans?"], "a")
+        self.assertIn("- [ ] Order pans steel {#ab12} {confirm: How many pans? | 2} {by:t}\n",
+                      (self.root / "backlog.md").read_text())
+        out = board.cmd_confirm_answer(self.root, cards["Confirm: How many pans?"], "a")
+        self.assertEqual(out["places"], ["backlog.md {#ab12}"])
+        self.assertIn("- [ ] Order pans steel 2 {#ab12} {by:t}\n", (self.root / "backlog.md").read_text())
+
+    def test_documented_and_finished_tags_raise_no_card(self):
+        self.backlog()
+        self.feature("060-doc", "Write `{confirm: question}` or\n```\n{confirm: Which spatulas do we own? | x}\n```\n")
+        old = board.cmd_new(self.root, "Old cups")
+        with board.locked_board(self.root) as b:
+            board.find(b, old)["stage"] = "done"
+        self.feature(old, "We own {confirm: Which cups?}.\n")
+        self.feature("080-live", "Live {confirm: Which cups?} and `{confirm: Which cups?}`.\n")
+        (self.root / "project.md").write_text("# Project\n- Tags: `{confirm: <question>}`\n")
+        self.assertEqual([(p["where"], p["question"]) for p in board.confirm_places(self.root)],
+                         [("jobs/080-live/feature.md", "Which cups?")])
+        card = board.cmd_confirm_scan(self.root)["new"][0]
+        self.assertEqual(len(self.cards()), 1)
+        board.cmd_confirm_answer(self.root, card, "two")
+        self.assertEqual((self.root / "jobs" / "080-live" / "feature.md").read_text(), "Live two and `{confirm: Which cups?}`.\n")
+        self.assertEqual((self.root / "jobs" / old / "feature.md").read_text(), "We own {confirm: Which cups?}.\n")

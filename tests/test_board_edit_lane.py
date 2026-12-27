@@ -101,7 +101,7 @@ class EditLaneTest(unittest.TestCase):
             self.assertEqual(str(cm.exception), f"not done: no PR recorded; with nothing to merge, {why}")
             self.assertEqual(self.job(JOB)["stage"], "check")
         subprocess.run(["git", "init", "-qb", "main", str(self.root.parent)], check=True)
-        self.board({"id": JOB, "stage": "check", "lane": "lilguy", "runlog": "runs/x.log", "base": "main",
+        self.board({"id": JOB, "stage": "check", "lane": "simple", "runlog": "runs/x.log", "base": "main",
                     "worktree": str(wt)})
         refused(f"write what you verified to jobs/{JOB}/verified.md first")
         (self.root / "jobs" / JOB / "verified.md").write_text("the line is in billmeez scrum/project.md\n")

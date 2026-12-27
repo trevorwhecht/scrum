@@ -49,6 +49,59 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(self.text(), before)
         board.backlog_op(self.root, "add", text="y" * board.ITEM_MAX)
 
+    def test_over_cap_add_call_writes_nothing(self):
+        before, long = self.text(), "z" * (board.ITEM_MAX + 1)
+        for items in (["Fine item", long], ["Fine item", "Manual check: " + "q" * board.ITEM_MAX]):
+            with self.assertRaisesRegex(SystemExit, "over the 2000 cap"):
+                board.cmd_backlog_add(self.root, items)
+            with self.assertRaisesRegex(SystemExit, "over the 2000 cap"):
+                board.worker_add(self.root, "042-x", items)
+            with self.assertRaisesRegex(SystemExit, "over the 2000 cap"):
+                board.main(["--dir", str(self.root), "manual-add", *items])
+        self.assertEqual(self.text(), before)
+        self.assertFalse((self.root / "manual-checks.md").exists())
+        self.assertFalse((self.root / "jobs" / "042-x").exists())
+
+    def test_backlog_spec_over_cap_writes_nothing(self):
+        before = self.text()
+        near = "n" * (board.ITEM_MAX - 5)  # fits alone; the ` (from 095-bigboy)` suffix pushes it over
+        self.followup("a.md", "Backlog: new\nItem: Short one\n\nbody\n")
+        self.followup("b.md", f"Backlog: new\nItem: {near}\n\nbody\n")
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_backlog_spec(self.root, self.JOB)
+        for part in ("b.md", f"{board.ITEM_MAX + 13} characters", "2000 cap"):
+            self.assertIn(part, str(e.exception))
+        self.assertEqual(self.text(), before)
+        self.assertFalse((self.root / "backlog-specs").exists())
+        self.followup("b.md", "Backlog: new\nItem: Shortened\n\nbody\n")
+        out = board.cmd_backlog_spec(self.root, self.JOB)
+        self.assertEqual(out["added"], ["Short one (from 095-bigboy)", "Shortened (from 095-bigboy)"])
+
+    def test_job_notes_refuse_over_cap(self):
+        job = board.cmd_new(self.root, "noted")
+        long = "n" * (board.ITEM_MAX + 1)
+        for action in ("rework", "discuss"):
+            with self.assertRaisesRegex(SystemExit, "2001 characters, over the 2000 cap"):
+                board.log_note(self.root, job, action, long)
+        self.assertFalse((self.root / "questions.log").exists())
+        board.log_note(self.root, job, "rework", "n" * board.ITEM_MAX)
+        self.assertTrue((self.root / "questions.log").exists())
+
+    def test_reopen_and_roadmap_insert_refuse_over_cap(self):
+        old = board.cmd_new(self.root, "old")
+        board.cmd_abort(self.root, old, False)
+        before, long = self.text(), "r" * (board.ITEM_MAX + 1)
+        rm = self.root / "roadmap.md"
+        rm.write_text("# Roadmap\n\n## P1 Phase\n- [ ] S1 standard: First\n")
+        rm_before = rm.read_text()
+        with self.assertRaisesRegex(SystemExit, "2001 characters, over the 2000 cap"):
+            board.cmd_reopen(self.root, old, long)
+        with self.assertRaisesRegex(SystemExit, "2001 characters, over the 2000 cap"):
+            board.cmd_roadmap_insert(self.root, 1, 0, "standard", long)
+        self.assertEqual([j["id"] for j in board.read_board(self.root)["jobs"]], [old])
+        self.assertFalse(board.find(board.read_board(self.root), old).get("reopened_to"))
+        self.assertEqual((rm.read_text(), self.text()), (rm_before, before))
+
     def plain(self):  # the text without the {#id} every new item gets (job 679)
         return re.sub(r" \{#[a-z0-9]{4}\}", "", self.text())
 
@@ -215,7 +268,7 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(board.feature_text("Plain item"), "Plain item\n")
 
     def test_inline_runs_on_becomes_header_line_and_tags_without_jev(self):
-        item = "Fix the thing. Lane: lilguy. Runs on: main."
+        item = "Fix the thing. Lane: simple. Runs on: main."
         d = self.root / "jobs" / "103-x"
         d.mkdir(parents=True)
         (d / "feature.md").write_text(board.feature_text(item))
@@ -250,13 +303,23 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(board.header_in(out, "Complex", ("yes", "no")), "no")
         self.assertEqual(board.header_in(out, "Runs on", board.RUNS_ON), "main")
 
+    def test_runs_on_pins_only_when_its_word_ends_its_sentence(self):
+        """Job 2944 (job 2887, digest 223): `Runs on: main and a non-shop job` is prose and pins nothing; `.`, `;` or the text end pins."""
+        prose = "Fix the requeue so a shop-ended job requeues with Runs on: main and a non-shop job gets its own gate."
+        self.assertEqual(board.feature_text(prose), prose + "\n")
+        self.assertIsNone(board.header_in(board.feature_text(prose), "Runs on", board.RUNS_ON))
+        for item in ("Fix the widget Runs on: main.", "Fix it. Runs on: main.", "Fix it. Runs on: main", "Fix it. Runs on: main; then more"):
+            out = board.feature_text(item)
+            self.assertEqual(board.header_in(out, "Runs on", board.RUNS_ON), "main", item)
+            self.assertEqual([ln for ln in out.splitlines() if ln.startswith("Runs on")], ["Runs on: main"], item)
+
     def test_lane_dash_qualifier_kept_to_its_sentence_end(self):
-        """Job 2051: `Lane: lilguy — mechanical ...` / `— bug, cause pinned: ...` route the lilguy lane (_lilguy_trigger,
+        """Job 2051: `Lane: simple — mechanical ...` / `— bug, cause pinned: ...` route the simple lane (_simple_trigger,
         ESCAPE_BUG_LANE_RE), so a Lane clause keeps its em-dash qualifier, but only up to the end of its sentence."""
-        out = board.feature_text("Rename x to y. Lane: lilguy — mechanical rename. It touches 40 files (from 1-a)")
-        self.assertEqual(out.splitlines()[1:], ["Lane: lilguy — mechanical rename"])
-        out = board.feature_text("Fix z. Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates. More text")
-        self.assertEqual(out.splitlines()[1:], ["Lane: lilguy — bug, cause pinned: queue-gates.txt keeps old gates"])
+        out = board.feature_text("Rename x to y. Lane: simple — mechanical rename. It touches 40 files (from 1-a)")
+        self.assertEqual(out.splitlines()[1:], ["Lane: simple — mechanical rename"])
+        out = board.feature_text("Fix z. Lane: simple — bug, cause pinned: queue-gates.txt keeps old gates. More text")
+        self.assertEqual(out.splitlines()[1:], ["Lane: simple — bug, cause pinned: queue-gates.txt keeps old gates"])
         self.assertEqual(board.feature_text("Fix it. Lane: fast — one file").splitlines()[1:], ["Lane: fast — one file"])
 
     def test_quoted_clause_key_pins_nothing(self):
@@ -285,7 +348,7 @@ class BacklogTest(unittest.TestCase):
         self.assertEqual(out.splitlines()[1:], ["Lane: fast — x"])
 
     def test_backticked_clause_key_pins_nothing(self):
-        quoted = ("Builder runs on Opus: 1x, job 1570 (fit lilguy; lilguy-fit said `feature.md Lane: fast` against its "
+        quoted = ("Builder runs on Opus: 1x, job 1570 (fit simple; simple-fit said `feature.md Lane: fast` against its "
                   "estimate). It matched the backticked `Lane: fast (feature.md)` and `Complex: no` and `Runs on: main` here.")
         self.assertEqual(board.feature_text(quoted), quoted + "\n")
         self.assertEqual(board.feature_text(quoted + " Lane: fast.").splitlines()[1], "Lane: fast")
@@ -421,6 +484,16 @@ class BacklogTest(unittest.TestCase):
                 self.assertIn("flags go before --", err)
                 self.assertEqual((self.root / "backlog.md").read_bytes(), before)
         self.assertEqual(board.cmd_backlog_add(self.root, ["Fix --priority parsing"]), ["Fix --priority parsing"])
+
+    def test_backlog_add_refuses_art_first_item_without_setup(self):
+        # job 3010: billmeez #g5lj said an edit board photo job makes the art, had no {setup:}, and was claimed into BUILDER_BLOCKED
+        text = "Point each type at stock art (an edit board photo job makes it, matching the Tshirt images)"
+        before = (self.root / "backlog.md").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "add --setup"):
+            board.cmd_backlog_add(self.root, [text])
+        self.assertEqual((self.root / "backlog.md").read_bytes(), before)
+        self.assertEqual(board.cmd_backlog_add(self.root, [text], setup="approve the art"), [text])
+        self.assertEqual(board.cmd_backlog_add(self.root, ["Fix the photo upload job queue"]), ["Fix the photo upload job queue"])
 
     def test_next_skips_open_flag_line(self):
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] --priority 3 {p:5}\n- [ ] Dark mode\n")
@@ -1923,6 +1996,11 @@ class WorkerBacklogTest(unittest.TestCase):
         self.addCleanup(env.stop)
         for var in ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE", "SCRUM_API_WORKER"):
             os.environ.pop(var, None)
+        self.gate = board.jev_gate()  # add files get the dupe check: never a real Jev call, and no match unless stubbed
+        for p in (mock.patch.object(board, "jev_gate", return_value=self.gate),
+                  mock.patch.object(self.gate.jev, "rank", lambda t, items, q: [0.0] * len(items))):
+            p.start()
+            self.addCleanup(p.stop)
 
     def cli(self, *args, worker="SCRUM_SHOP"):
         """B backlog-add in process (no detached estimate spawns) with worker ("SCRUM_SHOP", "CLAUDE_CODE_REMOTE",
@@ -1950,6 +2028,104 @@ class WorkerBacklogTest(unittest.TestCase):
 
     def open_lines(self, repo):
         return [line for line in (repo / "scrum" / "backlog.md").read_text().splitlines() if line.startswith("- [ ]")]
+
+    # --- job 2812: worker adds get the dupe check; a marked dupe closes with its twin ---
+    TWIN = "# Backlog\n- [ ] Split garmentDesigner {#tw01}\n"
+    MARKED = "Split the designer file (possible dupe of Split garmentDesigner)"
+
+    def jev_twin(self):
+        """Jev stubbed to answer `dupe <twin>` whenever the twin's line is among the open items."""
+        rank = lambda t, items, q: [0.9 if i.startswith("Split garmentDesigner") else 0.1 for i in items]
+        patch = mock.patch.object(self.gate.jev, "rank", rank)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def file_followup(self, text, twin=TWIN):
+        (self.root / "backlog.md").write_text(twin)
+        self.jev_twin()
+        self.write_add("add-1.md", f"Backlog: add\nItem: {text}\n")
+        return board.cmd_backlog_spec(self.root, self.JOB)
+
+    def claim(self, index=0):
+        with mock.patch.object(board, "cooling_down", return_value=False):
+            return board.cmd_next(self.root, index=index)["id"]
+
+    def items(self):
+        return {i["text"]: i for i in board.backlog_items(self.root)}
+
+    def test_backlog_spec_add_matching_open_item_is_marked(self):
+        out = self.file_followup("Split the designer file (from 095-bigboy)")
+        item = self.items()[self.MARKED + " (from 095-bigboy)"]
+        self.assertEqual((item["needs"], item["done"]), (["tw01"], False))
+        self.assertEqual(out["added"], [self.MARKED + " (from 095-bigboy) {needs #tw01}"])
+
+    def test_backlog_spec_add_marked_dupe_of_held_split_still_lands(self):
+        out = self.file_followup("Split the designer file (from 095-bigboy)",
+                                 twin="# Backlog\n- [ ] Split garmentDesigner.tsx under check:file-size\n")
+        marked = "Split the designer file (possible dupe of Split garmentDesigner.tsx under check:file-size) (from 095-bigboy)"
+        self.assertEqual(out["added"], [marked])
+        self.assertFalse(self.items()[marked]["done"])
+
+    def test_backlog_spec_add_marked_rerun_adds_no_copy(self):
+        for text in ("Split the designer file (from 095-bigboy)", "Split the designer file"):
+            with self.subTest(text=text):
+                self.file_followup(text)
+                before = self.backlog(self.home)
+                self.assertEqual(board.cmd_backlog_spec(self.root, self.JOB)["added"], [])
+                self.assertEqual(self.backlog(self.home), before)
+
+    def test_backlog_spec_add_marked_rerun_after_claim_adds_no_copy(self):
+        self.file_followup("Split the designer file (from 095-bigboy)")
+        board.cmd_abort(self.root, self.claim(), False, "Aborted by Trevor")  # the twin ends, so the marked item is claimable
+        self.claim(index=1)
+        self.assertEqual(board.cmd_backlog_spec(self.root, self.JOB)["added"], [])
+        self.assertEqual(len(board.backlog_items(self.root)), 2)
+
+    def test_abort_already_fixed_closes_marked_dupes(self):
+        for reason in ("looks already fixed: split landed in #12", "obsolete: file is gone"):
+            with self.subTest(reason=reason):
+                (self.root / "backlog.md").write_text(
+                    "# Backlog\n- [ ] Split garmentDesigner {#tw01}\n"
+                    "- [ ] Split it again (possible dupe of Split garmentDesigner) {#du01} {needs #tw01}\n"
+                    "- [ ] Third split (possible dupe of Split it again (possible dupe of Split garmentDesigner)) {#du02}"
+                    " {needs #du01}\n"
+                    "- [ ] Follow on work {#fo01} {needs #tw01}\n")
+                board.cmd_abort(self.root, self.claim(), False, reason)
+                items = {i["id"]: i for i in board.backlog_items(self.root)}
+                self.assertEqual([(items[n]["done"], items[n]["why"]) for n in ("du01", "du02")], [(True, reason)] * 2)
+                self.assertEqual((items["fo01"]["done"], items["fo01"]["waits"]), (False, []))
+
+    def test_abort_closes_a_dupe_only_through_the_twin_its_mark_names(self):
+        (self.root / "backlog.md").write_text(
+            "# Backlog\n- [ ] Split garmentDesigner {#tw01}\n- [ ] Other prereq {#pb01}\n"
+            "- [ ] Split it again (possible dupe of Split garmentDesigner) {#du01} {needs #tw01 #pb01}\n")
+        board.cmd_abort(self.root, self.claim(index=1), False, "looks already fixed: prereq landed")
+        dupe = "Split it again (possible dupe of Split garmentDesigner)"
+        self.assertEqual((self.items()[dupe]["done"], self.items()[dupe]["why"]), (False, None))
+        board.cmd_abort(self.root, self.claim(index=0), False, "looks already fixed: split landed")
+        self.assertEqual((self.items()[dupe]["done"], self.items()[dupe]["why"]), (True, "looks already fixed: split landed"))
+
+    def test_abort_already_fixed_closes_dupe_of_a_twin_with_an_apostrophe(self):
+        self.file_followup("Split the designer file", twin="# Backlog\n- [ ] Split garmentDesigner's file {#tw01}\n")
+        board.cmd_abort(self.root, self.claim(), False, "looks already fixed: split landed")
+        item = self.items()["Split the designer file (possible dupe of Split garmentDesigners file)"]
+        self.assertEqual((item["done"], item["why"]), (True, "looks already fixed: split landed"))
+
+    def test_cloud_abort_already_fixed_closes_marked_dupe(self):
+        self.file_followup("Split the designer file")
+        job_id = self.claim()
+        board.cmd_set(self.root, job_id, ["stage=cloud"])
+        board._cloud_abort(self.root, job_id, "https://github.com/o/r/pull/1", False, "looks already fixed: done")
+        item = self.items()[self.MARKED]
+        self.assertEqual((item["done"], item["why"]), (True, "looks already fixed: done"))
+
+    def test_abort_other_reason_or_requeue_keeps_dupe_open(self):
+        for requeue, reason in ((False, "Aborted by Trevor"), (False, "duplicate of x"), (True, "looks already fixed: x")):
+            with self.subTest(requeue=requeue, reason=reason):
+                self.file_followup("Split the designer file")
+                board.cmd_abort(self.root, self.claim(), requeue, reason)
+                self.assertFalse(self.items()[self.MARKED]["done"])
+                (self.followups() / "add-1.md").unlink()
 
     # --- criterion 1: the refusal ---
     def test_worker_backlog_add_refused_without_job(self):
@@ -2243,7 +2419,7 @@ class AddDateTest(unittest.TestCase):
     def test_add_stamps_today_and_round_trips(self):
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         board.backlog_op(self.root, "add", text="Fresh idea", by="t")
-        self.assertIn(f"Fresh idea {{#", self.text())
+        self.assertIn("Fresh idea {#", self.text())
         self.assertRegex(self.text(), r"Fresh idea \{#[a-z0-9]{4}\} \{p:\d\} \{by:t\} \{on:" + today + r"\}")
         item = next(i for i in board.read_backlog(self.root)[1] if i["text"] == "Fresh idea")
         self.assertEqual(item["added"], today)

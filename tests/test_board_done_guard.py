@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
 os.environ["SCRUM_MUTE"] = "1"  # no test run makes a sound
-os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B lilguy-fit (job 1400)
+os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B simple-fit (job 1400)
 import board  # noqa: E402
 
 BOARD_PY = ROOT / "skills" / "trevskills-scrum" / "board.py"
@@ -13,7 +13,7 @@ PR = "https://github.com/x/y/pull/35"
 
 
 class DoneGuardTest(unittest.TestCase):
-    """`set stage=done` refuses unless the job's PR is merged (or it is a PR-less parent/lilguy job)."""
+    """`set stage=done` refuses unless the job's PR is merged (or it is a PR-less parent/simple job)."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -95,23 +95,23 @@ class DoneGuardTest(unittest.TestCase):
             self.assertNotEqual(self.stage(job_id), "done", lane)
         self.assertFalse(self.marker.exists())
 
-    def test_done_without_pr_allowed_on_parent_and_lilguy(self):
+    def test_done_without_pr_allowed_on_parent_and_simple(self):
         self.fake_gh("echo OPEN")
-        for lane in ("bigboy", "runall", "lilguy"):
+        for lane in ("bigboy", "runall", "simple"):
             job_id = board.cmd_new(self.root, f"lane {lane}")
             board.cmd_set(self.root, job_id, [f"lane={lane}"])
             board.cmd_set(self.root, job_id, ["stage=done", "reason="])
             self.assertEqual(self.stage(job_id), "done", lane)
         # a lane given in the same call counts too
         job_id = board.cmd_new(self.root, "same call")
-        board.cmd_set(self.root, job_id, ["lane=lilguy", "stage=done"])
+        board.cmd_set(self.root, job_id, ["lane=simple", "stage=done"])
         self.assertEqual(self.stage(job_id), "done")
         self.assertFalse(self.marker.exists())
 
-    def test_done_refused_for_lilguy_with_worktree_and_no_pr(self):
+    def test_done_refused_for_simple_with_worktree_and_no_pr(self):
         self.fake_gh("echo OPEN")
         job_id = board.cmd_new(self.root, "lil in worktree")
-        board.cmd_set(self.root, job_id, ["lane=lilguy", "worktree=/tmp/wt-lil"])
+        board.cmd_set(self.root, job_id, ["lane=simple", "worktree=/tmp/wt-lil"])
         with self.assertRaises(SystemExit) as e:
             board.cmd_set(self.root, job_id, ["stage=done"])
         self.assertEqual(str(e.exception.code), "not done: no PR recorded")

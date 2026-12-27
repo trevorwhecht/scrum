@@ -213,13 +213,22 @@ class InstallCacheTest(unittest.TestCase):
             with self.subTest(step=step):
                 os.environ["FAKE_NPM_FAIL"] = step
                 d = self.target(f"a-{step}")
-                rc, _ = self.run_install(d)
-                self.assertEqual(rc, 3)
+                rc, out = self.run_install(d)
                 self.assertFalse(self.key().exists())
                 self.assertEqual([p.name for p in (self.cache / "billmeez").iterdir()], [".lock"])
-                self.assertFalse((d / "node_modules").exists())
-        last = (self.cache / "install.log").read_text().splitlines()[-1].split("\t")
-        self.assertEqual(last[3:], ["fill", "3"])
+                last = (self.cache / "install.log").read_text().splitlines()[-1].split("\t")
+                if step == "ci":
+                    self.assertEqual(rc, 3)
+                    self.assertNotIn("install: fallback", out)
+                    self.assertFalse((d / "node_modules").exists())
+                    self.assertEqual(last[3:], ["fill", "3"])
+                else:  # a failed rebuild (optional native build) falls back to the plain Install in the target
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(any(l.startswith("install: fallback, ") for l in out.splitlines()), out)
+                    self.assertIn("npm rebuild exited 3", out)
+                    c = self.calls()[-1].split("|")
+                    self.assertEqual((c[0], c[-1]), (str(d), "ci"))
+                    self.assertEqual(last[3:], ["fallback", "0"])
 
     def test_leftover_temp_dir_ignored(self):
         proj = self.cache / "billmeez"

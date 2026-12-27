@@ -19,7 +19,7 @@ def env_link_line(text):
 
 
 def migrate_section():
-    merge = (LANES / "merge.md").read_text()
+    merge = (LANES / "migrate.md").read_text()
     return merge.split("## Migrate (Merge's schema guard)")[1].split("\n## ")[0]
 
 

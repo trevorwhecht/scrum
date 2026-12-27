@@ -13,10 +13,10 @@ On a HEAVY_LOCKS lock (build.lock, check.lock, e2e.lock) it also waits, marker w
 gives a reason (machine_hold, re-read every HOLD_POLL s), up to the same timeout.
 On check.lock, while another Check holds a slot, it also waits that way until board.free_ram_pct() reads at least
 SECOND_CHECK_FREE_RAM_PCT and while swap is pressing at half board.MAX_SWAP_PCT (take_slot; job 2185: two Checks' node processes ran macOS out of memory).
-Each run that took a slot appends one line to heavy-steps.log (SCRUM_HEAVY_STEPS_LOG overrides it; log_step).
+Each run that took a slot appends one line to heavy-steps.log (SCRUM_HEAVY_STEPS_LOG overrides it; log_step) with its wait, run time, cpu seconds of its child processes, load and cores.
 Exits with the command's exit code, 124 on a lock timeout, 127 when the command is not found.
 """
-import fcntl, math, os, re, subprocess, sys, time
+import fcntl, math, os, re, resource, subprocess, sys, time
 from pathlib import Path
 
 DEFAULT_TIMEOUT = 1800.0
@@ -218,15 +218,15 @@ def outranked(board, marker: Path, rank: int) -> bool:
     return False
 
 
-def log_step(stem: str, wait: float, run: float) -> None:
-    """Append `<iso UTC> <lock stem> <cwd basename> wait=<s>s run=<s>s load5=<n> cores=<n>` to heavy-steps.log (job
+def log_step(stem: str, wait: float, run: float, cpu: float) -> None:
+    """Append `<iso UTC> <lock stem> <cwd basename> wait=<s>s run=<s>s cpu=<s>s load5=<n> cores=<n>` to heavy-steps.log (job
     1244: which steps overlap, for a later pacing call), trimmed to its last LOG_KEEP lines once past LOG_MAX. Never
     raises, so a step's exit code never changes over it."""
     try:
         log = Path(os.environ.get("SCRUM_HEAVY_STEPS_LOG")
                    or Path.home() / ".claude" / "trevskills-scrum" / "heavy-steps.log")
         line = (f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {stem} {Path.cwd().name} wait={wait:.1f}s "
-                f"run={run:.1f}s load5={os.getloadavg()[1]:.2f} cores={os.cpu_count() or 0}\n")
+                f"run={run:.1f}s cpu={cpu:.1f}s load5={os.getloadavg()[1]:.2f} cores={os.cpu_count() or 0}\n")
         with open(log, "a") as f:
             f.write(line)
         lines = log.read_bytes().splitlines(keepends=True)  # about 1 MB at the cap: milliseconds beside a step
@@ -312,6 +312,7 @@ def main(argv: list[str]) -> int:
     cmd = ["sh", "-c", argv[0]] if len(argv) == 1 else argv
     holder = holder_path(Path(f.name))
     began = time.monotonic()
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)  # job 3175: the change across the command is its tree's cpu
     with f:
         try:
             holder.write_text(f"{os.getpid()}\n{os.getcwd()}\n{time.time():.0f}")
@@ -329,7 +330,9 @@ def main(argv: list[str]) -> int:
                 holder.unlink(missing_ok=True)
             except OSError:
                 pass  # never let cleanup replace the build's exit code
-            log_step(path.stem, began - asked, time.monotonic() - began)
+            end = resource.getrusage(resource.RUSAGE_CHILDREN)
+            log_step(path.stem, began - asked, time.monotonic() - began,
+                     (end.ru_utime + end.ru_stime) - (used.ru_utime + used.ru_stime))
 
 
 if __name__ == "__main__":

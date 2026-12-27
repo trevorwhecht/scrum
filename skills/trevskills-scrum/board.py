@@ -14,17 +14,33 @@
                                    (K in UNBLOCK_KINDS, under 2 unblocks, not yet unblocked for K) the job is not parked: it keeps its stage, the unblock is logged and
                                    {"unblock": true, "n": N} is printed; else it parks and prints {"unblock": false}
                                    (lanes/unblock.md)
+  board.py confirm-scan             raise one CONFIRM needs-human card per {confirm: <question> | <safe> | <other>} question
+                                   in backlog.md, jobs/*/feature.md and project.md, adding new places to an open card;
+                                   print {"new","updated"} (job 3087)
+  board.py confirm-answer <id> <answer>  fill the card's question in every tagged place with <answer> (or the text of
+                                   option key a/b/c), close the card and log the pick; print {"id","answer","places"}
   board.py wait-on <id> <blocker> [<blocker> ...] [--then "approve <id>"]
                                    park a builder-blocked job at stage waiting with depends_on=[every blocker] (a full id or a
                                    number like 001); serve.py starts it once all are done, print {"id","waiting_on"} (a string
                                    for one blocker, a list for several); one bad blocker changes nothing.
                                    With --then the worktree is kept and the wake goes to needs-human with Try again, and
                                    serve.py spawns approve (SKILL.md Migrate step 2)
-  board.py dev-orphans <id>        print [{"folder","job"}]: the migration folders the dev database holds that the job's
-                                   worktree lacks (npx prisma migrate status) and the open job whose branch has each (null
-                                   when none); any error prints [] and exits non-zero (lanes/merge.md Migrate step 2).
+  board.py dev-orphans <id>        print [{"folder","job","gone","down","waits_on_me"}]: the migration folders the dev database holds that
+                                   the job's worktree lacks (npx prisma migrate status), the open job whose branch has each
+                                   (null when none), and when job is null the aborted job whose branch has it, with no
+                                   neither migrated.md nor prod-migrate-started.md (and a jobs/<id>/ folder) and the
+                                   folder not on its base ("gone"), plus "down", its
+                                   scrum/<gone>:prisma/migrations/<folder>/down.sql when that branch has one (else null);
+                                   "waits_on_me" is true when that job's depends_on chain reaches <id> (wait-on would refuse it);
+                                   any error prints [] and exits non-zero (lanes/migrate.md Migrate step 2).
+  board.py migration-order <id> [--fix]
+                                   fetch origin; print {"ok": true}, or {"ok": false, "why", "stale", "newest"} and exit 1
+                                   when a prisma/migrations folder the branch adds does not sort after the newest one on
+                                   the base branch. --fix renames it (git mv), updates the branch's files and commits,
+                                   printing {"ok": true, "renamed"}; never when migrated.md or dev-migrated.md
+                                   exists or dev's _prisma_migrations holds it or is unreadable
   board.py main-heal <id>          Merge guard: save another chat's stale uncommitted edit on main as
-                                   attachments/stray-<time>-<id>.patch, undo it there and backlog a --top lilguy item to
+                                   attachments/stray-<time>-<id>.patch (`-2`, `-3` when taken), undo it there and backlog a --top simple item to
                                    apply it; print CLEAN, WAIT <file> (edited within 30 min), HEALED <patch> <item id>
                                    or FAIL <why> (exit 1, the tree restored)
   board.py wait-until <id> <UTC ISO time>
@@ -40,6 +56,21 @@
                                    `stuck` set and add one --top backlog item "Fix at its source: stop <TITLE> on job <id>
                                    parked as stuck (...)" to trevskills-scrum (none while that one is open), print
                                    {"stuck","added"}
+  board.py approval-check <id> --to <person> --message <text>
+                                   print {"approved", "reason"}: approved only when jobs/<id>/approval.json (written by
+                                   serve.py from scrum_add's approved_by_trevor) holds this person and message, each
+                                   compared after trimming and collapsing whitespace, case-sensitive, and its Message
+                                   Helper draft is still unsent, under an hour old and the same; a yes also carries
+                                   draft_id, person, channel and message. An approve-sends file instead approves a
+                                   person and message held by one entry of its `sends` list (no draft fields).
+                                   Anything else is false (stop for Trevor)
+  board.py approve-sends <id>      the approve of a For later task job: write approval.json from the pending-send.json
+                                   list its latest ask snapshotted, print {"recorded": N, "reason"}; records nothing
+                                   (0) when that ask is not one or the pick after it was automatic
+  board.py approval-audit --since <YYYY-MM-DD>
+                                   read every registered project's jobs/*/approval.json dated on or after that day, write
+                                   nothing; exit 1 naming a job with no draft_id or words unlike its draft file, 75 when
+                                   there are none yet, else 0
   board.py answer <id> <a|b|c>     log the pick on the job's open question to questions.log, print that option as JSON
   board.py followup <id> "<fix>"   a Prod check stop's follow-up answer: add "<fix> (from <id>)" to the backlog (once),
                                    then set the job stage=done
@@ -115,6 +146,10 @@
   board.py dev-clear <id>          stop every server listening from inside the job worktree, its -base sibling or
                                    /tmp/scrum-base-<id>, even once the worktree is removed (TERM, up to 5 s, then
                                    KILL), print {"killed": [pids]}
+  board.py review-clean <id>       after the reviewers finish: git-restore the job worktree's tsconfig.json when its only
+                                   change adds .next- include entries, remove untracked root .next-* folders no process
+                                   uses, print {"restored","removed","kept"}; exit 1 naming any other uncommitted file
+                                   (left alone)
   board.py digest-due              print {"due","undigested","questionsGrowth","reason"}: done jobs in no digests/*/jobs.txt
                                    and questions.log lines since the last digest's questions.lines; due at 10+ jobs ("10
                                    done"), 15+ lines ("questions"), or 3+ jobs and a bad windows/ scorecard (wasted >20%,
@@ -138,6 +173,8 @@
                                    jobs in any registered project whose feature.md quotes it, feature.md quotes,
                                    new (Trevor …) backlog tags, answer notes since the last digest), print
                                    {"id","chat","quotes","backlog","notes"}; a failed source is a one-line note
+  board.py weekly-stops <NNN>      write weekly/<NNN>/stops.md: per stop type, asks, Trevor's answers, answers that took
+                                   the recommended option, Candidate (>= 3 and all of Trevor's); print {"id","stops"}
   board.py digest-questions <NNN>  write digests/<NNN>/questions.md: the ## Repeated questions lines and ## Stops table
                                    computed from questions.log's last 7 days, runs/ names and trevor.md's Since: line
                                    (run after digest-trevor; a Stops row needs a stop after Since), print
@@ -152,6 +189,11 @@
   board.py window-report           remember each open usage window in windows/open.json; for each one that has closed,
                                    write windows/<window>-<resets_at>.json once (points, tokens, waste, lane fit, idle)
                                    and print the scorecards written as a JSON list
+  board.py size-report [--split YYYY-MM-DD] [--file-backlog]
+                                   print wait, run time and tokens by size (direct, quick, build) for the done jobs and
+                                   direct runs of the last 30 days on every registered project, before and after the
+                                   split date, and the task types that cost the most for no repo change; --file-backlog
+                                   files one direct-script backlog item per listed type in --dir's backlog.md
   board.py review-plan <id> [--incremental|--behind-main]  SKILL.md Review step 2 minus the Jev gate: incremental re-review (only with
                                    --incremental) or full review, write round-N's carried-forward or UI/UX and security
                                    skip files, print {"spawn","since"} (since null = full review)
@@ -166,9 +208,16 @@
   board.py related-tests <id>      print the test files a fast-lane Check gate runs for a Test that is not jest, one per
                                    line: each test_*.py or *_test.py file the diff changes, plus tests/**/test_<stem>*.py
                                    for each other changed .py file; nothing printed: run the full Test (lanes/newjob.md)
-  board.py lilguy-tests <id>       print the test files a lilguy Check runs, one per line: every tracked test file naming a
+  board.py guard-tests <id>        print each tracked test file whose text names `.baseline.json`, plus the simple-tests
+                                   files for the job's base, one per line (the jest fast-lane Test adds them to its
+                                   related files)
+  board.py guard-mutants <id>      for each changed non-test .py file, drop one added `and`/`or` operand or added `except`
+                                   at a time in a temp copy, run the job's related tests there (gh, git push, osascript
+                                   stubbed), and print each change no test failed on, one `file:line what` per line
+                                   (removed lines are not covered)
+  board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
-                                   nothing printed for an .md-only diff (lanes/lilguy.md step 3)
+                                   nothing printed for an .md-only diff (lanes/simple.md step 3)
   board.py e2e-budget <id> <log>   print {"over_budget","passed","failed","not_run","slowest","line","backlog"} for a
                                    job E2E run's output; over budget with no failed test files one deduped
                                    "Speed up the slowest job E2E spec files" backlog item (lanes/newjob.md Check gate)
@@ -188,18 +237,19 @@
   board.py build-criteria <id>     print {"missing": [{"n","why"}]}: spec.md acceptance criteria with no build.md line, a
                                    `partial` line or a `NOT RUN` line with no backticked command (Check gate step 2)
   board.py check-reuse <id>        print {"reused"}: copy round-(n-1)'s CHECK: PASS into round-n/check.md when HEAD equals
-                                   round-(n-1)/head.txt, else null (Check gate step 1)
+                                   round-(n-1)/head.txt, else null (Check gate step 1); a tests-only change since then
+                                   prints "partial" and writes its Build and E2E sections to round-n/check-reused.md
   board.py move-ratio <id>         print {"added","moved","ratio"}: the share of the job worktree's BASE...HEAD added lines
                                    git marks as moved (SKILL.md Review MOVE_ONLY); else exit 1 and print {"ok": false, "error"}
   board.py lane-read <part>        print one line `read: <sed -n commands>` for one part of the lane files a fast or standard
                                    job runs (`start`: lanes/newjob.md from step 2 and review.md; `merge`: merge.md from
-                                   step 3), or `read: none`
-  board.py lilguy-fit <id>         print {"fit","why"} (+ "read": a sed command for the lane parts a lilguy job runs, when fit): whether the job is tiny (backlog points 1 or 2, or jev.log's last model
+                                   step 3; `cloud-job`: lanes/cloud.md step 2 only), or `read: none`
+  board.py simple-fit <id>         print {"fit","why"} (+ "read": a sed command for the lane parts a simple job runs, when fit): whether the job is tiny (backlog points 1 or 2, or jev.log's last model
                                    answer score < 1.5 at confidence >= 0.7, or feature.md names a file path, or names
                                    none and quotes a text or dollar amount it changes from that 1-10 repo files hold) with no
                                    hard-stop word in feature.md and an estimate (10 lines per named path) within 30
-                                   lines, 10 files (SKILL.md New job step 3's Lilguy route)
-  board.py claude-paths <id>       print {"paths","headless"}: the project .claude/ files spec.md's Likely files name, and
+                                   lines, 10 files (SKILL.md New job step 3's Simple scrum route)
+  board.py claude-paths <id>       print {"paths","headless"}: the Terminal-only .claude files spec.md's Likely files name, and
                                    whether this session is unattended (claude -p, or no claude ancestor found)
                                    (lanes/newjob.md step 3c)
   board.py claude-batch <id>       print {"batch","only","created"}: move the job's project .claude/ edits into the open
@@ -209,7 +259,7 @@
   board.py claude-migrate [--dry-run]  move every job parked on the old 3c question into the Terminal batch (abort an
                                    only job, stall the rest in spec), print [{"id","batch","only"}] (serve.py watchdog)
   board.py route-check <id> [--check-fails N] [--clean-start]  print {"promote","clean_round","approver_sonnet"} (+"recheck": true): the
-                                   Fast or Lilguy Worktree mode promotion trigger (or null), whether a PASS round is a clean round, and
+                                   Fast or Simple scrum Worktree mode promotion trigger (or null), whether a PASS round is a clean round, and
                                    whether scrum-approver gets Sonnet (SKILL.md Fast lane 1, Review 5, Approve 1)
   board.py triage-start            claim triage/<NNN>/ for the scrum-triager, print {"id","open"} (id null = backlog empty)
   board.py triage-apply <NNN>      apply triage/<NNN>/plan.json (merge/retire/manual/estimate/depends) to backlog.md (manual
@@ -254,10 +304,10 @@
   board.py hook                    Claude Code hook: read one event from stdin, set or clear `waiting` on this tty's job
   board.py ops-kind <id>           print ops-data, ops-content or none: feature.md's `Kind:` line, else a stored ops kind, else
                                    Jev's one cached sort (tag_kind); New job step 1d routes an ops kind to lanes/ops.md
-  board.py fable-ok <id> <planner|spec-writer>  print the Agent model override (fable) or none: the planner, or
+  board.py fable-ok <id> <planner|spec-writer|builder>  print the Agent model override (fable) or none: the planner, or
                                    the spec-writer on lane standard (or unset), of a complex job (header `Complex: yes`
-                                   in feature.md, else spec.md) gets Fable only while fable_state is ok; each such call
-                                   appends a line to jobs/<id>/fable.log
+                                   in feature.md, else spec.md; feature.md only for the spec-writer) gets Fable only while
+                                   fable_state is ok; each such call appends a line to jobs/<id>/fable.log
   board.py spec-models <id>...     run-all: print {"<id>": "<model>"|null} per child, the spec-writer Agent override: fable-ok's
                                    model when not none, else the jev-gate.py spec-model decision (the last one in the
                                    child's jev.log, else a fresh run, 90 s each in parallel) when sonnet or opus, else null
@@ -274,8 +324,8 @@ from the files. --dir points at the project's scrum/ folder (default ./scrum).
 import argparse, fcntl, fnmatch, functools, glob, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from contextlib import ExitStack, contextmanager
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -286,6 +336,8 @@ FABLE_WARN_5H_PCT = 65  # used % at which Fable is near its limit: fable-ok answ
 FABLE_WARN_7D_PCT = 75
 FABLE_SWITCH_5H_PCT = 80  # used % at which fable-ok answers none (frontmatter Opus) until the window resets
 FABLE_SWITCH_7D_PCT = 85
+FABLE_BUILDER_RESET_H = 12  # a complex job's builder gets Fable only this close to the account's 7-day reset: weekly
+# usage that would expire unused (Trevor 2026-12-22: "allow their agents to use fabel"); a stale or past reset reads none
 STAGES = ("plan", "running", "waiting", "spec", "build", "check", "review", "approve", "merging", "deploying", "done",
           "needs-human", "aborted", "cloud")  # cloud: running in a claude.ai/code session (SKILL.md Cloud lane); never WATCHED
 FIELDS = ("stage", "round", "limit", "pr", "reason", "worktree", "builder", "base", "tty", "runlog", "lane", "setup",
@@ -293,7 +345,7 @@ FIELDS = ("stage", "round", "limit", "pr", "reason", "worktree", "builder", "bas
 ACTIVE = ("spec", "build", "check", "review", "approve", "merging", "deploying")  # stages an interactive session can pause in
 # Where the job's terminal and run log are: both are matched or read by path, so they're strict.
 SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-]+\.log$"),
-          "lane": re.compile(r"^(?:fast|standard|debug|bigboy|runall|lilguy|edit|ops)$"),  # no lane key = standard
+          "lane": re.compile(r"^(?:fast|standard|debug|bigboy|runall|simple|task|edit|ops)$"),  # no lane key = standard
           "kind": re.compile(r"^(?:edit-(?:reel|animation|vector|photo|embroidery)|ops-data|ops-content|knowledge)$"),  # an edit or ops job's kind (edit_kind, ops_kind, lanes/edit.md, lanes/ops.md)
           "setup": re.compile(r"^(?:pending|done)$"),  # a bigboy child's Human setup wait
           "account": re.compile(r"^[a-z0-9-]{1,20}$"),  # the accounts() name board.spawn ran the session on
@@ -328,7 +380,7 @@ STOP_TITLES = {
     "BIGBOY_OFF_TRACK": "the tracker says the remaining tickets no longer reach the goal",
     "BIGBOY_BLOCKED": "a multi-ticket job cannot start its next ticket, because the chain lock is held or its "
                       "children are blocked",
-    "DEPENDENCY": "a job this one waited on finished, was aborted or was removed",
+    "DEPENDENCY": "a job this one waited on moved to another repo's backlog and could not be filed there (a removed job no longer stops: it is dropped)",
     "MD_CONTRADICTION": "a knowledge-save job found a fact that contradicts the target .md or the code",
     "DIGEST": "a weekly digest proposal, or a digest edit that failed to apply",
     "TWO_SESSIONS": "two sessions were working the same job at once and the watchdog could not tell which one owns it",
@@ -346,10 +398,14 @@ STOP_TITLES = {
                      "before the spec",
     "PRODUCT_QUESTION": "feature.md picks or changes a platform, host, paid service, who pays or owned data that the "
                         "project's Product block does not settle, so the job waits for his answer before the spec",
+    "PICK": "a job built options for Trevor (or his client) to choose from and waits for the letter or number he types "
+            "before it builds the one picked",
+    "CONFIRM": "a {confirm: <question>} tag on a backlog item, a job's feature.md or project.md asks a fact only Trevor "
+               "can confirm; work goes on with the safe option until he answers, and his answer fills every tagged place",
 }
 
 # The scrum commands a needs-human question's option may run (shape only: the id need not be the asked job's).
-ASK_COMMAND_RE = re.compile(r'(?:approve {id} --migrated|(?:approve|resume|lilguy|apply|datafix) {id}|abort {id}(?: --requeue| --cascade)?|(?:rework|followup) {id} "[^"]+"'
+ASK_COMMAND_RE = re.compile(r'(?:approve {id} --migrated|(?:approve|resume|simple|lilguy|apply|datafix) {id}|abort {id}(?: --requeue| --cascade)?|(?:rework|followup) {id} "[^"]+"'  # legacy lilguy = simple
                             r'|shell: \S.*)'
                             .format(id=ID_RE.pattern[1:-1]))
 LINE_RE = re.compile(r"^(?:VERDICT|STATUS|CHECK|DECISION)?\s*:?\s*([A-Z-]+)\b", re.I)
@@ -426,9 +482,13 @@ def read_board(root):
     """board.json as a dict (empty board when missing). Needs no lock: writers replace the file atomically."""
     path = Path(root) / "board.json"
     try:
-        return json.loads(path.read_text()) if path.exists() else {"jobs": []}
+        board = json.loads(path.read_text()) if path.exists() else {"jobs": []}
     except json.JSONDecodeError as e:
         raise SystemExit(f"board.json is not valid JSON ({e}); fix or move it aside, it was not touched")
+    for job in board.get("jobs", []) if isinstance(board, dict) else []:
+        if isinstance(job, dict) and job.get("lane"):
+            job["lane"] = legacy_lane(job["lane"])  # legacy lilguy = simple: a lane written before job 2976
+    return board
 
 
 @contextmanager
@@ -503,9 +563,9 @@ def this_host() -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname().removesuffix(".local"))[:60].lstrip("-._") or "unknown"
 
 
-def add_job(root, board, title, job_id=None, started_by="hand"):
+def add_job(root, board, title, job_id=None, started_by="hand", urgent=False):
     """Caller must hold the board lock. job_id keeps an id given elsewhere (a cloud job keeps its local board's id).
-    started_by (STARTED_BY) records who started the job."""
+    started_by (STARTED_BY) records who started the job. urgent (job 3106): added with urgency Now (quick_job)."""
     jobs_dir = Path(root) / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     names = [p.name for p in jobs_dir.iterdir()] + [j.get("id", "") for j in board["jobs"]]
@@ -520,11 +580,12 @@ def add_job(root, board, title, job_id=None, started_by="hand"):
         "reviews": {r: "pending" for r in REVIEWERS}, "rounds": [], "files": [],
         "pr": None, "reason": None, "worktree": None, "builder": None, "base": None, "updatedAt": now(),
         "started_by": started_by, "host": this_host(),
+        **({"urgent": True} if urgent else {}),
     })
     return job_id
 
 
-def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=False):
+def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=False, urgent=False):
     """unique: return None, adding nothing, while a job with this exact title is neither done nor aborted. refuse (the
     CLI `new` without --id, job 1414): raise SystemExit naming that open job's id and stage instead, writing nothing."""
     with locked_board(root) as board:
@@ -535,18 +596,18 @@ def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=Fa
                              "work on that job, or give this one a different title")
         if twin and unique:
             return None
-        return add_job(root, board, title, job_id, started_by)
+        return add_job(root, board, title, job_id, started_by, urgent)
 
 
-# --- backlog.md: "- [ ] [5] Text {#k3f9} {p:4} {needs #a1b2} {setup: step; step} {after repo:1600} {by:t} → 003-id <!-- why -->";
-# points, the id, priority (1-5, highest claimed first), needs, setup, after and source markers, the job and the estimate's
-# reason are optional. The source marker is {by:t} (Trevor's item) or {by:back} (Trevor's, back of the backlog); no marker means an agent item.
+# --- backlog.md: "- [ ] [5] Text {#k3f9} {p:4} {needs #a1b2} {setup: step; step} {after repo:1600} {confirm: Q? | safe | other} {by:t} → 003-id <!-- why -->";
+# points, the id, priority (1-5, highest claimed first), needs, setup, after, confirm and source markers, the job and the estimate's
+# reason are optional. A confirm marker (job 3087) is a fact only Trevor can confirm later: confirm-scan raises its CONFIRM card. The source marker is {by:t} (Trevor's item) or {by:back} (Trevor's, back of the backlog); no marker means an agent item.
 # An item's text excludes the markers, so its spec_path never changes. A setup marker is a Human setup checklist: next and runall-start skip the item until Setup done.
 # An after marker names jobs on other registered repos' boards (repo:job, space-separated): next, cloud-claim and runall-start skip the item until each is done. ---
 FIB = (1, 2, 3, 5, 8, 13)
 AFTER_REF = r"[\w./-]+:\d+(?:-[a-z0-9-]+)?"  # one {after} ref: a registered repo's folder or dashboard name, then a job number or id
 ITEM_RE = re.compile(r"^- \[( |x)\] (?:\[(\d+|\?)\] )?(.*?)(?: \{#([a-z0-9]{4})\})?(?: \{p:([1-5])\})?(?: \{needs((?: #[a-z0-9]{4})+)\})?"
-                     r"(?: \{setup: ([^{}]*)\})?(?: \{after((?: " + AFTER_REF + r")+)\})?(?: \{by:(t|back)\})?(?: \{on:(\d{4}-\d{2}-\d{2})\})?(?: → (\d{3,}-[a-z0-9-]+))?(?: <!-- (.*?) -->)?\s*$")
+                     r"(?: \{setup: ([^{}]*)\})?(?: \{after((?: " + AFTER_REF + r")+)\})?(?: \{confirm: ([^{};]*)\})?(?: \{by:(t|back)\})?(?: \{on:(\d{4}-\d{2}-\d{2})\})?(?: → (\d{3,}-[a-z0-9-]+))?(?: <!-- (.*?) -->)?\s*$")
 ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
 KEEP = object()
 ITEM_MAX = 2000  # backlog item text; long enough that a triage merge keeps every original requirement
@@ -556,14 +617,16 @@ def clean(text, limit=300):
     return re.sub(r"\s+", " ", str(text).replace("<!--", "").replace("-->", "")).strip()[:limit]
 
 
-LOOSE_MARK_RE = re.compile(r" \{(?:#[a-z0-9]{4}|p:[1-5]|needs(?: #[a-z0-9]{4})+|setup: [^{}]*|after(?: " + AFTER_REF + r")+|by:(?:t|back)|on:\d{4}-\d{2}-\d{2})\}| → \d{3,}-[a-z0-9-]+")
+LOOSE_MARK_RE = re.compile(r" \{(?:#[a-z0-9]{4}|p:[1-5]|needs(?: #[a-z0-9]{4})+|setup: [^{}]*|after(?: " + AFTER_REF + r")+|confirm: [^{};]*|by:(?:t|back)|on:\d{4}-\d{2}-\d{2})\}| → \d{3,}-[a-z0-9-]+")
 LOOSE_WHY_RE = re.compile(r" <!-- (.*?) -->")
 
 
 def loose_item(line):
     """ITEM_RE's groups for a backlog line, with the markers in any order: the text ends at the first well-formed marker
     (or the trailing estimate comment) when only markers follow it, else ITEM_RE decides, so prose that mentions marker
-    syntax stays text. A repeated {p:N} keeps the lowest N; repeated needs or after markers join. None when it is not an item line."""
+    syntax stays text. A repeated {p:N} keeps the lowest N; repeated needs or after markers join. None when it is not an item line.
+    The confirm marker's group comes last (after the estimate's reason), so the older positions stay put; repeated confirm
+    markers join with ";" (a tag body never holds one), so a second tag on one line is never dropped."""
     m = re.match(r"^- \[( |x)\] (?:\[(\d+|\?)\] )?(.*)$", line)
     if not m:
         return None
@@ -574,13 +637,17 @@ def loose_item(line):
     cut = LOOSE_MARK_RE.search(body)
     text, tail = (body[:cut.start()], body[cut.start():]) if cut else (body, "")
     if LOOSE_MARK_RE.sub("", tail).strip():
-        return g.groups() if (g := ITEM_RE.match(line)) else None  # prose after a marker-like mention: the text keeps it
+        if not (g := ITEM_RE.match(line)):  # prose after a marker-like mention: the text keeps it
+            return None
+        gs = g.groups()
+        return gs[:8] + gs[9:] + gs[8:9]  # ITEM_RE's confirm group sits after {after}; loose_item returns it last
     one = lambda pat: (re.search(pat, tail) or [None, None])[1]
     prios = re.findall(r" \{p:([1-5])\}", tail)
     needs = "".join(re.findall(r" \{needs((?: #[a-z0-9]{4})+)\}", tail))
     after = "".join(re.findall(r" \{after((?: " + AFTER_REF + r")+)\}", tail))
     return (m[1], m[2], text, one(r" \{#([a-z0-9]{4})\}"), min(prios) if prios else None, needs or None,
-            one(r" \{setup: ([^{}]*)\}"), after or None, one(r" \{by:(t|back)\}"), one(r" \{on:(\d{4}-\d{2}-\d{2})\}"), (re.search(r" → (\d{3,}-[a-z0-9-]+)", re.sub(r" \{setup: [^{}]*\}", "", tail)) or [None, None])[1], why[1] if why else None)
+            one(r" \{setup: ([^{}]*)\}"), after or None, one(r" \{by:(t|back)\}"), one(r" \{on:(\d{4}-\d{2}-\d{2})\}"), (re.search(r" → (\d{3,}-[a-z0-9-]+)", re.sub(r" \{(?:setup|confirm): [^{}]*\}", "", tail)) or [None, None])[1], why[1] if why else None,
+            ";".join(re.findall(r" \{confirm: ([^{};]*)\}", tail)) or None)
 
 
 def read_backlog(root):
@@ -590,12 +657,13 @@ def read_backlog(root):
     items = []
     for n, line in enumerate(lines):
         if g := loose_item(line):
-            done, pts, text, item_id, prio, needs, setup, after, by, added, job, why = g
+            done, pts, text, item_id, prio, needs, setup, after, by, added, job, why, confirm = g
             items.append({"index": len(items), "line": n, "done": done == "x",
                           "points": int(pts) if pts and pts.isdigit() else None, "text": text.strip(), "why": why, "job": job,
                           "id": item_id, "priority": int(prio) if prio else None, "needs": needs.replace("#", "").split() if needs else [],
                           "setup": [s.strip() for s in setup.split(";") if s.strip()] if setup else [],
-                          "after": list(dict.fromkeys(after.split())) if after else [], "by": by, "added": added})
+                          "after": list(dict.fromkeys(after.split())) if after else [], "by": by, "added": added,
+                          "confirm": [c.strip() for c in (confirm or "").split(";") if c.strip()]})
     return lines, items
 
 
@@ -606,9 +674,16 @@ def format_item(item):
             + (" {needs " + " ".join(f"#{n}" for n in item["needs"]) + "}" if item.get("needs") else "")
             + (" {setup: " + "; ".join(item["setup"]) + "}" if item.get("setup") else "")
             + (" {after " + " ".join(item["after"]) + "}" if item.get("after") else "")
+            + "".join(f" {{confirm: {c}}}" for c in item.get("confirm") or [])
             + (f" {{by:{item['by']}}}" if item.get("by") else "")
             + (f" {{on:{item['added']}}}" if item.get("added") else "")
             + (f" → {item['job']}" if item["job"] else "") + (f" <!-- {item['why']} -->" if item["why"] else ""))
+
+
+def item_feature(item):
+    """A claimed item's feature text: its text, plus its {confirm:} marker when it has one (job 3087), so the job's
+    feature.md carries the unanswered tag and confirm-answer fills it there too."""
+    return item["text"] + "".join(f" {{confirm: {c}}}" for c in item.get("confirm") or [])
 
 
 def new_item_id(items):
@@ -725,6 +800,8 @@ def pick(items, index):
 
 
 FLAG_HINT = 'flags go before -- (backlog-add --priority 3 -- "item text")'
+# An item saying an art job must make its input first (billmeez #g5lj, job 1319: claimed with no {setup:}, the builder stopped BUILDER_BLOCKED twice)
+ART_FIRST_RE = re.compile(r"\b(?:edit|photo|vector|reel|animation)\b[^.;]{0,30}\bjob (?:makes|must make|first makes)\b", re.I)
 
 
 def flag_item(text) -> bool:
@@ -774,12 +851,12 @@ FROM_JOB_RE = re.compile(r"[ \t]\(from \d+-[\w-]+\)")
 def held_from_prefix(items, text):
     """True when an open or claimed (`→ <job>`) item's text starts with `text` up to and including its last
     ` (from <job id>)` (job 1726: a resumed job re-filing its follow-ups). False when text has no such suffix."""
-    t = clean(text or "", ITEM_MAX)
+    t = unmarked(clean(text or "", ITEM_MAX))
     ms = list(FROM_JOB_RE.finditer(t))
     if not ms:
         return False
     key = t[:ms[-1].end()]
-    return any(i["text"].startswith(key) for i in items if not i["done"] or i["job"])
+    return any(unmarked(i["text"]).startswith(key) for i in items if not i["done"] or i["job"])
 
 
 LINT_CHECK_RE = re.compile(r"check[:-]file-size|\b1500[- ](?:lines?|limit)\b")
@@ -795,7 +872,7 @@ def file_size_keys(text):
 def source_names(text):
     """Base names of the non-test repo files a backlog text names (a test file is never the held work)."""
     out = set()
-    for p in LILGUY_PATH_RE.findall(text):
+    for p in SIMPLE_PATH_RE.findall(text):
         base = p.rsplit("/", 1)[-1]
         if not (p.startswith("tests/") or "/tests/" in p or base.startswith("test_") or re.search(r"[._](?:test|spec)\.", base)
                 or re.search(r"_test\.\w+$", base)):
@@ -822,6 +899,27 @@ def held_same_work(items, text, board):
     return False
 
 
+MAIN_RED_RE = re.compile(r"\bfails? on (?:main|master|origin/main|the default branch)\b", re.I)
+FAILS_ON_RE = re.compile(r"\bfails? on\b", re.I)
+
+
+def held_main_red(items, text, board):
+    """True when text says `fails on main` (or `fail on` the default branch) and its first repo path (SIMPLE_PATH_RE
+    stops before any `:<line>`) is named beside `fails on` by an open item or by a claimed item whose `-> <job>` is on
+    the board and not done or aborted (job 2965: a main-red test filed again while its first item's job was in flight)."""
+    t = clean(text or "", ITEM_MAX)
+    paths = SIMPLE_PATH_RE.findall(t)
+    if not MAIN_RED_RE.search(t) or not paths:
+        return False
+    stage = {j.get("id"): j.get("stage") for j in board.get("jobs") or []}
+    for i in items:
+        if i["done"] and not (i["job"] in stage and stage[i["job"]] not in ("done", "aborted")):
+            continue
+        if FAILS_ON_RE.search(i["text"]) and paths[0] in SIMPLE_PATH_RE.findall(i["text"]):
+            return True
+    return False
+
+
 def check_item_length(text):
     """Refuse item text over ITEM_MAX: clean() would cut the end, which is where the inline Lane: and Complex: clauses sit."""
     n = len(clean(text, None))
@@ -830,10 +928,13 @@ def check_item_length(text):
 
 
 def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None, to=None, priority=None, top=False,
-               by=None, critical=False, unless_open=None, id=None, later_of=None):
+               by=None, critical=False, unless_open=None, id=None, later_of=None,
+               unless_any: str | None = None):
     """add / edit / delete / move / setup-done / priority one backlog item under the board lock. Returns the new item list.
     add with unless_open writes nothing and returns None when an open item's text contains it.
+    add with unless_any does the same when any item's text contains it, open, claimed or ticked.
     add also writes nothing and returns None when an open or claimed item holds its text up to ` (from <job id>)`.
+    add of a `fails on main` item writes nothing and returns None when an open or in-flight claimed item names its first repo path beside `fails on` (held_main_red).
     add's setup ("step; step") parks the new item behind a Human setup checklist; setup-done removes that marker.
     add with top inserts the item above the first item line with {p:5}, so next claims it first (newest top wins).
     add's by ("t", "back" or None = agent; top implies "t") and critical set the priority through source_priority.
@@ -851,7 +952,11 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
             check_item_length(text)
             if unless_open and any(unless_open in i["text"] for i in items if not i["done"]):
                 return None
-            if held_from_prefix(items, text) or held_same_work(items, text, board):
+            if unless_any and any(unless_any in i["text"] for i in items):
+                return None
+            if held_from_prefix(items, text) or held_same_work(items, unmarked(text), board):  # never the twin's file names
+                return None
+            if held_main_red(items, text, board):
                 return None
             if points is not KEEP:
                 check_points(points)
@@ -937,6 +1042,8 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
         else:
             raise SystemExit(f"unknown backlog op {op!r}")
         write_backlog(root, lines)
+    if op in ("add", "edit") and CONFIRM_RE.search(text or ""):  # job 3087: a new {confirm:} tag raises its card now
+        confirm_scan_quiet(root)
     return backlog_items(root)
 
 
@@ -1115,23 +1222,29 @@ def claim_item(lines, item, job_id):
 
 def cmd_next(root, index=None, shop=None):
     """Claim the highest-priority open backlog item (or item `index`) as a new job, under the lock, so no two sessions share one.
-    Cool-down refuses the automatic claim (no index), and so does finish_first; an explicit index is Trevor's Run now
+    Cool-down refuses the automatic claim (no index), and so does finish_first, except that a hold finish_first(light=True)
+    does not repeat (job 3171) still claims the first line that is not heavy_job; an explicit index is Trevor's Run now
     and still claims. `shop` (serve.py's shop_tick, a claim for the shop Mac) is a predicate the automatic pick must
     also pass; neither cool-down nor finish_first refuses it (the shop runs on its own CPU and e2e.lock), and the job is started_by shop.
     Without `shop` and index, while heavy_cap_reason(root) holds, a heavy line (heavy_job) is skipped for the shop Mac (job 1314)."""
     if index is None and shop is None and cooling_down():
         raise SystemExit(COOLING_CLAIM)
-    if index is None and shop is None and (hold := finish_first(root)):
-        raise SystemExit(f"{hold}: no new backlog claim. It claims again once that job moves on.")
+    hold = index is None and shop is None and finish_first(root)
+    refusal = f"{hold}: no new backlog claim. It claims again once that job moves on."
+    if hold and finish_first(root, light=True):
+        raise SystemExit(refusal)
     with locked_board(root) as board:
         lines, items = read_backlog(root)
-        capped = index is None and shop is None and heavy_cap_reason(root)  # job 1314: heavy lines wait for the shop Mac
+        # job 1314: heavy lines wait for the shop Mac; job 3171: a hold that passes light claims skips them too
+        capped = index is None and shop is None and (hold or heavy_cap_reason(root))
         if index is None:
             item = next((i for i in sorted(items, key=priority_key) if not i["done"] and not i["setup"] and not flag_item(i["text"])
                          and auto_claim_ok(root, i["text"])
                          and not waiting_on(i, items, board) and not origin_open(i, board)
                          and (shop is None or shop(i)) and not (capped and heavy_job(root, i))), None)
             if item is None:
+                if hold:
+                    raise SystemExit(refusal)
                 return {"id": None, "feature": None}
         else:
             item = pick(items, index)
@@ -1153,7 +1266,7 @@ def cmd_next(root, index=None, shop=None):
         if twin := e2e_full_duplicate(board, Path(root) / "jobs", item["text"], job_id):
             abort_job(root, find(board, job_id), False, f"duplicate of {twin}")  # job 1301: the line stays claimed
             return {"id": None, "feature": None}
-        return {"id": job_id, "feature": item["text"], "points": item["points"]}
+        return {"id": job_id, "feature": item_feature(item), "points": item["points"]}
 
 
 def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
@@ -1162,7 +1275,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     setup, when skip(item) is true (serve.py offload_tick: a digest item, `Runs on: main`, a main-only term; no I/O
     beyond reading its spec, it runs under the lock), pins `Lane: bigboy` (job 2486: header_in over feature_text(item
     text), else over its pre-written spec, as job_lane reads feature.md then spec.md; left for the local planner, it
-    reserves no files and takes no cloudSpec slot), has no pre-written spec with readable Likely files,
+    reserves no files and takes no cloudSpec slot) or `Lane: task` (job 2976: the Lilguy lane runs only on the main
+    Mac, reserving nothing), needs_live_chat (job 3290, reserving nothing), has no pre-written spec with readable Likely files,
     or shares a Likely file with an item claimed in this call or with a board job in stage cloud or build, or in stage spec
     carrying cloudClaim (claimed here, not yet moved to cloud). Such a job with no readable Likely files may touch
     anything, so it blocks every item, except (job 2131) a cloudSpec job (its spec is still being written in the cloud)
@@ -1198,8 +1312,10 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
                 continue
             spec = spec_path(root, item["text"])
             text = spec.read_text(encoding="utf-8") if spec.is_file() else ""
-            if (header_in(feature_text(item["text"]), "Lane", LANES) or header_in(text, "Lane", LANES)) == "bigboy":
-                continue  # job 2486: no planner in the cloud; a local run claims it and splits it
+            if (header_in(feature_text(item["text"]), "Lane", LANES) or header_in(text, "Lane", LANES)) in ("bigboy", "task"):
+                continue  # job 2486: no planner in the cloud; a local run claims it and splits it; job 2976: a task runs on the main Mac
+            if needs_live_chat(feature_text(item["text"])):  # job 3290: a cloud session has no chat
+                continue
             files = likely_files(text) if spec.is_file() else set()
             bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
             named = ({full_path(Path(root).parent, p, tracked) for p in prose_paths(item["text"]) if "/" in p}
@@ -1214,7 +1330,7 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             take_spec(root, item["text"], job_id)
             claim_item(lines, item, job_id)
             taken |= files | named
-            claimed.append({"id": job_id, "feature": item["text"]})
+            claimed.append({"id": job_id, "feature": item_feature(item)})
         if claimed:
             write_backlog(root, lines)
         return {"claimed": claimed}
@@ -1297,7 +1413,8 @@ def late_clash(root, job_id) -> str | None:
 def cmd_abort(root, job_id, requeue, reason=None, cascade=False):
     """Mark a job aborted (terminal). Optionally put its full feature text back on the backlog as an open item.
     With cascade, also abort every waiting, needs-human, paused or play-queued job that depends_on an aborted one,
-    transitively (a Run-all child is requeued). Returns the aborted ids, the root first."""
+    transitively (a Run-all child is requeued). A CLOSED_DONE reason without requeue also closes the backlog items
+    marked possible dupes of this job's item (close_dupes, in abort_job). Returns the aborted ids, the root first."""
     with locked_board(root) as board:
         job = find(board, check_id(job_id))
         if job["stage"] in ("done", "aborted"):
@@ -1368,7 +1485,27 @@ def abort_job(root, job, requeue, reason):
     file_features_to(root, job["id"], feature, reason)
     if requeue:
         requeue_job(root, job, folder, feature)
+    elif str(reason).startswith(CLOSED_DONE):
+        close_dupes(root, job["id"], reason)
     job["files"] = job_files(folder)  # after the spec move, so it never names a file that left the folder
+
+
+def close_dupes(root, job_id, reason):
+    """Job 2812: job_id's work turned out done (a CLOSED_DONE reason), so close with that reason each open item whose
+    {needs} names job_id's backlog item and whose mark names that item's text, as dupe_mark writes it, and the dupes
+    of those, instead of releasing them to run. A dupe of another item that only also needs this one stays open.
+    Caller holds the lock."""
+    lines, items = read_backlog(root)
+    twins, closed = {i["id"]: i["text"] for i in items if i["job"] == job_id and i["id"]}, False
+    while twins:
+        hits = [i for i in items if not i["done"] and any(
+            n in twins and f"{DUPE_OPEN}{twins[n].replace(chr(39), '')})" in i["text"] for n in i["needs"])]
+        for i in hits:
+            i.update(done=True, why="; ".join(filter(None, [clean(reason), i["why"]])))
+            lines[i["line"]] = format_item(i)
+        twins, closed = {i["id"]: i["text"] for i in hits if i["id"]}, closed or bool(hits)
+    if closed:
+        write_backlog(root, lines)
 
 
 def requeue_after(root, job):
@@ -1405,7 +1542,19 @@ def names_job(named, job_id):
 
 
 MAIN_MAC_RE = re.compile(r"\bmain\s+mac\b", re.I)  # a requeue reason that wants this Mac, not the shop (jobs 1507, 1513)
+SHOP_ENDED = "requeue: shop session ended without a PR"  # serve.py cloud_tick's abort reason for a shop job that landed nothing (job 2887)
 REQUEUE_MARKS = ("priority", "by", "needs", "setup", "added")  # the claimed line's markers a new requeue line keeps; its id moves too (requeue_job)
+
+
+def _one_line_request(raw: str) -> str:
+    """A feature.md text joined onto one backlog line, never cut to ITEM_MAX. When the join would hide the lane its own
+    `Lane:` line pins (body text follows it, no sentence end stands before it), the line before gets a full stop, so
+    feature_text still reads the clause (job 3135)."""
+    pinned = lambda text: header_in(feature_text(text), "Lane", LANES)
+    text = clean(raw, None)
+    if pinned(text) != pinned(raw):
+        text = clean(re.sub(r"(?<=[^.!?;\s])\s*\n(?=Lane:)", ".\n", raw), None)
+    return text
 
 
 def requeue_job(root, job, folder, feature):
@@ -1415,8 +1564,8 @@ def requeue_job(root, job, folder, feature):
     one (its id moves from the done line to the new one). Caller holds the lock. job["requeued"] records the
     item_key of the line put back, as the next read parses it, for requeue_loop. A `requeue: depends on jobs ...`
     reason adds an {after <repo>:<job>} marker for each named job on this board that is not done (requeue_after).
-    A shop job (a `shop` field) whose reason names the main Mac (MAIN_MAC_RE, any case) gets a new line ending
-    ` Runs on: main.`, which serve.py shop_tick's fits skips, unless its text already reads Runs on main there."""
+    A shop job (a `shop` field) whose reason names the main Mac (MAIN_MAC_RE, any case) or is SHOP_ENDED (the shop could
+    not land it, jobs 362, 380 and 387) gets a new line ending ` Runs on: main.`, which serve.py shop_tick's fits skips, unless its text already reads Runs on main there."""
     lines, items = read_backlog(root)
     after = requeue_after(root, job)
     claimed = next((i for i in items if i["job"] == job["id"]), None)
@@ -1428,8 +1577,9 @@ def requeue_job(root, job, folder, feature):
             spec_path(root, claimed["text"]).parent.mkdir(exist_ok=True)
             os.replace(folder / "spec.md", spec_path(root, claimed["text"]))
     else:
-        text = clean(drop_held(feature.read_text()) if feature.exists() else job["title"], None) or job["title"]  # never cut to ITEM_MAX
-        if job.get("shop") and MAIN_MAC_RE.search(str(job.get("reason") or "")) \
+        text = _one_line_request(drop_held(feature.read_text()) if feature.exists() else job["title"]) or job["title"]
+        reason = str(job.get("reason") or "")
+        if job.get("shop") and (MAIN_MAC_RE.search(reason) or reason == SHOP_ENDED) \
                 and header_in(feature_text(text), "Runs on", RUNS_ON) != "main":
             text += " Runs on: main."
         marks = {k: claimed[k] for k in REQUEUE_MARKS} if claimed else {}
@@ -1460,6 +1610,7 @@ def merge_summary(text):
 def cmd_reopen(root, job_id, note):
     """Start a new job that follows up a done or aborted one; its feature.md carries the old job's context."""
     old_dir = Path(root) / "jobs" / check_id(job_id)
+    check_item_length(note or "")
     note = clean(note, ITEM_MAX)
     points = _job_points(root, job_id)  # job 1634: carried so the new job is not read as a heavy no-points job
     with locked_board(root) as board:
@@ -1635,6 +1786,18 @@ def migrate_backlog_sources():
     return done
 
 
+DUPE_OPEN = " (possible dupe of "  # how dupe_mark's mark starts
+
+
+def unmarked(text):
+    """text without dupe_mark's ` (possible dupe of <item>)` and any trailing {needs} marker, its ` (from <id>)` kept, so
+    a rerun of a follow-up still finds the copy that landed marked."""
+    body, origin = re.sub(r" \{needs(?: #[a-z0-9]{4})+\}\s*\Z", "", text), ""
+    if m := re.search(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", body):
+        body, origin = body[:m.start()], m[0]
+    return re.sub(re.escape(DUPE_OPEN) + r".*\)\Z", "", body) + origin
+
+
 def dupe_mark(root, text):
     """text with ` (possible dupe of <item>)` added when jev-gate's dupe step matches an open item (logged to the
     board's jev.log); text itself on `add`, any Jev error, or when the mark would push it over ITEM_MAX. The mark goes
@@ -1653,7 +1816,7 @@ def dupe_mark(root, text):
     if m := re.search(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", body):
         body, origin = body[:m.start()], m[0].rstrip()
     twin = decision[5:]
-    marked = f"{body} (possible dupe of {twin.replace(chr(39), '')}){origin}"
+    marked = f"{body}{DUPE_OPEN}{twin.replace(chr(39), '')}){origin}"
     twin_id = next((i["id"] for i in read_backlog(root)[1] if not i["done"] and i["id"] and i["text"] == twin), None)
     if twin_id:
         marked += f" {{needs #{twin_id}}}"
@@ -1667,8 +1830,8 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     source and priority (see backlog_op). unless_open skips an item while an open item's text contains it (checked
     under the add's lock); skipped items are left out of the result. An item that is only a flag (flag_item) refuses
     the whole call before any write. later_of (a job id) also adds each new id to the {needs} of the open items that
-    need that job's own item (see backlog_op). dupe (the backlog-add command sets it, job 2667) marks an item that
-    Jev finds the same task as an open one with ` (possible dupe of <item>)` through dupe_mark; it is always added.
+    need that job's own item (see backlog_op). dupe (the backlog-add command sets it, job 2667, and backlog-spec for its
+    "Backlog: add" files, job 2812) marks an item that Jev finds the same task as an open one with ` (possible dupe of <item>)` through dupe_mark; it is always added.
     An item starting `Manual check:` (any case) goes to manual-checks.md through cmd_manual_add, never backlog.md."""
     check_source(by, priority, top, critical)
     if setup is not None:
@@ -1676,13 +1839,17 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     check_priority(priority)
     if flags := [clean(item, ITEM_MAX) for item in items if flag_item(item)]:
         raise SystemExit(f"backlog item {flags[0]!r} is a flag, not work; nothing added: {FLAG_HINT}")
+    if setup is None and (art := [clean(i, ITEM_MAX) for i in items if ART_FIRST_RE.search(clean(i, ITEM_MAX))]):
+        raise SystemExit(f"backlog item {art[0]!r} waits on art another job makes; nothing added: add --setup '<step>' (approve the art item; upload it) so no builder claims it first")
+    for item in items:
+        check_item_length(item or "")  # every item, Manual check: ones too, before the first write
     added = []
     for item in items:
         if clean(item):
             if MANUAL_CHECK_RE.match(clean(item)):  # a human's check, never a job a claim could start (castatsea jobs 090, 133)
                 added += cmd_manual_add(root, [item])
                 continue
-            if dupe and unless_open is None:
+            if dupe:
                 item = dupe_mark(root, item)
             if backlog_op(root, "add", text=item, setup=setup, priority=priority, top=top, by=by, critical=critical,
                           unless_open=unless_open, later_of=later_of) is not None:
@@ -1718,6 +1885,8 @@ def worker_add(root, job_id, items, project=None, setup=None, priority=None, top
         raise SystemExit(f"--project must be a repo folder name, got {project!r}")
     if flags := [clean(item, ITEM_MAX) for item in items if flag_item(item)]:
         raise SystemExit(f"backlog item {flags[0]!r} is a flag, not work; nothing added: {FLAG_HINT}")
+    for item in items:
+        check_item_length(item or "")
     extra = [f"Project: {project}" if project else None, "Top: yes" if top else None, f"By: {by}" if by else None,
              f"Priority: {priority}" if priority is not None else None, "Critical: yes" if critical else None,
              f"Setup: {'; '.join(steps)}" if steps else None, f"Later-of: {later_of}" if later_of else None]
@@ -2165,7 +2334,7 @@ def cmd_backlog_spec(root, job_id):
     """Ingest jobs/<id>/followups/*.md under the lock: each file adds an item (or matches an open one by exact text)
     and stores its spec at spec_path. Appends lines itself: backlog_op would flock .board.lock again and deadlock.
     "Backlog: add" files (worker_add, job 1504) are filed after that lock is released, each through cmd_backlog_add with
-    its flags and unless_open=<its text> (E2E_SLOW_ITEM for that item), so a rerun adds no copy: in add_target's backlog,
+    its flags, dupe=True (job 2812: Jev marks a match of an open item) and unless_open=<its text> (E2E_SLOW_ITEM for that item), so a rerun adds no copy: in add_target's backlog,
     listed under "moved" as {"project", "text"} when that is another project, else here under "added"; an unregistered
     Project is filed here as "<text> (for <folder>: not a registered project)". On a worker (on_worker) they are left
     alone and counted nowhere. "moved" is in the result only when something was filed in another project.
@@ -2176,6 +2345,7 @@ def cmd_backlog_spec(root, job_id):
     folder = Path(root) / "jobs" / check_id(job_id) / "followups"
     out = {"added": [], "updated": [], "skipped": []}
     worker, adds, dupes, feats, retry = on_worker(), [], 0, [], []
+    too_long = None  # (file name, stored text) of the first follow-up over the cap
     with locked_board(root):
         lines, items = read_backlog(root)
         specs = {}
@@ -2188,11 +2358,14 @@ def cmd_backlog_spec(root, job_id):
                 continue
             if kind == "add":
                 if not worker:
+                    stored = text if add_target(root, body["project"]) is not None else f"{text} (for {body['project']}: not a registered project)"
+                    too_long = too_long or ((f.name, stored) if len(clean(stored, None)) > ITEM_MAX else None)
                     adds.append((text, body))
                 continue
             if kind == "update" and any(not i["done"] and i["text"] == text for i in items):
                 out["updated"].append(text)
             else:
+                too_long = too_long or ((f.name, f"{text} (from {job_id})") if len(clean(f"{text} (from {job_id})", None)) > ITEM_MAX else None)
                 text = clean(text + f" (from {job_id})", ITEM_MAX)
                 if held_from_prefix(items, text):
                     dupes += 1  # a resumed job's replay: the item is already open or claimed (job 1726)
@@ -2205,6 +2378,11 @@ def cmd_backlog_spec(root, job_id):
                 if kind == "new":
                     feats.append((text, body))
             specs[text] = body
+        if too_long:
+            try:
+                check_item_length(too_long[1])
+            except SystemExit as e:
+                raise SystemExit(f"backlog-spec {job_id}: {too_long[0]}: {e}; nothing was written") from None
         if not specs and not adds and not dupes:
             raise SystemExit(f"backlog-spec {job_id}: no usable followups/*.md; backlog.md was not touched")
         if out["added"]:
@@ -2222,7 +2400,7 @@ def cmd_backlog_spec(root, job_id):
         text = clean(text, ITEM_MAX)
         filed = cmd_backlog_add(target, [text], opts["setup"], opts["priority"], opts["top"], opts["by"],
                                 opts["critical"], unless_open=E2E_SLOW_ITEM if text.startswith(E2E_SLOW_ITEM) else text,
-                                later_of=opts["later_of"])
+                                later_of=opts["later_of"], dupe=True)
         if target == Path(root):
             out["added"] += filed
         elif filed:
@@ -2567,12 +2745,128 @@ def cmd_digest_start(root):
         write_drift(root, digest_id)
     except (SystemExit, OSError, ValueError, TypeError) as e:
         print(f"digest-start: drift: {e}", file=sys.stderr)
+    try:
+        write_phone(root, digest_id)
+    except (SystemExit, OSError, ValueError, TypeError) as e:
+        print(f"digest-start: phone: {e}", file=sys.stderr)
     try:  # the TTD meter's rate, refreshed by every digest of any project
         ttd_rate()
     except (SystemExit, OSError, ValueError, TypeError) as e:
         print(f"digest-start: ttd: {e}", file=sys.stderr)
     return out
 
+
+
+PHONE_RULES_REL = Path("skills") / "trevskills-scrum" / "phone-chat-rules.md"
+PHONE_MIN_SECS, PHONE_MAX_BACK_SECS, PHONE_LINES, PHONE_PARKED_SECS, PHONE_FEATURE_CHARS = 86400, 7 * 86400, 50, 3600, 200
+PHONE_TAG_END, PHONE_SAVE_START = "(via phone chat)", "Lane: simple \u2014 knowledge save."
+
+
+def mcp_actions_path() -> Path:
+    """The connector's call log (mcp_bridge.actions_log_path): $SCRUM_MCP_ACTIONS_LOG, else mcp-actions.log beside
+    projects.json."""
+    return Path(os.environ.get("SCRUM_MCP_ACTIONS_LOG") or registry_path().with_name("mcp-actions.log"))
+
+
+def _phone_calls(since, until):
+    """The mcp-actions.log.1 then mcp-actions.log lines with since <= t <= until, malformed lines skipped. Under unittest
+    with neither SCRUM_MCP_ACTIONS_LOG nor SCRUM_REGISTRY set, nothing is read (no test reads the real log)."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_MCP_ACTIONS_LOG") and not os.environ.get("SCRUM_REGISTRY"):
+        return []
+    path = mcp_actions_path()
+    return [l for f in (path.with_name(path.name + ".1"), path) for l in _json_lines(f)
+            if is_num(l.get("t")) and since <= l["t"] <= until]
+
+
+def _phone_jobs(since, until, calls):
+    """Report lines for every chat-filed job, across the registered projects, updated in [since, until]."""
+    filed = {(l.get("project"), l.get("job")) for l in calls if l.get("action") == "scrum_add" and l.get("outcome") == "ok"
+             and l.get("job")}
+    out = []
+    for name, repo in projects().items():
+        sroot = repo / "scrum"
+        asks = [(at, q) for q in _json_lines(sroot / "questions.log") if (at := _epoch(q.get("date"))) is not None]
+        try:
+            board_jobs = read_board(sroot).get("jobs") or []
+        except SystemExit:
+            continue
+        for job in board_jobs:
+            if not isinstance(job, dict) or not isinstance(job.get("id"), str):
+                continue
+            at = _epoch(job.get("updatedAt"))
+            if at is None or not since <= at <= until:
+                continue
+            folder = sroot / "jobs" / job["id"]
+            try:
+                text = (folder / "feature.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            lines = [l.strip() for l in text.splitlines()]
+            if not (any(l.endswith(PHONE_TAG_END) or l.startswith(PHONE_SAVE_START) for l in lines)
+                    or (name, job["id"]) in filed):
+                continue
+            reason = job.get("reason") if isinstance(job.get("reason"), str) else ""
+            flags = []
+            if job.get("stage") == "aborted":
+                flags.append("aborted")
+            mine = [(t, q) for t, q in asks if str(q.get("job")) == job["id"]]
+            for i, (t, q) in enumerate(mine):
+                if q.get("kind") != "ask":
+                    continue
+                nxt = next((t2 for t2, q2 in mine[i + 1:] if q2.get("pick") is not None), None)
+                if nxt is None and job.get("stage") == "needs-human":
+                    nxt = until
+                if nxt is not None and nxt - t > PHONE_PARKED_SECS:
+                    flags.append("parked over 1 h")
+                    break
+            if (folder / "promoted.md").exists() or reason.startswith("moved to "):
+                flags.append("wrong lane")
+            first = next((l for l in lines if l), "")[:PHONE_FEATURE_CHARS] or "None"
+            out.append(f"- {name} {job['id']} [{job.get('stage')}] {', '.join(flags) or 'no flags'}; "
+                       f"reason: {reason[:PHONE_FEATURE_CHARS] or 'None'}; feature: {first}")
+    return out
+
+
+def write_phone(root, digest_id) -> None:
+    """digests/<NNN>/phone.md, the digester's "Phone chat" input (job 3140). Written only for a project whose repo holds
+    PHONE_RULES_REL, and only when the newest earlier phone.md (a digest folder with error.md does not count) ended
+    PHONE_MIN_SECS or more ago. Since is that file's Until, never more than PHONE_MAX_BACK_SECS back. `## Calls` counts
+    mcp-actions.log lines per action and outcome, the largest reply per action and the newest PHONE_LINES refused or
+    error lines; `## Jobs` lists the chat-filed jobs of every registered project updated in the window."""
+    root = Path(root)
+    if not (root.resolve().parent / PHONE_RULES_REL).is_file():
+        return
+    until = time.time()
+    last = [t for f in (root / "digests").glob("*/phone.md") if f.parent.name != str(digest_id)
+            and not f.with_name("error.md").exists()
+            for m in [re.search(r"^Until: (.+)$", f.read_text(errors="replace"), re.M)] if m
+            if (t := _epoch(m.group(1).strip())) is not None]
+    if last and until - max(last) < PHONE_MIN_SECS:
+        return
+    since = max(max(last, default=0), until - PHONE_MAX_BACK_SECS)
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")
+    calls = _phone_calls(since, until)
+    out = ["# Phone chat", f"Since: {iso(since)}", f"Until: {iso(until)}", "", "## Calls"]
+    if not calls:
+        out.append("No calls logged")
+    else:
+        counts, big = {}, {}
+        for l in calls:
+            a, o = str(l.get("action")), str(l.get("outcome"))
+            counts.setdefault(a, {}).setdefault(o, 0)
+            counts[a][o] += 1
+            if is_num(l.get("chars")):
+                big[a] = max(big.get(a, 0), l["chars"])
+        for a in sorted(counts):
+            out.append(f"- {a}: " + ", ".join(f"{o} {n}" for o, n in sorted(counts[a].items()))
+                       + f"; largest reply {big.get(a, 0)} chars")
+        bad = sorted((l for l in calls if l.get("outcome") in ("refused", "error")), key=lambda l: l["t"])[-PHONE_LINES:]
+        out += ["", "Newest refused or error calls:"] if bad else []
+        out += [f"- {iso(l['t'])} {l.get('action')} {l.get('outcome')} project {l.get('project')} job {l.get('job')} "
+                f"chars {l.get('chars')}" for l in reversed(bad)]
+    jobs = _phone_jobs(since, until, calls)
+    out += ["", "## Jobs"] + (jobs or ["None"])
+    (root / "digests" / str(digest_id) / "phone.md").write_text("\n".join(out) + "\n")
 
 
 PLAN_DRIFT_MARK = "Plan drift audit:"  # write_drift's backlog item, deduped by unless_open
@@ -2704,7 +2998,7 @@ PROCESSES = (
     ("Auto answer", ("auto_answer_tick", "auto_answer_bg", "auto_answer_candidate"), ("auto-answer.json",)),
     ("Stuck stops", ("stuck_tick",), ()),
     ("Port sweep", ("port_sweep_tick", "slow_ticks_bg", "cmd_port_sweep", "port_sweep"), ()),
-    ("Actions alerts", ("actions_alert",), ()),
+    ("Actions alerts", ("actions_alert", "checkout_alert_refresh", "checkout_alert_bg"), ()),
     ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
                       "shop_stats", "refresh_shop_stats"), ()),
     ("Idle cleanup", ("idle_cleanup", "idle_cleanup_bg", "stop_dev_servers", "stop_orphans", "stop_headless_chrome",
@@ -2720,12 +3014,12 @@ PROCESSES = (
     ("Digest", ("digest_ended",), ()),
     ("Weekly digest", ("weekly_tick",), ("weekly/*/error.md",)),
     ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cloud_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
-                    "shop_tunnel_tick", "project_notes_tick"), ()),
-    ("Usage windows", ("window_tick", "window_tick_bg", "usage_refresh_tick", "hard_stop_tick"), ("windows",)),
-    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
+                    "shop_tunnel_tick", "project_notes_tick", "shop_limit_tick"), ()),
+    ("Usage windows", ("window_tick", "window_tick_bg", "usage_refresh_tick", "free_reset_scan_tick", "hard_stop_tick"), ("windows",)),
+    ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "mac_limit_tick", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),
-    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "free_reset_alert_tick", "shop_unready_tick"), ()),
+    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "free_reset_alert_tick", "shop_unready_tick", "notes_backup_tick"), ()),
     ("Live checks", ("live_check_tick",), ("jobs/*/live-checks.json",)),
     ("Run all and triage", ("cmd_runall_start", "cmd_triage_start", "cmd_triage_apply"), ("triage/*",)),
     ("Roadmap and BigBoy", ("cmd_roadmap_next",), ("roadmap.md", "jobs/*/track-*.md", "jobs/*/bigboy-review.md")),
@@ -2733,6 +3027,8 @@ PROCESSES = (
     ("Watchdog", ("timed_step", "watchdog_loop", "login_session_tick"), ()),
     ("Held items", (), ("held.md",)),
     ("Vendor replies", ("reply_tick", "reply_tick_bg"), ("reply-hits.json",)),
+    ("Note taker", ("note_tick", "note_tick_bg"), ()),
+    ("Draft texts", ("draft_text_tick", "draft_text_bg"), ("jobs/*/draft-told.json",)),
     ("Manual checks", ("cmd_manual_add",), ("manual-checks.md",)),
 )
 
@@ -3032,7 +3328,8 @@ def write_processes(root, digest_id):
     cutoff, its process is the entry's name and its result a string; a run whose `repo` resolves to another checkout
     than root's parent is left out (no repo: every project's). Runs: the count by result (most first, ties by name),
     false alarms (a fail whose string head a later counted pass of the same process has), and the time from numeric
-    `secs` (whole minutes), then the PROCESSES_NEWEST newest lines, newest first. Files: a plain path is missing,
+    `secs` (whole minutes), then the PROCESSES_NEWEST newest lines, newest first, then for each result with none
+    among them its 3 slowest runs by `secs`. Files: a plain path is missing,
     changed since the last digest (mtime at or after the cutoff, or no cutoff) or unchanged; a glob lists its changed
     matches relative to root, sorted, PROCESSES_NEWEST at most."""
     since = _pulse_since(root, digest_id)
@@ -3062,7 +3359,12 @@ def write_processes(root, digest_id):
             if secs:
                 line += f" · time: {round(sum(secs) / 60)} min total, longest {round(max(secs) / 60)} min"
             out.append(line)
-            for l in reversed(mine[-PROCESSES_NEWEST:]):
+            newest = mine[-PROCESSES_NEWEST:]
+            slowest = []  # digest 044: a result with no newest line still shows its 3 slowest runs
+            for r in sorted(counts.keys() - {l["result"] for l in newest}):
+                slowest += sorted((l for l in mine if l["result"] == r and is_num(l.get("secs"))),
+                                  key=lambda l: -l["secs"])[:3]
+            for l in newest[::-1] + slowest:
                 rest = " ".join(f"{k}={show(v)}" for k, v in l.items() if k not in ("t", "process", "result"))
                 out.append(f"- {_iso(l['t'], 'minutes')} {l['result']}" + (f" {rest}" if rest else ""))
         else:
@@ -3094,7 +3396,8 @@ def write_waste(root, digest_id):
     key=value, strings bare and other values as JSON. With no catch the file is `No catches since the last digest`.
     A mem-hog catch is left out (and counted in one `- mem-hog left out: <n> (not a scrum process)` line under `## Counts`,
     when n > 0) unless its `name` is in MEM_HOG_SCRUM_NAMES or one of its `cmds` holds a MEM_HOG_SCRUM_CMDS marker:
-    Trevor's own apps (Spotify) are not scrum waste."""
+    Trevor's own apps (Spotify) are not scrum waste.
+    Last, `## Top CPU steps`: _top_cpu_steps (job 3175), also when there are no catches."""
     since = _pulse_since_any(root, digest_id)
     show = lambda v: v if isinstance(v, str) else json.dumps(v, default=str)
     catches = [l for l in _json_lines(waste_path()) if is_num(l.get("t")) and (since is None or l["t"] >= since)
@@ -3105,8 +3408,9 @@ def write_waste(root, digest_id):
     catches = [l for l in catches if l["kind"] != "mem-hog" or scrum_mem(l)]
     catches = [l for _, l in sorted(enumerate(catches), key=lambda x: (x[1]["t"], x[0]))]  # time order, file order on ties
     path = Path(root) / "digests" / digest_id / "waste.md"
+    top = _top_cpu_steps(since)
     if not catches:
-        path.write_text("No catches since the last digest\n")
+        path.write_text("No catches since the last digest\n" + ("\n## Top CPU steps\n" + "\n".join(top) + "\n" if top else ""))
         return
     out = [f"# Waste: digest {digest_id}", "", f"Since: {_iso(since, 'minutes')}" if since is not None else "Since: the start",
            "", "## Counts"]
@@ -3117,7 +3421,42 @@ def write_waste(root, digest_id):
     for l in catches:
         rest = " ".join(f"{k}={show(v)}" for k, v in l.items() if k not in ("t", "kind"))
         out.append(f"- {_iso(l['t'], 'minutes')} {l['kind']}" + (f" {rest}" if rest else ""))
+    if top:
+        out += ["", "## Top CPU steps", *top]
     path.write_text("\n".join(out) + "\n")
+
+
+TOP_CPU_STEPS = 5  # write_waste: runs listed under ## Top CPU steps
+STEP_CPU_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) (\S+) (.+) wait=(\d+(?:\.\d+)?)s run=(\d+(?:\.\d+)?)s "
+                         r"cpu=(\d+(?:\.\d+)?)s load5=(\d+(?:\.\d+)?) cores=(\d+)$")
+
+
+def heavy_steps_path():
+    """buildlock.py's heavy-steps.log: $SCRUM_HEAVY_STEPS_LOG when set and non-empty, else beside pulse_path()'s file."""
+    return Path(os.environ.get("SCRUM_HEAVY_STEPS_LOG") or pulse_path().with_name("heavy-steps.log"))
+
+
+def _top_cpu_steps(since):
+    """`- <UTC time> <stem> <cwd> cpu=<s>s wait=<s>s run=<s>s load5=<n> cores=<n>` for the TOP_CPU_STEPS heavy-steps.log
+    runs at or after `since` (None: all) with the most cpu seconds, earlier line first on a tie. A line without cpu=, a
+    malformed line or timestamp, or an unreadable log is skipped."""
+    try:
+        text = heavy_steps_path().read_text(errors="replace")
+    except OSError:
+        return []
+    runs = []
+    for l in text.splitlines():
+        m = STEP_CPU_RE.match(l)
+        if not m:
+            continue
+        try:
+            at = datetime.strptime(m[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if since is None or at >= since:
+            runs.append((-float(m[6]), len(runs), f"- {_iso(at, 'minutes')} {m[2]} {m[3]} cpu={m[6]}s wait={m[4]}s "
+                                                   f"run={m[5]}s load5={m[7]} cores={m[8]}"))
+    return [r[2] for r in sorted(runs)[:TOP_CPU_STEPS]]
 
 
 MODEL_RANK = {"haiku": 0, "sonnet": 1, "opus": 2, "fable": 3}  # write_tokens' pricier-model rule, cheapest first
@@ -3256,8 +3595,8 @@ def write_tokens(root, digest_id):
     per job with rows, costliest first (lane, added lines from _fit_diff, usd, tokens, tokens per added line or `-`) and
     one indented line per (agent, round, model), costliest first; then each job with no rows, in listed order, which
     says so and never reads its diff. `## Flagged`: the jobs _token_reasons flags, costliest first, each with
-    _costliest_detail. A job's lane median is scaled up by its changed files over the lane's median file count (never down; unscaled when either is unknown). A lane's median leaves out jobs whose board entry has shop, worker or cloud (None when the lane
-    has no other job). Under unittest with no SCRUM_TRANSCRIPTS it reads no transcripts (job_costs' guard), and an
+    _costliest_detail. A job's lane median is scaled up by its changed files over the lane's median file count (never down; unscaled when either is unknown). A lane has two medians: local jobs, and jobs whose board entry has shop, worker or cloud (each job gets its own kind's;
+    None when fewer than 3 jobs feed it). Under unittest with no SCRUM_TRANSCRIPTS it reads no transcripts (job_costs' guard), and an
     unregistered root reads none. Overwrites the file on every run."""
     d = Path(root) / "digests" / digest_id
     listed = list(dict.fromkeys(l.strip() for l in (d / "jobs.txt").read_text().splitlines() if l.strip()))
@@ -3313,20 +3652,21 @@ def write_tokens(root, digest_id):
             out.append(f"  - {agent} · round {'-' if rnd is None else rnd} · {model or 'unknown'} · ${u:.2f} · {t:,} tokens")
     ranked = sorted(costs, key=lambda j: (-costs[j][1], j))
     top = {j for j in ranked[:TOKENS_FLAG["top"]] if costs[j][1] > 0}
-    medians = {}
-    for ln in set(lane.values()):  # a shop, worker or cloud run's agents are not in these transcripts: no median input
-        vals = sorted(costs[j][1] for j in costs if lane[j] == ln
-                      and not any(board.get(j, {}).get(k) for k in ("shop", "worker", "cloud")))
-        mid = len(vals) // 2
-        medians[ln] = None if not vals else vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
-    file_medians = {ln: statistics.median(fs) if (fs := [files[j] for j in files if j in costs and lane[j] == ln
-                    and not any(board.get(j, {}).get(k) for k in ("shop", "worker", "cloud"))]) else None
-                    for ln in set(lane.values())}
+    def remote(j):
+        return any(board.get(j, {}).get(k) for k in ("shop", "worker", "cloud"))
+    medians = {}  # (lane, ran remotely) -> median usd, None under 3 jobs (a shop run's agents are not in these transcripts)
+    for ln in set(lane.values()):
+        for rem in (False, True):
+            vals = sorted(costs[j][1] for j in costs if lane[j] == ln and remote(j) == rem)
+            mid = len(vals) // 2
+            medians[ln, rem] = None if len(vals) < 3 else vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+    file_medians = {(ln, rem): statistics.median(fs) if (fs := [files[j] for j in files if j in costs and lane[j] == ln
+                    and remote(j) == rem]) else None for ln in set(lane.values()) for rem in (False, True)}
     out += ["", "## Flagged"]
     for j in ranked:
-        fm = file_medians[lane[j]]
+        fm = file_medians[lane[j], remote(j)]
         scale = files[j] / fm if j in files and fm else 1.0  # size-driven cost is not waste: only scaled up
-        reasons = _token_reasons(j, costs[j][1], groups[j], medians[lane[j]], top, scale) + _two_sessions(by_job[j]) \
+        reasons = _token_reasons(j, costs[j][1], groups[j], medians[lane[j], remote(j)], top, scale) + _two_sessions(by_job[j]) \
             + _two_agents(by_job[j])
         if reasons:
             out.append(f"- {j} · ${costs[j][1]:.2f} · " + "; ".join(reasons))
@@ -3368,6 +3708,59 @@ def cmd_weekly_start(resets_at, now):
         (d / digest_id / "window").write_text(f"{int(resets_at)}\n")
         (d / digest_id / "jobs.txt").write_text("".join(f"{j}\n" for j in jobs))
     return {"id": digest_id if jobs else None, "jobs": jobs}
+
+
+def weekly_stops(digest_id, now=None) -> dict:
+    """Write weekly/<NNN>/stops.md: per stopTitle ((none) when absent) the `kind: ask` lines of every registered project's
+    questions.log dated in [window - 7 days, now] (window = weekly/<NNN>/window), how many Trevor answered (a joined pick
+    with no auto and no by), how many of those took the recommended option (the pick equals the label of the option whose
+    key is recommend.key; an auto ask or one without recommend never does), and Candidate yes when took recommended is at
+    least 3 and equals Trevor's answers. Asks join to picks per project and job (_join_picks). Same inputs, same bytes.
+    Returns {"id", "stops": rows}."""
+    d = weekly_dir() / str(digest_id)
+    if not DIGEST_RE.fullmatch(str(digest_id)) or not (d / "window").is_file():
+        raise SystemExit(f"no weekly digest {digest_id!r}")
+    try:
+        resets_at = int((d / "window").read_text().strip())
+    except ValueError:
+        raise SystemExit(f"weekly digest {digest_id!r}: window is not a number")
+    now = time.time() if now is None else now
+    since, rows = resets_at - 7 * 86400, {}
+    for repo in projects().values():
+        log = [(at, q) for q in _json_lines(repo / "scrum" / "questions.log")
+               if (at := _epoch(q.get("date"))) is not None and since <= at <= now]
+        jobs = [str(q.get("job")) for _, q in log]
+        asks = {i: i for i, (_, q) in enumerate(log) if q.get("kind") == "ask"}
+        picks = [i for i, (_, q) in enumerate(log) if q.get("pick") is not None]
+        joined = _join_picks(asks, picks, jobs)
+        for i in asks:
+            q = log[i][1]
+            row = rows.setdefault(str(q.get("stopTitle") or "(none)"), [0, 0, 0])
+            row[0] += 1
+            if i not in joined or q.get("auto") is True:
+                continue
+            pick = log[joined[i]][1]
+            if pick.get("auto") or pick.get("by"):
+                continue
+            row[1] += 1
+            rec = q.get("recommend")
+            opts = q.get("options") if isinstance(q.get("options"), list) else []
+            want = next((o.get("label") for o in opts if isinstance(o, dict) and isinstance(rec, dict)
+                         and o.get("key") == rec.get("key")), None)
+            if want is not None and pick["pick"] == want:
+                row[2] += 1
+    lines = [f"# Weekly stops: digest {digest_id}", "", "## Stops by type", ""]
+    if rows:
+        lines += ["| Stop type | Asked | Answered by Trevor | Took recommended | Candidate |", "|---|---|---|---|---|"]
+        for title, (asked, trevor, took) in sorted(rows.items(), key=lambda r: (-r[1][0], r[0])):
+            lines.append(f"| {title.replace('|', '/')} | {asked} | {trevor} | {took} | "
+                         f"{'yes' if took >= 3 and took == trevor else 'no'} |")
+    else:
+        lines.append("None")
+    tmp = d / "stops.md.tmp"
+    tmp.write_text("\n".join(lines) + "\n")
+    os.replace(tmp, d / "stops.md")
+    return {"id": str(digest_id), "stops": len(rows)}
 
 
 def cmd_digest_trim(root, digest_id):
@@ -3488,20 +3881,20 @@ def _bumped_lane(folder) -> bool:
 def _fit_excluded(folder, lane: str, paths) -> bool:
     """True when a job could never have run on a cheaper lane: a diff name matches SENSITIVE_RE (Fast lane would
     promote it), spec.md's `Hard stops:` is not `none`, feature.md starts with `Critical:` or has a
-    LILGUY_HARD_STOP_RE word, or a debug job has assessment.md."""
+    SIMPLE_HARD_STOP_RE word, or a debug job has assessment.md."""
     if paths and any(SENSITIVE_RE.search(n) for n in paths[1]):
         return True
     read = lambda f: f.read_text(encoding="utf-8", errors="replace") if f.is_file() else ""
     hard = re.search(r"^\s*Hard stops:(.*)$", read(folder / "spec.md"), re.M)
     feature = read(folder / "feature.md")
     return bool(hard and hard[1].strip().lower() != "none" or feature.startswith("Critical:")
-                or LILGUY_HARD_STOP_RE.search(_request_text(feature)) or lane == "debug" and (folder / "assessment.md").is_file())
+                or SIMPLE_HARD_STOP_RE.search(_request_text(feature)) or lane == "debug" and (folder / "assessment.md").is_file())
 
 
 def _promoted_on_purpose(folder) -> bool:
     """True when promoted.md has a `Promoted to fast: measured run` or `Promoted to fast: new E2E test` line: the
-    lilguy lane sends those to fast whatever their diff size, so the job is not cheaper-lane. An API-run job (its folder
-    holds api-result.json) stays fast too: the API runner has no lilguy route (job 2217)."""
+    simple lane sends those to fast whatever their diff size, so the job is not cheaper-lane. An API-run job (its folder
+    holds api-result.json) stays fast too: the API runner has no simple route (job 2217)."""
     if (folder / "api-result.json").is_file():
         return True
     try:
@@ -3515,7 +3908,7 @@ def _promoted_on_purpose(folder) -> bool:
 def _fit_job(root, job_id: str, job: dict, globs) -> dict:
     """One pipeline-fit row for job_id (its board entry `job`, {} when gone): lane, agents spawned, diff size,
     verdicts per round, fix rounds, over_routed and the cheapest lane that would have done; `excluded`
-    (_fit_excluded) is never over_routed. A fast job fits lilguy on one clean round with a lilguy-sized, readable,
+    (_fit_excluded) is never over_routed. A fast job fits simple on one clean round with a simple-sized, readable,
     non-UI diff that _promote_trigger passes."""
     folder = Path(root) / "jobs" / job_id
     lane = job.get("lane") or "standard"
@@ -3535,14 +3928,14 @@ def _fit_job(root, job_id: str, job: dict, globs) -> dict:
             and size is not None and size <= FAST_MAX_LINES and files <= FAST_MAX_FILES
             and paths is not None and _promote_trigger(*paths) is None
             and not (globs and any(glob_match(n, globs) for n in paths[1])))
-    fit = ("lilguy" if size <= LILGUY_MAX_LINES and files <= LILGUY_MAX_FILES else "fast") if over else lane
-    if (lane == "fast" and not sensitive and not excluded and len(rounds) <= 1  # one clean round, lilguy-sized
+    fit = ("simple" if size <= SIMPLE_MAX_LINES and files <= SIMPLE_MAX_FILES else "fast") if over else lane
+    if (lane == "fast" and not sensitive and not excluded and len(rounds) <= 1  # one clean round, simple-sized
             and not _promoted_on_purpose(folder)
             and "CHANGES" not in verdicts.get("1", {}).values()
-            and size is not None and size <= LILGUY_MAX_LINES and files <= LILGUY_MAX_FILES
+            and size is not None and size <= SIMPLE_MAX_LINES and files <= SIMPLE_MAX_FILES
             and paths is not None and _promote_trigger(*paths) is None
             and not (globs and any(glob_match(n, globs) for n in paths[1]))):
-        fit = "lilguy"  # over_routed stays False: it scores standard/debug only
+        fit = "simple"  # over_routed stays False: it scores standard/debug only
     return {"id": job_id, "lane": lane, "agents": agents, "added": added, "deleted": deleted, "files": files,
             "verdicts": verdicts, "fix_rounds": max(max(rounds, default=1) - 1, 0), "over_routed": over, "fit": fit,
             "sensitive": sensitive, "excluded": excluded}
@@ -3740,7 +4133,8 @@ def _trevor_tags(line):
 
 
 def _trevor_backlog(root, d, prev, since):
-    """The ## Backlog lines: backlog lines with a Trevor tag new since the previous digest. Writes trevor-backlog.txt."""
+    """The ## Backlog lines: backlog lines with a Trevor tag new since the previous digest, each followed by its
+    _trevor_matches lines. Writes trevor-backlog.txt."""
     path = Path(root) / "backlog.md"
     if not path.is_file():
         return []
@@ -3759,7 +4153,8 @@ def _trevor_backlog(root, d, prev, since):
         if new:
             out.append(f"- {line[2:]}")
     (d / "trevor-backlog.txt").write_text("".join(f"{t}\n" for t in dict.fromkeys(every)))
-    return out
+    matched = _trevor_matches(root, [l[2:] for l in out])
+    return [x for l in out for x in (l, *(f"  matched: {m}" for m in matched[l[2:]]))]
 
 
 def _trevor_quotes(root, d):
@@ -3984,7 +4379,7 @@ def cmd_digest_questions(root, digest_id) -> dict:
             continue  # every stop came before the previous digest, which already listed it
         cause, stopped = causes[idx[0]], [log[i][1] for i in idx]
         labels = [label(joined[i]) if i in joined else "resume" if resumed.get(jobs[i], log[i][0]) > log[i][0]
-                  else "unanswered" for i in idx]
+                  else "auto" if log[i][1].get("auto") is True else "unanswered" for i in idx]
         recent = list(dict.fromkeys(jobs[i] for i in reversed(idx)))[:3][::-1]
         automate = (len(idx) >= 2 and "unanswered" not in labels and len(set(labels)) == 1 and after_since(idx)
                     and not all(q.get("kind") == "refused" for q in stopped)
@@ -4008,6 +4403,7 @@ HEALTH_LIMITS = {"stops_per_job": 0.5, "resume_abort_stops": 0, "waiting_on_job_
 HEALTH_UNUSED_PCT = 15  # a window left more than this % unused at reset
 HEALTH_EARLY_90_SHARE = 0.2  # a window that reached 90% more than this share of its span before reset burned too early
 HEALTH_WAITING_RE = re.compile(r"(?i)blocked on sibling|waiting (?:on|for) (?:job |another job|\d{3})")
+HEALTH_PLANNED_STOP_RE = re.compile(r"(?i)(\b(?:never|not)\s+)?stop\s+at\s+needs-human")  # group 1: the words forbid it
 HEALTH_UNREADABLE_RE = re.compile(r"[\w.-]*/[\w.-]+\.[A-Za-z]{1,5}\b|\brule \d+\b", re.I)
 
 
@@ -4021,7 +4417,9 @@ def resume_abort_only(commands):
     return bool(commands) and all(isinstance(c, str) and c.startswith(("resume ", "abort ")) for c in commands)
 
 
+LOGIN_RE = re.compile(r"^\W*Not logged in\b[^\n]*Please run /login", re.I | re.M)  # copy of serve.py LOGIN_RE: a signed-out run log
 HEALTH_STOP_KINDS = ("ask", "stall", "machine", "refused", "bigboy")
+RESUME_ANSWER_TITLES = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK")  # job 2494: Answer=resume carries Trevor's typed answer
 HEALTH_TEST_ROLES = ("review-e2e", "review-ui", "review-ux")
 
 
@@ -4113,7 +4511,24 @@ def _flag_weekly(weekly, flagged):
     return hours
 
 
-FIT_RANK = {"lilguy": 0, "fast": 1, "standard": 2, "debug": 2}  # cheaper_lane_jobs: a fit below its lane
+FIT_RANK = {"simple": 0, "fast": 1, "standard": 2, "debug": 2}  # cheaper_lane_jobs: a fit below its lane
+
+
+def _spent_signed_out(root, job, runlog=None) -> bool:
+    """True when the run log (path relative to the scrum root) holds the sign-out line: `runlog`, the one the ask's
+    questions.log line recorded, else jobs/<job>/stop.md's `- Last run log:` (a legacy line has no runlog)."""
+    try:
+        if runlog:
+            path = str(runlog)
+        else:
+            stop = (Path(root) / "jobs" / str(job) / "stop.md").read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"^- Last run log:[ \t]*(\S[^\n]*?)[ \t]*$", stop, re.M)
+            if not m or m[1] == "none":
+                return False
+            path = m[1]
+        return bool(LOGIN_RE.search(Path(root, path).read_text(encoding="utf-8", errors="replace")))
+    except (OSError, ValueError):
+        return False
 
 
 def cmd_process_health(root, digest_id: str) -> dict:
@@ -4122,6 +4537,11 @@ def cmd_process_health(root, digest_id: str) -> dict:
     pulse.log (unused_windows skips a window whose pulse lines all have Auto continue off in every project) and
     board.json; a window counts only in the first digest, across projects, that flags it (windows_flagged_path); each carries the previous digest's value and a flag ("worse", "over twice" or null). A missing or
     broken input counts 0. auto_stalls ({"value", "jobs"}, no limit or flag) counts the auto stall lines of those jobs.
+    A For later job's first ask, when it offers only approve and abort, is its planned approval: no stops_per_job hit.
+    A job's first ask titled DIGEST is planned too, as is one titled PICK or PRODUCT_QUESTION when its feature.md says
+    "stop at needs-human" (not right after "never" or "not"): no stops_per_job hit.
+    An ask repeating the job's previous stopTitle and question with no pick between adds no second stops_per_job hit.
+    A macOS permission ask (MAC_PERMISSION), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
     root = Path(root)
@@ -4159,6 +4579,25 @@ def cmd_process_health(root, digest_id: str) -> dict:
             open_ask.pop(q.get("job"), None)
         elif q.get("kind") == "ask":
             open_ask[q.get("job")] = i
+
+    def spent_signed_out(q):
+        return q.get("kind") == "ask" and str(q.get("question") or "").startswith("auto-resume spent in ") \
+            and _spent_signed_out(root, q.get("job"), q.get("runlog"))
+
+    first_ask = {}  # job -> index of its first ask line in the whole log, skipped lines included
+    asked, repeats = {}, set()  # an ask repeating the job's previous one with no pick between, skipped lines included
+    for i, q in enumerate(qlines):
+        job = q.get("job")
+        is_ask = q.get("kind") == "ask" or q.get("kind") is None and "question" in q
+        if is_ask:
+            first_ask.setdefault(job, i)
+        if "pick" in q:
+            asked.pop(job, None)
+        elif is_ask and q.get("auto") is not True and not spent_signed_out(q):  # neither was ever a stop
+            ask = (q.get("stopTitle"), q.get("question"))
+            if asked.get(job) == ask:
+                repeats.add(i)
+            asked[job] = ask
     for i, q in enumerate(qlines):
         job, kind = q.get("job"), q.get("kind")
         if i in answered:
@@ -4173,7 +4612,23 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         if kind == "machine":
             continue  # every machine wait clears on its own (serve.py, cmd_ready), like an auto line
-        if not (kind == "stall" == last.get(job)):
+        if spent_signed_out(q):
+            continue  # job 2793: a sign-out clears with a login, not a decision, like a machine wait
+        first = first_ask.get(job) == i and kind in (None, "ask")
+        planned = False  # a For later job's first ask, approve/abort only: the planned approval, no stop
+        if first and isinstance(q.get("options"), list):
+            cmds = [str(o.get("command") or "") if isinstance(o, dict) else "" for o in q["options"]]
+            planned = any(c.startswith("approve ") for c in cmds) and any(c.startswith("abort ") for c in cmds) \
+                and all(c.startswith(("approve ", "abort ")) for c in cmds) \
+                and header_value(root / "jobs" / str(job) / "feature.md", "For later", ("yes",)) == "yes"
+        planned = planned or first and q.get("stopTitle") == "DIGEST"  # a digest proposal's question is its point
+        if not planned and first and q.get("stopTitle") in ("PICK", "PRODUCT_QUESTION"):  # the request planned this ask
+            try:
+                request = (root / "jobs" / str(job) / "feature.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                request = ""
+            planned = any(not m[1] for m in HEALTH_PLANNED_STOP_RE.finditer(request))
+        if not planned and i not in repeats and not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
         if HEALTH_WAITING_RE.search(str(q.get("reason") or q.get("question") or "")):
@@ -4182,9 +4637,9 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         opts = q.get("options") if isinstance(q.get("options"), list) else []
         question = str(q.get("question") or "")
-        if not question.startswith("auto-resume spent in ") and \
+        if not question.startswith(("auto-resume spent in ", MAC_PERMISSION)) and q.get("stopTitle") not in RESUME_ANSWER_TITLES and \
                 resume_abort_only([str(o.get("command") or "") if isinstance(o, dict) else None for o in opts]):
-            hits["resume_abort_stops"].append(job)  # serve.py SPENT: a retry-limit ask is a stop, not a resume/abort one
+            hits["resume_abort_stops"].append(job)  # serve.py SPENT: a retry-limit ask is a stop, not a resume/abort one; a macOS permission ask only a person at the Mac clears
         if unreadable_question(question):
             hits["unreadable_asks"].append(job)
     for e in _health_file(d / "pipeline-fit.json", dict).get("jobs") or []:
@@ -4195,12 +4650,12 @@ def cmd_process_health(root, digest_id: str) -> dict:
                 and e.get("excluded") is not True:  # the pipeline-fit row's own fit; no second heuristic here
             if e.get("lane") == "fast":
                 folder = root / "jobs" / str(e["id"])
-                recorded = _health_file(folder / "lilguy-fit.json", dict).get("fit")
-                if recorded is False or (recorded is not True and _lilguy_refuses(folder)):
-                    continue  # lilguy-fit refused it (recorded, else re-checked), so fast was the cheapest lane it could get
+                recorded = _health_file(fit_file(folder), dict).get("fit")
+                if recorded is False or (recorded is not True and _simple_refuses(folder)):
+                    continue  # simple-fit refused it (recorded, else re-checked), so fast was the cheapest lane it could get
             parent = board.get(e["id"], {}).get("parent")
             if parent and every.get(parent, {}).get("lane") != "runall":
-                continue  # a fix child of a non-runall (or unknown) parent never reaches Lilguy
+                continue  # a fix child of a non-runall (or unknown) parent never reaches Simple scrum
             hits["cheaper_lane_jobs"].append(e["id"])
     globs, seconds = ui_globs(root), 0
     for job_id in listed:
@@ -4219,7 +4674,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
         else:
             unknown = False
         no_ui = not unknown and (not globs or not any(glob_match(p, globs) for p in likely))
-        if reviewed and (lane == "lilguy" or no_ui):
+        if reviewed and (lane == "simple" or no_ui):
             spent = sum(r["duration_s"] for r in routed if is_num(r.get("duration_s"))
                         and any(t in str(r.get("role") or "") for t in HEALTH_TEST_ROLES))
             if round(spent / 60) > 0:  # under 30 s shows as 0 minutes: wasted nothing
@@ -4237,7 +4692,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
         hits["fable_misuse"] += [job_id for line in fable if simple and line.split("\t")[2:3] == ["fable"]]
         job = board.get(job_id, {})
         if job.get("stage") == "done" and (str(job.get("reason") or "").startswith("merged, not live")
-                                          or job.get("lane") not in ("lilguy", "runall", "bigboy", "edit", "ops") and not job.get("pr")
+                                          or job.get("lane") not in ("simple", "runall", "bigboy", "edit") and not no_pr_job(job, root) and not job.get("pr")
                                           and not (folder / "verified.md").is_file()):
             m = re.search(r"/pull/(\d+)/?$", str(job.get("pr") or ""))
             if m and m[1] in on_main():  # main holds the PR: a stale reason must not flag it
@@ -4275,7 +4730,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
         old = old if is_num(old) else None
         flag = None
         if value is not None and old is not None:
-            trend = value > old and (name != "stops_per_job" or len(hits[name]) >= 2)  # one stop is not a trend
+            trend = value > old and (name != "stops_per_job" or len(set(hits[name])) >= 2)  # one job's stops are not a trend
             flag = "worse" if trend else "over twice" if value > limit and old > limit else None
         metrics[name] = {"value": value, "previous": old, "limit": limit, "jobs": sorted(set(hits[name])), "flag": flag}
     metrics["test_waste_jobs"]["minutes"] = round(seconds / 60)
@@ -4476,10 +4931,10 @@ def _unnamed_clue(pieces, covered):
     return f" (longest {hm(best[0])}-{hm(best[1])})" if best else ""
 
 
-def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=(), autooff=(), heldgates=None):
+def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=(), autooff=(), heldgates=None, secs: dict | None = None):
     """(row cells, wall secs, rounds, no-change rounds, E2E lock waits, stall secs to resume) for one claimed job. The no-change cell is the count and the later round of each
     equal pair, e.g. `2 (rounds 2,3)`. Created is feature.md's
-    mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop or API run (board `worker`/`shop`/`runner` api) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a lilguy job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
+    mtime (else spec.md's), Spec starts at claimed-at.txt (cmd_ready) when sane, the wait before it counting as Queue; a shop or API run (board `worker`/`shop`/`runner` api) ends Spec at shop-at.txt (serve.py shop_tick; else the claim, else feature.md) and shows done minus that as Cloud, the last cell; with no spec.md (a simple job) feature.md to the first run log is Queue; done is the board updatedAt; each round's time runs from the previous round's last file
     (round 1: the build start, see _build_start) to its own last file, less the queue/machine waits in `waits` (epoch secs) and the needs-human `human` (start, end) spans, shown in Human wait.
     Each dep-waits.txt line (cmd_wait_on: `<epoch> <blocker>`) runs to the job's next run log (_run_starts), else
     spec.md's mtime; clipped to the Spec window, it moves from Spec to Queue. Each terminal-opens.txt epoch (serve.py
@@ -4500,7 +4955,10 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     1m or more (jobs 1568, 1587), then ` (longest HH:MM-HH:MM)`: the longest Queue stretch no gate, depends_on, sleep, setup or human wait covers (_unnamed_clue, job 1993).
     by_id (write_timing's {id: board job}): when every depends_on blocker is on it at stage done (_deps_done_at), the
     Queue cell is `<total> (<after> after depends_on)`, <after> being the part of each Queue piece (feature.md to the
-    claim, each dep-waits.txt span, spec.md to round 1's start) after the latest blocker's updatedAt."""
+    claim, each dep-waits.txt span, spec.md to round 1's start) after the latest blocker's updatedAt.
+    secs, when given, gets "wall", "queue" and "human" (the Wall, Queue and summed Human wait cells in seconds, None
+    when unknown)."""
+    out = secs  # the gate code below reuses the name secs
     folder = Path(root) / "jobs" / job_id
     created = _mtime(folder / "feature.md") or _mtime(folder / "spec.md")
     done, spec_at = _epoch(job.get("updatedAt")), _mtime(folder / "spec.md")
@@ -4518,7 +4976,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         spec_at = cloud
     rounds = sorted(int(p.name[6:]) for p in folder.glob("round-*") if re.fullmatch(r"round-\d+", p.name) and p.is_dir())
     start = _build_start(root, job_id)
-    qfrom = spec_at or created  # no spec.md (a lilguy job): feature.md to the first run log is Queue
+    qfrom = spec_at or created  # no spec.md (a simple job): feature.md to the first run log is Queue
     pre_human = 0  # a shop job that stopped needs-human before its home build: the shop run and the wait are not Queue (job 1508)
     if cloud and start and start >= qfrom:
         stop = min((a for a, _ in human if qfrom <= a < start), default=None)
@@ -4645,7 +5103,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     for g, sp in real.items():
         sp = sorted(sp)
         others = [x for h, v in real.items() if h != g for x in v]
-        gaps = [(a[1], b[0]) for a, b in zip(sp, sp[1:]) if b[0] > a[1]
+        gaps = [(a[1], b[0]) for a, b in zip(sp, sp[1:]) if 0 < b[0] - a[1] <= 3600  # job 1814: hits days apart
                 and not any(c < b[0] and d > a[1] for c, d in others)]  # hits just over GATE_HELD_GAP_SECS apart (2387)
         if gaps:
             bridged[g] = gaps
@@ -4671,7 +5129,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     paused = "paused " if job.get("autoPlayed") and times else ""  # sat paused until serve.py auto_play played it
     if cloud and done and done >= cloud and times:
         paused += "cloud "  # a shop job's whole cloud run is its round 1: the digest reader must not read it as a time sink
-    if not rounds and (human or term) and done and created:  # no round folder (an ops or lilguy job): the answered asks, clipped to created..done, and the Terminal waits, overlaps once, are its Human wait (job 1691)
+    if not rounds and (human or term) and done and created:  # no round folder (an ops or simple job): the answered asks, clipped to created..done, and the Terminal waits, overlaps once, are its Human wait (job 1691)
         spent = _union_secs([(max(a, created), min(b, done)) for a, b in human] + (term_spans if term else []))
         if spent:
             hwaits, pre_human, term = [spent], 0, 0
@@ -4747,6 +5205,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     if queue is not None and (blocked := _deps_done_at(job, by_id)) is not None:  # the part after the planned wait
         after = min(sum(max(b - max(a, blocked), 0) for a, b in pieces), queue)
         queue_cell += f" ({_mins(after)} after depends_on)"
+    if out is not None:
+        out.update(wall=wall, queue=queue, human=sum(hwaits) if hwaits else None)
     spec_cell = _mins(spec) + (f" (asleep {_mins(spec_sleep)})" if spec_sleep > 0 and _mins(spec_sleep) != "0m" else "")
     cells = [job_id, _mins(wall), spec_cell, queue_cell, gate_cell, str(len(rounds)), paused + ", ".join(times) or "-",
              ", ".join(map(_mins, hwaits)) or "-", f"{len(same)} (rounds {','.join(map(str, same))})" if same else "0", str(waits), ", ".join(stall_cell) or "0",
@@ -4756,7 +5216,15 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     except OSError:
         held = []
     if held:
-        cells[10] += f" (held: {', '.join(held)})"
+        try:  # note_queue_gate's stall-gates.json: held seconds per head, longest first (ties in file order)
+            seen = json.loads((folder / STALL_GATES).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            seen = None
+        seen = seen if isinstance(seen, dict) else {}
+        rec = {t: seen.get(t.split("(", 1)[0]) for t in held}
+        secs = lambda t: rec[t]["held"] if isinstance(rec[t], dict) and type(rec[t].get("held")) in (int, float) and rec[t]["held"] > 0 else 0
+        named = lambda t: f"{t.split('(', 1)[0]} {_mins(secs(t))}" if isinstance(rec[t], dict) else t
+        cells[10] += f" (held: {', '.join(named(t) for t in sorted(held, key=lambda t: -secs(t)))})"
     return cells, wall, len(rounds), len(same), waits, resume
 
 
@@ -4819,15 +5287,9 @@ def oom_lines(root, digest_id):
     return lines
 
 
-def write_timing(root, digest_id, jobs):
-    """digests/<NNN>/timing.md: one row per claimed job (wall, spec, queue (with the part after a done depends_on
-    blocker's updatedAt: _timing_row's by_id is this board), queue gate = queue-gates.txt (every gate with its held minutes, 0m with none, longest first), rounds, round times, no-change rounds = a
-    head.txt equal to the previous round's, E2E lock waits = `exit 124` in check.md plus queue-wait lines, questions.log stall lines, each as
-    its minutes to the next run log),
-    totals, every job on every registered board (and this one) now stalled or held (queue_waiting) on the E2E queue, per claimed
-    job its ram-holds.txt lines (serve.py note_ram_hold): hold count, free RAM range and session range, and last
-    `## Out of memory`: oom_lines, or None."""
-    board = {j["id"]: j for j in read_board(root)["jobs"]}
+def _question_spans(root, board: dict) -> tuple[dict, dict, dict, dict]:
+    """(stalls, waits, human, queue) by job id from questions.log, for _timing_row; board ({id: board job}) says which
+    unanswered asks are still open."""
     stalls, waits, human, queue = {}, {}, {}, {}
     log, now = list(_json_lines(Path(root) / "questions.log")), time.time()
     for n, q in enumerate(log):  # needs-human spans: as the usage-window "needs-human time" loop
@@ -4849,6 +5311,19 @@ def write_timing(root, digest_id, jobs):
             stalls.setdefault(q["job"], []).append(at)
         if q.get("kind") == "queue-wait" and at and isinstance(q.get("job"), str):
             queue.setdefault(q["job"], []).append(at)
+    return stalls, waits, human, queue
+
+
+def write_timing(root, digest_id, jobs):
+    """digests/<NNN>/timing.md: one row per claimed job (wall, spec, queue (with the part after a done depends_on
+    blocker's updatedAt: _timing_row's by_id is this board), queue gate = queue-gates.txt (every gate with its held minutes, 0m with none, longest first), rounds, round times, no-change rounds = a
+    head.txt equal to the previous round's, E2E lock waits = `exit 124` in check.md plus queue-wait lines, questions.log stall lines, each as
+    its minutes to the next run log),
+    totals, every job on every registered board (and this one) now stalled or held (queue_waiting) on the E2E queue, per claimed
+    job its ram-holds.txt lines (serve.py note_ram_hold): hold count, free RAM range and session range, and last
+    `## Out of memory`: oom_lines, or None."""
+    board = {j["id"]: j for j in read_board(root)["jobs"]}
+    stalls, waits, human, queue = _question_spans(root, board)
     ticks = sorted(l["t"] for l in _json_lines(pulse_path()) if is_num(l.get("t")))  # read once: a gap over ASLEEP_GAP_S is the Mac asleep
     gaps = [(a, b) for a, b in zip(ticks, ticks[1:]) if b - a > ASLEEP_GAP_S]
     project = Path(root).resolve().parent.name  # the key pulse.log's projects dict uses (as `scrum.parent.name` below)
@@ -4905,6 +5380,175 @@ def write_timing(root, digest_id, jobs):
     (Path(root) / "digests" / digest_id / "timing.md").write_text("\n".join(lines) + "\n")
 
 
+SIZE_REPORT_DAYS = 30
+SIZE_REPORT_SKIP_LANES = ("runall", "bigboy")
+SIZE_REPORT_TOP = 5
+# (name, pattern) for the ask's first 200 characters; the first match is the job's task type
+TASK_TYPES = tuple((name, re.compile(pattern, re.I | re.S)) for name, pattern in (
+    ("label printing", r"\A(?=.*\b(?:re)?print(?:s|ed|ing)?\b).*\blabels?\b"),
+    ("saving a shop note", r"\bknowledge save\b|\bmixing (?:note|tip)s?\b|\bnotes only\b"),
+    ("film and print files", r"\bfilms?\b|\bgang sheets?\b|\bvectorcraft\b"),
+    ("sending a text", r"\Atext\b|\A(?=.*\bsend(?:s|ing)?\b).*\b(?:imessage|text|sms)\b"),
+    ("order lookup", r"\b(?:open|look(?:ing)? up|lookup|find|check|show|pull(?:ing)? up)\b.*\borders?\b"),
+    ("music", r"\b(?:music|sonos|spotify|songs?|playlists?)\b"),
+    ("status question", r"\A(?:status|how long|when|what time|did|is|are|has|where)\b|\b(?:estimates?|eta)\b"),
+    ("job board changes", r"\blive board\b|\A(?=.*\bmove\b).*\bjobs?\b"),
+))
+
+
+def _size_report_boards():
+    """[(project name, its scrum/ folder, {id: board job})] for every registered project whose board.json reads; each
+    one that does not is named on one stderr line and left out."""
+    out = []
+    for name, repo in projects().items():
+        scrum = repo / "scrum"
+        try:
+            jobs = {j["id"]: j for j in read_board(scrum)["jobs"]}
+        except (SystemExit, OSError, ValueError, KeyError, TypeError) as e:
+            print(f"size-report: skipped {name}: {e}", file=sys.stderr)
+            continue
+        out.append((name, scrum, jobs))
+    return out
+
+
+def _size_duration(secs) -> str:
+    return "-" if secs is None else f"{round(secs)}s" if round(secs) < 60 else _mins(secs)
+
+
+def _size_tokens(n) -> str:
+    return "-" if n is None else f"{round(n):,}"
+
+
+def _median(values):
+    """The median of the known values; None when there are none."""
+    known = [v for v in values if v is not None]
+    return statistics.median(known) if known else None
+
+
+def task_type(ask: str) -> str | None:
+    """The first TASK_TYPES name matching the ask's first 200 characters, else None."""
+    return next((name for name, pattern in TASK_TYPES if pattern.search(ask[:200])), None)
+
+
+def _size_ask(scrum, job_id) -> str:
+    """The job's feature.md without header lines, a leading `# `, `Lane: task.` and `Task, run right away:`."""
+    import task_size
+    try:
+        text = (scrum / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    head, *rest = re.split(r"(?=^## )", text, maxsplit=1, flags=re.M)
+    # a `Lane: ... — knowledge save. <the ask>` line carries the ask after its first sentence, so it stays
+    head = task_size.HEADER_LINE_RE.sub(lambda m: m[0] if re.match(r"Lane:.*\.\s+\S", m[0], re.I) else "", head)
+    body = re.sub(r"\A#\s+", "", (head + "".join(rest)).strip())
+    return re.sub(r"Lane: task\.|Task, run right away:", "", body, flags=re.I).strip()
+
+
+def _costliest(candidates) -> list[tuple]:
+    """(type, job count, median run, median tokens) for up to SIZE_REPORT_TOP types of the (type, run, tokens)
+    candidates, by total tokens, then total run time, then name."""
+    by_type = {}
+    for kind, run, tokens in candidates:
+        by_type.setdefault(kind, []).append((run, tokens))
+    ranked_types = sorted(by_type, key=lambda k: (-sum(t or 0 for _, t in by_type[k]),
+                                                  -sum(r or 0 for r, _ in by_type[k]), k))
+    return [(k, len(by_type[k]), _median(r for r, _ in by_type[k]), _median(t for _, t in by_type[k]))
+            for k in ranked_types[:SIZE_REPORT_TOP]]
+
+
+def _split_date(split: str | None, boards):
+    """The split date: split itself, else the date of the earliest job on any board whose feature.md has a `Size:`
+    header; None when there is neither."""
+    if split is not None:
+        try:
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", split):
+                return date.fromisoformat(split)
+        except ValueError:
+            pass
+        raise SystemExit(f"size-report: --split must be YYYY-MM-DD, got '{split}'")
+    import task_size
+    dates = []
+    for _, scrum, jobs in boards:
+        for job_id, job in jobs.items():
+            try:
+                text = (scrum / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if header_in(text, "Size", task_size.SIZES):
+                dates.append(_job_date(scrum, job_id, job))
+    return min(dates, default=None)
+
+
+def _job_date(scrum, job_id, job):
+    """The local date of the job's feature.md mtime, else of its updatedAt; every caller's job has one."""
+    return date.fromtimestamp(_mtime(scrum / "jobs" / job_id / "feature.md") or _epoch(job.get("updatedAt")))
+
+
+def _file_direct_script(root, kind, n, run, tokens) -> str:
+    """One `Direct script for <kind>:` backlog item unless any line already holds it; `<kind>: #<id> added` or
+    `<kind>: #<id> already on the backlog`."""
+    key = f"Direct script for {kind}:"
+    items = backlog_op(root, "add", unless_any=key, text=(
+        f"{key} {n} quick or build asks in 30 days with no repo diff, median run {_size_duration(run)}, median tokens "
+        f"{_size_tokens(tokens)}; add a script and a direct-tasks.json entry in skills/trevskills-scrum/"))
+    state = "added" if items is not None else "already on the backlog"
+    item = next((i for i in (items or backlog_items(root)) if key in i["text"]), {})
+    return f"{kind}: #{item.get('id') or '-'} {state}"
+
+
+def cmd_size_report(root, split: str | None = None, file_backlog: bool = False, now: float | None = None) -> str:
+    """The 30-day size report as plain text: per size (task_size.job_size) the done jobs of every registered project."""
+    if file_backlog and on_worker():
+        raise SystemExit("size-report: --file-backlog runs only on the main Mac")
+    import task_size  # here, not at the top: task_size imports board
+    now = time.time() if now is None else now
+    since = now - SIZE_REPORT_DAYS * 86400
+    boards = _size_report_boards()
+    cut = _split_date(split, boards)
+    later = lambda day: cut is not None and day >= cut
+    costs = cost_by_job(transcript_tokens(since, now))
+    rows = []  # (size, after the split?, wait secs, run secs, tokens)
+    candidates = []  # (task type, run secs, tokens) of the quick and build jobs with no PR that no script matches
+    for name, scrum, jobs in boards:
+        stalls, waits, human, queue = _question_spans(scrum, jobs)
+        for job_id, job in jobs.items():
+            at = _epoch(job.get("updatedAt"))
+            if job.get("stage") != "done" or job.get("lane") in SIZE_REPORT_SKIP_LANES or at is None or at < since:
+                continue
+            secs = {}
+            _timing_row(scrum, job_id, job, stalls, waits.get(job_id, ()), human.get(job_id, ()), queue.get(job_id, ()),
+                        jobs, secs=secs)
+            wait = secs["queue"]
+            run = None if secs["wall"] is None or wait is None else max(secs["wall"] - wait - (secs["human"] or 0), 0)
+            tokens = costs.get(name, {}).get(job_id, (None, 0))[0]
+            size = task_size.job_size(scrum, job_id)
+            rows.append((size, later(_job_date(scrum, job_id, job)), wait, run, tokens))
+            if size != "direct" and not job.get("pr"):
+                ask = _size_ask(scrum, job_id)
+                if task_size.match_direct(ask) is None and (kind := task_type(ask)):
+                    candidates.append((kind, run, tokens))
+        for line in _json_lines(scrum / "direct-runs.jsonl"):
+            at, seconds = _epoch(line.get("at")), line.get("seconds")
+            if line.get("ok") is False or at is None or at < since or not is_num(seconds):
+                continue
+            rows.append(("direct", later(date.fromtimestamp(at)), 0, seconds, 0))
+    lines = [f"Job size report: since {date.fromtimestamp(since)}, split {cut or 'none'}"]
+    for size in task_size.SIZES:
+        lines += ["", f"{size:<16}{'before':>12}{'after':>12}"]
+        cols = [[r for r in rows if r[0] == size and r[1] is after] for after in (False, True)]
+        lines.append(f"  {'jobs':<14}" + "".join(f"{len(c) or '-':>12}" for c in cols))
+        for label, at, show in (("median wait", 2, _size_duration), ("median run", 3, _size_duration),
+                                ("median tokens", 4, _size_tokens)):
+            lines.append(f"  {label:<14}" + "".join(f"{show(_median([r[at] for r in c])):>12}" for c in cols))
+    top = _costliest(candidates)
+    lines += ["", "Costliest for the least work:"]
+    lines += [f"  {kind}: {n} job{'' if n == 1 else 's'}, median run {_size_duration(run)}, "
+              f"median tokens {_size_tokens(tokens)}" for kind, n, run, tokens in top] or ["  none"]
+    if file_backlog:
+        lines += [_file_direct_script(root, *entry) for entry in top]
+    return "\n".join(lines)
+
+
 # --- escapes: digest-start writes digests/<NNN>/escapes.md, each bug job traced by git blame to its origin job ---
 ESCAPE_SKIP_RE = re.compile(r"(^|/)(__tests__|e2e|tests?)/|(^|/)test_[^/]*\.py$|\.(test|spec)\.[cm]?[jt]sx?$")
 ESCAPE_JOB_RE = re.compile(r"scrum/jobs/([^/\s]+)/")
@@ -4920,7 +5564,7 @@ ESCAPE_VISUAL_RE = re.compile(r"\b(layouts?|spacing|overflow\w*|overlap\w*|cut o
                               r"|not showing|too tall|too wide)\b", re.I)
 # a job whose feature.md says this is a refactor: _escape_lines re-blames its lines past it with --ignore-rev
 ESCAPE_NEUTRAL_RE = re.compile(r"\b(no|zero) behaviou?r changes?\b", re.I)
-ESCAPE_BUG_LANE_RE = re.compile(r"^Lane:.*\bbug\b", re.M | re.I)  # `Lane: lilguy — bug, cause pinned: ...`
+ESCAPE_BUG_LANE_RE = re.compile(r"^Lane:.*\bbug\b", re.M | re.I)  # `Lane: simple — bug, cause pinned: ...`
 # a -a,0 hunk whose first non-blank added line starts a new def, function or class only adds code (bug 1891)
 ESCAPE_NEW_DEF_RE = re.compile(r"(def|function|class)\b")
 
@@ -5040,7 +5684,7 @@ def _escape_lines(repo, bug, board, root=None):
 
 def _bug_job(root, job_id, lane) -> bool:
     """True when job_id is a bug fix: board lane `debug`, or a `Lane:` line in its feature.md or spec.md naming the word
-    bug (ESCAPE_BUG_LANE_RE, a lilguy or fast bug fix, job 1528); an unreadable file counts as no line."""
+    bug (ESCAPE_BUG_LANE_RE, a simple or fast bug fix, job 1528); an unreadable file counts as no line."""
     if lane == "debug":
         return True
     d = Path(root) / "jobs" / job_id
@@ -5078,21 +5722,32 @@ def _epoch(s):
         return None
 
 
-def _json_lines(path):
-    """The dict lines of a JSON-lines file; bad lines and an unreadable file are skipped."""
-    out = []
+def _json_lines_from(path, offset=0):
+    """(newline-ended dict lines of a JSON-lines file from byte offset on, offset just past them, dict lines of a last
+    line with no newline yet). Bad lines and an unreadable file are skipped."""
+    out, tail = [], []
+    end = offset
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            for raw in f:
+                done = raw.endswith(b"\n")
+                end += len(raw) if done else 0
                 try:
-                    d = json.loads(line)
+                    d = json.loads(raw.decode("utf-8", errors="replace"))
                 except ValueError:
                     continue
                 if isinstance(d, dict):
-                    out.append(d)
+                    (out if done else tail).append(d)
     except OSError:
         pass
-    return out
+    return out, end, tail
+
+
+def _json_lines(path):
+    """The dict lines of a JSON-lines file; bad lines and an unreadable file are skipped."""
+    lines, _, tail = _json_lines_from(path)
+    return lines + tail
 
 
 def claimable_lines(root, state=None):
@@ -5111,6 +5766,19 @@ def _project_idle(root, board) -> bool:
     if any(j.get("stage") in ACTIVE for j in board["jobs"]):
         return False
     return any(claimable_lines(root, board))
+
+
+def _band_split(fits, jobs) -> dict:
+    """Band jobs (board `band` true: they ran at BAND_PCT+ weekly) against the rest, each {jobs, first_pass_rate,
+    rework_rounds}, and `worse` true when the band's first pass rate is under the rest's, so a worse rate shows."""
+    def stats(group):
+        return {"jobs": len(group), "rework_rounds": sum(f["fix_rounds"] for f in group),
+                "first_pass_rate": round(sum(f["fix_rounds"] == 0 for f in group) / len(group), 3) if group else None}
+    band = stats([f for f in fits if jobs[f["id"]].get("band")])
+    rest = stats([f for f in fits if not jobs[f["id"]].get("band")])
+    worse = band["first_pass_rate"] is not None and rest["first_pass_rate"] is not None \
+        and band["first_pass_rate"] < rest["first_pass_rate"]
+    return {"band": band, "rest": rest, "worse": worse}
 
 
 def _scorecard(root, e, t, board, questions, acc=None):
@@ -5238,6 +5906,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
         "points_done": points_done, "done_jobs": done_jobs, "tokens": tokens, "cost_usd": cost_usd,
         "tokens_per_point": round(total / points_done, 3) if tokens is not None and points_done else None,
         "first_pass_rate": round(sum(f["fix_rounds"] == 0 for f in fits) / len(fits), 3) if fits else None,
+        "band": _band_split(fits, jobs),
         "cache_hit_rate": round(cache_read / (fresh + cache_read), 3) if rows and fresh + cache_read else None,
         "model_mix": model_mix,
         "wasted_jobs": wasted, "wasted_tokens": share(wasted), "wasted_pct": pct(share(wasted)),
@@ -5250,17 +5919,22 @@ def _scorecard(root, e, t, board, questions, acc=None):
     }
 
 
-def _write_json(path, data, indent=2):
-    """Write json.dumps(data, indent=indent) + newline to path atomically: a per-call mkstemp name in path.parent (so
-    concurrent writers never share a tmp file), then os.replace. On any error the tmp file is removed and it re-raises."""
+def _write_text(path, text):
+    """Write text to path atomically: a per-call mkstemp name in path.parent (so concurrent writers never share a tmp
+    file), then os.replace. On any error the tmp file is removed and it re-raises."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
-            f.write(json.dumps(data, indent=indent) + "\n")
+            f.write(text)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _write_json(path, data, indent=2):
+    """Write json.dumps(data, indent=indent) + newline to path atomically (see _write_text)."""
+    _write_text(path, json.dumps(data, indent=indent) + "\n")
 
 
 def cmd_window_report(root, now=None) -> list[dict]:
@@ -5339,7 +6013,7 @@ def cmd_window_report(root, now=None) -> list[dict]:
     return written
 
 
-# Rules files: the scrum's own agents, SKILL.md and lane files, on which Lilguy promotes (_lilguy_trigger).
+# Rules files: the scrum's own agents, SKILL.md and lane files, on which Simple scrum promotes (_simple_trigger).
 RULES_RE = re.compile(r"(^|/)agents/scrum-[^/]*\.md$|(^|/)trevskills-scrum/SKILL\.md$|(^|/)trevskills-scrum/lanes/[^/]*\.md$")
 
 
@@ -5356,7 +6030,7 @@ ENV_RE = re.compile(r"(^|/)\.env")
 SENSITIVE_RE = re.compile(r"(^|/)(middleware|proxy)\.[cm]?[jt]sx?$|auth|session|login|signin|signup|password|permission"
                           r"|payment|billing|checkout|stripe|webhook|secret|credential", re.I)  # SKILL.md Fast lane
 FAST_MAX_LINES, FAST_MAX_FILES = 100, 10
-LILGUY_MAX_LINES, LILGUY_MAX_FILES = 30, 10
+SIMPLE_MAX_LINES, SIMPLE_MAX_FILES = 30, 10
 
 
 # --- review-plan: SKILL.md Review step 2 minus the Jev gate. Decides incremental vs full and writes the carried-forward
@@ -5516,8 +6190,60 @@ def _drop_stale(rd, spawn):
             pass
 
 
-def _incremental_since(prev, wt, base):
-    """(SINCE, round-(N-1) verdicts) when an incremental re-review holds, else None (the full-review fallback)."""
+MIGRATION_SQL_RE = re.compile(r"prisma/migrations/[^/]+/migration\.sql")
+RENAME_DROP_RE = re.compile(rb"\b(RENAME|DROP)\b", re.I)
+
+
+def _added_migrations(wt, rng):
+    """The migration.sql paths the diff `rng` adds; None when unreadable."""
+    names = _names(wt, "--no-renames", "--diff-filter=A", rng)
+    return None if names is None else [p for p in names if MIGRATION_SQL_RE.fullmatch(p)]
+
+
+def _own_lines(wt, base, head):
+    """The job's own change at `head`, comparable across a merge of main: the sorted [(path line, changed lines)] of
+    base...head (merge.md step 5 sub-step 4's `+`/`-` test, plus a binary file's blob ids). Each added
+    migration folder's name loses its timestamp everywhere, so a renamed folder compares equal. None when unreadable."""
+    added = _added_migrations(wt, f"{base}...{head}")
+    if added is None:
+        return None
+    try:
+        out = _git(wt, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                   "--no-renames", "-U0", f"{base}...{head}", "--")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+    for folder in (p.split("/")[2] for p in added):
+        out = out.replace(folder.encode(), re.sub(r"^\d{14}_", "_", folder).encode())
+    files = []
+    for block in re.split(rb"^diff --git ", out, flags=re.M)[1:]:
+        header, *hunks = re.split(rb"^@@", block, maxsplit=1, flags=re.M)
+        header = header.split(b"\n")
+        binary = any(l.startswith(b"Binary files ") for l in header)
+        kept = [l for l in header if binary and l.startswith(b"index ")]
+        kept += [l for h in hunks for l in h.split(b"\n") if l.startswith((b"+", b"-"))]
+        files.append((header[0], kept))
+    return sorted(files)
+
+
+def _code_pass_holds(wt, base, since):
+    """True when a behind_main round may carry the code PASS forward: the job's own lines are the same at `since` and
+    HEAD, and no migration the branch adds holds RENAME or DROP (job 811: a clean merge broke its renamed columns).
+    Anything unreadable is False, so the code reviewer runs."""
+    added = _added_migrations(wt, f"{base}...HEAD")
+    if added is None:
+        return False
+    try:
+        if any(RENAME_DROP_RE.search(_git(wt, "show", f"HEAD:{p}")) for p in added):
+            return False
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+    before = _own_lines(wt, base, since)
+    return before is not None and before == _own_lines(wt, base, "HEAD")
+
+
+def _incremental_since(prev, wt, base, behind_main=False):
+    """(SINCE, round-(N-1) verdicts, carry code) when an incremental re-review holds, else None (the full-review
+    fallback). carry code: behind_main and _code_pass_holds, which also covers a renamed migration path no review saw."""
     try:
         since = (prev / "head.txt").read_text(encoding="utf-8", errors="replace").strip()
         if not since or since.startswith("-"):
@@ -5529,9 +6255,10 @@ def _incremental_since(prev, wt, base):
     if any(v not in ("PASS", "CHANGES") for v in verdicts.values()):
         return None  # a re-review would have no findings to check
     fix, seen, own = _names(wt, since, "HEAD"), _names(wt, f"{base}...{since}"), _names(wt, f"{base}...HEAD")
-    if fix is None or seen is None or own is None or not fix & own <= seen:
+    carry = behind_main and _code_pass_holds(wt, base, since)
+    if fix is None or seen is None or own is None or not (carry or fix & own <= seen):
         return None  # the fix touched a file of the job's own diff that the earlier reviews never saw
-    return since, verdicts
+    return since, verdicts, carry
 
 
 def _rework_roles(prev):
@@ -5617,10 +6344,11 @@ def _route_re(route, prefix):
 
 
 def _e2e_dir(wt):
-    """testDir from playwright.config.*, else e2e/, else tests/ (repo-relative, no trailing slash)."""
+    """testDir from playwright.config.* (a plain string literal outside comments, as _pw_test_dirs reads it), else e2e/,
+    else tests/ (repo-relative, no trailing slash)."""
     for cfg in sorted(wt.glob("playwright.config.*")):
-        if m := re.search(r"""testDir\s*:\s*['"`]([^'"`]+)""", cfg.read_text(encoding="utf-8", errors="replace")):
-            return m[1].strip().removeprefix("./").rstrip("/")
+        if (test_dirs := _pw_test_dirs(cfg.read_text(encoding="utf-8", errors="replace"))) and "$" not in test_dirs[0]:
+            return test_dirs[0].strip().removeprefix("./").rstrip("/")
     return "e2e" if (wt / "e2e").is_dir() else "tests"
 
 
@@ -5885,8 +6613,167 @@ def cmd_related_tests(root, job_id) -> list:
     return related_tests(job["worktree"], job["base"])
 
 
-def lilguy_tests(wt, base: str) -> list:
-    """The test files a lilguy Check (lanes/lilguy.md step 3) runs, sorted: every tracked test file (`is_test_path`, any
+def guard_tests(wt) -> list:
+    """Each tracked test file (`git ls-files`, `is_test_path`, still on disk) in wt whose text holds `.baseline.json`,
+    names the E2E folder as a quoted path piece (`'e2e'`), or scans the source tree (`readdirSync` or `globSync` plus
+    `'src'`), sorted: a guard over a baseline file, over the specs a fast-lane E2E reviewer adds after Check (jobs 1770,
+    1775) or over all of src (job 1494), run by the jest fast-lane Test whatever the diff holds. [] when none."""
+    wt = Path(wt)
+    try:
+        tracked = _git(wt, "-c", "core.quotePath=false", "ls-files", "--").decode().splitlines()
+    except (ValueError, OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return []
+    out = []
+    for f in tracked:
+        if not is_test_path(f) or not (wt / f).is_file():
+            continue
+        try:
+            text = (wt / f).read_text(errors="replace")
+            scans_src = "'src'" in text and ("readdirSync" in text or "globSync" in text)
+            if ".baseline.json" in text or "'e2e'" in text or scans_src:
+                out.append(f)
+        except OSError:
+            continue
+    return sorted(out)
+
+
+def cmd_guard_tests(root, job_id) -> list:
+    """guard_tests for the job's worktree plus simple_tests for its base, sorted and deduped, so the jest fast-lane
+    Test also runs a test that reads a changed file by path (jobs 3283 and 3304 left one red on main)."""
+    job = worktree_job(root, job_id)
+    return sorted(set(guard_tests(job["worktree"])) | set(simple_tests(job["worktree"], job["base"])))
+
+
+def _added_lines(wt, base: str, path: str) -> set:
+    """The new-file line numbers `git diff -U0 base...HEAD -- path` adds."""
+    out = _git(wt, "diff", "-U0", f"{base}...HEAD", "--", path).decode(errors="replace")
+    lines = set()
+    for m in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", out, re.M):
+        start, n = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+        lines.update(range(start, start + n))
+    return lines
+
+
+def guard_mutations(source: str, added: set) -> list:
+    """[(line, what, mutated source)]: one per added `and`/`or` operand (dropped) and per added `except` handler
+    (dropped) in source, an operand or handler counting as added when its first line is in `added`. A try left
+    with no handler and no `finally` is replaced by its body. Removed lines are not covered (job 3269)."""
+    import ast
+    tree = ast.parse(source)
+    sites = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BoolOp):
+            sites += [(v.lineno, f"dropped operand {i + 1} of `{type(node.op).__name__.lower()}`", node, i)
+                      for i, v in enumerate(node.values) if v.lineno in added]
+        elif isinstance(node, ast.Try):
+            sites += [(h.lineno, "dropped `except`", node, i) for i, h in enumerate(node.handlers) if h.lineno in added]
+    out = []
+    for line, what, target, idx in sites:
+        t = ast.parse(source)
+        hit = None
+        for node in ast.walk(t):
+            if type(node) is type(target) and node.lineno == target.lineno and node.col_offset == target.col_offset:
+                hit = node
+                break
+        if isinstance(hit, ast.BoolOp):
+            del hit.values[idx]
+            if len(hit.values) == 1:
+                keep = hit.values[0]
+                for parent in ast.walk(t):
+                    for field, val in ast.iter_fields(parent):
+                        if val is hit:
+                            setattr(parent, field, keep)
+                        elif isinstance(val, list):
+                            for j, x in enumerate(val):
+                                if x is hit:
+                                    val[j] = keep
+        else:
+            del hit.handlers[idx]
+            if not hit.handlers and not hit.finalbody:
+                for parent in ast.walk(t):
+                    for field, val in ast.iter_fields(parent):
+                        if isinstance(val, list) and hit in val:
+                            j = val.index(hit)
+                            val[j:j + 1] = hit.body + hit.orelse
+        out.append((line, what, ast.unparse(ast.fix_missing_locations(t))))
+    return out
+
+
+def _stub_bin(d: Path, log: Path) -> None:
+    """Executables in d that stand in for gh, osascript and `git push`: each appends its call to log and exits 0
+    (git passes every other subcommand to the real git)."""
+    real_git = shutil.which("git") or "/usr/bin/git"
+    for name in ("gh", "osascript"):
+        (d / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {shlex.quote(str(log))}\nexit 0\n')
+    (d / "git").write_text(
+        f'#!/bin/sh\nfor a in "$@"; do case "$a" in push) echo "git push $*" >> {shlex.quote(str(log))}; exit 0;; esac; done\n'
+        f'exec {shlex.quote(real_git)} "$@"\n')
+    for f in d.iterdir():
+        f.chmod(0o755)
+
+
+def guard_mutants(wt, base: str, timeout: int = 600) -> list:
+    """Each added `and`/`or` operand or `except` in the diff base...HEAD's non-test .py files that no test caught,
+    as `file:line what`, sorted. Every mutation is written into a temp copy of wt and the job's `related_tests` run
+    there with gh, osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit
+    or a timeout means a test caught it. SystemExit when the unmutated copy's tests already fail."""
+    if base.startswith("-"):
+        raise SystemExit(f"base {base!r} starts with '-'")
+    wt = Path(wt)
+    names = sorted(f for f in (_names(wt, f"{base}...HEAD") or ())
+                   if f.endswith(".py") and not is_test_path(Path(f).name) and (wt / f).is_file())
+    tests = [t for t in related_tests(wt, base) if t.endswith(".py")]
+    work = []
+    for f in names:
+        added = _added_lines(wt, base, f)
+        src = (wt / f).read_text(encoding="utf-8")
+        try:
+            work += [(f, *m) for m in guard_mutations(src, added)]
+        except SyntaxError:
+            continue
+    if not work:
+        return []
+    if not tests:  # a guard with no related test at all is untested in every half
+        return sorted(f"{f}:{line} {what}" for f, line, what, _ in work)
+    with tempfile.TemporaryDirectory() as tmp:
+        copy, stubs = Path(tmp) / "copy", Path(tmp) / "bin"
+        stubs.mkdir()
+        log = Path(tmp) / "stub.log"
+        shutil.copytree(wt, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+        _stub_bin(stubs, log)
+        env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+               "PYTHONDONTWRITEBYTECODE": "1",  # a same-size mutant in the same second would reuse a stale .pyc
+               # a test module may `import test_serve` by bare name, as CLAUDE.md says
+               "PYTHONPATH": os.pathsep.join(filter(None, [str(copy / "tests"), os.environ.get("PYTHONPATH", "")]))}
+
+        def passes() -> bool:
+            try:
+                return subprocess.run([sys.executable, "-m", "unittest", *tests], cwd=copy, env=env,
+                                      capture_output=True, timeout=timeout).returncode == 0
+            except subprocess.TimeoutExpired:
+                return False
+        if not passes():
+            raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
+        missed = []
+        for f, line, what, mutated in work:
+            orig = (copy / f).read_text(encoding="utf-8")
+            (copy / f).write_text(mutated, encoding="utf-8")
+            try:
+                if passes():
+                    missed.append(f"{f}:{line} {what}")
+            finally:
+                (copy / f).write_text(orig, encoding="utf-8")
+    return sorted(missed)
+
+
+def cmd_guard_mutants(root, job_id) -> list:
+    """guard_mutants for the job's worktree and base."""
+    job = worktree_job(root, job_id)
+    return guard_mutants(job["worktree"], job["base"])
+
+
+def simple_tests(wt, base: str) -> list:
+    """The test files a simple Check (lanes/simple.md step 3) runs, sorted: every tracked test file (`is_test_path`, any
     language, colocated ones included) that contains the basename of a file the diff base...HEAD changes (the step's
     `grep -l <basename>`, fixed string), each changed test file that still exists, and tests/test_dashboard_parses.py
     whenever the diff touches dashboard.html (job 2073: 3 of the 40 files naming it ran, and a page script syntax error
@@ -5932,10 +6819,10 @@ def lilguy_tests(wt, base: str) -> list:
 PARSES_TEST = "tests/test_dashboard_parses.py"
 
 
-def cmd_lilguy_tests(root, job_id) -> list:
-    """lilguy_tests for the job's worktree and base."""
+def cmd_simple_tests(root, job_id) -> list:
+    """simple_tests for the job's worktree and base."""
     job = worktree_job(root, job_id)
-    return lilguy_tests(job["worktree"], job["base"])
+    return simple_tests(job["worktree"], job["base"])
 
 
 PW_TIMEOUT_RE = re.compile(r"Timed out waiting \d+(?:\.\d+)?s for the")
@@ -6267,9 +7154,100 @@ def cmd_ui_sweep_record(root, review_file) -> dict:
     return out
 
 
+def _strip_js_comments(text) -> str:
+    """`text` with `//` and `/* */` comments removed; quoted strings (', " and `) are kept whole, so `'http://x'` stays."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "'\"`":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == "/" and not text.startswith(("//", "/*"), i) and ("".join(out).rstrip()[-1:] or ":") in ":,([=!":
+            j, cls = i + 1, False  # a regex literal: copy it through its unescaped closing slash, so `\/\/` is no comment
+            while j < n and text[j] != "\n" and (cls or text[j] != "/"):  # a `/` inside a `[...]` class does not close it
+                cls = text[j] == "[" or (cls and text[j] != "]")
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            out.append(" ")
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _pw_test_dirs(text):
+    """The `testDir` literals of a Playwright config after comment removal; None when one is not a single plain string
+    literal followed by `,`, `}` or the end of the line (`'a' + 'b'`, `a + 'b'`)."""
+    text = _strip_js_comments(text)
+    dirs = []
+    for m in re.finditer(r"\btestDir\s*:", text):
+        v = re.match(r"""\s*(['"`])([^'"`\n]+)\1[ \t]*(?=[,}\n]|$)""", text[m.end():])
+        if not v:
+            return None
+        dirs.append(v[2])
+    return dirs
+
+
+def _tests_only_since(wt, head) -> bool:
+    """True when every file changed between `head` and the worktree's HEAD is a unit test file (is_test_path) that cannot
+    be an E2E spec: no `e2e` folder in its path, and outside each playwright.config.*'s testDir. A config naming no
+    testDir (or one built in code) covers its own folder, as Playwright does, so one at the repo root runs everything.
+    A config with `projects` and a testDir runs everything: which project inherits which testDir is not readable."""
+    wt = Path(wt)
+    files = _git(wt, "diff", "--no-renames", "--name-only", "--end-of-options", head, "HEAD").decode().splitlines()
+    cfgs = {*_git(wt, "ls-files", "--", ":(glob)**/playwright.config.*").decode().splitlines(),
+            *(p.name for p in wt.glob("playwright.config.*"))}
+    dirs = []
+    for cfg in cfgs:
+        text = (wt / cfg).read_text(encoding="utf-8", errors="replace")
+        test_dirs = _pw_test_dirs(text)
+        if test_dirs is None:
+            return False
+        test_dirs = [t.strip() for t in test_dirs]
+        text = _strip_js_comments(text)
+        if test_dirs and re.search(r"\bprojects\b", text):
+            return False
+        for t in test_dirs or ["."]:
+            dirs.append(os.path.normpath(os.path.join(os.path.dirname(cfg), "." if "$" in t else t)))
+    if any(d == "." or d.startswith(("..", "/")) for d in dirs):
+        return False
+    return bool(files) and all(is_test_path(f) and "e2e" not in f.split("/")[:-1]
+                               and not any(f.startswith(d + "/") for d in dirs) for f in files)
+
+
+def _check_sections(lines):
+    """The lines of check.md's Build and E2E sections: a first line `Build: exit 0` or `## E2E (exit 0)`, plus the fenced
+    block that follows it. [] unless both have a result line (`E2E specs:` and `Build criteria:` are none)."""
+    out, found, keep, fence = [], set(), False, False
+    for l in lines:
+        if not fence and l.strip() and not l.startswith("```"):
+            m = re.match(r"(?:#+ +)?(Build|E2E)\b(?! specs:| criteria)", l, re.I)
+            if m:
+                found.add(m[1].lower())
+            keep = bool(m) or l.startswith("E2E specs:")
+        if l.startswith("```"):
+            fence = not fence
+        if keep:
+            out.append(l)
+    return out if found == {"build", "e2e"} else []
+
+
 def cmd_check_reuse(root, job_id) -> dict:
     """{"reused": n-1} after writing round-n/check.md from round-(n-1)'s when that round passed at the worktree's current
-    HEAD (round-(n-1)/head.txt); else {"reused": None} and nothing written (Check gate step 1)."""
+    HEAD (round-(n-1)/head.txt); else {"reused": None} and nothing written (Check gate step 1). When HEAD moved but every
+    changed file is a unit test file (_tests_only_since), it also writes round-n/check-reused.md (the note line
+    `Check: reused Build and E2E from round <n-1>, tests-only change` plus round-(n-1)'s Build and E2E sections) and
+    returns {"reused": None, "partial": n-1}: the gate re-runs only Test, Typecheck and Lint and appends that file."""
     job = find(read_board(root), check_id(job_id))
     try:
         n = int(job.get("round") or 0)
@@ -6285,8 +7263,22 @@ def cmd_check_reuse(root, job_id) -> dict:
         now = _git(job["worktree"], "rev-parse", "HEAD").decode().strip()
     except (ValueError, OSError, subprocess.SubprocessError):
         return {"reused": None}
-    if not head or head != now or not lines or lines[0].strip() != "CHECK: PASS":
+    if not head or not lines or lines[0].strip() != "CHECK: PASS":
         return {"reused": None}
+    if head != now:
+        try:
+            if not _tests_only_since(job["worktree"], head):
+                return {"reused": None}
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return {"reused": None}
+        sections = _check_sections([l for l in lines[1:] if not l.startswith("Check: reused")])
+        if not sections:
+            return {"reused": None}
+        (d / f"round-{n}").mkdir(parents=True, exist_ok=True)
+        (d / f"round-{n}" / "check-reused.md").write_text(
+            "\n".join([f"Check: reused Build and E2E from round {n - 1}, tests-only change", *sections]) + "\n",
+            encoding="utf-8")
+        return {"reused": None, "partial": n - 1}
     body = [l for l in lines[1:] if not l.startswith("Check: reused")]
     (d / f"round-{n}").mkdir(parents=True, exist_ok=True)
     (d / f"round-{n}" / "check.md").write_text(
@@ -6327,8 +7319,9 @@ def _output_hit(root, files) -> bool:
 def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_main: bool = False) -> dict:
     """{"spawn": reviewers to spawn in REVIEWERS order, "since": SINCE sha or None}. Writes the round's carried-forward
     (incremental) or UI/UX (no UI file, or project.md `- Has UI: no`) and security skip files (full); never writes
-    board.json. behind_main (the Merge step's `Auto-rework: behind main` round) implies incremental and also spawns
-    `code`, plus each of security/ui/ux whose file the merge changed inside the job's own diff."""
+    board.json. behind_main (the Merge step's `Auto-rework: behind main` round, also inferred from rework.md plus an APPROVE
+    round-(N-1)/decision.md) implies incremental and also spawns
+    `code` unless _code_pass_holds, plus each of security/ui/ux whose file the merge changed inside the job's own diff."""
     job = live(read_board(root), check_id(job_id))
     wt, base = job.get("worktree"), job.get("base")
     if not wt or not base:
@@ -6340,15 +7333,22 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
     if n < 1:
         raise SystemExit(f"job {job_id} has no round on the board")
     rd = Path(root) / "jobs" / job_id / f"round-{n}"
+    if not behind_main and n >= 2:  # a stall resume at Review may not pass --behind-main: read the merge's marker
+        try:
+            marked = any(l.startswith("Auto-rework: behind main") for l in
+                         (Path(root) / "jobs" / job_id / "rework.md").read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            marked = False
+        behind_main = marked and first_word(rd.parent / f"round-{n - 1}" / "decision.md", ("APPROVE",)) == "APPROVE"
     incremental = incremental or behind_main
     try:  # a round whose check was reused on unchanged HEAD is incremental even without the flag
         incremental = incremental or "Check: reused from round" in (rd / "check.md").read_text(encoding="utf-8")
     except OSError:
         pass
-    inc = _incremental_since(rd.parent / f"round-{n - 1}", wt, base) if incremental and n >= 2 \
+    inc = _incremental_since(rd.parent / f"round-{n - 1}", wt, base, behind_main) if incremental and n >= 2 \
         and not base.startswith("-") else None
     if inc:
-        since, verdicts = inc
+        since, verdicts, carry_code = inc
         rework = _rework_roles(rd.parent / f"round-{n - 1}")
         extra = rework | _unrendered_roles(root, rd.parent, n, wt, base)
         new, mine = _names(wt, since, "HEAD"), _names(wt, f"{base}...HEAD")
@@ -6356,7 +7356,8 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
         if out_inc:
             extra = extra | {"ux"}  # a fix to print output code gets a fresh UX look
         if behind_main:
-            extra = extra | {"code"}
+            if not carry_code:
+                extra = extra | {"code"}
             both = (new & mine) if new is not None and mine is not None else set()
             if any(rx.search(f) for f in both for rx in SECURITY_RES):
                 extra = extra | {"security"}
@@ -6377,7 +7378,7 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
     if files is not None:
         skips = {}
         globs = ui_globs(root)
-        ui_files = [f for f in sorted(files) if f and not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, globs or [])]
+        ui_files = [f for f in sorted(files) if f and not RUNTIME_EXCLUDE_RE.search(f) and not f.endswith(".baseline.json") and glob_match(f, globs or [])]
         if (globs and not ui_files) or project_has_no_ui(root):
             skips.update(ui=UI_SKIP, ux=UI_SKIP)
         elif globs and _no_markup_change(wt, base, ui_files):
@@ -6431,17 +7432,17 @@ def _promote_trigger(rows, names, moved=0):
     return None
 
 
-def _lilguy_trigger(rows, names, feature_text: str) -> str | None:
-    """The first Lilguy Worktree mode promotion trigger the diff hits, else None. Deleted lines never count."""
+def _simple_trigger(rows, names, feature_text: str) -> str | None:
+    """The first Simple scrum Worktree mode promotion trigger the diff hits, else None. Deleted lines never count."""
     if binary := next((p for a, _, p in rows if a is None), None):
         return f"binary file {binary}"
-    mechanical = re.search(r"^Lane: lilguy — mechanical", feature_text, re.M)  # renames, config, docs: any size
-    if re.search(r"^Lane: lilguy — bug, cause pinned", feature_text, re.M):  # its required repro test is not counted
+    mechanical = re.search(r"^Lane: (?:simple|lilguy) — mechanical", feature_text, re.M)  # renames, config, docs: any size; legacy lilguy = simple
+    if re.search(r"^Lane: (?:simple|lilguy) — bug, cause pinned", feature_text, re.M):  # legacy lilguy = simple; its required repro test is not counted
         rows = [r for r in rows if not is_test_path(r[2])]
-    if not mechanical and (lines := sum(a for a, _, _ in rows)) > LILGUY_MAX_LINES:
-        return f"diff over {LILGUY_MAX_LINES} added lines ({lines})"
-    if not mechanical and (files := len({p for a, _, p in rows if a})) > LILGUY_MAX_FILES:
-        return f"more than {LILGUY_MAX_FILES} files with added lines ({files})"
+    if not mechanical and (lines := sum(a for a, _, _ in rows)) > SIMPLE_MAX_LINES:
+        return f"diff over {SIMPLE_MAX_LINES} added lines ({lines})"
+    if not mechanical and (files := len({p for a, _, p in rows if a})) > SIMPLE_MAX_FILES:
+        return f"more than {SIMPLE_MAX_FILES} files with added lines ({files})"
     for p in names:
         short = p.removeprefix("skills/trevskills-scrum/") if p.startswith("skills/trevskills-scrum/") else ""
         named = p in feature_text or f"{p.rpartition('/')[0]}/*.md" in feature_text or ("/" in short and short in feature_text)
@@ -6450,8 +7451,8 @@ def _lilguy_trigger(rows, names, feature_text: str) -> str | None:
     return None
 
 
-def _lilguy_lint_narrowed(root, check_dir) -> str | None:
-    """`lint narrowed` when a passed lilguy check.md's `Lint:` line lacks project.md's Lint command and that command is
+def _simple_lint_narrowed(root, check_dir) -> str | None:
+    """`lint narrowed` when a passed simple check.md's `Lint:` line lacks project.md's Lint command and that command is
     not `eslint .` or `npx eslint .`, the only two the Check gate may narrow (jobs 277, 282, 284, 3128)."""
     try:
         lint = project_value((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"), "Lint")
@@ -6466,11 +7467,11 @@ def _lilguy_lint_narrowed(root, check_dir) -> str | None:
     return "lint narrowed" if line is not None and lint not in line and "pre-existing" not in line else None
 
 
-LILGUY_TEST_FILE_RE = re.compile(r"(?<![\w/.-])([\w./-]+\.(?:py|[cm]?[jt]sx?))(::|\s+-k\b)?")
+SIMPLE_TEST_FILE_RE = re.compile(r"(?<![\w/.-])([\w./-]+\.(?:py|[cm]?[jt]sx?))(::|\s+-k\b)?")
 
 
-def _lilguy_test_narrowed(root, check_dir) -> str | None:
-    """`test narrowed` when a passed lilguy check.md with a `Test: related only` line names a test file only through a
+def _simple_test_narrowed(root, check_dir) -> str | None:
+    """`test narrowed` when a passed simple check.md with a `Test: related only` line names a test file only through a
     ` -k ` or `::` filter, never whole (job 2607 ran `tests/test_board.py -k route_check_`; its Check gate reruns whole
     files). A `pre-existing` line names a file that did not run, so it counts as neither."""
     try:
@@ -6482,9 +7483,21 @@ def _lilguy_test_narrowed(root, check_dir) -> str | None:
     whole, filtered = set(), set()
     for ln in text.splitlines():
         if "pre-existing" not in ln:
-            for m in LILGUY_TEST_FILE_RE.finditer(ln):
+            for m in SIMPLE_TEST_FILE_RE.finditer(ln):
                 (filtered if m.group(2) else whole).add(m.group(1))
     return "test narrowed" if filtered - whole else None
+
+
+def _simple_test_skipped(root, check_dir, names) -> str | None:
+    """`test skipped` when a passed simple check.md has a `Test: skipped` line and the diff changes a file that is not
+    `.md` (mygirlfriendsbox job 034 skipped `scripts/nav.test.mjs` for a footer change); the Check gate then runs whole files."""
+    try:
+        text = (Path(check_dir) / "check.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if first_word(Path(check_dir) / "check.md", ("PASS", "FAIL")) != "PASS" or not re.search(r"^\s*Test: skipped", text, re.M):
+        return None
+    return "test skipped" if any(not p.endswith(".md") for p in names) else None
 
 
 def reviewer_specs(job_dir) -> set[str]:
@@ -6589,8 +7602,8 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
     check = first_word(last / "check.md", ("PASS", "FAIL")) if rounds else None
     reviews_pass = bool(rounds) and all(first_word(last / f"review-{r}.md", ("PASS", "CHANGES")) == "PASS"
                                         for r in REVIEWERS)
-    if lane == "lilguy" and not job.get("worktree"):
-        # job 1960: a lilguy job built with no board worktree merged unchecked; find its folder or promote
+    if lane == "simple" and not job.get("worktree"):
+        # job 1960: a simple job built with no board worktree merged unchecked; find its folder or promote
         wt = Path(root).resolve().parent / ".claude" / "worktrees" / f"scrum-{check_id(job_id)}"
         if wt.is_dir():
             cmd_set(root, job_id, [f"worktree={wt}"])
@@ -6606,15 +7619,16 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
         promote = _promote_trigger([r for r in diff[0] if r[2] not in specs or r[0] is None], diff[1],
                                    cmd_move_ratio(root, job_id).get("moved", 0)) \
             if diff else "diff unreadable"
-    elif lane == "lilguy" and not job.get("worktree"):
+    elif lane == "simple" and not job.get("worktree"):
         promote = "worktree unset"
-    elif lane == "lilguy":
+    elif lane == "simple":
         feature = d / "feature.md"
         feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         promote = "check failed 3 times" if check_fails >= 3 else \
-            _lilguy_trigger(*diff, feature) if diff else "diff unreadable"
-        promote = promote or _lilguy_lint_narrowed(root, last if rounds else d) \
-            or _lilguy_test_narrowed(root, last if rounds else d)
+            _simple_trigger(*diff, feature) if diff else "diff unreadable"
+        promote = promote or _simple_lint_narrowed(root, last if rounds else d) \
+            or _simple_test_narrowed(root, last if rounds else d) \
+            or _simple_test_skipped(root, last if rounds else d, names)
     # a criterion build.md marks NOT RUN has a live check only the approver files (messageManager jobs 291, 318, 320)
     try:
         not_run = any("NOT RUN" in ln for ln in _numbered((d / "build.md").read_text(encoding="utf-8", errors="replace"),
@@ -6645,16 +7659,18 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
 
 
 LANE_DIR = Path(__file__).resolve().parent / "lanes"
-# (file, start-line regex, end-line regex) for the lane lines a lilguy job runs; the end line is not read
-LILGUY_READ_PARTS = (
+# (file, start-line regex, end-line regex) for the lane lines a simple job runs; the end line is not read
+SIMPLE_READ_PARTS = (
     ("newjob.md", r"2\. \*\*Base:\*\*", r"3\. \*\*Spec:\*\*"),
     ("newjob.md", r"4\. \*\*Worktree:\*\*", r"5\. \*\*Build:\*\*"),
     ("newjob.md", r"2\. \*\*Runtime files\*\*", r"4\. "),
-    ("merge.md", r"3\. \*\*PR\.\*\*", r"## Migrate"),
+    ("merge.md", r"3\. \*\*PR\.\*\*", r"## Resuming the builder"),
+    ("prodcheck.md", r"# Prod check", None),
 )
 
 
-# Same shape for a fast or standard job, keyed by the part `lane-read` takes: `start` at the job's start, `merge` when
+# Same shape for a fast or standard job, keyed by the part `lane-read` takes: `start` at the job's start (newjob.md holds no
+# Fast lane: SKILL.md's pointer sends a fast job to lanes/fast.md, job 2992), `merge` when
 # the session first reaches Merge (job 1553: merge.md read at the start rode every later turn); an end of None reads to
 # the file's last line
 PIPELINE_READ_PARTS = {
@@ -6664,17 +7680,22 @@ PIPELINE_READ_PARTS = {
     ),
     "merge": (
         ("merge.md", r"3\. \*\*PR\.\*\*", None),
+        ("prodcheck.md", r"# Prod check", None),
+    ),
+    # a cloud-job session reads only Cloud lane step 2 (Dispatch and Sync run at home)
+    "cloud-job": (
+        ("cloud.md", r"2\. \*\*Cloud job\*\*", r"3\. \*\*Sync\*\*"),
     ),
 }
 
 
-def lilguy_read(lane_dir: Path | None = None) -> str | None:
-    """One `sed -n` shell command per lane file for the lines a lilguy job runs, or None when a file or anchor is missing."""
-    return _read_parts(LILGUY_READ_PARTS, lane_dir)
+def simple_read(lane_dir: Path | None = None) -> str | None:
+    """One `sed -n` shell command per lane file for the lines a simple job runs, or None when a file or anchor is missing."""
+    return _read_parts(SIMPLE_READ_PARTS, lane_dir)
 
 
 def pipeline_read(part: str, lane_dir: Path | None = None) -> str | None:
-    """The same for one PIPELINE_READ_PARTS part (`start` or `merge`) of the lane files a fast or standard job runs, or
+    """The same for one PIPELINE_READ_PARTS part (`start`, `merge` or `cloud-job`) of the lane files a fast or standard job runs, or
     None when one of that part's files or anchors is missing."""
     return _read_parts(PIPELINE_READ_PARTS[part], lane_dir)
 
@@ -6698,40 +7719,99 @@ def _read_parts(parts, lane_dir: Path | None) -> str | None:
     return "; ".join(f"sed -n {shlex.quote(';'.join(r))} {shlex.quote(str(lane_dir / n))}" for n, r in ranges.items())
 
 
-# --- lilguy-fit: SKILL.md New job step 3's Lilguy route. Tiny (1 or 2 points, Jev confident it is trivial, a named file,
+# --- simple-fit: SKILL.md New job step 3's Simple scrum route. Tiny (1 or 2 points, Jev confident it is trivial, a named file,
 # or a copy or price literal it changes that few repo files hold) with no hard-stop word in feature.md and a small size
 # estimate. Anything unreadable counts as not tiny.
-LILGUY_HARD_STOP_RE = re.compile(
+SIMPLE_HARD_STOP_RE = re.compile(
     r"\b(?:schema|migrations?|migrate|prisma|sql|money|payments?|pricing|billing|checkout|stripe|auth[nz]?"
     r"|authenticat(?:ion|e)|authoriz(?:ation|e)|login|passwords?|permissions?|secrets?|credentials?"
     r"|api\s+keys?|env\s+vars?|environment\s+variables?)\b|\.env\b"
     r"|\b(?:login|auth|user|cookie|token)\w*\s+sessions?\b|\bsessions?\s+(?:login|auth|user|cookie|token)", re.I)
-LILGUY_JEV_MAX_SCORE, LILGUY_JEV_MIN_CONFIDENCE = 1.5, 0.7
-# lilguy_estimate: a feature.md's named file paths that exist in the repo (or name a new file in an existing folder), at
-# LILGUY_LINES_PER_FILE added lines each (a heuristic; Route still promotes from the real diff).
-LILGUY_LINES_PER_FILE = 10
-LILGUY_PATH_RE = re.compile(r"[\w./~$-]+\.(?:py|md|html|js|ts|tsx|json|css|sh|ya?ml)\b")
+SIMPLE_JEV_MAX_SCORE, SIMPLE_JEV_MIN_CONFIDENCE = 1.5, 0.7
+# simple_estimate: a feature.md's named file paths that exist in the repo (or name a new file in an existing folder), at
+# SIMPLE_LINES_PER_FILE added lines each (a heuristic; Route still promotes from the real diff).
+SIMPLE_LINES_PER_FILE = 10
+SIMPLE_PATH_RE = re.compile(r"[\w./~$-]+\.(?:py|md|html|js|ts|tsx|json|css|sh|ya?ml)\b")
 # A repo-relative .claude/ path (not ~/.claude, $HOME/.claude, an absolute path or a job worktree): Claude Code refuses
-# edits there in an unattended session, so such a job never takes the unattended Lilguy route.
+# edits there in an unattended session, so such a job never takes the unattended Simple scrum route.
 CLAUDE_DIR_RE = re.compile(r"(?<![\w~/.$}])\.claude/(?!worktrees/)")
+# A home ~/.claude script, hook or settings file (job 3289).
+HOME_CLAUDE_RE = re.compile(r"(?:~|\$HOME|/Users/[\w.-]+)/\.claude/(?:scripts/|hooks/|settings)[\w./-]*\w")
+
+
+def is_outside_claude_path(path: str, repo) -> bool:
+    """True for a home HOME_CLAUDE_RE file that resolves outside repo. A headless session's edit of one is refused
+    (messageManager job 525: a symlink "outside the allowed working directories"), so it takes the Terminal batch."""
+    if not HOME_CLAUDE_RE.fullmatch(path):
+        return False
+    full = os.path.expanduser(path.replace("$HOME", "~", 1))
+    return (full.startswith(os.path.expanduser("~/.claude/"))
+            and not os.path.realpath(full).startswith(os.path.realpath(repo) + os.sep))
+
+
+def names_outside_claude_path(text: str, repo) -> bool:
+    return any(is_outside_claude_path(p, repo) for p in HOME_CLAUDE_RE.findall(text))
 # A feature.md sentence that asks Trevor a question before the spec (job 2494); a quote of the phrase does not match.
 ASK_TREVOR_RE = re.compile(r"(?:^[ \t]*(?:[-*][ \t]+)?|[.!?]\s+)Ask Trevor\b", re.M)
 
 
 def _request_text(feature_text: str) -> str:
     """feature_text without a trailing ` (from <parent job id>)` suffix: that slug is copied from another ticket's
-    title, so it is not part of the request and never trips LILGUY_HARD_STOP_RE."""
+    title, so it is not part of the request and never trips SIMPLE_HARD_STOP_RE."""
     return re.sub(r"[ \t]\(from \d+-[\w-]+\)\s*\Z", "", feature_text)
 
 
-def lilguy_estimate(text: str, repo) -> tuple[int, int]:
+def needs_live_chat(text: str) -> bool:
+    """Job 3290: True when `text` (a feature.md) has no `## Q&A` and an ASK_TREVOR_RE sentence is followed on its line by
+    `one at a time`: an interview, which only a session that can chat with Trevor can run."""
+    request = _request_text(text)
+    return not re.search(r"^## Q&A", text, re.M) and any(
+        re.search(r"one at a time", request[m.end():].split("\n", 1)[0], re.I) for m in ASK_TREVOR_RE.finditer(request))
+
+
+def _simple_tracked(repo: Path) -> list[str]:
+    """The repo's `git ls-files` paths; empty when repo has no .git, git fails or times out (30 s)."""
+    if not (repo / ".git").exists():
+        return []
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    return [p.decode("utf-8", "replace") for p in r.stdout.split(b"\0") if p]
+
+
+def simple_estimate(text: str, repo) -> tuple[int, int]:
     """(files, lines): the distinct file paths text names that exist under repo, or hold a `/` with their folder
-    existing there (a new file), and LILGUY_LINES_PER_FILE added lines per file. A bare or short name matching no
+    existing there (a new file), and SIMPLE_LINES_PER_FILE added lines per file (4 x that for a new non-.md file). A bare or short name matching no
     repo path (an example in the prose) is not counted (job 1339)."""
     repo = Path(repo)
-    files = sum(1 for p in set(LILGUY_PATH_RE.findall(text))
-                if (repo / p).exists() or ("/" in p and (repo / p).parent.is_dir()))
-    return files, files * LILGUY_LINES_PER_FILE
+    files = lines = 0
+    tracked: list[str] | None = None  # git ls-files, read once and only for a bare name
+    counted: set[str] = set()  # repo-relative paths already counted: a bare name resolving to one is skipped
+    for p in sorted(set(SIMPLE_PATH_RE.findall(text)), key=lambda q: ("/" not in q, q)):  # full paths first
+        if "/" not in p and not (repo / p).exists():
+            if tracked is None:
+                tracked = _simple_tracked(repo)
+            hits = [t for t in tracked if t.rsplit("/", 1)[-1] == p]
+            if len(hits) == 1 and hits[0] not in counted:  # job 2991: a bare name resolves to its one tracked file
+                counted.add(hits[0])
+                files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE
+                stem, ext = p.rsplit(".", 1)
+                folder = hits[0].rpartition("/")[0]
+                if ext in ("ts", "tsx") and ".test." not in p and not any(
+                        t.rpartition("/")[0] == folder and t.rsplit("/", 1)[-1].startswith(stem + ".")
+                        and t.endswith((".test.ts", ".test.tsx")) for t in tracked):
+                    files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE * 4  # the test the change ships
+            continue
+        if (repo / p).exists() or ("/" in p and (repo / p).parent.is_dir()):
+            if os.path.normpath(p) in counted:
+                continue
+            counted.add(os.path.normpath(p))
+            new_code = not (repo / p).exists() and not p.endswith(".md")  # job 2962: a new code file built +123 vs 10
+            files, lines = files + 1, lines + SIMPLE_LINES_PER_FILE * (4 if new_code else 1)
+    return files, lines
 
 
 # copy_from_literals: a literal a request quotes or prices ("text", “text”, 'text', ‘text’ or a dollar amount), the
@@ -6774,9 +7854,10 @@ def copy_literal_files(literals: list[str], root) -> int | None:
     return len({p for p in r.stdout.split(b"\0") if p}) if r.returncode in (0, 1) else None
 
 
-def _lilguy_refuses(folder: Path) -> bool:
-    """True when cmd_lilguy_fit would refuse the job by text: feature.md or spec.md names a repo-relative `.claude/`
-    path, or feature.md holds a LILGUY_HARD_STOP_RE word. Missing files count as no match."""
+def _simple_refuses(folder: Path) -> bool:
+    """True when cmd_simple_fit would refuse the job by text: feature.md or spec.md names a repo-relative `.claude/`
+    path, or feature.md names an is_outside_claude_path file or holds a SIMPLE_HARD_STOP_RE word. Missing files count
+    as no match."""
     def read(name):
         try:
             return (folder / name).read_text(encoding="utf-8", errors="replace")
@@ -6784,12 +7865,13 @@ def _lilguy_refuses(folder: Path) -> bool:
             return ""
     feature = read("feature.md")
     return bool(CLAUDE_DIR_RE.search(feature) or CLAUDE_DIR_RE.search(read("spec.md"))
-                or LILGUY_HARD_STOP_RE.search(_request_text(feature)))
+                or names_outside_claude_path(_request_text(feature), folder.resolve().parents[2])
+                or SIMPLE_HARD_STOP_RE.search(_request_text(feature)))
 
 
 def _jev_model(folder: Path) -> dict | None:
     """The raw JSON answer of the last `model` line in folder/jev.log (fields: time, step, question, raw, decision,
-    seconds), else of the last `spec-model` line (the only one written before New job's lilguy-fit), or None when
+    seconds), else of the last `spec-model` line (the only one written before New job's simple-fit), or None when
     there is no such line or it isn't a JSON object."""
     try:
         lines = (folder / "jev.log").read_text(encoding="utf-8", errors="replace").splitlines()
@@ -6804,7 +7886,19 @@ def _jev_model(folder: Path) -> dict | None:
     return raw if isinstance(raw, dict) else None
 
 
-LANES = ("fast", "standard", "debug", "bigboy", "lilguy")  # the words a feature.md `Lane:` header line may pin
+LANES = ("fast", "standard", "debug", "bigboy", "simple", "task", "lilguy")  # the words a feature.md `Lane:` header line may pin; legacy lilguy = simple
+
+
+def legacy_lane(lane: str | None) -> str | None:
+    """Job 2976: "simple" for a lane written before Simple scrum got its name, else lane unchanged (legacy lilguy = simple).
+    The new Lilguy lane is stored as `task`, so an old stored value always means Simple scrum."""
+    return "simple" if lane == "lilguy" else lane  # legacy lilguy = simple
+
+
+def spec_lane(jobs_dir: Path, job_id: str) -> str | None:
+    """The `Lane:` word a job's spec.md names, else its feature.md's."""
+    return (header_value(jobs_dir / job_id / "spec.md", "Lane", LANES)
+            or header_value(jobs_dir / job_id / "feature.md", "Lane", LANES))
 
 
 def header_value(path: Path, key: str, words: tuple[str, ...]) -> str | None:
@@ -6821,7 +7915,7 @@ def header_in(text: str, key: str, words: tuple[str, ...]) -> str | None:
     """header_value over text already read."""
     w = "|".join(words)
     m = re.search(rf"^{key}:\s*({w})\b(?!\W*\s+or\s+(?:{w})\b)", re.split(r"^## ", text, maxsplit=1, flags=re.M)[0], re.M | re.I)
-    return m[1].lower() if m else None  # `Lane: lilguy or fast.` names two words: pins neither (job 1560)
+    return legacy_lane(m[1].lower()) if m else None  # `Lane: simple or fast.` names two words: pins neither (job 1560)
 
 
 def hoist_headers(text: str) -> str:
@@ -6892,30 +7986,76 @@ def in_quote(text: str, pos: int) -> bool:
     return dq or sq
 
 
+FOR_LATER_RE = re.compile(r"[ \t]*\{for-later\}", re.I)  # job 2987: backlog text marker for a task-lane task that preps now and finishes on approval
+
+
+CHAT_READ_RE = re.compile(r"\b(?:read|reads|check|scan|list|summari[sz]e|search|find|report|show|top)\b", re.I)  # job 3014: a read verb ...
+CHAT_SOURCE_RE = re.compile(r"\b(?:texts?|iMessages?|Messages|chat\.db|emails?|Gmail|inbox)\b", re.I)  # ... next to a Messages or Gmail source
+
+
+CHAT_SEND_RE = re.compile(r"\s*(?:text|email|send|message|tell|ask|imessage|reply|dm)\b", re.I)  # a sentence led by a send verb is a send, not a read, unless it also reads a source (below)
+CHAT_READ_SOURCE_RE = re.compile(CHAT_READ_RE.pattern + r"(?:\W+\w+){0,3}\W+" + CHAT_SOURCE_RE.pattern, re.I)  # job 3019: a read verb, then a source within 4 words
+
+
+def chat_only_reason(text: str) -> str | None:
+    """Job 3014: for a `Lane: task` text that must READ Trevor's Messages or Gmail, the one-sentence refusal (a background
+    job has no Gmail connector and no Messages access); None for any other text, a send-only task included."""
+    text = text or ""
+    if header_in(feature_text(text), "Lane", LANES) != "task":
+        return None
+    named = "trevskills-owa-message-check" in text
+    if not named and not any(CHAT_READ_SOURCE_RE.search(s) if CHAT_SEND_RE.match(s) else CHAT_READ_RE.search(s) and CHAT_SOURCE_RE.search(s)
+                             for s in re.split(r"(?<=[.!?])\s+|\n", text)):
+        return None
+    return ("Reading Messages or Gmail cannot run as a background job: do this in a Claude chat (the phone connector's "
+            "scrum_messages plus the chat's own Gmail connector), not as a background job.")
+
+
+LANE_START_RE = re.compile(r"(?:(?:\A|[\n.!?;])[ \t]*|\A\s*Critical:\s*)\Z")  # what stands before a `Lane:` clause that opens the text, a line or a sentence
+# A ` — <qualifier>` stops at its sentence end, a note or the next header key, never running on into later sentences.
+_QUALIFIER = r"(?:[ \t]+— (?:(?!\.(?:\s|\Z)|\s+\((?:from|merged|via)\b|\s+(?:Complex|Runs on|Points):)[^\n])*)?"
+LANE_TAIL_RE = re.compile(  # all that may follow a mid-sentence `Lane: <word>` clause for it to pin: header matter only
+    rf"{_QUALIFIER}(?:\s|[.!?;,]|\((?:from|merged|via)\b(?:[^()]|\([^()]*\))*\)"
+    rf"|(?:Complex|Runs on):\s*\w+{_QUALIFIER}|Points:\s*\d+)*\Z")
+
+
 def feature_text(text: str, points: int | None = None) -> str:
     """text as a feature.md body: an inline `Lane:` / `Complex:` / `Runs on:` clause (a backlog item is one line) is also
     written as `<key>: <word>` on its own header line after the first line, where header_value reads it; a Lane clause
-    keeps a ` — <qualifier>` to its sentence end (`lilguy — mechanical`), never the rest of the item (job 2051).
+    keeps a ` — <qualifier>` to its sentence end (`simple — mechanical`), never the rest of the item (job 2051).
+    A `Lane:` clause pins only when it starts the text, a line or a sentence (or follows just a `Critical:` prefix), or
+    when only header matter follows its word (LANE_TAIL_RE, a requeued item's joined header lines); a mention inside a
+    sentence is prose (job 3135).
     The last valid clause of each key wins. A key inside a backtick span or a single or double quoted span (in_quote) is a quote, not a clause (job 1570's `Lane: fast (feature.md)`), and pins nothing.
     points (the claimed backlog item's) is written as a `Points: <n>` header line first (job 1586: a shop run's throwaway
-    board has no backlog item for lilguy-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
+    board has no backlog item for simple-fit to read it from). A leading `Kind: <kind>` (one of EDIT_KINDS, OPS_KINDS or
     `knowledge`, then a space, `.` or `:`) is written as its own line `Kind: <kind>` above the rest, since edit_kind and
     ops_kind match whole lines (job 2010: `Kind: edit-photo Make a back photo...` stopped at No kind)."""
     hdr = {"Points": str(points)} if type(points) is int and points in FIB else {}
+    marks = [m for m in FOR_LATER_RE.finditer(text) if not (text.count("`", 0, m.start()) % 2 or in_quote(text, m.start()))]  # job 3017: a quoted or backticked `{for-later}` is task text, not the marker
+    later = bool(marks)  # job 2987: `{for-later}` is a marker, written as `For later: yes`, never left in the title
+    for m in reversed(marks):
+        text = text[:m.start()] + text[m.end():]
     for m in re.finditer(r"\b(Lane|Complex|Runs on):\s*(\w+\b.*?)(?=\s+(?:Lane|Complex|Runs on):|\Z)", text, re.S):
         if text.count("`", 0, m.start()) % 2 or in_quote(text, m.start()):  # inside a backtick span or quotes
             continue
         key, rest = m[1], " ".join(m[2].split())
         words = {"Lane": LANES, "Complex": ("yes", "no")}.get(key, RUNS_ON)
         word = re.match(r"\w+", rest)[0]
+        if key == "Lane" and not (LANE_START_RE.search(text[:m.start()]) or LANE_TAIL_RE.match(text, m.start(2) + len(word))):
+            continue  # job 3135: `the feature.md Lane: task line` is prose, not a clause
+        if key == "Runs on" and not re.compile(r"\w+(?:[.;]|\s*\Z)").match(text, m.start(2)):
+            continue  # `Runs on: main and a non-shop job` is prose: a Runs on clause pins only when its word ends its sentence (job 2887)
         if word.lower() in words and not re.match(rf"\w+\W*\s+or\s+(?:{'|'.join(words)})\b", rest, re.I):  # "debug," / "no." count; `<lane> or <lane>` pins none
-            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\s+\((?:from|merged)\b|\Z)", rest) if key == "Lane" else None  # `lilguy — mechanical` routes
+            dash = re.match(r"\w+( — .*?)(?=\.(?:\s|\Z)|\s+\((?:from|merged)\b|\Z)", rest) if key == "Lane" else None  # `simple — mechanical` routes
             hdr[key] = word + (dash[1] if dash else "")  # not the rest of the item up to the next key (job 2051)
     kind = LEADING_KIND_RE.match(text)
     first, _, more = text[kind.end() if kind else 0:].rstrip("\n").partition("\n")
     lead = f"Kind: {kind[1]}\n" if kind else ""
     if lead and not first:  # nothing after the kind on its line (`Kind: edit-photo.`): the kind line is the first line
         lead, first = "", lead.rstrip("\n")
+    if later:
+        hdr["For later"] = "yes"
     return hoist_headers(lead + first + "\n" + "".join(f"{k}: {v}\n" for k, v in hdr.items()) + (more + "\n" if more else ""))
 
 
@@ -6934,16 +8074,40 @@ SHOP_ROOM_TTL = 180  # seconds serve.py's shop-room.json counts as fresh
 SHOP_FIRST_MAX_S = 300  # seconds an `any` waiting child is left to the shop before this Mac claims it anyway
 
 
+_RUNS_ON_CACHE = {}  # {path: (st_mtime_ns, feature.md's header Runs on)}; re-read only when the mtime changes
+_RUNS_ON_LOCK = threading.Lock()  # board requests run on threads
+
+
+def _header_runs_on(path: Path) -> str | None:
+    """header_value(path, "Runs on", RUNS_ON), kept per path and st_mtime_ns so an unchanged feature.md is not re-read."""
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    key = str(path)
+    with _RUNS_ON_LOCK:
+        hit = _RUNS_ON_CACHE.get(key)
+        if hit and hit[0] == mtime:
+            return hit[1]
+        value = header_value(path, "Runs on", RUNS_ON)
+        _RUNS_ON_CACHE[key] = (mtime, value)
+        return value
+
+
 def stored_runs_on(root, job: dict) -> str | None:
     """The job's tag as it stands: feature.md's header `Runs on:`, else its board `runs_on`; None when untagged.
     Never asks Jev and never writes, so it is safe under the board lock."""
-    return header_value(Path(root) / "jobs" / str(job.get("id")) / "feature.md", "Runs on", RUNS_ON) \
+    return _header_runs_on(Path(root) / "jobs" / str(job.get("id")) / "feature.md") \
         or (job.get("runs_on") if job.get("runs_on") in RUNS_ON else None)
 
 
-def main_only_terms() -> list[str]:
+SHOP_TASK_TERMS = "A One With Arts task may name: "  # job 3167: the `## Cannot run` line (no bullet) of terms a shop_task may name
+
+
+def main_only_terms(task: bool = False) -> list[str]:
     """The terms of every shop.workers() worker's `## Cannot run` section (each `- ` bullet a comma-separated list) in
-    SHOP_NOTES/machine-notes-<alias>.md, in order with no repeats. A worker with no file or no section adds none."""
+    SHOP_NOTES/machine-notes-<alias>.md, in order with no repeats. A worker with no file or no section adds none.
+    `task` (a shop_task, job 3167) leaves out the terms on that file's SHOP_TASK_TERMS line."""
     import shop  # shop.py never imports board.py; only the tag needs it here
     terms = []
     for w in shop.workers():
@@ -6951,10 +8115,17 @@ def main_only_terms() -> list[str]:
             text = (SHOP_NOTES / f"machine-notes-{w.alias}.md").read_text(encoding="utf-8")
         except OSError:
             continue
-        for line in (md_section(text, "Cannot run") or "").splitlines():
+        lines = (md_section(text, "Cannot run") or "").splitlines()
+        may = [t.strip() for ln in lines if task and ln.startswith(SHOP_TASK_TERMS) for t in ln[len(SHOP_TASK_TERMS):].split(",")]
+        for line in lines:
             if line.startswith("- "):
-                terms += [t.strip() for t in line[2:].split(",") if t.strip()]
+                terms += [t.strip() for t in line[2:].split(",") if t.strip() and t.strip() not in may]
     return list(dict.fromkeys(terms))
+
+
+def _job_terms(root, job: dict) -> list[str]:
+    """main_only_terms() for `job`: a shop_task's leaves out the terms it may name (job 3167)."""
+    return main_only_terms(task=True) if shop_task(root, job) else main_only_terms()
 
 
 def names_main_only(text: str, terms: list[str]) -> bool:
@@ -6971,38 +8142,62 @@ def jev_main_only(text: str, terms: list[str], log_path: Path) -> bool | None:
     return {"main": True, "any": False}.get(decision)
 
 
-def tag_runs_on(root, job_id: str) -> str:
+def tag_runs_on(root, job_id: str, job: dict | None = None) -> str:
     """The job's Runs on tag. feature.md's header wins and is stored when it differs from the board's `runs_on`; else
     the stored tag; else it is decided once: `main` for an edit kind (feature.md `Kind: edit-*`), `any` for an empty main_only_terms() (no Jev call), else jev_main_only
     over feature.md plus spec.md (`main` / `any`), falling back to names_main_only when Jev is unsure or down. A
-    decided tag is stored under the lock only when the job is still untagged. Call it outside the board lock."""
-    job = find(read_board(root), check_id(job_id))
+    decided tag is stored under the lock only when the job is still untagged. A shop_task's terms leave out the ones it
+    may use on the shop Mac (job 3167). A tag the fallback decided before
+    spec.md existed is stored with `runs_on_guess: true`; the first later call that finds spec.md asks Jev once more
+    over both files, stores its answer (names_main_only when still unsure) and drops the flag. Call it outside the board lock.
+    `job` is the caller's board dict for job_id, read in place of re-parsing board.json (cmd_ready asks per waiting child)."""
+    job = job or find(read_board(root), check_id(job_id))
     folder = Path(root) / "jobs" / job_id
     head = header_value(folder / "feature.md", "Runs on", RUNS_ON)
     stored = job.get("runs_on") if job.get("runs_on") in RUNS_ON else None
-    if stored and head in (None, stored):
+    reask = bool(stored and job.get("runs_on_guess") and head is None and (folder / "spec.md").is_file())
+    if stored and head in (None, stored) and not reask:
         return stored
     tag = head
+    guess = False
     if not tag and runs_on_main(root):
         tag = "main"  # project.md `- Runs on: main`: the shop Mac lacks this project's tools (pnpm, Node 26)
     if not tag and edit_kind((folder / "feature.md").read_text(errors="replace") if (folder / "feature.md").is_file() else ""):
         tag = "main"  # an edit job drives apps on this Mac (Edits, Blender, QuickTime): never sent to a shop worker
     if not tag:
-        text = "\n\n".join(f.read_text(encoding="utf-8", errors="replace")
-                           for f in (folder / "feature.md", folder / "spec.md") if f.is_file())
-        terms = main_only_terms()
+        text = job_text(root, job_id)
+        terms = _job_terms(root, job)
         main = jev_main_only(text, terms, folder / "jev.log") if terms else False
+        guess = main is None and bool(terms) and not (folder / "spec.md").is_file()
         tag = "main" if (names_main_only(text, terms) if main is None else main) else "any"
     with locked_board(root) as board:
         live = find(board, job_id)
-        if head or live.get("runs_on") not in RUNS_ON:
+        if reask and live.get("runs_on_guess"):
             live["runs_on"] = tag
+            live.pop("runs_on_guess", None)
+        elif head or live.get("runs_on") not in RUNS_ON:
+            live["runs_on"] = tag
+            live.pop("runs_on_guess", None)
+            if guess:
+                live["runs_on_guess"] = True
         return live["runs_on"]
 
 
 def shop_room_path() -> Path:
     """shop-room.json beside projects.json: serve.py's write_shop_room lists the workers with room each tick."""
     return registry_path().parent / "shop-room.json"
+
+
+def shop_limit_path() -> Path:
+    """shop-limit.json beside projects.json: each shop worker's own job limit (job 3098), kept by serve.py's
+    shop_limit_tick through shoplimit.py and read back after a restart."""
+    return registry_path().parent / "shop-limit.json"
+
+
+def mac_limit_path() -> Path:
+    """mac-limit.json beside projects.json (SCRUM_MAC_LIMIT overrides it): this Mac's session and heavy job limits
+    (job 3138), kept by serve.py's mac_limit_tick through shoplimit.update_mac; session_limit and heavy_limit read it."""
+    return Path(os.environ.get("SCRUM_MAC_LIMIT") or registry_path().parent / "mac-limit.json")
 
 
 NO_GIT_RE = re.compile(r"^- Git: *none\s*$", re.M | re.I)
@@ -7054,6 +8249,15 @@ def ops_kind(text: str) -> str | None:
     return _kind_match(OPS_KIND_RE, text)
 
 
+LIVE_BOARD_RE = re.compile(r"(?<![\w.-])(?:needs-human|board(?:\.json)?|jobs/?)(?![\w-])")
+
+
+def live_board_job(text: str) -> bool:
+    """Job 3121: True for a `Kind: ops-data|ops-content` text (ops_kind) that names `needs-human`, `board`, `board.json`,
+    `jobs` or `jobs/` as a whole word: it reads or edits this Mac's live board, which a shop clone's throwaway board is not."""
+    return ops_kind(text) is not None and LIVE_BOARD_RE.search(text) is not None
+
+
 OPS_KIND_CUTOFF = 0.7  # jev-gate.py kind: a confident yes
 OTHER_KIND_RE = re.compile(r"^Kind: (?:edit-(?:reel|animation|vector|photo|embroidery)|knowledge)\s*$", re.M)
 RUN_LINE_RE = re.compile(r"^Run: ", re.M)
@@ -7077,6 +8281,37 @@ def jev_ops_kind(text: str, log_path: Path) -> str | None:
     except (Exception, SystemExit):
         return None
     return decision if decision in ("ops-data", "ops-content") else None
+
+
+def low_cpu_answer(root, job_id: str) -> bool | None:
+    """The last `low-cpu` line in the job's jev.log as True (yes) or False, None with no such line yet; False with no
+    job folder, so such a job is never asked."""
+    folder = Path(root) / "jobs" / job_id
+    if not folder.is_dir():
+        return False
+    try:
+        lines = (folder / "jev.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for fields in reversed([line.split("\t") for line in lines]):
+        if len(fields) > 4 and fields[1] == "low-cpu":
+            return fields[4] == "yes"
+    return None
+
+
+def tag_low_cpu(root, job_id: str) -> bool:
+    """True when Jev says the job only reads or writes documents (jev-gate.py low-cpu over job_text), logged to the job's
+    jev.log, which answers every later call with no new one (job 3173). Any Jev or read error is False; never raises on
+    one. A network call: never under the board lock or serve.LAUNCH_LOCK."""
+    cached = low_cpu_answer(root, job_id)
+    if cached is not None:
+        return cached
+    try:
+        gate = jev_gate()
+        return gate.run("low-cpu", lambda asked: gate.low_cpu(job_text(root, job_id), asked),
+                        Path(root) / "jobs" / job_id / "jev.log") == "yes"
+    except (Exception, SystemExit):
+        return False
 
 
 def tag_kind(root, job_id: str) -> str | None:
@@ -7161,19 +8396,34 @@ def shop_tunnel_fresh(port: int, alias: str | None = None) -> bool:
     return False
 
 
-def shop_project_excluded(root, shop=False, tunnel=False) -> bool:
-    """A project the shop never runs: project.md has a `- Base branch:` line, names docker (any case), marks a
+BASE_BRANCH_RE = re.compile(r"^- Base branch: *(\S*)[ \t]*$", re.M)
+
+
+def base_branch(root) -> str | None:
+    """The project's `- Base branch:` value from project.md (as lanes/newjob.md step 2 reads it), or None when the line
+    is missing, blank or not `^[A-Za-z0-9._/-]+$`."""
+    try:
+        m = BASE_BRANCH_RE.search((Path(root) / "project.md").read_text(errors="replace"))
+    except OSError:
+        return None
+    return m.group(1) if m and re.fullmatch(r"[A-Za-z0-9._/-]+", m.group(1)) else None
+
+
+def shop_project_excluded(root, shop=False, tunnel=False, offload=False) -> bool:
+    """A project the shop never runs: names docker (any case), marks a
     no-git project (no_git: `- Git: none`) or has `- Runs on: main` (runs_on_main). With shop=True (shop_room and
     shop_tick only, never the cloud offload) a `- Shop database: ready` line skips the docker test, and so does a
     `- Shop database: tunnel <port>` line while shop_tunnel_fresh(port), any worker's (jobs 2275, 2278), or always with tunnel=True
-    (serve.py shop_tunnel_tick asking whether to open that tunnel)."""
+    (serve.py shop_tunnel_tick asking whether to open that tunnel). offload=True (serve.py offload_tick) also refuses a
+    `- Base branch:` line: only the shop clone checks out the base branch (job 2949)."""
     try:
         profile = (Path(root) / "project.md").read_text(errors="replace")
     except OSError:
         profile = ""
     db = SHOP_DATABASE_RE.search(profile) if shop else None
     db_ready = bool(db) and (db.group(1) is None or tunnel or shop_tunnel_fresh(int(db.group(1))))
-    return bool(re.search(r"^- Base branch:", profile, re.M) or ("docker" in profile.lower() and not db_ready)  # docker: as docker_projects reads it
+    return bool((offload and re.search(r"^- Base branch:", profile, re.M))  # the cloud offload still opens its PR against the default branch; the shop clone checks out the base branch
+                or ("docker" in profile.lower() and not db_ready)  # docker: as docker_projects reads it
                 or NO_GIT_RE.search(profile) or RUNS_ON_MAIN_RE.search(profile))
 
 
@@ -7197,17 +8447,17 @@ def shop_room(root) -> bool:
 
 
 DIGEST_PROPOSALS_RE = re.compile(r"digests/\d+/proposals\.json")  # cloud.md expands these; shop dispatch does not
-SHOP_LILGUY_HELD_SECS = 900  # seconds this Mac's gates hold a lilguy job before the shop may take it (job 1246; 2 h until job 2246)
-SHOP_LILGUY_MEM_HELD_SECS = 900  # the same for a swap or vm_pressure hold (job 1518)
-PULSE_FRESH_SECS = 600  # lilguy_item_held: a pulse.log newer than this still shows the guard now
-SHOP_MEM_GATES = frozenset({"swap", "vm_pressure"})  # gate heads SHOP_LILGUY_MEM_HELD_SECS applies to
+SHOP_SIMPLE_HELD_SECS = 900  # seconds this Mac's gates hold a simple job before the shop may take it (job 1246; 2 h until job 2246)
+SHOP_SIMPLE_MEM_HELD_SECS = 900  # the same for a swap or vm_pressure hold (job 1518)
+PULSE_FRESH_SECS = 600  # simple_item_held: a pulse.log newer than this still shows the guard now
+SHOP_MEM_GATES = frozenset({"swap", "vm_pressure"})  # gate heads SHOP_SIMPLE_MEM_HELD_SECS applies to
 
 
-def lilguy_item_held(now=None) -> bool:
-    """Job 2691: this Mac's own auto claim has been held by its guard long enough for the shop to take a lilguy backlog
-    ITEM, as shop_excluded does for a lilguy job. The newest pulse.log line (within PULSE_FRESH_SECS of now) must carry
+def simple_item_held(now=None) -> bool:
+    """Job 2691: this Mac's own auto claim has been held by its guard long enough for the shop to take a simple backlog
+    ITEM, as shop_excluded does for a simple job. The newest pulse.log line (within PULSE_FRESH_SECS of now) must carry
     a non-empty `guard` (what item-status prints); the hold began at the first line of the unbroken run of guarded lines
-    ending there, and counts once over SHOP_LILGUY_HELD_SECS, or SHOP_LILGUY_MEM_HELD_SECS when the newest guard names
+    ending there, and counts once over SHOP_SIMPLE_HELD_SECS, or SHOP_SIMPLE_MEM_HELD_SECS when the newest guard names
     a SHOP_MEM_GATES head (swap or vm_pressure). A missing, empty or stale log, or a clear newest line: False."""
     now = time.time() if now is None else now
     since = last = None
@@ -7224,16 +8474,76 @@ def lilguy_item_held(now=None) -> bool:
     if last is None or now - last["t"] > PULSE_FRESH_SECS:
         return False
     mem = any(g in last["guard"] for g in SHOP_MEM_GATES)
-    return now - since > (SHOP_LILGUY_MEM_HELD_SECS if mem else SHOP_LILGUY_HELD_SECS)
+    return now - since > (SHOP_SIMPLE_MEM_HELD_SECS if mem else SHOP_SIMPLE_HELD_SECS)
+
+
+def shop_never(root, job: dict, feature: str) -> str | None:
+    """Why shop_excluded always refuses the job, with no hold that can end: its feature.md text `feature` names a
+    digest's proposals.json, it needs_live_chat (job 3290), or it is a task job (job_lane task: the Lilguy lane, job
+    2976) other than a shop_task (job 3167). None for none of these."""
+    if DIGEST_PROPOSALS_RE.search(feature):
+        return "it expands a digest's proposals"
+    if needs_live_chat(feature):
+        return "it asks Trevor questions one at a time"
+    return "task jobs run only here" if job_lane(root, job) == "task" and not shop_task(root, job) else None
+
+
+def job_text(root, job_id: str) -> str:
+    """The job's feature.md plus spec.md, "" for a missing one: what tag_runs_on reads main-only terms from."""
+    files = (Path(root) / "jobs" / job_id / name for name in ("feature.md", "spec.md"))
+    return "\n\n".join(f.read_text(encoding="utf-8", errors="replace") for f in files if f.is_file())
+
+
+def main_only_term(root, job: dict) -> str | None:
+    """The first main-only term (_job_terms) the job's feature.md or spec.md names (names_main_only), else None."""
+    text = job_text(root, job["id"])
+    return next((t for t in _job_terms(root, job) if names_main_only(text, [t])), None)
+
+
+def pin_main_only(root, job_id: str) -> None:
+    """Store runs_on main on an untagged job whose text names a main-only term (job 3106), with no Jev call: serve.py's
+    urgency Now add calls it before any shop pass, so the reply's "Main Mac only" is what dispatch then does. A
+    shop_task is not pinned by a term it may use on the shop Mac (job 3167)."""
+    if not main_only_term(root, find(read_board(root), check_id(job_id))):
+        return
+    with locked_board(root) as board:
+        job = find(board, job_id)
+        if stored_runs_on(root, job) is None:
+            job["runs_on"] = "main"
+
+
+def main_only_reason(root, job_id: str) -> str | None:
+    """Why only this Mac can run the job (job 3106), by the checks shop dispatch applies, else None: a project the shop
+    does not take (shop_project_excluded), a job shop_excluded refuses for good (shop_never), a `Runs on: main` tag, an
+    edit kind. A job tagged main whose text names a main_only_terms() term gives that term as the why. Never asks Jev
+    and never writes, so it is safe on a board build; an untagged job reads None even when it names a term, as dispatch
+    asks Jev, which may send it to the shop (pin_main_only tags an urgent add first)."""
+    jobs = read_board(root)["jobs"]
+    job = find({"jobs": jobs}, check_id(job_id))
+    path = Path(root) / "jobs" / job_id / "feature.md"
+    feature = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    if shop_project_excluded(root, shop=True, tunnel=True):
+        return "the shop Mac does not take this project"
+    if shop_excluded(root, job, jobs) and (why := shop_never(root, job, feature)):
+        return why
+    tag = stored_runs_on(root, job)
+    if tag in (None, "main") and edit_kind(feature):
+        return "edit jobs drive apps on this Mac"
+    if tag != "main":
+        return None
+    term = main_only_term(root, job)
+    return f"it needs {term}, which the shop Mac cannot run" if term else "it is marked Runs on: main"
 
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
-    """A job shop dispatch never takes: a feature.md naming a digest proposals.json, always; or lilguy as the local
-    lilguy route takes it (board lane, `Lane: lilguy` anywhere in feature.md, or lilguy-fit.json fit true with no parent
+    """A job shop dispatch never takes: a feature.md naming a digest proposals.json or one that needs_live_chat, or
+    a task job (job_lane task: the Lilguy lane) other than a shop_task (job 3167), always; or, unless it is a
+    quick job (quick_job, job 3106), simple as the local
+    simple route takes it (board lane, `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
     head's "held" seconds in current-gates.json (note_current_gate, job 1485), summed over the swap and vm_pressure heads
-    that queue-gates.txt names, are over SHOP_LILGUY_MEM_HELD_SECS, or summed over every head are over
-    SHOP_LILGUY_HELD_SECS (jobs 1246, 1518, 1858: a hold split across many heads still counts; job 1926: the memory
+    that queue-gates.txt names, are over SHOP_SIMPLE_MEM_HELD_SECS, or summed over every head are over
+    SHOP_SIMPLE_HELD_SECS (jobs 1246, 1518, 1858: a hold split across many heads still counts; job 1926: the memory
     sum is at least the wall-clock seconds since the earliest well-formed "spans" start of those heads, as
     note_current_gate leaves gaps over GATE_HELD_GAP_SECS out of "held"; play_queued
     and updatedAt never count, as later board writes push them forward; a missing or empty file, or a missing,
@@ -7243,11 +8553,13 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
         feature = (folder / "feature.md").read_text(errors="replace")
     except OSError:
         feature = ""  # dispatched, then failed as a step: the claim is put back
-    if DIGEST_PROPOSALS_RE.search(feature):
+    if shop_never(root, job, feature):
         return True
+    if quick_job(root, job):  # job 3106: the shop's reserved slot takes it at once, with no hold on this Mac first
+        return False
     runall = not job.get("parent") or next((j.get("lane") for j in jobs if j["id"] == job["parent"]), None) == "runall"
-    if not (job_lane(root, job) == "lilguy" or re.search(r"\bLane:\s*lilguy\b", feature, re.I)
-            or runall and _health_file(folder / "lilguy-fit.json", dict).get("fit") is True):
+    if not (job_lane(root, job) == "simple" or header_in(feature, "Lane", LANES) == "simple"  # a pinned header Lane (legacy lilguy = simple), never prose
+            or runall and _health_file(fit_file(folder), dict).get("fit") is True):
         return False
     try:
         gates = (folder / "queue-gates.txt").read_text(encoding="utf-8", errors="replace").split()
@@ -7267,22 +8579,29 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
                        and all(type(v) in (int, float) for v in sp) and sp[0] > 0]
     if starts:
         mem_total = max(mem_total, time.time() - min(starts))
-    if gates and (total > SHOP_LILGUY_HELD_SECS or mem_total > SHOP_LILGUY_MEM_HELD_SECS):
+    if gates and (total > SHOP_SIMPLE_HELD_SECS or mem_total > SHOP_SIMPLE_MEM_HELD_SECS):
         return False
     return True
 
 
-def cmd_lilguy_fit(root, job_id: str) -> dict:
-    """The _lilguy_verdict, also written to jobs/<id>/lilguy-fit.json when that folder exists (process-health reads it)."""
-    verdict = _lilguy_verdict(root, job_id)
+def fit_file(folder: Path) -> Path:
+    """The job folder's simple-fit verdict file: simple-fit.json, else the file written before job 2976 (legacy lilguy = simple),
+    else simple-fit.json (the path cmd_simple_fit writes)."""
+    new, old = Path(folder) / "simple-fit.json", Path(folder) / "lilguy-fit.json"  # legacy lilguy = simple
+    return old if not new.exists() and old.exists() else new
+
+
+def cmd_simple_fit(root, job_id: str) -> dict:
+    """The _simple_verdict, also written to jobs/<id>/simple-fit.json when that folder exists (process-health reads it)."""
+    verdict = _simple_verdict(root, job_id)
     folder = Path(root) / "jobs" / job_id
     hand_off = None
-    if verdict["fit"] and not os.environ.get("SCRUM_SPAWN"):  # job 1261: a hand-started job builds headless on the Orchestrator model, not in Trevor's Opus session
+    if verdict["fit"] and not os.environ.get("SCRUM_SPAWN") and not on_worker():  # job 1261: a hand-started job builds headless on the Orchestrator model, not in Trevor's Opus session; job 3121: never on a worker, whose `B spawn` would start an untracked session
         if find(read_board(root), check_id(job_id)).get("started_by") == "hand":
             hand_off = f"B spawn {job_id} start"
-            cmd_set(root, job_id, ["lane=lilguy"])  # spawn() keeps CLAUDE.md only for a lilguy-lane job
+            cmd_set(root, job_id, ["lane=simple"])  # spawn() keeps CLAUDE.md only for a simple-lane job
     if folder.is_dir():
-        out = folder / "lilguy-fit.json"
+        out = folder / "simple-fit.json"
         try:
             old = json.loads(out.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -7294,8 +8613,8 @@ def cmd_lilguy_fit(root, job_id: str) -> dict:
         parent = re.search(r"[ \t]\(from (\d+-[\w-]+)\)\s*\Z", feature.read_text(encoding="utf-8", errors="replace")) if feature.is_file() else None
         pts = _job_points(root, job_id)
         raw = _jev_model(folder) or {}
-        files, lines = lilguy_estimate(text, Path(root).parent)
-        hard = LILGUY_HARD_STOP_RE.search(text)
+        files, lines = simple_estimate(text, Path(root).parent)
+        hard = SIMPLE_HARD_STOP_RE.search(text)
         _write_json(out, {**verdict, "parent": parent[1] if parent else None, "points": pts,
                           "hard_stop": hard[0] if hard else None, "estimate": {"files": files, "lines": lines},
                           "jev": {"score": raw.get("score"), "confidence": raw.get("confidence")} if raw else None})
@@ -7313,49 +8632,56 @@ def _job_points(root, job_id: str, items=None) -> int | None:
     return int(got) if got else None
 
 
-def _lilguy_verdict(root, job_id: str) -> dict:
-    """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md or spec.md names a
-    repo-relative `.claude/` path (CLAUDE_DIR_RE), nor one whose feature.md asks Trevor a question (ASK_TREVOR_RE)
-    with no `## Q&A`; then a feature.md header `Lane:` line decides (lilguy
-    fits, any other lane doesn't); then a LILGUY_HARD_STOP_RE word in feature.md, or a lilguy_estimate over
-    LILGUY_MAX_LINES / LILGUY_MAX_FILES, refuses; else fit when tiny by 1 backlog point, by Jev, by naming a file, by 2
-    backlog points, or, naming no file, by a copy_from_literals literal that 1 to LILGUY_MAX_FILES repo files hold."""
+def _simple_verdict(root, job_id: str) -> dict:
+    """{"fit", "why"}: a job already on another lane never fits, nor one whose feature.md needs_live_chat (adds
+    "live_chat": True), nor one whose feature.md or spec.md names a repo-relative `.claude/` path (CLAUDE_DIR_RE),
+    nor one whose feature.md names an is_outside_claude_path file or asks Trevor a question (ASK_TREVOR_RE)
+    with no `## Q&A`; then a feature.md header `Lane:` line decides (simple
+    fits, any other lane doesn't); then a request starting `Critical:` refuses; then a SIMPLE_HARD_STOP_RE word in feature.md, or a simple_estimate over
+    SIMPLE_MAX_LINES / SIMPLE_MAX_FILES, refuses; else fit when tiny by 1 backlog point, by Jev, by naming a file, by 2
+    backlog points, or, naming no file, by a copy_from_literals literal that 1 to SIMPLE_MAX_FILES repo files hold."""
     job = find(read_board(root), check_id(job_id))
     lane = job.get("lane")
-    if lane and lane != "lilguy":
+    if lane and lane != "simple":
         return {"fit": False, "why": f"already on {lane} lane"}
     folder = Path(root) / "jobs" / job_id
     feature = folder / "feature.md"
+    raw_feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
+    if needs_live_chat(raw_feature):  # job 3290: New job parks it for a Terminal window before any agent
+        return {"fit": False, "why": "feature.md asks Trevor questions one at a time", "live_chat": True}
     for f in (feature, folder / "spec.md"):
         if f.is_file() and CLAUDE_DIR_RE.search(f.read_text(encoding="utf-8", errors="replace")):
             return {"fit": False, "why": "names a .claude/ path"}
-    raw_feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
     text = _request_text(raw_feature)
-    if ASK_TREVOR_RE.search(text) and not re.search(r"^## Q&A", raw_feature, re.M):  # Lilguy has no spec step to stop at
+    if names_outside_claude_path(text, Path(root).resolve().parent):
+        return {"fit": False, "why": "names a ~/.claude file outside the repo"}
+    if ASK_TREVOR_RE.search(text) and not re.search(r"^## Q&A", raw_feature, re.M):  # Simple scrum has no spec step to stop at
         return {"fit": False, "why": "feature.md asks Trevor a question first"}
     if pinned := header_value(feature, "Lane", LANES):
-        return {"fit": pinned == "lilguy", "why": f"feature.md Lane: {pinned}"}
-    if m := LILGUY_HARD_STOP_RE.search(text):
+        return {"fit": pinned == "simple", "why": f"feature.md Lane: {pinned}"}
+    if text.lstrip().startswith("Critical:"):  # job 2962: a security fix ships its cross-shop test (5 of 5 were promoted)
+        return {"fit": False, "why": "request starts Critical:"}
+    if m := SIMPLE_HARD_STOP_RE.search(text):
         return {"fit": False, "why": f"hard-stop word {m[0]!r} in feature.md"}
-    files, lines = lilguy_estimate(text, Path(root).parent)
-    if lines > LILGUY_MAX_LINES or files > LILGUY_MAX_FILES:
-        return {"fit": False, "why": f"estimate over lilguy limits: about {lines} added lines in {files} files "
-                                     f"(limits {LILGUY_MAX_LINES} lines, {LILGUY_MAX_FILES} files)"}
+    files, lines = simple_estimate(text, Path(root).parent)
+    if lines > SIMPLE_MAX_LINES or files > SIMPLE_MAX_FILES:
+        return {"fit": False, "why": f"estimate over simple limits: about {lines} added lines in {files} files "
+                                     f"(limits {SIMPLE_MAX_LINES} lines, {SIMPLE_MAX_FILES} files)"}
     pts = _job_points(root, job_id)
     if pts == 1:
         return {"fit": True, "why": "backlog item is 1 point"}
     raw = _jev_model(folder) or {}
     score, conf = raw.get("score"), raw.get("confidence")
-    if is_num(score) and is_num(conf) and score < LILGUY_JEV_MAX_SCORE and conf >= LILGUY_JEV_MIN_CONFIDENCE:
+    if is_num(score) and is_num(conf) and score < SIMPLE_JEV_MAX_SCORE and conf >= SIMPLE_JEV_MIN_CONFIDENCE:
         return {"fit": True, "why": f"Jev score {score} at confidence {conf}"}
     if files and not (pts is not None and pts >= 5):  # job 2225: a 5-point item naming files built +66 (job 2211)
         return {"fit": True, "why": f"names {files} file(s), estimate about {lines} added lines"}
     if pts == 2:  # the estimate is within the limits here: an over-limit one was refused above
-        return {"fit": True, "why": "backlog item is 2 points, estimate within lilguy limits"}
+        return {"fit": True, "why": "backlog item is 2 points, estimate within simple limits"}
     lits = copy_from_literals(text)  # names no file here: a named one fit above
     held = copy_literal_files(lits, root)
     quoted = ", ".join(map(repr, lits))
-    if held and held <= LILGUY_MAX_FILES:
+    if held and held <= SIMPLE_MAX_FILES:
         return {"fit": True, "why": f"names no file; changes {quoted}, held by {held} repo file(s)"}
     pts = f"{pts} points" if pts else "no points"
     jev = f"Jev score {score} at confidence {conf}" if raw else "no Jev model answer"
@@ -7571,8 +8897,9 @@ def _grep_printed(line, wt):
 def cmd_build_criteria(root, job_id) -> dict:
     """{"missing": [{"n", "why"}]}: each numbered item of spec.md's `## Acceptance criteria` with no same-numbered line in
     build.md's `## Acceptance criteria` (why "no build.md line"), whose line says `partial` ("partial"), or says `NOT RUN`
-    with no backticked command ("NOT RUN without a command"), or whose spec line is a lone `grep` that `prints nothing`
-    but prints in the job's worktree ("grep printed <k> lines"). SystemExit for a job not on the board."""
+    with no double-quoted error, no `Test sign-in` and no `live` ("NOT RUN without a quoted error"), or whose spec line is a lone `grep` that `prints nothing`
+    but prints in the job's worktree ("grep printed <k> lines"), plus {"n": "prompt growth", "why": <refusal text>} when
+    prompt_growth_refusal says the branch grows a prompt .md file. SystemExit for a job not on the board."""
     job = find(read_board(root), check_id(job_id))
     folder = Path(root) / "jobs" / job["id"]
 
@@ -7591,11 +8918,13 @@ def cmd_build_criteria(root, job_id) -> dict:
             why = "no build.md line"
         elif re.search(r"\bpartial\b", line, re.I):
             why = "partial"
-        elif re.search(r"NOT RUN", line) and not re.search(r"`[^`]+`", line):
-            why = "NOT RUN without a command"
+        elif re.search(r"NOT RUN", line) and not re.search(r'"[^"]+"|Test sign-in|\blive\b', line):
+            why = "NOT RUN without a quoted error"
         else:
             continue
         missing.append({"n": n, "why": why})
+    if (growth := prompt_growth_refusal(folder, job)):
+        missing.append({"n": "prompt growth", "why": growth})
     return {"missing": missing}
 
 
@@ -7907,9 +9236,9 @@ MACHINE_WAIT = "waiting: "  # a running parent whose next claim waits on free RA
 OVERLAP_WAIT = MACHINE_WAIT + "files overlap "  # its waiting children share Likely files with another tree's live job
 
 
-def resume_first(jobs: list[dict]) -> int:
+def resume_first(jobs: list[dict], root=None) -> int:
     """How many jobs on this board Trevor paused (not done or aborted), plus the unpaused stalled ones, either shape
-    (not lilguy-in-checkout). A stalled child whose parent is on the board but paused or not running is skipped:
+    (not simple-in-checkout). A stalled child whose parent is on the board but paused or not running is skipped:
     auto_resume leaves it alone. Since job 751 they no longer hold new claims (cmd_ready checks their Likely files)."""
     by_id = {j.get("id"): j for j in jobs}
 
@@ -7918,14 +9247,16 @@ def resume_first(jobs: list[dict]) -> int:
         return bool(p) and (bool(p.get("paused")) or p.get("stage") != "running")
 
     return sum(bool(j.get("paused")) and j.get("stage") not in ("done", "aborted")
-               or stalled(j) and not lilguy_in_checkout(j) and not no_pr_job(j) and not parent_idle(j) for j in jobs)
+               or stalled(j) and not simple_in_checkout(j) and not no_pr_job(j, root) and not parent_idle(j) for j in jobs)
 
 
 # The Claude accounts automated sessions may run on, in order: (name, config dir, reserve) where reserve is
 # (5h used %, 7d used %) at which a backup account is kept for Trevor (None for a window it never holds on), or None.
 # The primary account (primary_account) is held only at its PRIMARY_RESERVE. SCRUM_ACCOUNTS (JSON) replaces ACCOUNTS.
 # Trevor 2026-12-19: OWA as backup runs scrum to 97% 7d too ("we should allow to get to 97%"; main spent, owa held at 90).
-ACCOUNTS = (("main", "~/.claude", (None, 90)), ("owa", "~/.claude-owa", (None, 97)))
+# Trevor 2026-12-21: main as backup too, so 90-97% runs in BAND_PCT's limp mode instead of parking ("we should be in
+# limp mode where they are just not running on highest effort"; owa used up, main parked at 92%).
+ACCOUNTS = (("main", "~/.claude", (None, 97)), ("owa", "~/.claude-owa", (None, 97)))
 # (5h, 7d) used % at which an account is held while it is primary_account; an unlisted account has no primary cap.
 # Trevor 2026-11-18 (job 1208): OWA as primary hands new work to main at 97% 7d, keeping room for messageManager and his chats.
 # Trevor 2026-11-19 (job 1228): main as primary keeps 1% so a Trevor-run job (grocery run) can still start.
@@ -8332,6 +9663,13 @@ def held_windows(usage, now):
             and w["used_percentage"] >= USAGE_HOLD_PCT]
 
 
+def elapsed_pct(key, resets_at, now):
+    """The share of the `key` window (five_hour or seven_day) already gone at `now`, 0 to 100, from its reset epoch:
+    usage_allowance's pace hold and the dashboard's pace line (serve.py machine_usage pace_pct) both read it."""
+    span = WINDOW_SECS[key]
+    return min(100, max(0, (span - (resets_at - now)) / span * 100))
+
+
 def usage_allowance(usage, now, live, windows=WINDOWS):
     """How many live headless sessions automated claims may run under the 5h and 7d budgets (an Allowance), or None
     for no taper. Each window's remaining % picks a rung of USAGE_STEPS; a reset within USAGE_RELAX_SECS relaxes
@@ -8349,8 +9687,7 @@ def usage_allowance(usage, now, live, windows=WINDOWS):
     for key, label in windows:  # five_hour first, so its reason wins when both are over the lead
         w = usage["rate_limits"].get(key)
         if isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at")) and w["resets_at"] > now:
-            span = WINDOW_SECS[key]
-            elapsed = min(100, max(0, (span - (w["resets_at"] - now)) / span * 100))
+            elapsed = elapsed_pct(key, w["resets_at"], now)
             if w["used_percentage"] - elapsed >= PACE_LEAD_PCT:
                 return Allowance(0, f"pace {label} {round(w['used_percentage'])}% used at {round(elapsed)}% elapsed, "
                                     f"resets {datetime.fromtimestamp(w['resets_at']):%H:%M} (lead {PACE_LEAD_PCT}+ points)")
@@ -8453,6 +9790,99 @@ def free_reset_epoch(value):
     return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
 
 
+FREE_RESET_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+FREE_RESET_WHY = {}  # account -> why the last held_free_reset read was unknown (never holds a token)
+_CLAUDE_VERSION = []  # claude --version's first word, read once
+
+
+def keychain_service(acc):
+    """The Keychain service holding the account's Claude Code login: the default one for accounts()[0], else
+    `Claude Code-credentials-` + the first 8 hex of sha256(str(acc.dir))."""
+    if acc.name == accounts()[0].name:
+        return "Claude Code-credentials"
+    return "Claude Code-credentials-" + hashlib.sha256(str(acc.dir).encode()).hexdigest()[:8]
+
+
+def keychain_argv(acc):
+    """The `security` argv that prints the account's credential JSON: -a is the login user, never a token."""
+    import getpass
+    return ["security", "find-generic-password", "-s", keychain_service(acc), "-a", getpass.getuser(), "-w"]
+
+
+def _read_keychain(acc):
+    """The credential JSON text, None when the entry is missing or security fails."""
+    r = subprocess.run(keychain_argv(acc), capture_output=True, text=True, timeout=10)
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def _claude_version():
+    if not _CLAUDE_VERSION:
+        try:
+            out = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=10).stdout.split()
+        except Exception:
+            out = []
+        _CLAUDE_VERSION.append(out[0] if out else "2.0.0")
+    return _CLAUDE_VERSION[0]
+
+
+def _fetch_usage(url, headers):
+    """(status, parsed JSON) of one GET; an HTTP error is its (status, {}). Other failures raise (the caller maps them to unknown)."""
+    import urllib.error, urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers, method="GET"), timeout=10) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+
+
+_REAL_READ, _REAL_FETCH = _read_keychain, _fetch_usage
+
+
+def held_free_reset(acc, now, fetch=None, read=None):
+    """The account's held free weekly reset from Claude's /api/oauth/usage?cedar_ember=1: None (unknown), 0 (none held)
+    or the earliest ends_at epoch after now among grants with resets_left > 0, "seven_day" in clears and
+    gives_back_weekly false. Only `eligible` true is an answer. Reads the account's Keychain token (read only: no
+    refreshToken use) and keeps it in memory: never logged, written, put in an error text or an argv. Expired token,
+    missing entry, no claudeAiOauth, 401/403 or any error is None, with the reason in FREE_RESET_WHY[acc.name].
+    Under unittest the real Keychain and network are refused (None) unless `read` / `fetch` are passed."""
+    def unknown(why):
+        FREE_RESET_WHY[acc.name] = why
+        return None
+    read, fetch = read or _read_keychain, fetch or _fetch_usage
+    if "unittest" in sys.modules and (read is _REAL_READ or fetch is _REAL_FETCH):
+        return unknown("refused under unittest")
+    try:
+        raw = read(acc)
+        if not raw:
+            return unknown("no Keychain entry")
+        oauth = json.loads(raw).get("claudeAiOauth")
+        token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+        if not token:
+            return unknown("no claudeAiOauth token")
+        exp = oauth.get("expiresAt")
+        if is_num(exp) and exp / 1000 <= now:
+            return unknown("token expired")
+        headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
+                   "User-Agent": f"claude-cli/{_claude_version() if fetch is _REAL_FETCH else '0'} (external, cli)", "x-app": "cli"}
+        status, body = fetch(FREE_RESET_URL, headers)
+        if status != 200:
+            return unknown(f"HTTP {status}")
+        ce = body.get("cedar_ember") if isinstance(body, dict) else None
+        if not isinstance(ce, dict) or ce.get("eligible") is not True:
+            return unknown("not eligible")
+        ends = []
+        for g in ce.get("grants") or []:
+            end = free_reset_epoch(g.get("ends_at"))
+            left = g.get("resets_left")
+            if (is_num(left) and left > 0 and end is not None and end > now and not g.get("gives_back_weekly")
+                    and "seven_day" in (g.get("clears") or [])):
+                ends.append(end)
+        FREE_RESET_WHY.pop(acc.name, None)
+        return min(ends) if ends else 0
+    except Exception as e:  # the message names the error class only: a token never reaches it
+        return unknown(f"error {type(e).__name__}")
+
+
 def free_reset_at(account, now):
     """Epoch seconds the account's free weekly reset expires at (free-resets.json {account: {"expires_at": ISO}}), None
     with no entry, a malformed one or one already expired. Self-clearing under FREE_RESETS_LOCK: the entry is deleted
@@ -8508,7 +9938,7 @@ FREE_RESET_RETRY_SECS = 30 * 60  # limit_hold_until: a limit hit while a free we
 def limit_hold_until(account, reset, now):
     """The epoch a usage-limit hold on `account` and its note_limit marker keep: `reset`, or at most now +
     FREE_RESET_RETRY_SECS while the account has a free weekly reset waiting (free_reset_at). The refusal names the old
-    week's reset, days away, and Trevor's click starts a new week at once (job 2175)."""
+    week's reset, days away, and the reset's use starts a new week at once (job 2175)."""
     return min(reset, int(now) + FREE_RESET_RETRY_SECS) if free_reset_at(account, now) is not None else reset
 
 
@@ -8522,6 +9952,24 @@ def primary_account(now):
     return min(accounts(), key=at).name  # min keeps the first of equal keys
 
 
+def pace_behind(now) -> bool:
+    """True while the primary account's week is PACE_LEAD_PCT points or more ahead of its used % (job 3173): its
+    usage.json is at most USAGE_STALE_SECS old, its seven_day window has a numeric used_percentage and a resets_at after
+    `now`, and it is not limited. Anything missing or malformed is False."""
+    primary = primary_account(now)
+    if limited_until(primary, now):
+        return False
+    usage = read_usage(primary) or {}
+    at, limits = usage.get("written_at"), usage.get("rate_limits")
+    if not is_num(at) or now - at > USAGE_STALE_SECS or not isinstance(limits, dict):
+        return False
+    w = limits.get("seven_day")
+    if not (isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at"))
+            and w["resets_at"] > now):
+        return False
+    return elapsed_pct("seven_day", w["resets_at"], now) - w["used_percentage"] >= PACE_LEAD_PCT
+
+
 def account_reserve(acc, now):
     """The (5h, 7d) reserve that holds the account now: PRIMARY_RESERVE's (None when unlisted) for primary_account,
     else acc.reserve."""
@@ -8533,7 +9981,7 @@ def reserve_hit(acc, usage, now):
     used % is at or above its reserve value. A None value, or no reserve at all (the primary), holds only a used-up
     window (100 %, job 1216: Claude refuses it, so no account is ever picked full). None when usage.json's written_at
     is missing or older than USAGE_STALE_SECS (unknown holds nothing). A free weekly reset that ends the week early
-    lifts the 7d reserve to 100 until Trevor clicks it (Trevor 2026-12-07: burn it first, then reset)."""
+    lifts the 7d reserve to 100 until the scrum uses it (serve.py free_reset_alert_tick, job 3115; Trevor 2026-12-07: burn it first, then reset)."""
     limits = usage.get("rate_limits") if isinstance(usage, dict) else None
     at = usage.get("written_at") if isinstance(usage, dict) else None
     if not isinstance(limits, dict) or not is_num(at) or now - at > USAGE_STALE_SECS:
@@ -8689,7 +10137,6 @@ def save_limits(path, limits, probe=False):
     write carries the stored probed_at forward."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(f"{path.name}.lock")
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # pid: several sessions may write at once
     with open(lock, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)  # read old, merge, write as one step
         probed = None
@@ -8706,8 +10153,7 @@ def save_limits(path, limits, probe=False):
         out = {"rate_limits": merged, "written_at": now}
         if is_num(probed):
             out["probed_at"] = probed
-        tmp.write_text(json.dumps(out))
-        os.replace(tmp, path)
+        _write_json(path, out, indent=None)
         # ponytail: unlinking under the lock can let a racing session lock a new inode; the worst case is one lost merge
         lock.unlink(missing_ok=True)
 
@@ -8886,12 +10332,28 @@ def prose_paths(text):
            {t for t in bare if PATH_RE.match(t) and repo_path(t) and "/" in t}
 
 
+_GIT_TRACKED = {}  # repo -> (stat of its .git/index, the `git ls-files` list taken at that stat)
+_GIT_TRACKED_LOCK = threading.Lock()
+
+
 def git_tracked(repo):
-    """`git ls-files` of repo as a list, or [] with no repo or when git fails."""
+    """`git ls-files` of repo as a list, or [] with no repo or when git fails. The last list is reused while the stat of
+    the repo's .git/index (inode, mtime_ns, size) is unchanged (jobs 2945, 2948: one run per child took 16 s)."""
     try:
-        return subprocess.run(["git", "-C", str(repo), "ls-files"], capture_output=True, text=True, timeout=20, check=True).stdout.splitlines()
-    except (OSError, subprocess.SubprocessError):
-        return []
+        st = (Path(repo) / ".git" / "index").stat()
+        key = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None  # no index to trust (a worktree's .git is a file, a fresh repo): list every time
+    with _GIT_TRACKED_LOCK:
+        if key and (hit := _GIT_TRACKED.get(str(repo))) and hit[0] == key:
+            return list(hit[1])
+        try:
+            out = subprocess.run(["git", "-C", str(repo), "ls-files"], capture_output=True, text=True, timeout=20, check=True).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if key:
+            _GIT_TRACKED[str(repo)] = (key, out)
+        return list(out)
 
 
 def bare_name_paths(text, tracked):
@@ -8903,9 +10365,11 @@ def bare_name_paths(text, tracked):
 
 def shared_files(a, b):
     """The paths of a that clash with b: equal, or one is a folder holding the other (`src/app/` holds `src/app/x.ts`).
-    Of each clashing pair the longer path is kept."""
+    Of each clashing pair the longer path is kept. A path with a folder segment named `scrum` is skipped on both sides:
+    no job commits under the board's own scrum/ folder (job 2815)."""
     under = lambda p, q: q.startswith(p.rstrip("/") + "/")
-    return {max(p, q, key=len) for p in a for q in b if p == q or under(p, q) or under(q, p)}
+    skip = lambda p: "scrum" in p.split("/")[:-1]
+    return {max(p, q, key=len) for p in a if not skip(p) for q in b if not skip(q) and (p == q or under(p, q) or under(q, p))}
 
 
 def likely_files(spec_text):
@@ -9082,7 +10546,7 @@ def cmd_runall_start(root, match=None):
         parent = board["jobs"][-1]
         kids, by_id = [], {}
         for item in todo:
-            t = {"ticket": None, "title": short_title(item["text"]), "text": item["text"], "parallel": True,
+            t = {"ticket": None, "title": short_title(item["text"]), "text": item_feature(item), "parallel": True,
                  "points": item["points"]}
             kids.append(add_child(root, board, parent, t, [], "", plain=True))
             take_spec(root, item["text"], kids[-1])
@@ -9112,9 +10576,11 @@ MAX_CPU_LOAD_PCT = 300  # ... or with the 1-minute load average above this share
 # Jobs 1373, 1403, 1420, 1386: cache-tax drops a cold session's wake prompt, so the -p session exits mid-job.
 # Job 1240: agent-model-clamp.py keeps a sonnet/haiku-pinned scrum agent off an Opus `model` override; --settings
 # hooks merge with settings.json's (code.claude.com/docs/en/hooks: "Hook entries merge across settings levels")
+# Job 3130: send-guard.py denies gmail-send.py and imsg-send.sh sends to anyone but Trevor
 NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": False}, "hooks": {"PreToolUse": [
-    {"matcher": "Agent|Task", "hooks": [{"type": "command", "command": "python3 " + shlex.quote(
-        str(Path(__file__).resolve().parent / "agent-model-clamp.py"))}]}]}})
+    {"matcher": matcher, "hooks": [{"type": "command", "command": "python3 " + shlex.quote(
+        str(Path(__file__).resolve().parent / script))}]}
+    for matcher, script in (("Agent|Task", "agent-model-clamp.py"), ("Bash", "send-guard.py"))]}})
 SESSION_NICE = 10  # spawn: every headless claude -p session runs at this nice level, below Trevor's own apps
 MAX_LAUNCH_CPU_LOAD_PCT = 500  # serve.spawn queues every non-manual job launch (resume, approve, rework, start) above this load
 CPU_SAMPLES = 3  # cpu_busy_pct: the mean of at most this many watchdog samples (record_cpu_sample) ...
@@ -9127,7 +10593,7 @@ WARN_SESSIONS = 3  # vm_pressure_reason: up to this many live sessions, kernel l
 #                    more and swap flat is no reason (Trevor 2026-11-23: held 81% of a day at 36-43% free, 1 session live).
 #                    pulse.log 11-10 to 11-23, 15 min after a warn: critical 0 of 749 readings at 0-4 sessions, 5.4% of 445 at 5+
 SESSION_RAM_PCT = 5  # ram_room: share of RAM one new headless session takes when session_rss_pct is unknown; tune here
-LIGHT_SESSION_RAM_PCT = 3  # ram_room(light=True): a fast or lilguy job's share (no E2E, related tests only), never above
+LIGHT_SESSION_RAM_PCT = 3  # ram_room(light=True): a fast or simple job's share (no E2E, related tests only), never above
 #                           the standard share; a guess, tune here
 MIN_SESSION_RAM_PCT = 2  # ram_room: the measured share (session_rss_pct) never counts below this (claude only, not its children)
 MAX_SESSIONS = 14  # machine_ok: headless sessions may hold 70% of RAM in all (SESSION_RAM_PCT each); the rest is macOS and
@@ -9325,7 +10791,7 @@ COOLDOWN_GATED = ("start", "resume", "rework")  # `B spawn` actions that start w
 def cooldown_spawn_refusal(root, action, bypass=False, caller=None):
     """None, or COOLDOWN_CHAT when `B spawn <id> <action>` must start nothing (job 2021): this Mac's cool-down flag is
     on, action starts work (COOLDOWN_GATED), --cooldown-bypass was not given, and caller (caller_claude_pid) is no board
-    job's recorded pid. A running job session's own hand-off (lilguy, a BigBoy child start) is let through; a chat's
+    job's recorded pid. A running job session's own hand-off (simple, a BigBoy child start) is let through; a chat's
     start is held like an automatic claim. serve.py cooldown_refusal returns the same string for the dashboard API."""
     if action not in COOLDOWN_GATED or bypass or not cooling_down():
         return None
@@ -9378,7 +10844,7 @@ def _stage_spans(root, job_id, job):
     claimed-at.txt (when between feature.md and spec.md) else feature.md to spec.md; build from the latest of the last
     mark, the build start log (_build_start) and the previous round's newest file to build.md (build.md is the last
     round's); check to the last round's check.md; review to that round's newest review-*.md; approve to decision.md;
-    merging to the board's updatedAt, only when approve was the stage just before it (job 2688: a lilguy job writes
+    merging to the board's updatedAt, only when approve was the stage just before it (job 2688: a simple job writes
     no decision.md, so its whole life from the first mark would read as a merge). A missing file skips its stage, so
     the next one runs from the last mark; a negative span is dropped and moves nothing."""
     folder = Path(root) / "jobs" / job_id
@@ -9475,6 +10941,13 @@ def shop_jobs_by_worker(clone=None):
                                for j in read_board(r / "scrum")["jobs"] if j.get("stage") == "cloud" and j.get("shop"))
 
 
+def shop_quick_by_worker():
+    """shop_jobs_by_worker's count of only the quick jobs (quick_job), so the rest of each worker's count is its builds
+    against the reserved quick slot (serve.shop_slot_refusal)."""
+    return Counter(j.get("worker") or "shopmac" for r in projects().values() for j in read_board(r / "scrum")["jobs"]
+                   if j.get("stage") == "cloud" and j.get("shop") and quick_job(r / "scrum", j))
+
+
 def swap_grew(swap):
     """True when swap is more than 1 point of RAM above the oldest reading of the last SWAP_GROWTH_SECS, or more than
     5 points above the lowest reading in that window (a large rebound after a fall). Records swap
@@ -9551,14 +11024,15 @@ def idle_hold_release(held) -> bool:
     return True
 
 
-def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
+def machine_ok(path, manual=False, claim=False, own_load=False, cool=True, pace_light=False):
     """None when the machine has room for new work, else why not: cool-down (only for an automatic start of new or
     not-yet-started work, claim=True, and skipped for Trevor's manual clicks and with cool=False, the cloud runner's
     claim: serve.offload_tick), then free RAM, then the kernel memory
     pressure level (vm_pressure_reason: 4 and 3 refuse, 2 past its limits), then swap, then free
     disk, then CPU busy, then CPU load (the 5-minute load average over the cores; both CPU checks also skipped for
     manual clicks; CPU load also skipped with own_load, a resume whose own idle session is already in it: resume_gate),
-    then the session ceiling.
+    then the session ceiling (session_limit(): this Mac's adaptive limit, MAX_SESSIONS at most; job 3138). pace_light
+    (behind-pace light work, pace_light(), job 3173) skips the CPU busy and CPU load checks only.
     Gates new claims, resumes and auto-continue starts only; a running job's heavy steps wait on heavy_hold instead.
     An unknown reading passes."""
     if claim and not manual and cool and cooling_down():
@@ -9576,26 +11050,26 @@ def machine_ok(path, manual=False, claim=False, own_load=False, cool=True):
     disk = free_disk_gb(path)
     if disk is not None and disk < MIN_FREE_DISK_GB:
         return f"free disk {disk:.1f} GB (< {MIN_FREE_DISK_GB} GB)"
-    cpu = None if manual else cpu_busy_pct()
+    cpu = None if manual or pace_light else cpu_busy_pct()
     if cpu is not None and cpu > MAX_CPU_BUSY_PCT:
         return f"CPU busy {cpu:.0f}% (> {MAX_CPU_BUSY_PCT}%)"
-    load = None if manual or own_load else cpu_load_pct()
+    load = None if manual or own_load or pace_light else cpu_load_pct()
     if load is not None and load > MAX_CPU_LOAD_PCT:
         return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
-    live = live_sessions()
-    if live >= MAX_SESSIONS:
-        return f"{live} sessions running (ceiling {MAX_SESSIONS})"
+    live, ceiling = live_sessions(), session_limit()
+    if live >= ceiling:
+        return f"{live} sessions running (ceiling {ceiling})"
     return None
 
 
-def heavy_hold(warn_ok=False) -> str | None:
-    """machine_ok's CPU load reason, else its memory pressure reason (vm_pressure_reason, kernel level 2+), else its swap
+def heavy_hold(warn_ok=False, cpu=True) -> str | None:
+    """machine_ok's CPU load reason (skipped with cpu=False, for a now task's hand start), else its memory pressure reason (vm_pressure_reason, kernel level 2+), else its swap
     reason, else None: gates running jobs' Build, Test/Typecheck/Lint, E2E and render.py starts (buildlock.py on
     build.lock, check.lock and e2e.lock, render.py; jobs 1227, 1312) and the hot stop of a UI sweep or full E2E on main
     (serve.py hot_stop_tick). No cool-down, disk, busy or session check; free RAM is read only when swap is over
     MAX_SWAP_PCT. An unknown reading passes. warn_ok=True lets kernel level 2 (warn) pass, so the swap check still
     runs; critical, CPU load and swap still hold (serve.py hot_stop_tick keeps a full E2E that caused the warn)."""
-    load = cpu_load_pct()
+    load = cpu_load_pct() if cpu else None
     if load is not None and load > MAX_CPU_LOAD_PCT:
         return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
     if (mem := vm_pressure_reason(new=0)) and not (warn_ok and vm_pressure_level() == 2):
@@ -9606,13 +11080,14 @@ def heavy_hold(warn_ok=False) -> str | None:
     return None
 
 
-def hand_hold(root) -> str | None:
+def hand_hold(root, now_task=False) -> str | None:
     """Why Trevor's hand start (Run now, Start now, a chat hand-off) of a not-yet-started job waits: heavy_hold, else
-    machine_ok(root, manual=True) (memory, swap, disk; no CPU checks), else None (job 1312)."""
-    return heavy_hold() or machine_ok(root, manual=True)
+    machine_ok(root, manual=True) (memory, swap, disk; no CPU checks), else None (job 1312). With now_task (see now_task),
+    heavy_hold skips its CPU load check too."""
+    return heavy_hold(cpu=not now_task) or machine_ok(root, manual=True)
 
 
-LIGHT_LANES = ("fast", "lilguy")  # light_job: lanes that run no E2E, so ram_room sizes them at LIGHT_SESSION_RAM_PCT
+LIGHT_LANES = ("fast", "simple", "task")  # light_job: lanes that run no E2E, so ram_room sizes them at LIGHT_SESSION_RAM_PCT
 
 
 def job_lane(root, job: dict):
@@ -9622,7 +11097,40 @@ def job_lane(root, job: dict):
     if not lane and job.get("id"):
         d = Path(root) / "jobs" / str(job["id"])
         lane = header_value(d / "feature.md", "Lane", LANES) or header_value(d / "spec.md", "Lane", LANES)
-    return lane
+    return legacy_lane(lane)
+
+
+def now_task(root, job: dict, manual: bool = False) -> bool:
+    """A `start` of a Lilguy lane job (job_lane task) that is Trevor's: `manual`, his queued click (play_queued_manual)
+    or a parentless hand start (started_by "hand"). A Run all or BigBoy child nobody clicked is not one. It skips the CPU
+    gates, goes first in the hand queue and runs one at a time (serve.spawn)."""
+    trevors = manual or job.get("play_queued_manual") or not job.get("parent") and job.get("started_by") == "hand"
+    return bool(trevors) and job_lane(root, job) == "task"
+
+
+SHOP_TASK_REPO = "onewitharts"  # job 3167: the one repo folder whose now tasks a shop worker may run, with its .env.prod
+
+
+def shop_task(root, job: dict) -> bool:
+    """A Lilguy lane job a shop worker may run (job 3167): a now_task of the SHOP_TASK_REPO repo with no `For later: yes`
+    header and no report.md (its steps may have run already). One already in stage cloud stays one, as only a shop_task
+    is ever sent there. A waiting Run all or BigBoy child is not one: cmd_ready claims it here."""
+    if Path(root).resolve().parent.name != SHOP_TASK_REPO or not job.get("id") or job_lane(root, job) != "task":
+        return False
+    if job.get("stage") == "cloud":
+        return True
+    folder = Path(root) / "jobs" / str(job["id"])
+    return job.get("stage") != "waiting" and now_task(root, job) \
+        and header_value(folder / "feature.md", "For later", ("yes",)) != "yes" and not (folder / "report.md").exists()
+
+
+QUICK_LANES = ("fast", "simple", "task")  # job 3106: the lanes an urgent job may take a shop worker's reserved slot in
+
+
+def quick_job(root, job: dict) -> bool:
+    """A job added with urgency Now (`urgent`) whose job_lane is in QUICK_LANES, or a shop_task (job 3167): it may take
+    a shop worker's reserved quick slot."""
+    return bool(job.get("urgent")) and job_lane(root, job) in QUICK_LANES or shop_task(root, job)
 
 
 def _has_ui_no(text) -> bool:
@@ -9661,21 +11169,87 @@ def _ask_only_ops_data(root, job: dict) -> bool:
     return (job.get("kind") == "ops-data" or ops_kind(text) == "ops-data") and not RUN_LINE_RE.search(text)
 
 
-def light_job(root, job: dict) -> bool:
+def light_job(root, job: dict, project_light=None) -> bool:
     """True when the job's lane (job_lane) is in LIGHT_LANES, project.md says no Build and no UI (_project_light), or
-    it is an ops-data job with no `Run: ` line (_ask_only_ops_data). A job with no id or no folder is not light by lane."""
-    return job_lane(root, job) in LIGHT_LANES or _project_light(root) or _ask_only_ops_data(root, job)
+    it is an ops-data job with no `Run: ` line (_ask_only_ops_data). A job with no id or no folder is not light by lane.
+    `project_light` (a caller's one _project_light(root) read, job 3186) skips that project.md read."""
+    return job_lane(root, job) in LIGHT_LANES or (_project_light(root) if project_light is None else project_light) \
+        or _ask_only_ops_data(root, job)
 
 
-HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac
-SHOP_HEAVY_PER_WORKER = 1  # heavy jobs one shop worker runs at once (serve.py shop_tick)
+DOC_SUFFIXES = (".md", ".mdx", ".txt")  # files that are docs only: pace_light, and serve.cpu_exempt (job 1866)
+
+
+def pace_light(root, job: dict) -> bool:
+    """True when the job is token-heavy and CPU-light (job 3173): a light_job, an ops-content job (board `kind`, else
+    feature.md's `Kind:` line), one whose Likely files (child_files) are all DOC_SUFFIXES, one with a queued review or
+    approve launch, or one whose last `low-cpu` jev.log line says yes. No network call; False with no id or no folder,
+    and on any unreadable file."""
+    if not job.get("id") or not (Path(root) / "jobs" / str(job["id"])).is_dir():
+        return False
+    folder = Path(root) / "jobs" / str(job["id"])
+    try:
+        if light_job(root, job):
+            return True
+        feature = folder / "feature.md"
+        kind = job.get("kind") or (ops_kind(feature.read_text(encoding="utf-8", errors="replace"))
+                                   if feature.is_file() else None)
+        if kind == "ops-content":
+            return True
+        files = child_files(Path(root) / "jobs", str(job["id"]))
+        if files and all(f.lower().endswith(DOC_SUFFIXES) for f in files):
+            return True
+        if (job.get("queued_launch") or {}).get("stage") in ("review", "approve"):
+            return True
+        return low_cpu_answer(root, str(job["id"])) is True
+    except (OSError, ValueError, SystemExit):
+        return False
+
+
+HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac.
+#                   Job 3138: the start and no-file value of heavy_limit, which serve.py's mac_limit_tick moves
+HEAVY_PER_MAC_MAX = 4  # job 3138: the highest heavy_limit climbs to (the shop's most, shop.AUTO_CEILING // 2)
+SHOP_HEAVY_PER_WORKER = 1  # the fewest heavy jobs one shop worker runs at once: shoplimit.heavy_slots' floor (job 3098)
+
+
+def mac_limits() -> dict:
+    """{"sessions": state, "heavy": state} from mac_limit_path() (shoplimit.next_limit states; job 3138); {} when the
+    file is missing, unreadable or not a JSON object, and a record that is not an object is left out. Under unittest
+    it reads only with SCRUM_REGISTRY or SCRUM_MAC_LIMIT set, so no test reads the real file (as serve.shop_limits)."""
+    if "unittest" in sys.modules and not (os.environ.get("SCRUM_REGISTRY") or os.environ.get("SCRUM_MAC_LIMIT")):
+        return {}
+    try:
+        data = json.loads(mac_limit_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def _mac_limit(name):
+    """The stored limit of mac_limits()[name], or None when missing or not a positive int."""
+    v = mac_limits().get(name, {}).get("limit")
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 1 else None
+
+
+def session_limit() -> int:
+    """How many headless sessions this Mac runs at once (job 3138): the stored session limit clamped to WARN_SESSIONS
+    .. MAX_SESSIONS, or MAX_SESSIONS with none. A limit under the live count refuses new starts only."""
+    v = _mac_limit("sessions")
+    return MAX_SESSIONS if v is None else max(WARN_SESSIONS, min(v, MAX_SESSIONS))
+
+
+def heavy_limit() -> int:
+    """How many heavy jobs this Mac runs at once (job 3138): the stored heavy limit clamped to 1 .. HEAVY_PER_MAC_MAX,
+    or HEAVY_PER_MAC with none."""
+    v = _mac_limit("heavy")
+    return HEAVY_PER_MAC if v is None else max(1, min(v, HEAVY_PER_MAC_MAX))
 
 
 def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
     """True when `job` is heavy (job 1314: it runs jest, tsc and lint). A board job (it has a `stage`): job_lane
     standard or debug, no readable lane (crash prevention; with points read by _job_points, light under BIG_POINTS), or a child of a BigBoy parent (`parent_lane` bigboy, else
     the parent's lane on root's board). A backlog item (no `stage`): points of BIG_POINTS or more; with no points, a
-    `Lane:` of its pre-written spec or its text that is not fast or lilguy, and no `Lane:` at all; any other points
+    `Lane:` of its pre-written spec or its text that is not fast or simple, and no `Lane:` at all; any other points
     are light. `items` (read_backlog(root)[1], job 2323) goes to _job_points. Never in a no-git project (no_git): an edit job runs none of them, and has no lane until its Route."""
     if no_git(root):
         return False
@@ -9699,8 +11273,8 @@ def heavy_job(root, job: dict, parent_lane=None, items=None) -> bool:
         return points >= BIG_POINTS
     text = str(job.get("text") or "")
     lane = header_value(spec_path(root, text), "Lane", LANES) if text else None
-    if not lane and (m := re.search(r"\bLane:\s*(" + "|".join(LANES) + r")\b", text, re.I)):
-        lane = m[1].lower()
+    if not lane:
+        lane = header_in(feature_text(text), "Lane", LANES)  # job 3150: only a clause feature_text pins, never prose
     return lane not in LIGHT_LANES
 
 
@@ -9754,17 +11328,19 @@ def heavy_count(root, skip=None) -> int:
 
 def heavy_cap_reason(root, job=None) -> str | None:
     """None, or why this Mac takes no more heavy work (job 1314): heavy_count(root), leaving out `job` itself, is
-    HEAVY_PER_MAC or more; the text names the first N counted job ids (job 1381). With `job` (a board job or a backlog
+    heavy_limit() (job 3138: this Mac's adaptive heavy limit) or more; the text names the first N counted job ids (job 1381). With `job` (a board job or a backlog
     item) that is not heavy, None."""
     if job is not None and not heavy_job(root, job):
         return None
     ids, n = heavy_counted(root, skip=(job or {}).get("id") if job is not None and "stage" in job else None)
-    return f"heavy_cap({n}/{HEAVY_PER_MAC}): {n} heavy jobs on this Mac ({', '.join(ids[:n])})" if n >= HEAVY_PER_MAC else None
+    cap = heavy_limit()
+    return f"heavy_cap({n}/{cap}): {n} heavy jobs on this Mac ({', '.join(ids[:n])})" if n >= cap else None
 
 
 def shop_heavy_by_worker():
     """Counter of the heavy (heavy_job) stage-cloud `shop` jobs per worker alias, every registered board (shop_jobs_by_worker's
-    alias rule); serve.py shop_tick keeps a worker at SHOP_HEAVY_PER_WORKER."""
+    alias rule); serve.py shop_tick keeps a worker at shoplimit.heavy_slots of its shop limit (job 3098), never under
+    SHOP_HEAVY_PER_WORKER."""
     return Counter(j.get("worker") or "shopmac" for r in projects().values()
                    for j in read_board(r / "scrum")["jobs"]
                    if j.get("stage") == "cloud" and j.get("shop") and heavy_job(r / "scrum", j))
@@ -9792,23 +11368,24 @@ def outside_repo_files(files, repo):
 
 def ram_room_reason(light=False):
     """The queue-gates.txt token for a RAM hold, no whitespace: ram_room(free=<x>%,est=<share>%,min=<MIN_FREE_RAM_PCT>%,
-    young=<n>/<MAX_YOUNG_SESSIONS>,sessions=<n>/<MAX_SESSIONS>); free=unknown when free_ram_pct is None."""
+    young=<n>/<MAX_YOUNG_SESSIONS>,sessions=<n>/<session_limit()>); free=unknown when free_ram_pct is None."""
     free, ages = free_ram_pct(), session_ages()
     young = sum(a < SESSION_RAMP_SECS for a in ages)
     return (f"ram_room(free={'unknown' if free is None else f'{free:.0f}%'},est={round(ram_share(light), 1):g}%,"
-            f"min={MIN_FREE_RAM_PCT}%,young={young}/{MAX_YOUNG_SESSIONS},sessions={len(ages)}/{MAX_SESSIONS})")
+            f"min={MIN_FREE_RAM_PCT}%,young={young}/{MAX_YOUNG_SESSIONS},sessions={len(ages)}/{session_limit()})")
 
 
-def ram_room(floor=1, light=False):
+def ram_room(floor=1, light=False, ceiling=True):
     """How many new sessions one claim batch may start once machine_ok passed: the free RAM above MIN_FREE_RAM_PCT
     split into shares of the measured session_rss_pct (SESSION_RAM_PCT when unknown, never below MIN_SESSION_RAM_PCT),
     minus one share per session younger than SESSION_RAMP_SECS (its RAM is spoken
-    for but not used yet), never past MAX_SESSIONS in all nor MAX_YOUNG_SESSIONS young ones, at least `floor`. An unknown reading allows 1, so a batch never
+    for but not used yet), never past session_limit() (job 3138) in all nor MAX_YOUNG_SESSIONS young ones, at least `floor`. An unknown reading allows 1, so a batch never
     bursts blind, and so does swap past MAX_SWAP_PCT / 2 while free RAM is low or swap is growing (swap_pressing); stale swap at healthy free RAM uses the RAM math.
     A kernel memory pressure level (vm_pressure_level) of 2 or more also allows 1.
     floor=0 (serve.py's launch gate) returns the raw room, 0 or less when full, and in the swap, pressure or unknown case 1 only
     while no session is younger than SESSION_RAMP_SECS. light (serve.py, light_job): the free RAM left after the young
-    sessions' standard shares, split into ram_share(light=True) shares; the swap, unknown and ceiling cases are the same."""
+    sessions' standard shares, split into ram_share(light=True) shares; the swap, unknown and ceiling cases are the same.
+    ceiling=False (serve.py shop_task_held, job 3167) leaves session_limit() out, so only RAM and young sessions count."""
     ram = free_ram_pct()
     swap = swap_used_pct()
     if ram is None or (vm_pressure_level() or 0) >= 2 or swap_pressing(ram, swap, MAX_SWAP_PCT / 2):
@@ -9821,11 +11398,11 @@ def ram_room(floor=1, light=False):
     else:
         fit = int((ram - MIN_FREE_RAM_PCT) // share) - young
     young_room = MAX_YOUNG_SESSIONS - young if light else (MAX_YOUNG_SESSIONS - young) // 2  # a heavy start counts as 2 young
-    room = min(fit, MAX_SESSIONS - len(ages), young_room)
+    room = min(fit, session_limit() - len(ages), young_room) if ceiling else min(fit, young_room)
     return max(floor, room) if floor else room
 
 
-SESSION_RE = re.compile(r"(\S*/)?claude -p /trevskills-scrum [a-z-]+")
+SESSION_RE = re.compile(r"(\S*/)?claude -p (Slim simple session for (?=/trevskills-scrum resume ))?/trevskills-scrum [a-z-]+")
 ETIME_RE = re.compile(r"\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+) (.*)")  # ps etime: [[dd-]hh:]mm:ss, then the command
 
 
@@ -9982,6 +11559,16 @@ def dep_met(job) -> bool:
                           or job.get("stage") == "aborted" and str(job.get("reason") or "").startswith(CLOSED_DONE))
 
 
+def requeued_dep(root, dep):
+    """For an aborted job whose request is open again on the backlog (its `requeued` item_key): the item's job id once a
+    new job claimed it, "" while it waits there, None when `dep` was not requeued or the item is gone (Trevor removed
+    it). A job waiting on `dep` waits on the request, never on the dead job id (jobs 2852, 2867)."""
+    if dep.get("stage") != "aborted" or not dep.get("requeued"):
+        return None
+    item = next((i for i in read_backlog(root)[1] if item_key(i) == dep["requeued"]), None)
+    return None if item is None else (item.get("job") or "")
+
+
 def drop_dead_deps(root, job_id) -> list[str]:
     """Remove from the job's depends_on each id that is missing from the board or aborted without dep_met (the "gone"
     test of wake_waiting); Trevor's answer that runs the job is the decision to go without it. Returns the dropped ids."""
@@ -10008,13 +11595,17 @@ def parked_bigboy(k, by_id, live, root) -> bool:
         and all(idle(c) and c["id"] not in live and not starts(c) for c in kids) and not chain_lock_live(root, k["id"])
 
 
-def resume_blocker(root, job_id, live=()):
+def resume_blocker(root, job_id, live=(), jobs=None, alive_fn=None, memo=None):
     """Why a stalled child may not resume now (a Blocker), or None. Applies `ready`'s overlap rules
     (slot_conflict) against its in-progress siblings: the ids in `live` (serve.py's running sessions, which still
     read needs-human until they write the board) and the non-idle ones with a live session (see below); a sibling in
-    POST_BUILD never blocks, live or not. Reads the board without writing anything."""
+    POST_BUILD never blocks, live or not. Reads the board without writing anything. `jobs` (the caller's already-read
+    job list) skips the read_board, and `alive_fn` (default session_alive_fn) returns the one ps result: serve.py's
+    board.json build passes both through resume_refusal's memo, so its 36 calls per build read and scan once. `memo`
+    (that same dict, job 3186) also holds each sibling's child_files, spec_funcs and spec_lane under its "reads" key, so
+    a busy sibling's files are read once per build, not once per call."""
     jobs_dir = Path(root) / "jobs"
-    jobs = {j["id"]: j for j in read_board(root)["jobs"]}
+    jobs = {j["id"]: j for j in (read_board(root)["jobs"] if jobs is None else jobs)}
     job = jobs.get(job_id)
     parent = jobs.get(job.get("parent")) if job else None
     if not parent:
@@ -10026,16 +11617,19 @@ def resume_blocker(root, job_id, live=()):
     # Needs-human, paused and limit-held (limitResetAt) siblings run nothing, so they never block each other.
     maybe = [k for k in kids if k["id"] not in live and k["id"] != job_id and not idle(k) and not k.get("limitResetAt")
              and not parked_bigboy(k, jobs, live, root)]
-    alive = session_alive_fn() if any(k.get("stage") in WATCHED for k in maybe) else None  # ps only when needed
+    alive = (alive_fn or session_alive_fn)() if any(k.get("stage") in WATCHED for k in maybe) else None  # ps only when needed
     busy = [k for k in kids if k["id"] != job_id and k.get("stage") not in POST_BUILD and (k["id"] in live or (
         k in maybe and (alive(k) if k.get("stage") in WATCHED else True)))]
     if not busy:
         return None
     held = [job, *busy]  # slot_conflict reads only these ids' files and functions, so an idle sibling's are never read
-    files = {k["id"]: child_files(jobs_dir, k["id"]) for k in held}
-    fast = (header_value(jobs_dir / job_id / "spec.md", "Lane", LANES)
-            or header_value(jobs_dir / job_id / "feature.md", "Lane", LANES)) == "fast"  # as cmd_ready
-    hit = slot_conflict(job, busy, files, fast=fast, big=big_shared(root), funcs={k["id"]: spec_funcs(jobs_dir, k["id"]) for k in held})
+    reads = memo.setdefault("reads", {}) if memo is not None else {}
+
+    def once(name, jid):
+        return reads[name, jid] if (name, jid) in reads else reads.setdefault((name, jid), globals()[name](jobs_dir, jid))
+    files = {k["id"]: once("child_files", k["id"]) for k in held}
+    fast = once("spec_lane", job_id) == "fast"  # as cmd_ready
+    hit = slot_conflict(job, busy, files, fast=fast, big=big_shared(root), funcs={k["id"]: once("spec_funcs", k["id"]) for k in held})
     return Blocker(*hit) if hit else None
 
 
@@ -10062,21 +11656,28 @@ def overlap_gate(holder, mine, theirs):
 
 CURRENT_GATES = "current-gates.json"  # {gate head: {"at": epoch seconds last hit, "text": why, "held": secs held, "spans": [[start, end], ...]}} (a bare epoch number is the old shape); serve.py gate_heads reads it (job 1408)
 GATE_HELD_GAP_SECS = 600  # note_current_gate: a hit this soon after the head's last one adds the gap to its "held" secs (job 1485)
+GATE_RESTAMP_SECS = 60  # note_current_gate: a repeat of the same head and text this soon after its last write writes nothing (job 3203)
 
 
-def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -> None:
+STALL_GATES = "stall-gates.json"  # note_queue_gate's stall-holds.txt heads in current-gates.json's shape; _timing_row's Stalls cell prints their held time
+
+
+def note_current_gate(root, job_id: str, gate: str, reason: str | None = None, name: str = CURRENT_GATES,
+                      at: float | None = None) -> None:
     """Stamp `gate`'s head (text before `(`) with {"at": time now, "text": reason, else the full gate string} in
     jobs/<id>/current-gates.json, so serve.py gate_heads and held_by name only gates hit lately while queue-gates.txt
     stays the cumulative log. When the head's last hit was under GATE_HELD_GAP_SECS ago, the gap is added to its
     "held" seconds (kept only once above 0; a malformed one starts over), which _timing_row's Queue gate cell prints
     (job 1485). Read, set and os.replace run under one
     flock on jobs/<id>/.current-gates.lock, so a board.py and a serve.py writer never drop each other's entry. A
-    malformed record starts over; a write error never blocks the queue."""
+    malformed record starts over; a write error never blocks the queue. `name` is the file written (stall-gates.json
+    for stall holds), with its own lock. A repeat of the head with the same text under GATE_RESTAMP_SECS after its last
+    write leaves the file as it is (job 3203); the next write adds the whole gap since that one. `at` is the time the
+    hold was seen when a late writer makes the write (job 3266; default now)."""
     folder = Path(root) / "jobs" / job_id
-    path = folder / CURRENT_GATES
-    tmp = folder / f"{CURRENT_GATES}.{os.getpid()}.tmp"
+    path = folder / name
     try:
-        with open(folder / ".current-gates.lock", "w") as lock:
+        with open(folder / f".{Path(name).stem}.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 seen = json.loads(path.read_text(encoding="utf-8"))
@@ -10084,7 +11685,7 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -
                 seen = {}
             if not isinstance(seen, dict):
                 seen = {}
-            head, now = gate.split("(", 1)[0], time.time()
+            head, now = gate.split("(", 1)[0], time.time() if at is None else at
             prior = seen.get(head)
             last = prior.get("at") if isinstance(prior, dict) else prior
             held = prior.get("held", 0) if isinstance(prior, dict) else 0
@@ -10099,6 +11700,8 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -
             if near and head == "sweep_turn":  # job 2611: sweep_turn is not a hold; time another head was stamped in between was held by that gate
                 near = not any(h != head and type(v.get("at") if isinstance(v, dict) else v) in (int, float)
                                and last < (v.get("at") if isinstance(v, dict) else v) <= now for h, v in seen.items())
+            if near and now - last < GATE_RESTAMP_SECS and isinstance(prior, dict) and prior.get("text") == (reason or gate):
+                return
             if near:
                 held += now - last
             if near and spans and spans[-1][1] == last:
@@ -10106,21 +11709,17 @@ def note_current_gate(root, job_id: str, gate: str, reason: str | None = None) -
             else:
                 spans.append([now, now])
             seen[head] = {"at": now, "text": reason or gate, **({"held": held} if held else {}), "spans": spans}
-            try:
-                tmp.write_text(json.dumps(seen), encoding="utf-8")
-                os.replace(tmp, path)
-            finally:
-                tmp.unlink(missing_ok=True)
+            _write_json(path, seen, indent=None)
     except (OSError, ValueError):
         pass
 
 
-def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt"):
+def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt", at=None):
     """Add `gate` (ram_room(<readings>), ram_room:<live id>, cpu_load(<pct>%), depends_on:<id>) to jobs/<id>/<name>
     (queue-gates.txt) once per head (the text before `(`), so a job held twice keeps its first readings, for timing.md's
     Queue gate column; a repeat hold touches the file's mtime (gate_heads' fallback with no current-gates.json). For
     queue-gates.txt it also stamps the head in current-gates.json (note_current_gate, with the optional `reason` text,
-    else the gate string). A write error never blocks the queue."""
+    else the gate string; `at` is the time the hold was seen, job 3266). A write error never blocks the queue."""
     path = Path(root) / "jobs" / job_id / name
     head = lambda g: g.split("(", 1)[0]
     try:
@@ -10132,11 +11731,18 @@ def note_queue_gate(root, job_id, gate, reason=None, name="queue-gates.txt"):
     except OSError:
         pass
     if name == "queue-gates.txt":
-        note_current_gate(root, job_id, gate, reason)
+        note_current_gate(root, job_id, gate, reason, at=at)
+    elif name == "stall-holds.txt":
+        note_current_gate(root, job_id, gate, reason, STALL_GATES, at)
+
+
+def untimed(_name, fn, *args, **kw):
+    """The default `timed`: runs fn(*args, **kw) with no timing (serve.py's step_timer is the timed one)."""
+    return fn(*args, **kw)
 
 
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,
-              specs_done=False):
+              specs_done=False, timed=None, pace_light=False):
     """Claim (stage -> spec) every waiting child that may start now, under the lock, so no child starts twice.
     While child_specs_pending(parent) (BigBoy step 2 writing the child specs, job 1275) it claims nothing and leaves
     the parent, as for a paused one; `specs_done` (step 3's `ready --specs-done`, never serve.py) first drops the mark.
@@ -10147,7 +11753,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     one only by shared Likely files or unreadable ones (slot_conflict, both sides parallel), never by parallel=no; one
     with no spec.md uses holder_files and holds nothing when that is empty. An overlap gate names the file (overlap_gate).
     Paused or stalled work never holds a claim otherwise (job 751). Cool-down holds every claim (Run-all and
-    BigBoy alike) unless `manual` (Trevor's Setup done or Play), and so does finish_first, held like a machine wait; a parent whose children all finished still reports
+    BigBoy alike) unless `manual` (Trevor's Setup done or Play), and so does finish_first, held like a machine wait, except
+    that a hold finish_first(light=True) does not repeat (job 3171) still claims the light_job children whose depends_on
+    are met (`held` keeps naming it; with none claimed the parent waits as for any hold); a parent whose children all finished still reports
     all_merged, so its final review runs. A child held on an overlap gets `overlap_hold` {ids, text, since} (the card's
     "Waiting on" line; `since` is set once and a hold past OVERLAP_HOLD_MAX_S is released); a claim or a depends_on wait drops it.
     `only` (serve.py's idle_claim) claims that one waiting child or nothing, as a parallel child checked only against
@@ -10166,20 +11774,28 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     the lock (Jev is a network call), then leaves an `any` child (an untagged one counts as any; under the lock only the
     header and stored field are read) in waiting for the shop, setting `shop_first_since` once, until it is older than
     SHOP_FIRST_MAX_S; a claim keeps the stamp (job 1612: a shop claim put back to waiting never restarts the 300 s). Job 1314: a call without `shop` and not `manual`, while heavy_cap_reason(root)
-    holds, leaves each heavy_job child waiting for the shop Mac (like a `shop` tag), so only light children claim here."""
+    holds, leaves each heavy_job child waiting for the shop Mac (like a `shop` tag), so only light children claim here.
+    `timed` (serve.py's step_timer, default untimed; job 2945) times the slow parts as cmd_ready.shop_first, .lock,
+    .machine_ok, .finish_first and, per child, .heavy_job and .slot_conflict, so a slow-step line names the slow part.
+    The backlog is read once per call and goes to heavy_job as `items` (billmeez's 1882-item backlog.md was parsed once per lane-less child)."""
+    timed = timed or untimed
     jobs_dir = Path(root) / "jobs"
     shop_first = not shop and shop_room(root)  # a worker has room: an `any` child goes there first
-    if shop_first:
+
+    def tag_waiting():
         jobs = read_board(root)["jobs"]
         by_id = {j["id"]: j for j in jobs}
         for k in [by_id[i] for i in (by_id.get(parent_id) or {}).get("children") or [] if i in by_id]:
             if k["stage"] == "waiting" and k.get("setup") != "pending" and not k.get("wake") \
                     and only in (None, k["id"]) and not shop_excluded(root, k, jobs):
                 try:
-                    tag_runs_on(root, k["id"])
+                    tag_runs_on(root, k["id"], k)
                 except SystemExit:
                     pass  # gone meanwhile: the lock below reads the live board
-    with locked_board(root) as board:
+    if shop_first:
+        timed("cmd_ready.shop_first", tag_waiting)
+    with ExitStack() as _locks:
+        board = timed("cmd_ready.lock", _locks.enter_context, locked_board(root))
         parent = find(board, check_id(parent_id))
         was = parent["stage"]
         kids = [find(board, k) for k in parent.get("children") or []]
@@ -10201,9 +11817,17 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                                            and reason.startswith((WAITING_ON, MACHINE_WAIT))))
         go = not held and (parent["stage"] == "running" or legacy)
         # checked once: a machine-wide state, so it gates the whole call
-        machine = go and not shop and machine_ok(root, manual=manual, claim=True)  # a shop claim runs off this Mac
+        machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True,
+                                                    **({"pace_light": True} if pace_light and only else {}))  # a shop claim runs off this Mac
+        light_hold, lights = None, set()  # job 3171: a finish_first hold that only these light children pass
         if go and not shop and not manual and not machine:  # job 971: work in flight finishes before new claims
-            machine = finish_first(root, board["jobs"]) or False
+            machine = timed("cmd_ready.finish_first", finish_first, root, board["jobs"]) or False
+            if machine and not timed("cmd_ready.finish_first", finish_first, root, board["jobs"], light=True):
+                lights = {k["id"] for k in kids if k["stage"] == "waiting" and k.get("setup") != "pending"
+                          and not k.get("wake") and not k.get("paused")
+                          and all(d in met for d in k.get("depends_on") or []) and light_job(root, k)}
+                if lights:
+                    light_hold, machine = machine, False
         cap = None  # the usage ladder's slots left this call; None = no taper
         if go and not machine:
             n_live = live_sessions()
@@ -10212,7 +11836,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 cap = max(0, allow - n_live)
                 if not cap:  # no slot under the budget: held like a machine wait, never needs-human
                     machine = allow.reason
-        files = {k["id"]: child_files(jobs_dir, k["id"]) for k in kids}
+        # a machine hold claims nothing (the claim loop is the only reader of files and funcs), so it reads no spec
+        files = {} if machine else timed("cmd_ready.child_files", lambda: {k["id"]: child_files(jobs_dir, k["id"]) for k in kids})
         busy = [k for k in kids if not idle(k) or k["id"] in live]
         # held kids run no session: when the taper leaves fewer slots than there are held kids, they yield their
         # overlap slot; busy itself is kept so the parent stays running and in_progress counts them
@@ -10238,7 +11863,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                       for j in outside})
         outside = [j for j in outside if j["id"] in specced or files[j["id"]]]  # a no-spec holder naming no file holds nothing
         outside = [j for j in outside if not outside_repo_files(files[j["id"]], Path(root).parent)]  # another repo's job cannot clash
-        funcs = {j["id"]: spec_funcs(jobs_dir, j["id"]) for j in kids + outside}  # (functions: ...) per Likely file
+        funcs = {} if machine else timed("cmd_ready.spec_funcs", lambda: {j["id"]: spec_funcs(jobs_dir, j["id"]) for j in kids + outside})  # (functions: ...) per Likely file
         big = big_shared(root)
         overlap = []  # outside holder ids that alone hold a waiting child
         room = (1 if only or shop else max(0, ram_room(floor=0))) if go and not machine else 0  # one claim = one new session
@@ -10248,7 +11873,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             room = min(room, cap)
         light_room = None  # read once a light kid meets a spent standard room: spawn's size for it (job 955)
         ready = []
-        heavy_n = None  # heavy_count read once the first heavy waiting child is met (job 1314)
+        backlog_items = None  # read_backlog(root)[1], read once at the first child that needs it
+        heavy_n = heavy_cap = None  # heavy_count and heavy_limit read once the first heavy waiting child is met (job 1314)
         left = []  # children left in waiting for a shop Mac: the parent keeps running
         heavy_left = []  # children held at this Mac's heavy cap (job 1623: noted heavy_cap, never runs_on_shop)
         critical = lambda j: str(j.get("title") or "").startswith("Critical")
@@ -10257,23 +11883,36 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                                 if built.setdefault(o["id"], not unbuilt(root, o))]
         # Critical kids first, so they take the first ram_room slots; sorted is stable, so the rest keep plan order
         for k in sorted(kids, key=lambda j: not critical(j)) if go and not machine else []:
-            if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or only and k["id"] != only \
-                    or shop and k["id"] != shop:
+            if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or k.get("paused") \
+                    or only and k["id"] != only or shop and k["id"] != shop:  # a held (replaced) child is never claimed
                 continue
+            if light_hold and k["id"] not in lights:
+                continue
+            if hold := k.get("overlap_hold"):  # a pass that skips the overlap check below (no room, heavy cap) must not keep finished holders
+                live = [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]
+                if live:
+                    hold["ids"] = live
+                else:
+                    k.pop("overlap_hold")
             tag = stored_runs_on(root, k) or "any"  # never Jev under the lock: untagged counts as any
             if tag == ("main" if shop else "shop"):
                 left.append(k["id"])
                 continue
             undone = [dep for dep in k.get("depends_on") or [] if dep not in met]
-            heavy = not shop and not manual and heavy_job(root, k, parent_lane=parent.get("lane"))
+            if backlog_items is None and not shop and not manual and "stage" in k:
+                try:
+                    backlog_items = read_backlog(root)[1]  # once per call, for every lane-less child's _job_points
+                except (SystemExit, OSError):
+                    backlog_items = None  # heavy_job reads for itself and keeps its own handler
+            heavy = not shop and not manual and timed("cmd_ready.heavy_job", heavy_job, root, k, parent_lane=parent.get("lane"), items=backlog_items)
             if heavy:  # job 1314: counted once per call, then each heavy claim adds one
                 if heavy_n is None:
-                    heavy_n = heavy_count(root)
-                if heavy_n >= HEAVY_PER_MAC and not undone:  # job 2401: a kid still waiting on depends_on is never noted heavy_cap; it falls through to its depends_on gate
+                    heavy_n, heavy_cap = heavy_count(root), heavy_limit()
+                if heavy_n >= heavy_cap and not undone:  # job 2401: a kid still waiting on depends_on is never noted heavy_cap; it falls through to its depends_on gate
                     heavy_left.append(k["id"])  # at this Mac's heavy cap: waits for the shop Mac
                     continue
-            light = (k.get("lane") or header_value(jobs_dir / k["id"] / "spec.md", "Lane", LANES)
-                     or header_value(jobs_dir / k["id"] / "feature.md", "Lane", LANES)) in LIGHT_LANES
+            file_lane = spec_lane(jobs_dir, k["id"])  # read once: the light and fast checks below both use it
+            light = (k.get("lane") or file_lane) in LIGHT_LANES
             if len(ready) >= room:  # machine_ok passed for the first claim only: never burst past the free RAM
                 # standard room spent; a light kid may still fit the light share, as spawn sizes it, but only as the
                 # call's first claim: spawn counts each earlier claim as a young standard session
@@ -10305,9 +11944,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 skipped = [o["id"] for o in k_slots + k_outside
                            if o.get("stage") == "spec" and not shared_files(files[k["id"]], files[o["id"]])]
                 k_slots, k_outside = ([o for o in pool if o["id"] not in skipped] for pool in (k_slots, k_outside))
-            fast = (header_value(jobs_dir / k["id"] / "spec.md", "Lane", LANES)
-                    or header_value(jobs_dir / k["id"] / "feature.md", "Lane", LANES)) == "fast"
-            hit = slot_conflict(dict(k, parallel=True) if only else k, k_slots, files, k_outside, fast, funcs, big=big)  # only: never runs alone
+            fast = file_lane == "fast"
+            hit = timed("cmd_ready.slot_conflict", slot_conflict, dict(k, parallel=True) if only else k, k_slots, files, k_outside, fast, funcs, big=big)  # only: never runs alone
             out_hit = None if hit else slot_conflict(dict(k, parallel=True), k_outside, files, k_slots, fast, funcs, big)
             since = (k.get("overlap_hold") or {}).get("since")
             try:  # a hold older than OVERLAP_HOLD_MAX_S is released: the Merge Conflicts step handles any clash
@@ -10352,9 +11990,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         new = parent["stage"], parent.get("reason")
         if (only or shop or ram_full) and not ready:  # an idle or shop claim that claimed nothing leaves the parent as it was
             pass
-        elif machine:  # wait for RAM, disk or usage; never needs-human, and a legacy parent keeps its reason to re-evaluate
+        elif machine or light_hold and not ready:  # wait for RAM, disk or usage; never needs-human, and a legacy parent keeps its reason to re-evaluate
             if parent["stage"] == "running" and finished < len(kids):
-                new = "running", MACHINE_WAIT + machine
+                new = "running", MACHINE_WAIT + (machine or light_hold)
         elif blocked and (ready or busy or left or heavy_left or finished == len(kids)):
             new = "running", None
         elif not ready and not busy and finished < len(kids) and go:
@@ -10394,7 +12032,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             if new[0] == "needs-human":
                 parent["stopTitle"] = "BIGBOY_BLOCKED"
         out = {"ready": ready, "merged": merged, "total": len(kids), "in_progress": len(busy),
-               "all_merged": finished == len(kids), "held": machine or ("ram_room" if ram_full else None),
+               "all_merged": finished == len(kids), "held": machine or light_hold or ("ram_room" if ram_full else None),
                **({"left": shop_left} if shop_left else {}), **({"heavy": heavy_left} if heavy_left else {})}  # `left`: waiting children kept for the shop (serve.py start_ready notes it; `heavy`: those held at the heavy cap)
     if was != "needs-human" and parent["stage"] == "needs-human":
         play(sound("needs-human"))
@@ -10460,17 +12098,19 @@ def cmd_chain_unlock(root, parent_id, holder):
     return {"released": False}
 
 
-def lilguy_in_checkout(job: dict) -> bool:
-    """True for a manual lilguy job: it runs in the main checkout with no worktree, builder or PR to wait on. A lilguy
-    job with a worktree (Lilguy lane Worktree mode) is a normal PR job. A job with a runlog was launched by the
+def simple_in_checkout(job: dict) -> bool:
+    """True for a manual simple job: it runs in the main checkout with no worktree, builder or PR to wait on. A simple
+    job with a worktree (Simple scrum lane Worktree mode) is a normal PR job. A job with a runlog was launched by the
     pipeline (`spawn` writes it on every headless launch), so one that died before `B set worktree=` is stalled, not
     hand-run."""
-    return job.get("lane") == "lilguy" and not job.get("worktree") and not job.get("runlog")
+    return legacy_lane(job.get("lane")) == "simple" and not job.get("worktree") and not job.get("runlog")
 
 
-def no_pr_job(job: dict) -> bool:
-    """True for an ops job (lanes/ops.md): no worktree, branch, PR or builder session, so nothing resumes it."""
-    return job.get("lane") == "ops"
+def no_pr_job(job: dict, root=None) -> bool:
+    """True for an ops job (lanes/ops.md) or a Lilguy lane job (lane task, lanes/task.md): no worktree, branch, PR or
+    builder session, so nothing resumes it. Given `root`, a job with no board lane whose feature.md header says
+    `Lane: task` counts too (job_lane; job 3107)."""
+    return job.get("lane") in ("ops", "task") or (root is not None and job_lane(root, job) == "task")
 
 
 NO_PR_REFUSAL = "not done: no PR recorded"
@@ -10478,10 +12118,11 @@ NO_PR_REFUSAL = "not done: no PR recorded"
 
 def merge_refusal(job: dict) -> str | None:
     """Why `job` may not move to done, or None. Its PR must be MERGED; a PR-less job may finish only on a parent
-    (bigboy/runall) lane, an edit job (lanes/edit.md: no worktree or PR) or a lilguy job in the main checkout."""
+    (bigboy/runall) lane, an edit job (lanes/edit.md: no worktree or PR), an ops or task job (no_pr_job) or a simple
+    job in the main checkout."""
     pr = job.get("pr")
     if not pr:
-        return None if job.get("lane") in ("bigboy", "runall", "edit", "ops") or lilguy_in_checkout(job) else NO_PR_REFUSAL
+        return None if job.get("lane") in ("bigboy", "runall", "edit", "ops", "task") or simple_in_checkout(job) else NO_PR_REFUSAL
     m = PR_URL_RE.fullmatch(pr)
     if not m:
         return f"not done: could not confirm PR {pr} is merged: not a GitHub pull request URL"
@@ -10550,6 +12191,16 @@ def fast_sized_spec(d) -> bool:
 PROMPT_GLOBS = ("agents/*.md", "skills/trevskills-scrum/lanes/*.md", "skills/trevskills-scrum/SKILL.md")
 
 
+def prompt_growth_waived(job_dir, rel) -> bool:
+    """True when feature.md has a `Prompt growth: <rel> - <reason>` line above its first `## ` heading."""
+    try:
+        text = (Path(job_dir) / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    above = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+    return bool(re.search(rf"^Prompt growth:\s*{re.escape(rel)}\s*(?:\u2014|-)", above, re.M))
+
+
 def prompt_growth_refusal(job_dir, job) -> str | None:
     """Refusal text when the job's branch grows a prompt .md file past the size rule (serve.prompt_growth_refused), else
     None. A `Prompt growth: <file> - <reason>` line above feature.md's first `## ` heading passes that file. A job with no
@@ -10568,11 +12219,6 @@ def prompt_growth_refusal(job_dir, job) -> str | None:
     names = git("diff", "--name-only", "--no-renames", "--diff-filter=AM", f"{base}...HEAD")
     if names is None:
         return None
-    try:
-        text = (Path(job_dir) / "feature.md").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        text = ""
-    above = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
     for rel in names.split("\n"):
         if not rel or not any(fnmatch.fnmatchcase(rel, g) and rel.count('/') == g.count('/') for g in PROMPT_GLOBS):
             continue
@@ -10583,7 +12229,7 @@ def prompt_growth_refusal(job_dir, job) -> str | None:
         before, after = int(sb) if sb and sb.strip().isdigit() else 0, int(after)
         if not serve.prompt_growth_refused(before, after):
             continue
-        if re.search(rf"^Prompt growth:\s*{re.escape(rel)}\s*(?:\u2014|-)", above, re.M):
+        if prompt_growth_waived(job_dir, rel):
             continue
         return (f"not merging: {rel} grows the prompt ({before:,} bytes on {base}, {after:,} now; the cap is "
                 f"{serve.AGENT_FILE_CAP:,}): merge the new rule into the line it overlaps or cut the line it supersedes. "
@@ -10605,6 +12251,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                          "set never parks a job at needs-human")
     d = Path(root) / "jobs" / check_id(job_id)
     files, div = job_files(d), diverged(d)
+    pairs = [f"lane={legacy_lane(p[5:])}" if p.startswith("lane=") else p for p in pairs]  # legacy lilguy = simple
     given = dict(pair.partition("=")[::2] for pair in pairs)
     pid = (caller_claude_pid() if given["tty"] else None) if "tty" in given else None  # ps before the lock, never under it
     if "stage" in given:
@@ -10643,13 +12290,13 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                              "human-approval.md; run the code review (Fast lane step 2 / Review) first")
         if given.get("stage") == "merging" and was != "merging" and (why := prompt_growth_refusal(d, job)):
             raise SystemExit(why)
-        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not (d / "lilguy-fit.json").exists() \
+        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not fit_file(d).exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
-            raise SystemExit(f"run B lilguy-fit {job_id} first (New job step 3 Lilguy route)")  # digest 113: shop jobs skipped the route
-        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and job.get("lane") != "lilguy" \
-                and _health_file(d / "lilguy-fit.json", dict).get("fit") is True:
-            raise SystemExit(f"lilguy-fit says fit: true for {job_id}: run it in the Lilguy lane "
-                             f"(B set {job_id} lane=lilguy first; a Promotion then sets lane=fast)")  # job 2511 ran fast
+            raise SystemExit(f"run B simple-fit {job_id} first (New job step 3 Simple scrum route)")  # digest 113: shop jobs skipped the route
+        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and job.get("lane") != "simple" \
+                and _health_file(fit_file(d), dict).get("fit") is True:
+            raise SystemExit(f"simple-fit says fit: true for {job_id}: run it in the Simple scrum lane "
+                             f"(B set {job_id} lane=simple first; a Promotion then sets lane=fast)")  # job 2511 ran fast
         if given.get("lane") == "standard" and not job.get("lane") and fast_sized_spec(d):
             print(FAST_SIZED_MSG)  # job 2502: a refusal left the lane unset, so the job ran as standard
             given["lane"] = "fast"
@@ -10694,6 +12341,23 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             pass
     if job["stage"] != was and job["stage"] in ("done", "needs-human"):
         play(sound(job["stage"]))
+    if job["stage"] != was and job["stage"] == "done" and job.get("lane") == "edit":
+        sweep_video_disk(root, d)
+
+
+def sweep_video_disk(root, job_dir):
+    """Start the project's motion/video/free_disk.py sweep, if it has one, after an edit job is done. Detached, with
+    output in <job dir>/free-disk.log, so a slow ssh or a failure never holds or fails the done write."""
+    script = Path(root).resolve().parent / "motion" / "video" / "free_disk.py"
+    if not script.is_file():
+        return
+    try:
+        job_dir.mkdir(parents=True, exist_ok=True)
+        with open(job_dir / "free-disk.log", "a") as log:
+            subprocess.Popen(["python3", str(script), "sweep"], stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError:
+        pass
 
 
 def questions_log(root, entry):
@@ -10724,9 +12388,43 @@ def is_guard_ask(reason) -> bool:
     return reason.startswith(GUARD_ASK_PREFIXES) or GUARD_ASK_WRONG_BRANCH in reason[:80]
 
 
-def park(root, job, question, parsed, title, recommend=None, auto=False):
+PENDING_SEND_FILE = "pending-send.json"  # jobs/<id>/: the sends a For later task job asks Trevor to approve
+
+
+def awaits_send_approval(root, job: dict, options: list) -> bool:
+    """True when `job` is a task lane job whose feature.md header says `For later: yes` and `options` offers
+    `approve <its id>`: its Approve is Trevor's send approval, so only Trevor may pick it (job 3143)."""
+    command = f"approve {job.get('id')}"
+    return any(isinstance(o, dict) and o.get("command") == command for o in options) and job_lane(root, job) == "task" \
+        and header_value(Path(root) / "jobs" / str(job.get("id")) / "feature.md", "For later", ("yes",)) == "yes"
+
+
+def valid_sends(sends) -> bool:
+    """True for a non-empty list of objects that each hold a non-blank `recipient` and `message` string."""
+    return isinstance(sends, list) and bool(sends) and all(
+        isinstance(s, dict) and all(isinstance(s.get(k), str) and s[k].strip() for k in ("recipient", "message"))
+        for s in sends)
+
+
+def pending_sends(root, job_id):
+    """jobs/<id>/pending-send.json as its list, None when there is no such file, SystemExit when it is malformed."""
+    try:
+        sends = json.loads((Path(root) / "jobs" / job_id / PENDING_SEND_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        sends = None
+    if not valid_sends(sends):
+        raise SystemExit(f"{PENDING_SEND_FILE} must be a readable JSON list of one or more objects with a non-blank "
+                         '"recipient" and "message" string; fix it and ask again')
+    return sends
+
+
+def park(root, job, question, parsed, title, recommend=None, auto=False, runlog=None, sends=None):
     """The needs-human field update and questions.log line of cmd_ask. Caller holds the board lock and plays the sound.
-    auto: the scrum answers it itself (claude_batch's Terminal batch), so the line carries "auto": true."""
+    auto: the scrum answers it itself (claude_batch's Terminal batch), so the line carries "auto": true.
+    runlog: the run log the stop names (park_spent), so the line carries "runlog" for process_health's sign-out check.
+    sends: a For later job's pending_sends snapshot, kept on the line for approve-sends."""
     if job.get("reason") != question:
         job.pop("outcome", None)  # a new blocker: the last run's outcome no longer applies
     job.update(stage="needs-human", reason=question, question=question, options=parsed, stopTitle=title,
@@ -10740,6 +12438,10 @@ def park(root, job, question, parsed, title, recommend=None, auto=False):
              "kind": "bigboy" if question.startswith(("bigboy review: main not updated", BLOCKED)) else "ask"}
     if auto or is_guard_ask(question):
         entry["auto"] = True  # the scrum resumes or answers it itself: no stop for process_health
+    if runlog:
+        entry["runlog"] = runlog
+    if sends:
+        entry["sends"] = sends
     if recommend:
         job["recommend"] = entry["recommend"] = recommend
     else:
@@ -10780,6 +12482,33 @@ def main_head(root, job=None, fetch=False):
         return ""
 
 
+def _owned_dev_drift(root, job_id):
+    """Why a DATABASE_CHANGE ask is refused (billmeez jobs 704, 768): every migration folder dev holds that the job lacks
+    belongs to an open job, so wait-on or accept-drift settles it. None asks as before: a folder with no owner, an empty
+    list, a failed dev-orphans run, an owner that is the job's parent (wait-on refuses it) or, when every owner waits on
+    this job, folders drift-accepted.md already lists (the stop left is something else)."""
+    try:
+        orphans = cmd_dev_orphans(root, job_id)
+        if not all(o["job"] for o in orphans):  # an empty list passes here and is caught by the all() below
+            return None
+        others = list(dict.fromkeys(o["job"] for o in orphans if not o["waits_on_me"]))
+        if others:
+            if worktree_job(root, job_id).get("parent") in others:
+                return None
+            return ("dev only differs by open jobs' migrations: do not ask. Run "
+                    f'`B wait-on {job_id} {" ".join(others)} --then "approve {job_id}"`')
+        accepted = Path(root) / "jobs" / job_id / "drift-accepted.md"
+        listed = {l.split()[0] for l in accepted.read_text(errors="replace").splitlines() if l.strip()} \
+            if accepted.exists() else set()
+        if all(o["folder"] in listed for o in orphans):
+            return None
+        lines = "; ".join(f'{o["folder"]} {o["job"]}' for o in orphans)
+        return (f"every job owning dev's extra migrations waits on this one: do not ask. Append `{lines}` (one per line) "
+                f"to jobs/{job_id}/drift-accepted.md and re-run Migrate with accept-drift (lanes/migrate.md dev waits on me)")
+    except (SystemExit, ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
 def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title):
     """Park the job at needs-human with a closed question: options are 2-3 "label=command" strings, keyed a, b, c in
     order. recommend is an optional (key, why) naming the option the agent advises. Returns the stored option dicts.
@@ -10803,7 +12532,7 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             raise SystemExit(f"bad option {raw!r}; expected label=command")
         if not ASK_COMMAND_RE.fullmatch(command):
             raise SystemExit(f"bad option command {command!r}; allowed: approve <id>, rework <id> \"<text>\", "
-                             "followup <id> \"<fix>\", abort <id> [--requeue|--cascade], resume <id>, lilguy <id>, apply <id>, datafix <id>, shell: <command>")
+                             "followup <id> \"<fix>\", abort <id> [--requeue|--cascade], resume <id>, simple <id>, apply <id>, datafix <id>, shell: <command>")
         parsed.append({"key": key, "label": label, "command": command})
     if recommend is not None:
         rkey, why = recommend[0].strip(), clean(recommend[1])
@@ -10815,6 +12544,8 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
     if title == "DATABASE_CHANGE" and _behind_main_prisma(root, job_id):
         raise SystemExit("this job is behind main with a prisma diff: do not ask. Append `Auto-rework: behind main` to "
                          "rework.md, merge origin/<default> per Conflicts sub-steps 1-4, go to the Check gate (no `B ask`)")
+    if title == "DATABASE_CHANGE" and (why := _owned_dev_drift(root, job_id)):
+        raise SystemExit(why)
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
         if title == "EDIT_APPROVE" and job.get("lane") == "edit":  # job 2581: Trevor needs a page, a View app or a picture to judge from
@@ -10840,7 +12571,7 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
                 reason = f"{STALL}{wait}"
                 for k in ("question", "options", "recommend", "stopTitle", "outcome"):
                     job.pop(k, None)
-                job.update(stalled=True, reason=reason, updatedAt=now(), **({"loadSolo": 1} if solo else {"loadWaits": waits + 1}))
+                job.update(stalled=True, reason=reason, updatedAt=now(), **({"loadSolo": 1, "soloSince": now()} if solo else {"loadWaits": waits + 1}))
                 questions_log(root, {"date": now(), "project": Path(root).resolve().parent.name, "job": job_id,
                                      "question": question, "reason": reason, "kind": "stall", "auto": True})
                 return {"stalled": True}
@@ -10900,16 +12631,31 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             if billing and alert:
                 play(sound("needs-human"))
             return {"stalled": True}
-        park(root, job, question, parsed, title, recommend)
+        sends = pending_sends(root, job_id) if awaits_send_approval(root, job, parsed) else None
+        park(root, job, question, parsed, title, recommend, sends=sends)
     if was != "needs-human":
         play(sound("needs-human"))
     return parsed
 
 
+def _waits_on(jobs: list, start: str, target: str) -> bool:
+    """True when following depends_on from job `start` (itself included), directly or through other jobs, reaches
+    `target`. A loop that never reaches it ends the walk."""
+    seen, todo = set(), [start]
+    while todo:
+        i = todo.pop()
+        if i == target:
+            return True
+        if i not in seen:
+            seen.add(i)
+            todo += next((j.get("depends_on") or [] for j in jobs if j["id"] == i), [])
+    return False
+
+
 def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
     """Park a builder-blocked job at stage waiting on other jobs on this board (SKILL.md New job step 5), so
     wake_waiting restarts it once all have merged. blocker is a full id or a number matching one id's NNN- start, or a
-    list of them (lanes/merge.md Migrate step 2): every blocker passes every check before anything changes.
+    list of them (lanes/migrate.md Migrate step 2): every blocker passes every check before anything changes.
     then="approve <job_id>" keeps the worktree and records it as `wake`: wake_waiting then
     parks the job at needs-human with Try again, and serve.py spawns approve. Appends `<epoch> <blocker>` to
     dep-waits.txt and a `depends_on:<blocker>` queue gate per blocker, for timing.md. Returns waiting_on as the id
@@ -10922,6 +12668,8 @@ def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
         raise SystemExit("wait-on needs at least one blocker")
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
+        if then and not job.get("worktree"):  # its Try again is `approve`, which commands.md refuses without a worktree
+            raise SystemExit(f"job {job_id} has no worktree, so --then \"approve {job_id}\" could never run; wait without --then")
         ids = [j["id"] for j in board["jobs"]]
         dep_ids = []
         for b in blockers:
@@ -10933,16 +12681,10 @@ def cmd_wait_on(root, job_id, blocker, then=None) -> dict:
                 raise SystemExit(f"job {job_id} cannot wait on itself")
             if dep["id"] == job.get("parent"):
                 raise SystemExit(f"job {job_id} cannot wait on its parent {dep['id']}; the parent waits on its children")
-            if dep["stage"] in ("done", "aborted"):
+            if dep["stage"] == "done" or dep["stage"] == "aborted" and requeued_dep(root, dep) is None:
                 raise SystemExit(f"blocker {dep['id']} is {dep['stage']}; there is nothing to wait for")
-            seen, todo = set(), [dep["id"]]
-            while todo:  # follow depends_on from the blocker: reaching job_id would leave the whole cycle waiting for good
-                i = todo.pop()
-                if i == job_id:
-                    raise SystemExit(f"blocker {dep['id']} already waits on {job_id}")
-                if i not in seen:
-                    seen.add(i)
-                    todo += next((j.get("depends_on") or [] for j in board["jobs"] if j["id"] == i), [])
+            if _waits_on(board["jobs"], dep["id"], job_id):  # reaching job_id would leave the whole cycle waiting for good
+                raise SystemExit(f"blocker {dep['id']} already waits on {job_id}")
             if dep["id"] not in dep_ids:
                 dep_ids.append(dep["id"])
         job.update(stage="waiting", depends_on=dep_ids, reason=f"waiting on {', '.join(dep_ids)}", updatedAt=now(),
@@ -11022,10 +12764,32 @@ def branch_paths(wt, job_id):
     return r.stdout.splitlines() if r.returncode == 0 else None
 
 
+def _on_ref(wt, ref, path):
+    """True when `<ref>:<path>` exists in the repo at wt (`git cat-file -e`), False when the ref resolves but lacks the
+    path, None on any git failure (no repo, an unknown ref, a ref starting `-`, a timeout)."""
+    if not ref or str(ref).startswith("-"):
+        return None
+    try:
+        r = subprocess.run(["git", "-C", str(wt), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            return None
+        r = subprocess.run(["git", "-C", str(wt), "cat-file", "-e", f"{ref}:{path}"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.returncode == 0
+
+
 def cmd_dev_orphans(root, job_id) -> list:
-    """[{"folder", "job"}] for each migration folder dev holds that the job's worktree lacks (parsed from `prisma
-    migrate status`), job being the one board job not done or aborted whose branch tree has a path containing
-    `/<folder>/`, else None. Raises SystemExit (main prints [] and exits 1) when status fails or is unrecognisable."""
+    """[{"folder", "job", "gone", "down", "waits_on_me"}] for each migration folder dev holds that the job's worktree lacks (parsed from
+    `prisma migrate status`), job being the one board job not done or aborted whose branch tree has a path containing
+    `/<folder>/`, else None. With job None, gone is the first aborted job whose branch tree has that path, whose
+    jobs/<gone>/ folder exists with neither migrated.md nor prod-migrate-started.md (Merge writes the latter before the
+    prod migrate, so a missing migrated.md alone is no proof it never reached prod) and whose base lacks prisma/migrations/<folder>/
+    migration.sql; down is `scrum/<gone>:prisma/migrations/<folder>/down.sql` when that branch has it. A git failure
+    reading a gone job's tree or base leaves both None. Raises SystemExit (main prints [] and exits 1) when status fails
+    or is unrecognisable. waits_on_me is True when job is set and _waits_on(job, job_id) holds (the cmd_wait_on circle)."""
     job = worktree_job(root, job_id)
     text = migrate_status_text(job["worktree"])
     if text is not None and DEV_ORPHANS_PROBE not in text:
@@ -11038,20 +12802,144 @@ def cmd_dev_orphans(root, job_id) -> list:
         raise SystemExit("prisma migrate status gave no recognisable output")
     if not folders and any(h in text for h in MISSING_LOCALLY):
         raise SystemExit("prisma migrate status listed dev-only migrations but no folder name could be read")
-    open_ids = [j["id"] for j in read_board(root)["jobs"] if j["stage"] not in ("done", "aborted") and j["id"] != job_id]
+    jobs = read_board(root)["jobs"]
+    open_ids = [j["id"] for j in jobs if j["stage"] not in ("done", "aborted") and j["id"] != job_id]
+    aborted = [j for j in jobs if j["stage"] == "aborted" and j["id"] != job_id]
     trees, out = {}, []
+
+    def tree(i):
+        if i not in trees:
+            trees[i] = branch_paths(job["worktree"], i)
+            if trees[i] is None:
+                print(f"dev-orphans: cannot list branch scrum/{i}", file=sys.stderr)
+        return trees[i] or []
     for f in folders:
-        owner = None
-        for i in open_ids:
-            if i not in trees:
-                trees[i] = branch_paths(job["worktree"], i)
-                if trees[i] is None:
-                    print(f"dev-orphans: cannot list branch scrum/{i}", file=sys.stderr)
-            if any(f"/{f}/" in "/" + p for p in trees[i] or []):
-                owner = i
+        owner = next((i for i in open_ids if any(f"/{f}/" in "/" + p for p in tree(i))), None)
+        gone = down = None
+        for j in aborted if owner is None else []:
+            i = j["id"]
+            jd = Path(root) / "jobs" / i
+            if not any(f"/{f}/" in "/" + p for p in tree(i)) or not jd.is_dir() \
+                    or (jd / "migrated.md").exists() or (jd / "prod-migrate-started.md").exists():
+                continue
+            on_base = _on_ref(job["worktree"], j.get("base"), f"prisma/migrations/{f}/migration.sql")
+            if on_base is None:
+                print(f"dev-orphans: cannot read base of {i}", file=sys.stderr)
                 break
-        out.append({"folder": f, "job": owner})
+            if on_base:
+                continue
+            gone = i
+            if f"prisma/migrations/{f}/down.sql" in tree(i):
+                down = f"scrum/{i}:prisma/migrations/{f}/down.sql"
+            break
+        out.append({"folder": f, "job": owner, "gone": gone, "down": down,
+                    "waits_on_me": owner is not None and _waits_on(jobs, owner, job_id)})
     return out
+
+
+def dev_migration_state(wt, folders, timeout=120) -> str:
+    """"free" when the dev _prisma_migrations table holds none of folders, "held" when it holds one, "unreadable" when it
+    cannot be asked. One read-only DO block through `prisma db execute` with the env migrate_status_text uses."""
+    if not all(re.fullmatch(r"[\w-]+", f) for f in folders):
+        return "unreadable"
+    names = ", ".join(f"'{f}'" for f in folders)
+    sql = ('DO $$ BEGIN IF EXISTS (SELECT 1 FROM "_prisma_migrations" WHERE migration_name IN (' + names + ')) '
+           "THEN RAISE EXCEPTION 'scrum_migration_held'; END IF; END $$;\n")
+    env = ["npx", "dotenv", "-e", ".env.local", "--"] if (Path(wt) / ".env.local").exists() else []
+    try:
+        r = subprocess.run(env + ["npx", "prisma", "db", "execute", "--stdin", "--schema", "prisma/schema.prisma"],
+                           cwd=wt, input=sql, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return "unreadable"
+    if r.returncode == 0:
+        return "free"
+    return "held" if "scrum_migration_held" in (r.stdout or "") + (r.stderr or "") else "unreadable"
+
+
+# prod-migrate-started.md is not one: Migrate step 1 writes it before prod is touched; dev, migrated first, holds an applied folder
+APPLIED_MARKERS = ("migrated.md", "dev-migrated.md")
+
+
+def cmd_migration_order(root, job_id, fix=False) -> dict:
+    """{"ok": true} when every prisma/migrations folder the branch adds sorts after the newest one on the base branch at
+    origin (fetched first), else {"ok": false, "why", "stale", "newest"} (jobs 703, 1059, 1760). With fix, the stale
+    folders, and any added one a rename would otherwise jump past, take the next free timestamps with git mv, the files
+    the branch changed take the new names, and it is committed: {"ok": true, "renamed": {old: new}}. It never renames a
+    folder that may be applied: an APPLIED_MARKERS file in the job folder, or dev holding it or being unreadable."""
+    job = worktree_job(root, job_id)
+    wt = Path(job["worktree"])
+
+    def fail(why, **more):
+        return {"ok": False, "why": why, **more}
+
+    def names(*args):
+        return [p for p in _git(wt, *args).decode(errors="replace").split("\0") if p]
+
+    try:
+        if not names("ls-files", "-z", "--", "prisma/migrations"):
+            return {"ok": True}
+        ref = job["base"]
+        if not ref.startswith("origin/"):
+            branch = base_branch(root)
+            ref = f"origin/{branch}" if branch else default_head(wt)[0]
+        if not ref.startswith("origin/"):
+            return fail("no base branch at origin to compare with")
+        try:
+            _git(wt, "fetch", "-q", "origin")
+        except (ValueError, subprocess.SubprocessError) as e:
+            return fail(f"git fetch origin failed: {e}")
+        on_base = {p.split("/")[2] for p in names("ls-tree", "-d", "-z", "--name-only", ref, "--", "prisma/migrations/")}
+        added = sorted({p.split("/")[2] for p in names("diff", "--diff-filter=A", "--name-only", "-z", f"{ref}...HEAD",
+                                                      "--", "prisma/migrations")
+                        if re.fullmatch(r"prisma/migrations/[^/]+/migration\.sql", p)} - on_base)
+        newest = max(on_base, default="")
+        stale = [f for f in added if f <= newest]
+        if not stale:
+            return {"ok": True}
+        found = {"stale": stale, "newest": newest}
+        why = f"{', '.join(stale)} does not sort after {newest} on {ref}"
+        if not fix:
+            return fail(why, **found)
+        marker = next((m for m in APPLIED_MARKERS if (Path(root) / "jobs" / job_id / m).exists()), None)
+        if marker:
+            return fail(f"{why}; not renamed: {marker} says it may be applied", **found)
+        renamed, prev = {}, newest
+        for f in added:
+            if f > prev:
+                prev = f
+                continue
+            now_at = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+            after = datetime.strptime(prev[:14], "%Y%m%d%H%M%S") + timedelta(seconds=1)
+            prev = renamed[f] = max(now_at, after).strftime("%Y%m%d%H%M%S") + f[14:]
+        state = dev_migration_state(wt, list(renamed))
+        if state != "free":
+            held = "the dev database holds it" if state == "held" else "cannot read the dev _prisma_migrations table"
+            return fail(f"{why}; not renamed: {held}", **found)
+        if _git(wt, "status", "--porcelain", "--untracked-files=no").strip():
+            return fail(f"{why}; not renamed: the worktree has uncommitted changes", **found)
+        changed = names("diff", "--name-only", "-z", "--diff-filter=d", f"{ref}...HEAD")
+        for old, new in renamed.items():
+            _git(wt, "mv", "--", f"prisma/migrations/{old}", f"prisma/migrations/{new}")
+        pattern = re.compile("|".join(map(re.escape, renamed)).encode())
+        touched = []
+        for path in changed:
+            parts = path.split("/")
+            if parts[:2] == ["prisma", "migrations"] and len(parts) > 3 and parts[2] in renamed:
+                parts[2] = renamed[parts[2]]
+            file = wt.joinpath(*parts)
+            if file.is_symlink() or not file.is_file():
+                continue
+            data = file.read_bytes()
+            out = pattern.sub(lambda m: renamed[m[0].decode()].encode(), data)
+            if out != data:
+                file.write_bytes(out)
+                touched.append("/".join(parts))
+        if touched:
+            _git(wt, "add", "--", *touched)
+        _git(wt, "commit", "-q", "-m", f"Rename migration folders to sort after {ref}")
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        return fail(str(e))
+    return {"ok": True, "renamed": renamed}
 
 
 def cmd_wait_until(root, job_id, when) -> dict:
@@ -11077,8 +12965,8 @@ STRAY_FRESH_S = 30 * 60  # an edit on main touched within this long may still be
 def cmd_main_heal(root, job_id) -> int:
     """Merge guard (job 2758): the main checkout (parent of root) holds uncommitted edits to tracked files. None listed:
     print CLEAN. Any listed file modified within STRAY_FRESH_S: print WAIT <file> and change nothing (a deleted file has no
-    mtime and counts as stale). Otherwise save `git diff --binary` of them as attachments/stray-<YYYYMMDD-HHMM>-<id>.patch,
-    check it reverses, `git checkout --` the files, check it applies to the clean tree, and add a --top lilguy backlog
+    mtime and counts as stale). Otherwise save `git diff --binary` of them as attachments/stray-<YYYYMMDD-HHMM>-<id>.patch (`-2`, `-3` … when that name is taken),
+    check it reverses, `git checkout --` the files, check it applies to the clean tree, and add a --top simple backlog
     item that applies the patch; print HEALED <patch> <item id>. A failing check restores the tree and deletes the patch:
     print FAIL <why>, return 1. The job's worktree is never touched."""
     check_id(job_id)
@@ -11113,14 +13001,24 @@ def cmd_main_heal(root, job_id) -> int:
         if fresh:
             print(f"WAIT {f}")
             return 0
-    name = f"stray-{datetime.now().strftime('%Y%m%d-%H%M')}-{job_id}.patch"
-    patch = Path(root) / "attachments" / name
-    patch.parent.mkdir(parents=True, exist_ok=True)
+    stamp = f"stray-{datetime.now().strftime('%Y%m%d-%H%M')}-{job_id}"
     d = git("diff", "--binary", "HEAD", "--", *files)
     if d.returncode or not d.stdout:
         print(f"FAIL git diff gave no patch: {err(d)}")
         return 1
-    patch.write_bytes(d.stdout)
+    (Path(root) / "attachments").mkdir(parents=True, exist_ok=True)
+    for n in range(1, 1000):  # exclusive creation: a heal in the same minute never overwrites an earlier patch
+        name = f"{stamp}.patch" if n == 1 else f"{stamp}-{n}.patch"
+        patch = Path(root) / "attachments" / name
+        try:
+            with open(patch, "xb") as f:
+                f.write(d.stdout)
+            break
+        except FileExistsError:
+            continue
+    else:
+        print("FAIL no free patch name")
+        return 1
     cleaned = False
 
     def fail(why):
@@ -11142,7 +13040,7 @@ def cmd_main_heal(root, job_id) -> int:
     r = git("apply", "--check", str(patch))
     if r.returncode:
         return fail(f"patch does not apply to the clean tree: {err(r)}")
-    item = (f"Lane: lilguy — mechanical. Complex: no. git apply scrum/attachments/{name}: another chat's uncommitted "
+    item = (f"Lane: simple — mechanical. Complex: no. git apply scrum/attachments/{name}: another chat's uncommitted "
             f"edit to {', '.join(files)}, saved by job {job_id}'s merge guard; land it as is (a conflict: rework the patch "
             f"onto main).")
     try:
@@ -11165,9 +13063,49 @@ def parked_waiting(job) -> bool:
                 and not job.get("paused") and (job.get("depends_on") or at) and not (at and time.time() < at))
 
 
+def moved_to(dep):
+    """The folder of a job newjob.md 3b aborted with `moved to <folder> backlog`, else None."""
+    m = CLOUD_MOVED.fullmatch(str((dep or {}).get("reason") or ""))
+    return m[1] if m else None
+
+
+def move_after(root, job_id, dep, folder, deps=None) -> bool:
+    """A waiting job whose blocker `dep` newjob.md 3b moved to registered repo `folder`: file its feature.md first in that
+    repo's backlog with ` (moved from <job_id>)` and a `{needs #<id>}` for every blocker in `deps` (default `[dep]`) that
+    is not done here: each must be a job moved to `folder` whose own open item (`(moved from <blocker>)`) that backlog
+    holds (a claimed one still blocks). Then abort the job here as `moved to <folder> backlog` so its own waiters follow.
+    False (nothing filed or aborted here, today's ask stands) when the folder is not registered, the job has no
+    feature.md, any blocker is unmapped (still running here, moved elsewhere or not found there), or the add or abort fails."""
+    try:
+        dest = add_target(root, folder)
+        if dest is None or Path(dest).resolve() == Path(root).resolve():
+            return False
+        text = " ".join((Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace").split())
+        if not text:
+            return False
+        jobs = {j["id"]: j for j in read_board(root)["jobs"]}
+        backlog = read_backlog(dest)[1]
+        tags = []
+        for d in dict.fromkeys(deps or [dep]):
+            if (jobs.get(d) or {}).get("stage") == "done":
+                continue
+            items = [i for i in backlog if i["id"] and i["text"].endswith(f"(moved from {d})")]
+            if moved_to(jobs.get(d)) != folder or not items:
+                return False
+            tags.append(next((i["id"] for i in items if not i["done"]), items[-1]["id"]))
+        needs = "".join(f" {{needs #{t}}}" for t in tags)
+        cmd_backlog_add(dest, [f"{text} (moved from {job_id}){needs}"], top=True, unless_open=f"(moved from {job_id})")
+        cmd_abort(root, job_id, False, f"moved to {folder} backlog")
+        return True
+    except (OSError, ValueError, SystemExit) as e:
+        print(f"wake_waiting: {job_id}: move to {folder} failed: {e}", file=sys.stderr)
+        return False
+
+
 def wake_waiting(root, room=None, hold=None) -> dict:
-    """Claim (stage -> spec) up to room (None = no cap) parentless waiting jobs whose depends_on are all done; park one
-    whose dependency was aborted or is gone with cmd_ask. A BigBoy/Run-all child is left to cmd_ready. A `wake` job
+    """Claim (stage -> spec) up to room (None = no cap) parentless waiting jobs whose depends_on are all done; drop a
+    dependency that was aborted or is gone (reason and jobs/<id>/dependency.log name it; the job goes on); a job whose blocker
+    moved to a registered repo's backlog is filed there and aborted instead (move_after), else asked. A BigBoy/Run-all child is left to cmd_ready. A `wake` job
     (cmd_wait_on then=, child or not) is never claimed into spec: it goes back to needs-human with Try again, counts
     against room and is listed under "retry" (only when any is). A job for which `hold(job)` is truthy (a sibling blocks
     the restart) is left as it is, waiting with its wake, outside room. Returns {"ready", "lost"[, "retry"]}."""
@@ -11178,15 +13116,45 @@ def wake_waiting(root, room=None, hold=None) -> dict:
         stage = {j["id"]: j["stage"] for j in board["jobs"]}
         by_id = {j["id"]: j for j in board["jobs"]}
         for j in filter(parked_waiting, board["jobs"]):
+            for n, d in enumerate(j.get("depends_on") or []):  # a requeued blocker: wait on the job that took its item
+                if (new := requeued_dep(root, by_id.get(d) or {})) and new in by_id and new not in j["depends_on"]:
+                    j["depends_on"][n] = new
             deps = j.get("depends_on") or []
-            gone = [d for d in deps if stage.get(d) in (None, "aborted") and not dep_met(by_id.get(d))]
+            gone = [d for d in deps if stage.get(d) in (None, "aborted") and not dep_met(by_id.get(d))
+                    and requeued_dep(root, by_id.get(d) or {}) is None]
+            pending = [d for d in deps if stage.get(d) == "aborted" and requeued_dep(root, by_id[d]) is not None]
+            if pending:
+                continue  # its request is on the backlog again: wait for the job that runs it
+            dropped = [d for d in gone if not moved_to(by_id.get(d))]  # removed for good: nobody needs to answer for it
+            note = f"dropped {', '.join(dropped)} from depends_on: aborted or removed, so this job no longer waits on it"
+            deps = [d for d in deps if d not in dropped]
+            gone = [d for d in gone if d not in dropped]
+
+            def apply_drop(j=j, deps=deps, dropped=dropped, note=note):
+                j["depends_on"] = deps
+                j["reason"] = note
+                try:  # a line in the job's own folder so Trevor can undo it
+                    (Path(root) / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+                    with open(Path(root) / "jobs" / j["id"] / "dependency.log", "a") as f:
+                        f.write(f"{now()} {note}\n")
+                except OSError as e:
+                    print(f"wake_waiting: {j['id']}: dependency.log: {e}", file=sys.stderr)
+
+            # with nothing left to wait on, the drop waits for the claim: a held or over-room job keeps its depends_on so a later tick sees it
+            if dropped and (deps or j.get("wake_at") or gone):
+                apply_drop()
             if gone:
-                lost[j["id"]] = (gone[0], j.pop("wake", None))
-            elif all(stage[d] == "done" for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
+                dep = next((d for d in gone if moved_to(by_id.get(d))), gone[0])  # any moved blocker, not only the first gone
+                lost[j["id"]] = (dep, j.pop("wake", None), moved_to(by_id.get(dep)), list(deps))
+            elif all(dep_met(by_id.get(d)) for d in deps) and (room is None or len(ready) + len(retry) < room):  # rest wait a tick
                 if hold and hold(j):  # inside the lock: hold must not re-read board.json
                     continue
+                if dropped and j.get("depends_on") != deps:
+                    apply_drop()
                 if j.get("wake"):  # no sound: serve.py spawns the retry right away, the card only covers a dead session
-                    q = f"retry: {deps[0] if deps else 'the limit'} is {'done' if deps else 'reset'}, so this job tries again."
+                    q = (f"retry: {deps[0]} is done, so this job tries again." if deps else
+                         f"retry: {', '.join(dropped)} was aborted or removed, so this job tries again." if dropped else
+                         "retry: the limit is reset, so this job tries again.")
                     j.update(stage="needs-human", question=q, reason=q, stopTitle="DEPENDENCY", updatedAt=now(), options=[
                         {"key": "a", "label": "Try again", "command": f"approve {j['id']}"},
                         {"key": "b", "label": "Remove this job", "command": f"abort {j['id']} --cascade"}])
@@ -11195,21 +13163,186 @@ def wake_waiting(root, room=None, hold=None) -> dict:
                     j.pop("recommend", None)
                     retry.append(j["id"])
                 else:
-                    j.update(stage="spec", reason=None, updatedAt=now())
+                    j.update(stage="spec", reason=j["reason"] if dropped else None, updatedAt=now())
                     ready.append(j["id"])
                 j["started_by"] = "wake"  # serve.py's cool-down refusal lets a woken start through
-    for job_id, (dep, wake) in lost.items():
+    for job_id, (dep, wake, folder, all_deps) in lost.items():
         try:  # one refused ask (the job was aborted meanwhile) must not hide the claimed ready jobs from the caller
-            if wake:
-                cmd_ask(root, job_id, f"retry: {dep} was aborted or removed, so this job no longer waits on it.",
-                        [f"Try again=approve {job_id}", f"Remove this job=abort {job_id} --cascade"], title="DEPENDENCY")
-            else:
-                cmd_ask(root, job_id, f"blocked: {dep} was aborted or removed, so this job has nothing to wait for.",
+            if folder and move_after(root, job_id, dep, folder, all_deps):
+                continue  # filed in that repo's backlog and aborted here: its own waiters follow next tick
+            if folder:  # newjob.md 3b moved the blocker to another repo's backlog: it never merges here
+                cmd_ask(root, job_id, f"blocked: {dep} moved to the {folder} backlog, so it will never merge here and this job "
+                        f"has nothing to wait for. If this change belongs in {folder} too, move it there.",
                         [f"Put back on the backlog=abort {job_id} --requeue", f"Remove this job=abort {job_id} --cascade"],
                         title="DEPENDENCY")
         except SystemExit as e:
             print(f"wake_waiting: {job_id}: {e}", file=sys.stderr)
     return {"ready": ready, "lost": list(lost), **({"retry": retry} if retry else {})}
+
+
+APPROVAL_FILE = "approval.json"  # jobs/<id>/approval.json, never feature.md: job text alone grants no send approval
+
+
+DRAFT_ID_RE = re.compile(r"[0-9a-f]{16}")  # message_helper.py DRAFT_ID; also keeps a path out of the drafts folder
+DRAFT_TTL_S = 3600  # message_helper.py DRAFT_TTL_S: it never sends an older draft
+NEED_DRAFT = ("approved_by_trevor takes only Message Helper's own draft: ask Message Helper for a draft "
+              "(message_draft), read it to him and pass its id as draft_id")
+
+
+def drafts_dir():
+    """Where message_helper.py keeps its drafts: $MESSAGE_HELPER_DRAFTS, else ~/.claude/message-helper-drafts."""
+    return Path(os.environ.get("MESSAGE_HELPER_DRAFTS") or Path.home() / ".claude" / "message-helper-drafts")
+
+
+def read_draft(draft_id):
+    """(the Message Helper draft record, "") or (None, why it cannot be read)."""
+    if not isinstance(draft_id, str) or not DRAFT_ID_RE.fullmatch(draft_id):
+        return None, "draft_id must be 16 lowercase hex characters"
+    try:
+        record = json.loads((drafts_dir() / f"{draft_id}.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "there is no draft with that id"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, "the draft file is unreadable"
+    if not isinstance(record, dict) or not all(isinstance(record.get(k), str) for k in ("person", "channel", "text")) \
+            or not isinstance(record.get("created"), (int, float)):
+        return None, "the draft file is unreadable"
+    return record, ""
+
+
+def draft_check(draft_id, person, channel, message):
+    """(draft record, "") when Message Helper's draft draft_id is unsent, under an hour old and holds exactly this
+    person, channel and message; else (None, the reason)."""
+    record, why = read_draft(draft_id)
+    if record is None:
+        return None, why
+    if record.get("sent") is not None:
+        return None, "that draft was already sent or replaced"
+    if not 0 <= time.time() - record["created"] < DRAFT_TTL_S:
+        return None, f"that draft is over {DRAFT_TTL_S // 60} minutes old"
+    if person != record["person"]:
+        return None, "person differs from the draft's"
+    if channel != record["channel"]:
+        return None, "channel differs from the draft's"
+    if _same_words(message) != _same_words(record["text"]):
+        return None, "message differs from the draft's words"
+    return record, ""
+
+
+def approval_record(raw):
+    """scrum_add's approved_by_trevor as the approval.json dict, or SystemExit with a plain error (job 2983). Only a
+    Message Helper draft counts, so a chat can never approve words it wrote itself (messageManager 483 and 487)."""
+    if not isinstance(raw, dict):
+        raise SystemExit(f"approved_by_trevor must be an object with draft_id, person, channel and message. {NEED_DRAFT}")
+    for key in ("draft_id", "person", "channel", "message"):
+        if not isinstance(raw.get(key), str) or not raw[key].strip():
+            raise SystemExit(f"approved_by_trevor.{key} must be a non-blank string. {NEED_DRAFT}")
+    record, why = draft_check(raw["draft_id"], raw["person"], raw["channel"], raw["message"])
+    if record is None:
+        raise SystemExit(f"approved_by_trevor refused: {why}. {NEED_DRAFT}")
+    return {"draft_id": raw["draft_id"], "person": record["person"], "channel": record["channel"],
+            "message": record["text"], "approved_by": "trevor", "at": now()}
+
+
+def _same_words(text):
+    return " ".join(text.split())
+
+
+def cmd_approve_sends(root, job_id) -> dict:
+    """Write approval.json from the sends on the job's latest ask with options (the pending_sends snapshot), for the
+    approve of a For later task job (job 3143). Records nothing when that ask is not Trevor's to approve."""
+    def nothing(why):
+        return {"recorded": 0, "reason": why}
+
+    with locked_board(root) as board:
+        job = next((j for j in board["jobs"] if j["id"] == job_id), None)
+        if job is None:
+            return nothing(f"no job {job_id!r} on the board")
+        ask, auto_picked = None, False
+        for q in _json_lines(Path(root) / "questions.log"):
+            if q.get("job") != job_id:
+                continue
+            if q.get("options"):
+                ask, auto_picked = q, False
+            elif "pick" in q and (q.get("by") == "auto-answer" or q.get("auto") is True):
+                auto_picked = True
+        if ask is None or not awaits_send_approval(root, job, ask["options"]):
+            return nothing("the job's latest question is not a For later task job's approval")
+        sends = ask.get("sends")
+        if not valid_sends(sends):
+            return nothing("the job's latest question holds no sends")
+        if auto_picked:
+            return nothing("the approval was picked automatically, not by Trevor")
+        _write_json(Path(root) / "jobs" / job_id / APPROVAL_FILE,
+                    {"sends": sends, "approved_by": "trevor", "at": now()})
+    return {"recorded": len(sends), "reason": "recorded the sends the job asked about"}
+
+
+def cmd_approval_check(root, job_id, recipient, message):
+    """Whether jobs/<id>/approval.json approves sending this message to this recipient, and its Message Helper draft
+    still holds those words; never raises (job 2983). A yes carries what `message_helper send` needs. An approve-sends
+    file (a `sends` list, job 3143) names no draft: its yes is one entry holding both this recipient and message."""
+    if not isinstance(job_id, str) or not ID_RE.match(job_id):
+        return {"approved": False, "reason": f"bad job id {job_id!r}"}
+    try:
+        stored = json.loads((Path(root) / "jobs" / job_id / APPROVAL_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"approved": False, "reason": "no approval recorded for this job; ask Trevor"}
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {"approved": False, "reason": "approval.json is unreadable or not JSON; ask Trevor"}
+    if isinstance(stored, dict) and "sends" in stored:  # approve-sends' list: a For later job's asked words
+        if not valid_sends(stored["sends"]):
+            return {"approved": False, "reason": "approval.json's sends list is malformed; ask Trevor"}
+        pair = (_same_words(recipient or ""), _same_words(message or ""))
+        if any(pair == (_same_words(s["recipient"]), _same_words(s["message"])) for s in stored["sends"]):
+            return {"approved": True, "reason": "matches the approval"}
+        return {"approved": False, "reason": "no approved send has this recipient and message; ask Trevor"}
+    if not isinstance(stored, dict) or not stored.get("draft_id"):
+        return {"approved": False, "reason": "approval.json names no Message Helper draft; ask Trevor"}
+    if not all(isinstance(stored.get(k), str) and stored[k].strip() for k in ("person", "channel", "message")):
+        return {"approved": False, "reason": "approval.json has no person, channel and message; ask Trevor"}
+    if _same_words(recipient or "") != _same_words(stored["person"]):
+        return {"approved": False, "reason": "recipient differs from the approved one; ask Trevor"}
+    if _same_words(message or "") != _same_words(stored["message"]):
+        return {"approved": False, "reason": "message differs from the approved one; ask Trevor"}
+    record, why = draft_check(stored["draft_id"], stored["person"], stored["channel"], stored["message"])
+    if record is None:
+        return {"approved": False, "reason": f"{why}; draft it again and ask Trevor"}
+    return {"approved": True, "reason": "matches the approval", "draft_id": stored["draft_id"],
+            "person": record["person"], "channel": record["channel"], "message": record["text"]}
+
+
+def cmd_approval_audit(since):
+    """(exit code, lines) for every registered project's jobs/*/approval.json dated on or after `since` (YYYY-MM-DD):
+    1 with a line per job whose approval has no draft_id or differs from its draft file (sent or expired drafts still
+    count), 75 when there are none yet, else 0. An approve-sends file (a `sends` list) is left out. Reads only."""
+    checked, bad = 0, []
+    for name, repo in projects().items():
+        for path in sorted((repo / "scrum" / "jobs").glob(f"*/{APPROVAL_FILE}")):
+            job = f"{name} job {path.parent.name}"
+            try:
+                stored = json.loads(path.read_text(encoding="utf-8"))
+                at = datetime.fromisoformat(stored["at"]).astimezone().date().isoformat()  # his local day
+            except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+                bad.append(f"{job}: approval.json is unreadable or has no date")
+                continue
+            if at < since or "sends" in stored:  # approve-sends' list (job 3143) has no draft to compare
+                continue
+            checked += 1
+            if not stored.get("draft_id"):
+                bad.append(f"{job}: no draft_id")
+                continue
+            record, why = read_draft(stored["draft_id"])
+            if record is None:
+                bad.append(f"{job}: {why}")
+            elif stored.get("person") != record["person"] or stored.get("channel") != record["channel"] \
+                    or _same_words(str(stored.get("message") or "")) != _same_words(record["text"]):
+                bad.append(f"{job}: person, channel or message differ from draft {stored['draft_id']}")
+    if bad:
+        return 1, bad
+    if not checked:
+        return 75, [f"no send approvals since {since} yet"]
+    return 0, [f"{checked} send approvals since {since} hold Message Helper's own words"]
 
 
 def cmd_unblock_log(root, job_id):
@@ -11230,6 +13363,7 @@ def cmd_unblock_log(root, job_id):
 
 STUCK_KIND = "stuck"  # job 2761: the unblock kind of serve.py stuck_tick's pass on a stop auto-answer left open
 STUCK_QUESTION_MAX = 120  # characters of the stop's question quoted in the stuck backlog item
+STUCK_EVIDENCE_MAX = 600  # characters of the unblocker's verdict file (else stop.md) quoted in the stuck backlog item
 
 
 def _stuck_refusal(job, job_id, cmd):
@@ -11266,7 +13400,7 @@ def cmd_stuck_escalate(root, job_id):
     session that never started or ended with no verdict). Sets `stuck` and `stuckFiled` (serve.py stuck_tick files no
     second time) on the needs-human job (its question stays open) and adds one --top backlog
     item `Fix at its source: stop <TITLE> on job <id> parked as stuck (<question, first STUCK_QUESTION_MAX chars>); name
-    the repo files it changes` to the trevskills-scrum board (add_target; this board when none is registered), skipped
+    the repo files it changes. Project: <name>[. Evidence (<file>): <first STUCK_EVIDENCE_MAX chars of jobs/<id>/unblock-<unblocks>.md, else stop.md>]` to the trevskills-scrum board (add_target; this board when none is registered), skipped
     while an open item already holds `stop <TITLE> on job <id> parked as stuck`, so a rerun adds no second item.
     Refuses (SystemExit) a job not at needs-human or in the edit lane. Returns {"stuck": True, "added": [texts]}."""
     with locked_board(root) as board:
@@ -11278,8 +13412,18 @@ def cmd_stuck_escalate(root, job_id):
         title = job.get("stopTitle") or "UNTITLED"
         question = re.sub(r"[{}→]", " ", str(job.get("question") or job.get("reason") or ""))  # no backlog markers
         question = " ".join(question.split())[:STUCK_QUESTION_MAX].strip()
+        evidence = ""
+        for name in (f"unblock-{job.get('unblocks', 0)}.md", "stop.md"):  # job 2804: the stop's own evidence
+            try:
+                text = (Path(root) / "jobs" / job_id / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            evidence = " ".join(re.sub(r"[{}→]", " ", text[:STUCK_EVIDENCE_MAX]).split())
+            if evidence:
+                break
     key = f"stop {title} on job {job_id} parked as stuck"
-    item = f"Fix at its source: {key} ({question}); name the repo files it changes"
+    item = (f"Fix at its source: {key} ({question}); name the repo files it changes"
+            f". Project: {Path(root).resolve().parent.name}" + (f". Evidence ({name}): {evidence}" if evidence else ""))
     target = add_target(root, "trevskills-scrum") or Path(root)
     return {"stuck": True, "added": cmd_backlog_add(target, [item], top=True, unless_open=key)}
 
@@ -11296,6 +13440,7 @@ def cmd_answer(root, job_id, key, note=None, auto=False, by=None):
         if option is None:
             raise SystemExit(f"no option {key!r}; the question offers {', '.join(o['key'] for o in job['options'])}")
         entry = {"date": now(), "job": job_id, "pick": option["label"]}
+        check_item_length(note or "")
         if note := clean(note or "", ITEM_MAX):
             entry["note"] = note
         if auto:
@@ -11357,6 +13502,321 @@ def _rewrite_project_md(root, cmd, edit) -> bool:
     return True
 
 
+# --- {confirm: <question> | <safe choice> | <other>} tags (job 3087): a fact only Trevor can confirm later. Work goes on with
+# the safe (first) choice; confirm-scan raises one CONFIRM card per question, and confirm-answer fills every tagged place. ---
+CONFIRM_RE = re.compile(r"\{confirm:\s*([^{};]*)\}")
+CONFIRM_SCAN_RE = re.compile(r"(```.*?```|`[^`\n]*`)|\{confirm:\s*([^{};]*)\}", re.S)  # a code span quotes the syntax: no tag
+CONFIRM_TYPED = "Type my own answer"  # the typed-answer option; its answers entry is None, so a note must come with it
+CONFIRM_SAFE = "Keep the safe option"  # the safe option of a tag with no choices
+CONFIRM_Q_WORDS = 30  # words of the tag's question the ask keeps; the rest of the 40-word cap is the tail it adds
+CONFIRM_BATCH_MIN = 3  # job 3088: this many small questions (a safe choice named, a short question) share one card
+
+
+def confirm_key(question):
+    """The matching key of a tag's question: whitespace collapsed, lower-cased."""
+    return " ".join(str(question or "").split()).lower()
+
+
+def confirm_parts(body):
+    """(question, choices) of a tag's body: split on "|", each part's whitespace collapsed, empty choices dropped."""
+    parts = [" ".join(p.split()) for p in str(body or "").split("|")]
+    return parts[0], [p for p in parts[1:] if p]
+
+
+def confirm_tags(text):
+    """The {confirm:} tag bodies in text, skipping any inside a backtick code span or fence (documentation quoting it)."""
+    return [m[2] for m in CONFIRM_SCAN_RE.finditer(text) if m[2] is not None]
+
+
+def confirm_features(root, board):
+    """jobs/*/feature.md paths whose job is not done or aborted on board: a finished job's record is never a place."""
+    shut = {j["id"] for j in board.get("jobs", []) if j.get("stage") in ("done", "aborted")}
+    return [p for p in sorted((Path(root) / "jobs").glob("*/feature.md")) if p.parent.name not in shut]
+
+
+def confirm_places(root):
+    """Every place carrying a {confirm:} tag outside a code span, in this order: backlog.md item lines (where
+    `backlog.md {#id}`, else `backlog.md line N`), each open job's feature.md (`jobs/<id>/feature.md`, confirm_features)
+    and project.md. A place is {where, question, choices}; a tag with an empty question is skipped. An unreadable file
+    adds nothing."""
+    root, out = Path(root), []
+
+    def add(where, text):
+        for body in confirm_tags(text):
+            question, choices = confirm_parts(body)
+            if question:
+                out.append({"where": where, "question": question, "choices": choices})
+    lines, items = read_backlog(root)
+    for item in items:
+        add(f"backlog.md {{#{item['id']}}}" if item["id"] else f"backlog.md line {item['line'] + 1}", lines[item["line"]])
+    for path in [*confirm_features(root, read_board(root)), root / "project.md"]:
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        add(path.relative_to(root).as_posix(), text)
+    return out
+
+
+def confirm_ask_question(question):
+    """The CONFIRM card's question, at most 40 words: the tag's question and what happens until he answers, or its first
+    CONFIRM_Q_WORDS words and where the rest is."""
+    words = question.split()
+    if len(words) > CONFIRM_Q_WORDS:
+        return " ".join(words[:CONFIRM_Q_WORDS]) + "… (the full question is in the stop.md tab)"
+    return f"{question} Until you answer, work goes on with the recommended option."
+
+
+def confirm_open_card(board, key):
+    """The open CONFIRM card that holds key: the card of that question, or a batch card listing it (job 3088)."""
+    return next((j for j in board["jobs"] if (c := j.get("confirm")) and j.get("stage") not in ("done", "aborted")
+                 and (c.get("key") == key or any(m["key"] == key for m in c.get("batch") or []))), None)
+
+
+def confirm_small(group):
+    """A question a batch card may carry: its tag names a safe choice and its question fits the card's ask."""
+    return bool(group["choices"]) and len(group["question"].split()) <= CONFIRM_Q_WORDS
+
+
+def confirm_batch_question(members):
+    return f"{len(members)} small questions, each with its safe option in the stop.md tab. Until you answer, work goes on with the safe options."
+
+
+def _confirm_batch_stop_md(members):
+    return ("# Confirm: small questions\n\n`{confirm:}` tags ask these. Work goes on with each safe option (its first choice) "
+            "until they are answered; Keep the safe option for all fills every tag below with it.\n\n"
+            + "".join(f"## {m['question']}\n\n" + "".join(f"- {c}\n" for c in m["choices"])
+                      + "\nPlaces:\n" + "".join(f"- {p}\n" for p in m["places"]) + "\n" for m in members))
+
+
+def _confirm_write_stop(root, card):
+    conf = card["confirm"]
+    text = (_confirm_batch_stop_md(conf["batch"]) if conf.get("batch") is not None
+            else _confirm_stop_md(conf["question"], conf["choices"], conf["places"]))
+    (Path(root) / "jobs" / card["id"] / "stop.md").write_text(text)
+
+
+def _confirm_new_card(root, board, key, g):
+    """One CONFIRM card for the question group g ({question, choices, places}), made and parked in this board write."""
+    job_id = add_job(root, board, short_title(f"Confirm: {g['question']}"), started_by="confirm")
+    choices = g["choices"]
+    labels = choices[:3] if choices else [CONFIRM_SAFE]
+    answers = dict(zip("abc", choices[:3] if choices else [f"not confirmed: {g['question']}"]))
+    if len(labels) < 3:
+        answers["abc"[len(labels)]] = None
+        labels = labels + [CONFIRM_TYPED]
+    (Path(root) / "jobs" / job_id / "stop.md").write_text(_confirm_stop_md(g["question"], choices, g["places"]))
+    card = find(board, job_id)
+    card["files"] = job_files(Path(root) / "jobs" / job_id)  # the dashboard's stop.md tab
+    card["confirm"] = {"key": key, "question": g["question"], "choices": choices, "places": g["places"], "answers": answers}
+    parsed = [{"key": k, "label": label, "command": f"shell: board.py confirm-answer {job_id} {k}"}
+              for k, label in zip("abc", labels)]
+    why = "it is the safe choice the tag names first" if choices else "work already goes on this way"
+    park(root, card, confirm_ask_question(g["question"]), parsed, "CONFIRM", recommend={"key": "a", "why": why})
+    return job_id
+
+
+def _confirm_batch_options(job_id, n):
+    labels = {"a": f"Keep the safe option for all {n}", "b": "Ask each on its own card"}
+    return [{"key": k, "label": label, "command": f"shell: board.py confirm-answer {job_id} {k}"} for k, label in labels.items()]
+
+
+def _confirm_new_batch(root, board, groups):
+    """Job 3088: one CONFIRM card for several small questions. `confirm.batch` lists each {key, question, choices, places}."""
+    members = [{k: g[k] for k in ("question", "choices", "places")} | {"key": confirm_key(g["question"])} for g in groups]
+    job_id = add_job(root, board, short_title(f"Confirm: {len(members)} small questions"), started_by="confirm")
+    card = find(board, job_id)
+    card["confirm"] = {"key": f"batch:{job_id}", "question": f"{len(members)} small questions", "choices": [],
+                       "places": [p for m in members for p in m["places"]], "batch": members,
+                       "answers": {"a": "the safe option of each question", "b": "each question on its own card"}}
+    _confirm_write_stop(root, card)
+    card["files"] = job_files(Path(root) / "jobs" / job_id)
+    park(root, card, confirm_batch_question(members), _confirm_batch_options(job_id, len(members)), "CONFIRM",
+         recommend={"key": "a", "why": "each tag names its safe choice first"})
+    return job_id
+
+
+def _confirm_stop_md(question, choices, places):
+    return (f"# Confirm: {question}\n\nA `{{confirm:}}` tag asks this. Work goes on with the safe option (the first choice) "
+            "until it is answered; the answer replaces the tag in every place below.\n\n## Question\n\n" + question
+            + "\n\n## Choices\n\n" + ("".join(f"- {c}\n" for c in choices) or f"- {CONFIRM_SAFE} (none given)\n")
+            + "\n## Places\n\n" + "".join(f"- {p}\n" for p in places))
+
+
+def cmd_confirm_scan(root):
+    """`confirm-scan`: one CONFIRM needs-human card per distinct tag question (confirm_key) in confirm_places. A question
+    with an open card (board `confirm.key`, stage not done or aborted) gets no second card: places it does not list yet
+    are added to its `confirm.places` and stop.md. A new card is a board job titled `Confirm: <question>`, made and
+    parked (park, cmd_ask's field update) in one board write, so it never sits in a watched stage; its stop.md lists the
+    question, every choice and every place. Its options are the tag's first 3 choices (the first, the safe one,
+    recommended) plus CONFIRM_TYPED when there is room, or CONFIRM_SAFE and CONFIRM_TYPED for a tag with no choices.
+    Each option runs `shell: board.py confirm-answer <id> <key>`; `confirm.answers` maps a key to the text the answer
+    writes (None: his typed note). Job 3088: CONFIRM_BATCH_MIN or more new small questions (confirm_small: a safe choice
+    named, a short question) share one batch card (`confirm.batch`), and an open batch card takes every later small one.
+    Returns {"new": [ids], "updated": [ids]}."""
+    groups = {}
+    for place in confirm_places(root):
+        g = groups.setdefault(confirm_key(place["question"]), {"question": place["question"], "choices": [], "places": []})
+        g["choices"] = g["choices"] or place["choices"]
+        if place["where"] not in g["places"]:
+            g["places"].append(place["where"])
+    new, updated = [], []
+    with locked_board(root) as board:
+        pending = {}
+        for key, g in groups.items():
+            card = confirm_open_card(board, key)
+            if not card:
+                pending[key] = g
+                continue
+            conf = card["confirm"]
+            member = next((m for m in conf.get("batch") or [] if m["key"] == key), conf)
+            if more := [p for p in g["places"] if p not in member["places"]]:
+                member["places"] = member["places"] + more
+                conf["places"] = conf["places"] + [p for p in more if p not in conf["places"]]
+                _confirm_write_stop(root, card)
+                updated.append(card["id"])
+        small = {k: g for k, g in pending.items() if confirm_small(g)}
+        batch = next((j for j in board["jobs"] if (j.get("confirm") or {}).get("batch") is not None
+                      and j.get("stage") not in ("done", "aborted")), None)
+        if batch and small:  # an open batch card takes every new small question
+            conf = batch["confirm"]
+            for k, g in small.items():
+                conf["batch"].append({"key": k, "question": g["question"], "choices": g["choices"], "places": g["places"]})
+                conf["places"] = conf["places"] + [p for p in g["places"] if p not in conf["places"]]
+            conf["question"] = f"{len(conf['batch'])} small questions"
+            _confirm_write_stop(root, batch)
+            batch["title"] = short_title(f"Confirm: {conf['question']}")
+            park(root, batch, confirm_batch_question(conf["batch"]), _confirm_batch_options(batch["id"], len(conf["batch"])),
+                 "CONFIRM", recommend=batch.get("recommend"))
+            updated.append(batch["id"])
+            pending = {k: g for k, g in pending.items() if k not in small}
+        elif len(small) >= CONFIRM_BATCH_MIN:
+            new.append(_confirm_new_batch(root, board, list(small.values())))
+            pending = {k: g for k, g in pending.items() if k not in small}
+        for key, g in pending.items():
+            new.append(_confirm_new_card(root, board, key, g))
+    if new:
+        play(sound("needs-human"))
+    return {"new": new, "updated": updated}
+
+
+def confirm_scan_quiet(root):
+    """cmd_confirm_scan for a write path (a backlog add or edit, the dashboard's add Now): a failed scan is printed to
+    stderr and never fails the write that carried the tag; the next scan raises the card."""
+    try:
+        return cmd_confirm_scan(root)
+    except (Exception, SystemExit) as e:
+        print(f"confirm-scan: {e}", file=sys.stderr, flush=True)
+        return None
+
+
+def _confirm_fill(text, key, answer):
+    """text with every {confirm:} tag whose question matches key replaced by answer; other tags and code spans are kept."""
+    return CONFIRM_SCAN_RE.sub(lambda m: answer if m[2] is not None and confirm_key(confirm_parts(m[2])[0]) == key
+                               else m[0], text)
+
+
+def cmd_confirm_answer(root, job_id, answer, literal=False):
+    """`confirm-answer <id> <answer>`: fill the CONFIRM card's question in every place carrying it, then close the card.
+    answer is the text to write, or an option key (a, b, c) of the card whose `confirm.answers` entry is not None;
+    literal=True (the dashboard's typed note) always writes answer as typed, so a typed `a` is never option a.
+    A backlog item's tag marker becomes part of its text (`<text> <answer>`, its other markers kept, its pre-written
+    spec moved with it); a tag inside its text, a feature.md or project.md tag becomes `<answer>`. Every backlog item is
+    length-checked before backlog.md is written and specs move only after it, so a refusal writes and moves nothing.
+    Braces are dropped from the answer so it never forms a new marker. The card goes to stage done with reason `confirmed: <answer>`, and one
+    questions.log line records the pick. A tag already removed by hand changes nothing and does not fail.
+    Returns {"id", "answer", "places": [where filled]}."""
+    root = Path(root)
+    filled = []
+    with locked_board(root) as board:
+        job = find(board, check_id(job_id))
+        conf = job.get("confirm")
+        if not conf:
+            raise SystemExit(f"job {job_id} is not a confirm card")
+        if job["stage"] in ("done", "aborted"):
+            raise SystemExit(f"job {job_id} is already {job['stage']}")
+        if conf.get("batch") is not None:
+            return _confirm_answer_batch(root, board, job, answer, literal)
+        answers = conf.get("answers") or {}
+        raw = answer if literal or answer not in answers else answers.get(answer)
+        if raw is None:
+            raise SystemExit("type the answer: that option takes your own words")
+        check_item_length(raw)
+        text = clean(str(raw).replace("{", "").replace("}", ""), ITEM_MAX)
+        if not text:
+            raise SystemExit("confirm-answer needs the answer text")
+        filled = _confirm_fill_places(root, board, conf["key"], text)
+        job.update(stage="done", reason=clean(f"confirmed: {text}"), updatedAt=now())
+        questions_log(root, {"date": now(), "project": root.resolve().parent.name, "job": job["id"], "pick": text,
+                             "stopTitle": "CONFIRM", "question": conf.get("question"), "places": filled})
+    return {"id": job["id"], "answer": text, "places": filled}
+
+
+def _confirm_answer_batch(root, board, job, answer, literal):
+    """Job 3088: a batch card's option a fills every question's tags with its own safe (first) choice and closes the card;
+    option b makes one card of its own for each question and closes the batch. Nothing else is an answer."""
+    members = job["confirm"]["batch"]
+    if literal or answer not in ("a", "b"):
+        raise SystemExit("a batch card takes option a (keep the safe options) or b (ask each on its own card)")
+    filled = []
+    if answer == "b":
+        for m in members:
+            if not confirm_open_card({"jobs": [j for j in board["jobs"] if j is not job]}, m["key"]):
+                _confirm_new_card(root, board, m["key"], m)
+        text = f"asked as {len(members)} cards"
+    else:
+        for m in members:
+            safe = clean(str(m["choices"][0]).replace("{", "").replace("}", ""), ITEM_MAX)
+            check_item_length(safe)
+            filled += [p for p in _confirm_fill_places(root, board, m["key"], safe) if p not in filled]
+        text = f"the safe option of {len(members)} questions"
+    job.update(stage="done", reason=clean(f"confirmed: {text}"), updatedAt=now())
+    questions_log(root, {"date": now(), "project": root.resolve().parent.name, "job": job["id"], "pick": text,
+                         "stopTitle": "CONFIRM", "question": job["confirm"]["question"], "places": filled})
+    return {"id": job["id"], "answer": text, "places": filled}
+
+
+def _confirm_fill_places(root, board, key, text):
+    """Fill every place carrying the question key with text (backlog.md, open jobs' feature.md, project.md); the
+    places filled. A refusal (an item too long) raises before backlog.md is written."""
+    root, filled = Path(root), []
+    lines, items = read_backlog(root)
+    moves = []
+    for item in items:
+        had = item["text"]
+        rest = [c for c in item["confirm"] if confirm_key(confirm_parts(c)[0]) != key]
+        tagged = len(rest) < len(item["confirm"])
+        inline = _confirm_fill(had, key, text)
+        if not tagged and inline == had:
+            continue
+        new_text = f"{inline} {text}" if tagged else inline
+        check_item_length(new_text)  # never cut the item's text to fit the answer, marker or inline tag alike
+        item["text"], item["confirm"] = clean(new_text, ITEM_MAX), rest
+        lines[item["line"]] = format_item(item)
+        filled.append(f"backlog.md {{#{item['id']}}}" if item["id"] else f"backlog.md line {item['line'] + 1}")
+        if not item["done"]:
+            moves.append((had, item["text"]))
+    if filled:
+        write_backlog(root, lines)
+    for had, new_text in moves:  # only once every item fit and backlog.md is written
+        if spec_path(root, had).is_file() and not spec_path(root, new_text).exists():
+            os.replace(spec_path(root, had), spec_path(root, new_text))  # the pre-written spec follows its item
+    for path in confirm_features(root, board):
+        try:
+            before = path.read_text()
+        except OSError:
+            continue
+        if (after := _confirm_fill(before, key, text)) != before:
+            tmp = path.with_name(f"feature.md.{os.getpid()}.tmp")
+            tmp.write_text(after)
+            os.replace(tmp, path)
+            filled.append(path.relative_to(root).as_posix())
+    if (root / "project.md").is_file() and _rewrite_project_md(
+            root, "confirm-answer", lambda t: None if (a := _confirm_fill(t, key, text)) == t else a):
+        filled.append("project.md")
+    return filled
+
+
 def cmd_project_note(root, line) -> dict:
     """`project-note '<line>'` (job 1369): append a spec's `Project note:` line to the first `- Notes:` line of
     <root>/project.md, or add `- Notes: <line>` as a new last line when there is none. A line whose stripped text is
@@ -11402,6 +13862,7 @@ def cmd_project_line(root, line) -> dict:
 def log_note(root, job_id, action, text):
     """Append Trevor's typed rework or discuss text to questions.log as a `kind: note` line; blank text logs nothing.
     Takes the board's flock only, like serve.py `refused`: board.json is left as it was."""
+    check_item_length(text or "")
     if not (note := clean(text or "", ITEM_MAX)):
         return
     with open(Path(root) / ".board.lock", "w") as guard:
@@ -11450,6 +13911,16 @@ def _skipped_unrendered(d, round_dir):
     return b.is_file() and bool(BUILD_NO_RENDER_RE.search(b.read_text(encoding="utf-8", errors="replace")))
 
 
+def _promoted_lane(folder) -> str | None:
+    """The lane folder's promoted.md says the job ended on: standard on any line starting `Promoted to standard` (it can
+    follow a fast promotion), else fast on a `Promoted to fast` line; None for a missing or unreadable file or neither."""
+    try:
+        lines = (folder / "promoted.md").read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return None
+    return next((lane for lane in ("standard", "fast") if any(l.startswith(f"Promoted to {lane}") for l in lines)), None)
+
+
 def cmd_sync(root, job_id):
     d = Path(root) / "jobs" / check_id(job_id)
     if not d.is_dir():
@@ -11468,6 +13939,10 @@ def cmd_sync(root, job_id):
     with locked_board(root) as board:
         job = live(board, job_id)
         job.update(rounds=rounds, files=files, diverged=diverged(d), reviews=reviews, round=max(job["round"], last_n), updatedAt=now())
+        if not job.get("lane"):  # job 3135: a cloud PR body can miss its `Scrum lane:` line
+            lane = _promoted_lane(d) or job_lane(root, job)
+            if lane:
+                job["lane"] = lane
     complete = bool(last) and "pending" not in reviews.values()
     # Optional e2e review: counts toward verdict and invalid when present, never reported missing.
     e2e = first_word(round_dirs[-1] / "review-e2e.md", ("PASS", "CHANGES")) if round_dirs else None
@@ -11492,8 +13967,8 @@ CLOUD_LABEL = "scrum:needs-human"
 CLOUD_CLOSED = "requeue: cloud PR closed without merging"
 CLOUD_CLOSED_GRACE_S = 300  # a closed, unmerged PR younger than this may be a merge in flight (messageManager job 384)
 CLOUD_SELF_ABORT = ("requeue:", "obsolete:", "looks already fixed:")  # the cloud job aborted itself (Auto-abort)
-CLOUD_MOVED = re.compile(r"moved to [\w.-]+ backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
-CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|lilguy)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet
+CLOUD_MOVED = re.compile(r"moved to ([\w.-]+) backlog")  # New job 3b Wrong-project abort (job 1521); fullmatch only
+CLOUD_LANE = re.compile(r"^(?:[-*] )?Scrum lane: (fast|standard|debug|simple|lilguy)[ \t]*$", re.M)  # the PR body's lane line, one optional bullet; legacy lilguy = simple (cmd_set stores it)
 CLOUD_PENDING_HOURS = 24  # how long a moved job waits for its scrum-artifacts/<id> push; fixed, not a setting
 # Job 1917: an API (Managed Agents) job pushes branches only; this Mac opens its PR from jobs/<id>/api-result.json.
 API_READY = "API job ready to merge"  # a ready job's needs-human reason; the Cloud-home tail's API merge spawns approve
@@ -11977,6 +14452,61 @@ def _guard_options(root, job_id, reason):
                    stopTitle=title, recommend={"key": "a", "why": "the main copy is fixed by hand, then the merge goes on"})
 
 
+SHOP_TASK_LOST = ("The task ended on the shop Mac without a result. It may have run some steps: check what it did before "
+                  "running it again.")
+
+
+def artifacts_home(repo: Path, root: Path, job_id: str) -> str:
+    """Run artifacts-home.sh for the job; its last line, `artifacts: home` only when the folder was copied."""
+    try:
+        r = subprocess.run(["bash", str(Path(__file__).with_name("artifacts-home.sh")), str(repo), str(root), check_id(job_id)],
+                           capture_output=True, text=True, timeout=600)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return f"artifacts: FAILED {type(e).__name__}"
+    return (r.stdout.strip().splitlines() or ["artifacts: FAILED no output"])[-1]
+
+
+def _shop_task_home(repo: Path, root: Path, job: dict) -> dict | None:
+    """Job 3167: move an ended shop_task by the task-result.json its session pushed (lanes/cloud.md **Task job**): `done`
+    -> done, `needs-human` -> needs-human with that question. No or a malformed result, or a failed copy home, is
+    needs-human with SHOP_TASK_LOST, since the task may have run some steps. Either stop gets runs_on main and no
+    `recommend` (serve.py would answer it unasked). Its follow-ups are filed here, whatever the outcome, since no
+    cloud-home session follows; a failure to file them only prints. Its `moved` entry, or None for a job that moved or was parked
+    meanwhile. The entry has no reason: one starting `Hard stop: schema` would start a cloud-home session."""
+    job_id, result = job["id"], Path(root) / "jobs" / job["id"] / "task-result.json"
+    live(read_board(root), job_id)  # a paused or aborted job keeps its artifacts branch
+    result.unlink(missing_ok=True)  # an older run's
+    line = artifacts_home(repo, root, job_id)
+    if line == "artifacts: home" and any((result.parent / "followups").glob("*.md")):
+        try:
+            cmd_backlog_spec(root, job_id)
+        except (SystemExit, OSError) as e:
+            print(f"cloud-sync: {job_id}: follow-ups not filed: {e}", file=sys.stderr)
+    got = _health_file(result, dict) if line == "artifacts: home" else {}
+    outcome, reason = got.get("outcome"), got.get("reason")
+    reason = clean(reason, 2000) if isinstance(reason, str) else None
+    done = outcome == "done" and reason is not None
+    if not done and not (outcome == "needs-human" and reason):
+        print(f"cloud-sync: {job_id}: no task result ({line})", file=sys.stderr)
+        reason = SHOP_TASK_LOST
+    with locked_board(root) as board:
+        now_job = live(board, job_id)
+        if now_job["stage"] != "cloud" or now_job.get("shop") != job["shop"] or now_job.get("reason") == COOLDOWN_PARK:
+            return None
+        if not done:
+            now_job.update(lane="task", runs_on="main")
+            now_job.pop("shop")
+            park(root, now_job, reason, [{"key": "a", "label": "Carry on on this Mac", "command": f"resume {job_id}"},
+                                         {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}],
+                 "BUILDER_BLOCKED")
+    if done:
+        cmd_set(root, job_id, ["lane=task", "stage=done", "reason="], expect="cloud")
+    else:
+        play(sound("needs-human"))
+    return {"id": job_id, "state": "DONE" if done else "NEEDS-HUMAN", "pr": None, "reason": None, "worktree": None,
+            "artifacts": False}
+
+
 def cmd_cloud_sync(root: Path, ended=()) -> dict:
     """Move every stage-`cloud` job whose PR finished: MERGED -> done, CLOSED -> aborted and requeued, open with the
     scrum:needs-human label -> needs-human with the comment's reason and a local worktree, or, for a requeue:,
@@ -11990,28 +14520,35 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
     cloud meanwhile is skipped, and a worktree added for it removed. A moved job with no artifacts branch yet gets the
     internal artifactsPending mark (a HOME plan's move never does, nor reads that branch); every run re-checks marked
     jobs and lists those whose branch arrived. An API job (runner api, job 1917) pushes branches only: before the plans,
-    _api_prs opens its PR from its api-result.json and labels it, and the plans then move it by the same rules.
+    _api_prs opens its PR from its api-result.json and labels it, and the plans then move it by the same rules. A
+    shop_task (job 3167) has no PR: only its id in ended moves it (_shop_task_home), before and whatever GitHub answers.
     Returns {"moved": [{"id","state","pr","reason","worktree","artifacts"}], "arrived": [ids], "error"}."""
     root = Path(root)
     repo = root.parent
     jobs = [j for j in read_board(root)["jobs"] if j.get("stage") == "cloud"]
-    cloud = [j["id"] for j in jobs]
-    arrived = _cloud_arrivals(root, repo)
+    arrived, ended, moved = _cloud_arrivals(root, repo), set(ended), []
+    tasks = [j for j in jobs if j.get("shop") and shop_task(root, j)]
+    for job in tasks:
+        try:
+            if job["id"] in ended and (home := _shop_task_home(repo, root, job)):
+                moved.append(home)
+        except SystemExit as e:
+            print(f"cloud-sync: {job['id']}: {e}", file=sys.stderr)
+    cloud = [j["id"] for j in jobs if j not in tasks]
     if not cloud:
-        return {"moved": [], "arrived": arrived, "error": None}
-    ended = set(ended)
+        return {"moved": moved, "arrived": arrived, "error": None}
     try:
         prs = _pulls(repo)
         if _api_prs(root, repo, [j for j in jobs if j.get("runner") == "api" and not j.get("shop")], prs):
             prs = _pulls(repo)
         plans = [(job_id, plan) for job_id in cloud if (plan := _cloud_plan(repo, job_id, prs, job_id in ended))]
     except GhError as e:
-        return {"moved": [], "arrived": arrived, "error": str(e) or type(e).__name__}
+        return {"moved": moved, "arrived": arrived, "error": str(e) or type(e).__name__}
     planned = {job_id for job_id, _ in plans}
     plans += [(job_id, _cloud_home_plan(job_id, f"scrum/{job_id}")) for job_id in cloud
               if job_id in ended and job_id not in planned
               and not any(isinstance(p, dict) and _cloud_trusted(p, job_id) for p in prs) and branch_pushed(repo, job_id)]
-    moved, homed = [], set()
+    homed = set()
     for job_id, (state, pairs, reason, wants_worktree, abort, head) in plans:
         worktree, url = None, next((p[3:] for p in pairs if p.startswith("pr=")), None)
         try:
@@ -12046,10 +14583,10 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                 _cloud_abort(root, job_id, url, abort[0], reason, lane)
             else:
                 lane = next((p[5:] for p in pairs if p.startswith("lane=")), None)
-                fit_file = Path(root) / "jobs" / job_id / "lilguy-fit.json"
-                if state == "MERGED" and lane in ("fast", "standard") and fit_file.parent.is_dir() and not fit_file.exists():
-                    verdict = _lilguy_verdict(root, job_id)  # read before cmd_set records the lane: a recorded lane makes it "already on"
-                    _write_json(fit_file, {**verdict, "at": "home"})  # job 2168: a shop job's artifacts never came home, so no fit file
+                fit = fit_file(Path(root) / "jobs" / job_id)
+                if state == "MERGED" and lane in ("fast", "standard") and fit.parent.is_dir() and not fit.exists():
+                    verdict = _simple_verdict(root, job_id)  # read before cmd_set records the lane: a recorded lane makes it "already on"
+                    _write_json(fit, {**verdict, "at": "home"})  # job 2168: a shop job's artifacts never came home, so no fit file
                     if verdict["fit"]:
                         log_process("Cloud jobs", "lane over fit", job=job_id, lane=lane)
                 worktree = cloud_worktree(repo, job_id, head) if wants_worktree else None
@@ -12075,7 +14612,8 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                 print(f"cloud-sync: {job_id}: PR close failed: {e}", file=sys.stderr)
         moved.append({"id": job_id, "state": state, "pr": url, "reason": reason, "worktree": worktree,
                       "artifacts": job_id not in homed and artifacts_pushed(repo, job_id)})
-    pending = {m["id"] for m in moved if not m["artifacts"] and m["id"] not in homed}  # HOME: rebuilt locally
+    shop_ids = {j["id"] for j in tasks}  # a shop task's folder is home, or its branch was reported
+    pending = {m["id"] for m in moved if not m["artifacts"] and m["id"] not in homed | shop_ids}  # HOME: rebuilt locally
     if pending:  # the session pushes scrum-artifacts/<id> last, so a poll can land between its label and that push
         with locked_board(root) as board:
             for job in board["jobs"]:
@@ -12163,13 +14701,22 @@ def headless_caller_pid():
 
 
 def cmd_claude_paths(root, job_id: str) -> dict:
-    """{"paths", "headless"}: spec.md's `## Likely files` backticked paths under `.claude/` that is_claude_path keeps,
-    in file order, [] for a missing spec or section; headless from caller_headless (lanes/newjob.md step 3c)."""
+    """{"paths", "headless"}: spec.md's terminal_paths, [] for a missing spec; headless from caller_headless
+    (lanes/newjob.md step 3c)."""
     try:
         text = (Path(root) / "jobs" / check_id(job_id) / "spec.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
-    return {"paths": [p for p in likely_backticked(text) if is_claude_path(p)], "headless": caller_headless()}
+    return {"paths": terminal_paths(root, text), "headless": caller_headless()}
+
+
+def terminal_paths(root, spec: str) -> list[str]:
+    """The `## Likely files` paths only a Terminal window can edit, in file order. A spec with no such section (the fast
+    lane's `cp feature.md spec.md`) gives the home ~/.claude files its text names instead."""
+    repo = Path(root).resolve().parent
+    if md_section(spec, "Likely files") is None:
+        return [p for p in dict.fromkeys(HOME_CLAUDE_RE.findall(spec)) if is_outside_claude_path(p, repo)]
+    return [p for p in likely_backticked(spec) if is_claude_path(p) or is_outside_claude_path(p, repo)]
 
 
 def likely_backticked(spec: str) -> list[str]:
@@ -12194,13 +14741,17 @@ LEGACY_CLAUDE_PARK = "blocked: this job changes files in the project .claude fol
 # Never starts with a RESUMABLE prefix: a parked batch is run in a Terminal window, never resumed headless.
 TERMINAL_BATCH_QUESTION = ("project .claude edits: Claude Code refuses hooks and settings files in a session that runs on its own; "
                            "approve each in a Terminal window.")
-TERMINAL_BATCH_INTRO = ("Lane: lilguy\nComplex: no\n\n# Terminal batch: project .claude edits\n\n"
+TERMINAL_BATCH_INTRO = ("Lane: simple\nComplex: no\n\n# Terminal batch: project .claude edits\n\n"
                         "Headless jobs moved these project `.claude/` edits here, because Claude Code refuses hooks and settings files in a "
                         "session that runs on its own. Make every edit below in this repo as one change.\n")
+# Opens each batch section that names an is_outside_claude_path file, so a batch already open gets it too.
+OUTSIDE_CLAUDE_NOTE = ("A `~/.claude/` path is outside this repo: edit that file in place, never in the worktree. When the repo "
+                       "itself then has no change to merge, run `board.py abort <this job> --reason 'looks already fixed: "
+                       "<the files> edited in place'`.\n\n")
 
 
 def claude_split(root, job, only_paths=None) -> tuple[str, list[str], bool]:
-    """(spec text, its .claude/ Likely files, only): only is True when every backticked Likely file is one. Raises
+    """(spec text, its terminal_paths, only): only is True when every backticked Likely file is one. Raises
     SystemExit, before any write, for the batch job itself or a spec naming no .claude/ path."""
     if job.get("title") == TERMINAL_BATCH_TITLE:
         raise SystemExit(f"job {job['id']} is the Terminal batch; run it in a Terminal window")
@@ -12208,13 +14759,12 @@ def claude_split(root, job, only_paths=None) -> tuple[str, list[str], bool]:
         spec = (Path(root) / "jobs" / job["id"] / "spec.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         spec = ""
-    likely = likely_backticked(spec)
-    paths = only_paths or [p for p in likely if is_claude_path(p)]
+    paths = only_paths or terminal_paths(root, spec)
     if only_paths:
         return spec, paths, False
     if not paths:
         raise SystemExit(f"job {job['id']} names no project .claude/ path")
-    return spec, paths, len(paths) == len(likely)
+    return spec, paths, len(paths) == len(likely_backticked(spec))
 
 
 def open_batch(board):
@@ -12259,7 +14809,7 @@ def claude_batch(root, board, job, only_paths=None, edits_body="") -> tuple[dict
         batch = find(board, bid)
         batch["base"] = job.get("base")
         park(root, batch, TERMINAL_BATCH_QUESTION,
-             [{"key": "a", "label": "Run it in a Terminal window", "command": f"lilguy {bid}"},
+             [{"key": "a", "label": "Run it in a Terminal window", "command": f"simple {bid}"},
               {"key": "b", "label": "Remove this job", "command": f"abort {bid} --cascade"}],
              "BUILDER_BLOCKED", {"key": "a", "why": "Only a Terminal window can approve project .claude edits."},
              auto=True)  # serve.py terminal_batch_tick opens it
@@ -12271,11 +14821,12 @@ def claude_batch(root, board, job, only_paths=None, edits_body="") -> tuple[dict
         body = (edits_body if only_paths else "") or (md_section(spec, "Claude edits") or "").strip() or edits_body
         if not body:
             criteria = [l.strip() for l in (md_section(spec, "Acceptance criteria") or "").splitlines()
-                        if CLAUDE_DIR_RE.search(l)]
+                        if CLAUDE_DIR_RE.search(l) or any(p in l for p in paths)]
             body = "\n".join([f"- `{p}`" for p in paths] + (["", "Criteria that name them:", *criteria] if criteria else [])
                              + ["", f"Read `{(Path(root) / 'jobs' / job_id / 'spec.md').resolve()}` for the full requirements."])
+        note = OUTSIDE_CLAUDE_NOTE if any(is_outside_claude_path(p, Path(root).resolve().parent) for p in paths) else ""
         with open(feature_path, "a", encoding="utf-8") as f:
-            f.write(f"\n## From {job_id}: {job.get('title', job_id)}\n{body}\n")
+            f.write(f"\n## From {job_id}: {job.get('title', job_id)}\n{note}{body}\n")
     marker = (f"\n## Moved to Terminal batch\nBatch job: `{bid}`. Paths: {', '.join(f'`{p}`' for p in paths)}.\n"
               "This job's diff makes none of those edits. A criterion only they meet is met by the batch job.\n")
     with open(Path(root) / "jobs" / job_id / "spec.md", "a", encoding="utf-8") as f:
@@ -12417,8 +14968,9 @@ CI_BILLING_RE = re.compile(r"failed account payments|spending limit|CI refused: 
 LOAD_BLOCK_RE = re.compile(r"CPU load|machine load|overload|load average|\bload \d|swap|out of memory|low memory|memory pressure|free RAM", re.I)
 LOAD_BLOCK_WAIT = "failed under machine load; retrying on a quiet machine"  # serve.py auto_resume re-runs the stage
 LOAD_WAITS_MAX = 3  # load waits per job; the next load ask waits for a solo run, the one after parks at needs-human
-LOAD_SOLO_WAIT = "waiting for a solo run: failed under machine load 3 times"  # serve.py auto_resume resumes when live_sessions() == 0
+LOAD_SOLO_WAIT = "waiting for a solo run: failed under machine load 3 times"  # serve.py auto_resume resumes when live_sessions() == 0 (SOLO_ALONE_MAX_S)
 QUIET_SOLO_AFTER_S = 6 * 3600  # a QUIET_CHECK_WAIT stall older than this (updatedAt) becomes a LOAD_SOLO_WAIT stall: quiet_to_solo
+SOLO_ALONE_MAX_S = 6 * 3600  # a LOAD_SOLO_WAIT stall older than this (soloSince) resumes beside one other live session, not none
 SOLO_RUN_MAX_S = 3 * 3600  # a solo run (soloRun/soloAt, mark_solo_run) holds the Mac at most this long: solo_hold
 LOAD_ASK_TITLES = ("CHECKS_FAILING", "BUILDER_BLOCKED", "REVIEW_ESCALATED")
 QUIET_PREFIX = "waiting on a quiet machine"  # a lane asks it on purpose
@@ -12432,6 +14984,7 @@ def _load_ask(question, title) -> bool:
     return q.startswith(QUIET_PREFIX) or bool(LOAD_BLOCK_RE.search(question) and not NOT_LOAD_RE.search(question) and (q.startswith("debug: blocked") or title in LOAD_ASK_TITLES))
 
 
+MAC_PERMISSION = "blocked: macOS permission: "  # task lane: only a person at the Mac can clear it, so Carry on=resume is the right option
 MAIN_WAIT = "waiting on main:"  # the Check gate's Typecheck or Build fails on the base too; serve.py auto_resume waits for a new main commit
 QUIET_CHECK_WAIT = f"{QUIET_PREFIX}: the checks ran at load5"  # serve.py auto_resume re-runs them at cpu_load_pct <= 100
 HEAVY_CHECK_STEMS = ("check", "e2e")  # heavy-steps.log stems of a Test or Typecheck (check.lock) and an E2E (e2e.lock) run
@@ -12485,14 +15038,15 @@ def queue_waiting(job: dict) -> bool:
 
 WAIT_CLAIM_SECS = 900  # job 1939: a hand start queued longer than this (since play_queued) no longer holds finish_first
 FINISH_FIRST = "finishing work in flight first"  # finish_first's reason prefix; serve.py held_gate's finish_first token
+FLIGHT_HOLD_SECS = 600  # job 3171: a queue or resume wait older than this no longer holds another project's claims
 
 
-def resume_waits(job: dict, by_id: dict) -> bool:
+def resume_waits(job: dict, by_id: dict, root=None) -> bool:
     """A stalled job serve.py auto_resume restarts once the machine lets it: stalled in its own WATCHED stage (never
-    needs-human, never paused: job 751), not lilguy-in-checkout, not parked for cool down or GitHub billing, with no
+    needs-human, never paused: job 751), not simple-in-checkout, not parked for cool down or GitHub billing, with no
     parent or a running, unpaused Run-all/BigBoy parent."""
     reason = str(job.get("reason") or "")
-    if not stalled(job) or job.get("stage") == "needs-human" or lilguy_in_checkout(job) or no_pr_job(job) \
+    if not stalled(job) or job.get("stage") == "needs-human" or simple_in_checkout(job) or no_pr_job(job, root) \
             or reason.startswith((STALL + COOLDOWN_PARK, STALL + CI_BILLING_WAIT)):
         return False
     p = by_id.get(job.get("parent")) if job.get("parent") else None
@@ -12514,7 +15068,7 @@ def quiet_to_solo(root, job) -> bool:
         live = find(b, job["id"])
         if not str(live.get("reason") or "").startswith(STALL + QUIET_CHECK_WAIT):
             return False
-        live.update(reason=reason, loadSolo=1)
+        live.update(reason=reason, loadSolo=1, soloSince=now())
     job["reason"] = reason
     return True
 
@@ -12527,6 +15081,9 @@ def mark_solo_run(root, job_id) -> None:
         job["soloRun"], job["soloAt"] = job.get("stage"), now()
 
 
+SCRUM_PATHS: dict[Path, Path] = {}  # job 3186: registry repo path -> its resolved <repo>/scrum path, kept for the process
+
+
 def solo_hold(root=None, jobs=None, waiting=True, read=read_board) -> str | None:
     """`<project>/<id> runs alone` for the first solo holder on root's board (`jobs` when given) or any registered
     project's, else, only when `waiting`, `<project>/<id> waits for a solo run` for the first solo waiter, else None
@@ -12536,7 +15093,8 @@ def solo_hold(root=None, jobs=None, waiting=True, read=read_board) -> str | None
     a project board (serve.py passes cached_board, which raises OSError or ValueError instead of SystemExit)."""
     here = Path(root).resolve() if root else None
     first_wait = None
-    for scrum in dict.fromkeys(([here] if here else []) + [(p / "scrum").resolve() for p in projects().values()]):
+    for scrum in dict.fromkeys(([here] if here else []) + [SCRUM_PATHS.get(p) or SCRUM_PATHS.setdefault(p, (p / "scrum").resolve())
+                                                              for p in projects().values()]):
         try:
             js = jobs if jobs is not None and scrum == here else read(scrum)["jobs"]
         except (SystemExit, OSError, ValueError):
@@ -12549,7 +15107,7 @@ def solo_hold(root=None, jobs=None, waiting=True, read=read_board) -> str | None
                     and j.get("stage") not in ("needs-human", "done", "aborted") and not j.get("paused") \
                     and at is not None and time.time() - at <= SOLO_RUN_MAX_S and (not stalled(j) or solo):
                 return f"{name}/{j.get('id')} runs alone"
-            if waiting and first_wait is None and solo and not j.get("soloRun") and stalled(j) and resume_waits(j, by_id):
+            if waiting and first_wait is None and solo and not j.get("soloRun") and stalled(j) and resume_waits(j, by_id, scrum):
                 first_wait = f"{name}/{j.get('id')} waits for a solo run"
     return first_wait
 
@@ -12566,19 +15124,31 @@ def hand_queued(root, job: dict) -> bool:
         and stored_runs_on(root, job) != "shop"
 
 
-def finish_first(root=None, jobs=None) -> str | None:
-    """Why no automatic new claim (backlog next, a Run-all or BigBoy child, auto-continue, wake) may start in any
-    project now, or None (job 971: finish the task at hand first). Read across root's board (`jobs` when given: the
+def flight_wait_secs(job: dict) -> float | None:
+    """Seconds since job's updatedAt, or since play_queued when that is older; None when neither parses."""
+    since = [t for t in (_epoch(job.get("updatedAt")), _epoch(job.get("play_queued"))) if t is not None]
+    return time.time() - min(since) if since else None
+
+
+def finish_first(root=None, jobs=None, light=False) -> str | None:
+    """Why no automatic new claim (backlog next, a Run-all or BigBoy child, auto-continue, wake) may start now, or None
+    (job 971: finish the task at hand first). Read across root's board (`jobs` when given: the
     caller's locked copy) and every registered project's: a job held on the E2E, Check or Build queue (queue_waiting, or
     stalled on E2E_WAIT_REASON or CHECK_WAIT_REASON), else a hand-queued start still waiting (hand_queued, job 1454; not one queued over WAIT_CLAIM_SECS, job 1939),
     else a stalled job auto_resume restarts (resume_waits) that waits
     on the machine gate: spawn's gate queued its resume (queued_launch), or resume_gate refuses it. Paused and
     needs-human jobs never hold it (job 751); Trevor's clicks (Play, Resume, Run now) never ask it. Before those checks, a
-    solo run in flight or a job waiting for one (solo_hold, job 1361) holds it too."""
+    solo run in flight or a job waiting for one (solo_hold, job 1361) holds it too.
+    Job 3171: a queue or resume wait on another project's board (every board with no `root`) stops holding once its
+    flight_wait_secs is over FLIGHT_HOLD_SECS (an unreadable time still holds), and neither holds a `light` claim
+    (light_job) on any board. The solo and hand-queued-start holds apply to every claim."""
     if solo := solo_hold(root, jobs):
         return f"{FINISH_FIRST}: {solo}"
     here = Path(root).resolve() if root else None
     waiting, hand = [], None
+
+    def flight_holds(scrum, job):  # job 3171: another project's wait stops holding once it is over FLIGHT_HOLD_SECS old
+        return not light and (scrum == here or (age := flight_wait_secs(job)) is None or age <= FLIGHT_HOLD_SECS)
     for scrum in dict.fromkeys(([here] if here else []) + [(p / "scrum").resolve() for p in projects().values()]):
         try:
             js = jobs if jobs is not None and scrum == here else read_board(scrum)["jobs"]
@@ -12587,15 +15157,15 @@ def finish_first(root=None, jobs=None) -> str | None:
         name, by_id = scrum.parent.name, {j.get("id"): j for j in js}
         for j in js:
             reason = str(j.get("reason") or "")
-            if queue_waiting(j) or stalled(j) and j.get("stage") != "needs-human" \
-                    and reason.startswith((STALL + E2E_WAIT_REASON, STALL + CHECK_WAIT_REASON)):
+            if (queue_waiting(j) or stalled(j) and j.get("stage") != "needs-human"
+                    and reason.startswith((STALL + E2E_WAIT_REASON, STALL + CHECK_WAIT_REASON))) and flight_holds(scrum, j):
                 queue = "E2E" if reason.startswith((E2E_QUEUE_WAIT, STALL + E2E_WAIT_REASON)) \
                     else "Build" if reason.startswith(BUILD_QUEUE_WAIT) else "Check"
                 return f"{FINISH_FIRST}: {name}/{j.get('id')} waits on the {queue} queue"
             if hand is None and hand_queued(scrum, j) \
                     and not ((at := _epoch(j.get("play_queued"))) is not None and time.time() - at > WAIT_CLAIM_SECS):
                 hand = f"{FINISH_FIRST}: {name}/{j.get('id')} hand start is queued"
-            if resume_waits(j, by_id):
+            if resume_waits(j, by_id, scrum) and flight_holds(scrum, j):
                 waiting.append((scrum, name, j))
     if hand:  # after every board's queue waits, before the resume waits
         return hand
@@ -12657,10 +15227,10 @@ def park_caller(job, new_stage, caller_pid, feature_at=None) -> bool:
     headless session (caller_pid, from headless_caller_pid) and the job's own (its recorded `pid` is unset or that pid),
     and the job moves from one WATCHED stage to another. Skipped: Trevor's Play / Run now (`manual_run`), a job he started
     by hand after the flag went on (`started_by` hand, feature.md's mtime feature_at newer than the flag), and lane
-    lilguy (one short step). No I/O beyond the flag's stat."""
+    simple (one short step). No I/O beyond the flag's stat."""
     if caller_pid is None or new_stage not in WATCHED or job.get("stage") not in WATCHED or new_stage == job["stage"]:
         return False
-    if job.get("manual_run") or job.get("lane") == "lilguy" or job.get("pid") not in (None, caller_pid):
+    if job.get("manual_run") or job.get("lane") == "simple" or job.get("pid") not in (None, caller_pid):
         return False
     try:
         flag_at = cooldown_path().stat().st_mtime
@@ -12733,15 +15303,49 @@ def clear_heavy_wait(board: dict) -> list[str]:
     return out
 
 
+_MIGRATE_PAUSED_SEEN: dict = {}  # {str(root): (st_mtime_ns, st_size)} of a board.json cmd_migrate_paused found idle
+
+
 def cmd_migrate_paused(root) -> list[str]:
     """migrate_paused on board.json, written only when something migrated or a stale heavy-wait reason needs
     cleaning (locked_board does both on every write). Returns the migrated ids only."""
+    key = str(root)
+    try:
+        st = os.stat(Path(root) / "board.json")
+        stamp = (st.st_mtime_ns, st.st_size)  # taken before the read: a write during it changes the key
+    except OSError:
+        _MIGRATE_PAUSED_SEEN.pop(key, None)
+        stamp = None
+    if stamp is not None and _MIGRATE_PAUSED_SEEN.get(key) == stamp:
+        return []  # board.json unchanged since a read that found nothing
     b = read_board(root)  # a read first: most ticks find nothing and write nothing
     ids = migrate_paused(b)
     if ids or clear_heavy_wait(b):
+        _MIGRATE_PAUSED_SEEN.pop(key, None)
         with locked_board(root):
             pass
+    elif stamp is not None:
+        _MIGRATE_PAUSED_SEEN[key] = stamp
     return ids
+
+
+def pause_in_progress(board, job):
+    """Pause `job` and its children in progress inside an open locked board: each keeps its stage, gets `paused` and a
+    stalled reason naming its stage, and every other field is kept. Returns the paused ids."""
+    by_id = {j["id"]: j for j in board["jobs"]}
+    hit = [job] + [by_id[k] for k in job.get("children") or []
+                   if k in by_id and by_id[k]["stage"] in PAUSABLE and not by_id[k].get("paused")]
+    for j in hit:
+        j.update(paused=True, reason=f"{STALLED}{j['stage']}: {PAUSED}. Fix: click Play.", updatedAt=now())
+        j.pop("limitResetAt", None)
+        j.pop("play_queued", None)  # a pause cancels a queued Play
+        j.pop("play_queued_manual", None)
+        j.pop("queued_launch", None)
+        j.pop("ram_hold", None)
+        j.pop("machine_hold", None)
+        if j.get("autoPlayed"):
+            j["holdPause"] = True  # re-paused after an auto-play: deliberate, so the watchdog leaves it paused
+    return [j["id"] for j in hit]
 
 
 def cmd_pause(root, job_id):
@@ -12754,20 +15358,81 @@ def cmd_pause(root, job_id):
             raise SystemExit(f"job {job_id} is {job['stage']}; only a job in progress can be paused")
         if job.get("paused"):
             raise SystemExit(f"job {job_id} is already paused; click Play to restart it")
-        by_id = {j["id"]: j for j in board["jobs"]}
-        hit = [job] + [by_id[k] for k in job.get("children") or []
-                       if k in by_id and by_id[k]["stage"] in PAUSABLE and not by_id[k].get("paused")]
-        for j in hit:
-            j.update(paused=True, reason=f"{STALLED}{j['stage']}: {PAUSED}. Fix: click Play.", updatedAt=now())
-            j.pop("limitResetAt", None)
-            j.pop("play_queued", None)  # a pause cancels a queued Play
-            j.pop("play_queued_manual", None)
-            j.pop("queued_launch", None)
-            j.pop("ram_hold", None)
-            j.pop("machine_hold", None)
-            if j.get("autoPlayed"):
-                j["holdPause"] = True  # re-paused after an auto-play: deliberate, so the watchdog leaves it paused
-        return [j["id"] for j in hit]
+        return pause_in_progress(board, job)
+
+
+REPLACE_STAGES_REFUSED = ("merging", "deploying", "done")  # already merging, shipping or shipped: nothing to replace
+SENT_LINE_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:Step \d+:\s*)?sent\b", re.I | re.M)  # a send line of report.md; "Nothing sent" and "Not sent" do not match
+PR_NOT_MERGED_RE = re.compile(r"not done: PR \S+ is \w+, not merged")
+
+
+def replaced_hold(job) -> bool:
+    """True for a needs-human or waiting job that cmd_replace holds: `paused` on a stage cmd_pause refuses, so only a
+    replace can have set it."""
+    return bool(job and job.get("paused") and job.get("stage") in ("needs-human", "waiting"))
+
+
+def replace_find(jobs, ref):
+    """The one job `ref` names: its full id, or its leading number when exactly one job matches. SystemExit otherwise."""
+    ref = str(ref).strip()
+    hit = [j for j in jobs if j["id"] == ref]
+    if not hit and ref.isdigit():
+        hit = [j for j in jobs if j["id"].split("-", 1)[0].isdigit() and int(j["id"].split("-", 1)[0]) == int(ref)]
+    if not ref or len(hit) != 1:
+        raise SystemExit(f"cannot replace job {ref!r}: " + ("no such job on this project's board" if not hit
+                                                             else "that number matches several jobs; use the full id"))
+    return hit[0]
+
+
+def replace_refusal(root, job):
+    """Why `job` may not be replaced (it is merging, deploying or done, or report.md records a send), or None."""
+    if job["stage"] in REPLACE_STAGES_REFUSED:
+        return f"job {job['id']} is {job['stage']}; it can no longer be replaced"
+    if job["stage"] != "aborted" and job["stage"] not in PAUSABLE and job["stage"] not in ("needs-human", "waiting"):
+        return f"job {job['id']} is {job['stage']}; it cannot be paused to replace it"
+    try:
+        report = (Path(root) / "jobs" / job["id"] / "report.md").read_text(errors="replace")
+    except OSError:
+        report = ""
+    if SENT_LINE_RE.search(report):
+        return f"job {job['id']} already sent a message (report.md says so); it cannot be replaced"
+    return None
+
+
+def cmd_replace(root, job_id) -> dict:
+    """The phone connector's replace (job 3134): stop the job a new one replaces. A job in progress (PAUSABLE) and its
+    children in progress are paused, as cmd_pause does; a needs-human or waiting job is held (`paused`, stage and question
+    kept). Refused (SystemExit naming the job, nothing changed) when the id is unknown or ambiguous, the job is merging,
+    deploying or done, its PR is merged or cannot be confirmed either way, or report.md has a send line. An aborted job
+    is returned as is. Returns {"id", "title", "stage", "held", "paused": the ids paused now}."""
+    ref = str(job_id if job_id is not None else "").strip()
+    first = replace_find(read_board(root)["jobs"], ref)
+    if first["stage"] == "aborted":
+        return {"id": first["id"], "title": first.get("title"), "stage": "aborted", "held": False, "paused": []}
+    if why := replace_refusal(root, first):
+        raise SystemExit(why)
+    if first.get("pr"):  # outside the lock: gh can take 15 s. Only a PR confirmed open or closed unmerged may be replaced
+        why = merge_refusal(first)
+        if why is None or not PR_NOT_MERGED_RE.fullmatch(why):
+            raise SystemExit(f"job {first['id']} has a PR that is merged or could not be checked ({why or 'merged'}); it cannot be replaced")
+    with locked_board(root) as board:
+        job = replace_find(board["jobs"], first["id"])  # a fresh read
+        if job["stage"] == "aborted":
+            return {"id": job["id"], "title": job.get("title"), "stage": "aborted", "held": False, "paused": []}
+        if why := replace_refusal(root, job):
+            raise SystemExit(why)
+        held = job["stage"] in ("needs-human", "waiting")
+        if held:
+            job.update(paused=True, updatedAt=now())
+            for k in ("play_queued", "play_queued_manual", "queued_launch", "ram_hold", "machine_hold"):
+                job.pop(k, None)  # a queued Play would start it past the hold (play_queue_tick)
+            ids = []
+        else:
+            ids = [] if job.get("paused") else pause_in_progress(board, job)
+        job["holdPause"] = True  # the watchdog's auto-play and the weekly reset leave a replaced job paused until Trevor's Play
+        for k in ids:
+            find(board, k)["holdPause"] = True
+        return {"id": job["id"], "title": job.get("title"), "stage": job["stage"], "held": held, "paused": ids}
 
 
 def _is_claude(command):
@@ -12863,11 +15528,12 @@ def dead_wait_cause(job, by_id):
     if parent and (by_id.get(parent) or {}).get("stage") in (None, "done", "aborted"):
         return f"its parent {parent} is {(by_id.get(parent) or {}).get('stage') or 'gone'}"
     gone = next((d for d in job.get("depends_on") or ()
-                 if (by_id.get(d) or {}).get("stage") in (None, "aborted") and not dep_met(by_id.get(d))), None)
+                 if (by_id.get(d) or {}).get("stage") in (None, "aborted") and not dep_met(by_id.get(d))
+                 and not (by_id.get(d) or {}).get("requeued")), None)
     return f"{gone} was aborted or removed" if gone else None
 
 
-QUEUE_WAIT_HOURS = 24  # job 1519: a queue wait this old with no live session asks Trevor; its lock may be held by a dead process
+QUEUE_WAIT_HOURS = 24  # job 1519: a queue wait this old with no live session is stalled for auto_resume; its lock may be held by a dead process
 QUEUE_NAMES = {E2E_QUEUE_WAIT: "E2E", CHECK_QUEUE_WAIT: "Check", BUILD_QUEUE_WAIT: "Build"}
 
 
@@ -12881,7 +15547,7 @@ def cmd_watchdog(root, alive=None, exits=None, hold=None):
     logged "auto" with that "hold": the gate, not the session, held it, so process-health counts no stop.
     A job whose launch serve.py queued (`play_queued`) is waiting on its own gate and is never flagged.
     A stuck spec job with no feature.md is an orphaned claim instead: aborted and requeued, not flagged.
-    A queue wait (queue_waiting) with no update for QUEUE_WAIT_HOURS and no live session is asked once (CHECKS_FAILING).
+    A queue wait (queue_waiting) with no update for QUEUE_WAIT_HOURS and no live session is stalled (auto_resume restarts it), and a `waiting` job that can never wake is requeued: no ask for either.
     A billingHold with no numeric limitResetAt is cleared (job 2706: no resume path picks such a job up).
     Returns the flagged ids; writes board.json only when it flags, requeues or clears something."""
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=STALL_MINUTES)
@@ -12891,11 +15557,11 @@ def cmd_watchdog(root, alive=None, exits=None, hold=None):
             cleared = [j for j in board["jobs"] if j.get("billingHold") and not is_num(j.get("limitResetAt"))]
             for j in cleared:
                 j.pop("billingHold")
-            # a lilguy job in the main checkout has no pipeline to resume: no worktree or builder.
+            # a simple job in the main checkout has no pipeline to resume: no worktree or builder.
             # limitResetAt: serve.py holds the job until its usage limit resets, then auto_resume restarts it.
             # play_queued: serve.py's own CPU/RAM launch gate holds the launch: waiting, not stalled.
             stale = [j for j in board["jobs"] if j.get("stage") in WATCHED and not j.get("waiting") and not queue_waiting(j)
-                     and not j.get("paused") and not lilguy_in_checkout(j) and not no_pr_job(j) and not j.get("limitResetAt") and not j.get("play_queued")
+                     and not j.get("paused") and not simple_in_checkout(j) and not no_pr_job(j, root) and not j.get("limitResetAt") and not j.get("play_queued")
                      and not j.get("stalled") and stalled_since(j, cutoff)]
             # job 1498: a net for a job that sat DEAD_HOURS with no update under any skip reason above
             dead_cutoff = datetime.now(timezone.utc) - timedelta(hours=DEAD_HOURS)
@@ -12938,40 +15604,29 @@ def cmd_watchdog(root, alive=None, exits=None, hold=None):
                     roadmap_stall_locked(root, job)
                     flagged.append(job["id"])
             by_id = {j["id"]: j for j in board["jobs"]}
-            lost = [(j["id"], cause) for j in board["jobs"]
+            lost = [(j, cause) for j in board["jobs"]
                     if j.get("stage") == "waiting" and j.get("setup") != "pending" and not j.get("paused")
                     and stalled_since(j, dead_cutoff) and (cause := dead_wait_cause(j, by_id))]
             queue_cutoff = datetime.now(timezone.utc) - timedelta(hours=QUEUE_WAIT_HOURS)
             queued = [j for j in board["jobs"] if queue_waiting(j) and stalled_since(j, queue_cutoff)]
             alive = alive or (session_alive_fn() if queued else None)  # ps only when something could be stuck
-            queued = [j["id"] for j in queued if not alive(j)]
+            queued = [j for j in queued if not alive(j)]
+            for job, cause in lost:  # nothing can wake it: put the item back, no ask
+                reason = f"requeued: {cause}, so this job had nothing to wait for"
+                abort_job(root, job, True, reason)
+                log_stop(root, job["id"], "stall", reason, auto=True)
+                requeued.append(job["id"])
+            for job in queued:  # the fix is known: a fresh start takes the queue lock again once it is free
+                name = next(n for r, n in QUEUE_NAMES.items() if job["reason"].startswith(r))
+                job.update(stalled=True, updatedAt=now(), reason=f"{STALL}waited on the {name} queue "
+                           f"for over {QUEUE_WAIT_HOURS} h with no live session")
+                log_stop(root, job["id"], "stall", job["reason"], auto=True)
+                roadmap_stall_locked(root, job)
+                flagged.append(job["id"])
             if not flagged and not requeued and not cleared:
                 raise _Gone
     except _Gone:
         pass
-    for job_id, cause in lost:  # once per job: cmd_ask moves it out of `waiting`
-        try:
-            if find(read_board(root), job_id).get("stage") != "waiting":
-                continue  # moved on since the snapshot
-            cmd_ask(root, job_id, f"blocked: {cause}, so this job has nothing to wait for.",
-                    [f"Put it back on the backlog=abort {job_id} --requeue", f"Remove it=abort {job_id}"],
-                    recommend=("a", "Nothing can wake it, so the item goes back to be claimed again"), title="DEPENDENCY")
-        except SystemExit as e:
-            print(f"watchdog: {job_id}: {e}", file=sys.stderr)
-    for job_id in queued:  # once per job: cmd_ask moves it out of the queue wait
-        try:
-            job = find(read_board(root), job_id)
-            if not queue_waiting(job) or not stalled_since(job, queue_cutoff):
-                continue  # resumed or moved on since the snapshot
-            name = next(n for r, n in QUEUE_NAMES.items() if job["reason"].startswith(r))
-            # never `waiting on the ...`: cmd_ask would hold it as a queue wait again
-            cmd_ask(root, job_id, f"blocked: waited on the {name} queue "
-                    f"for over {QUEUE_WAIT_HOURS} h with no live session. Its lock may be held by a dead process.",
-                    [f"Try again=resume {job_id}",
-                     f"Put it back on the backlog=abort {job_id}" + ("" if job.get("parent") else " --requeue")],
-                    recommend=("a", "A fresh start takes the queue lock again once it is free"), title="CHECKS_FAILING")
-        except SystemExit as e:
-            print(f"watchdog: {job_id}: {e}", file=sys.stderr)
     return flagged  # no sound: a stall is not a human stop, serve.py resumes it
 
 
@@ -13139,6 +15794,7 @@ def cmd_roadmap_insert(root, p, after, kind, request, later_of=None):
     later_of (a job id): when the backlog item claimed by that job has open dependents, the same lock also files a gate
     item `Wait for roadmap step: <request> (Later of <job id>)` and adds its {#id} to their {needs}; cmd_roadmap_next
     closes it when the step is done. Every check runs before any write."""
+    check_item_length(request or "")
     request = clean(request, ITEM_MAX)
     if kind not in ROADMAP_KINDS:
         raise SystemExit(f"bad kind {kind!r}; allowed: {', '.join(ROADMAP_KINDS)}")
@@ -13263,6 +15919,7 @@ def port_open(host: str, port: int) -> bool:
 
 def start_local_db(cwd=None, sleep=time.sleep) -> str | None:
     """Start the local database: `brew services start` the first postgres* service `brew services list` names, else
+    `npm run db:up` when cwd's package.json has that script (when it fails, the compose path below still runs), else
     `docker compose up -d` when cwd (default the current folder) holds a compose file, after waiting up to 120 s for
     Docker (`open -a Docker`, then `docker info` every 5 s). Returns None when the start command succeeded, else the
     reason; never raises."""
@@ -13277,8 +15934,18 @@ def start_local_db(cwd=None, sleep=time.sleep) -> str | None:
         if name:
             r = run("brew", "services", "start", name)
             return None if r.returncode == 0 else f"brew services start {name} exited {r.returncode}: {r.stderr.strip()}"
+        try:
+            has_script = "db:up" in (json.loads((Path(cwd or ".") / "package.json").read_text()).get("scripts") or {})
+        except (OSError, ValueError, AttributeError):
+            has_script = False
+        npm_failed = None
+        if has_script:  # the project's own script knows its compose file and port
+            r = subprocess.run(["npm", "run", "db:up"], capture_output=True, text=True, timeout=300, cwd=cwd)
+            if r.returncode == 0:
+                return None
+            npm_failed = f"npm run db:up exited {r.returncode}: {r.stderr.strip()}"  # fall through to compose
         if not any((Path(cwd or ".") / f).exists() for f in COMPOSE_FILES):
-            return "no postgres brew service and no compose file"
+            return npm_failed or "no postgres brew service and no compose file"
         if run("docker", "info").returncode != 0:
             run("open", "-a", "Docker")
             for _ in range(24):
@@ -13415,6 +16082,56 @@ def stop_worktree_servers(repo: Path, wt: str | None, listening=None, wait: floa
     return term_kill(pids, wait)
 
 
+NEXT_DIR_RE = re.compile(r"^\.next-[^/]+$")
+
+
+def _tsconfig_only_next_includes(wt: Path) -> bool:
+    """True when `git diff` of tsconfig.json adds only .next- include entries (a comma moved onto the line above one
+    counts as that line unchanged) and removes nothing else."""
+    out = _git(wt, "diff", "-U0", "--", "tsconfig.json").decode(errors="replace")
+    add = [l[1:] for l in out.splitlines() if l.startswith("+") and not l.startswith("+++")]
+    rem = [l[1:] for l in out.splitlines() if l.startswith("-") and not l.startswith("---")]
+    bare = lambda l: l.strip().rstrip(",")
+    rem_set, add_set = {bare(l) for l in rem}, {bare(l) for l in add}
+    return bool(add) and all(".next-" in l or bare(l) in rem_set for l in add) and all(bare(l) in add_set for l in rem)
+
+
+def _dir_in_use(path: Path) -> bool:
+    """True when a running process has a file open under path (lsof); an lsof that cannot run counts as in use."""
+    try:
+        r = subprocess.run(["lsof", "-t", "+D", str(path)], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(r.stdout.strip())
+
+
+def cmd_review_clean(wt, in_use=None) -> dict:
+    """Review's clean-up once every reviewer finished (lanes/review.md): a reviewer's dev server leaves a tsconfig.json
+    include edit and .next-* folders in the job worktree. Restores tsconfig.json only when its diff adds nothing but
+    .next- include entries; removes untracked .next-* folders at the worktree root that no process uses; every other
+    uncommitted file is left alone and listed under "kept"."""
+    in_use = _dir_in_use if in_use is None else in_use
+    res = {"restored": [], "removed": [], "kept": []}
+    if not wt or not Path(wt).is_dir():
+        return res
+    wt = Path(wt)
+    status = _git(wt, "status", "--porcelain").decode(errors="replace").splitlines()
+    for line in status:
+        code, name = line[:2], line[3:].strip('"')
+        if name == "tsconfig.json" and code.strip() == "M" and _tsconfig_only_next_includes(wt):
+            _git(wt, "restore", "--", "tsconfig.json")
+            res["restored"].append(name)
+        elif code == "??" and NEXT_DIR_RE.match(name.rstrip("/")) and (wt / name).is_dir() and not (wt / name).is_symlink():
+            if in_use(wt / name):
+                res["kept"].append(name + " (in use)")
+            else:
+                shutil.rmtree(wt / name)
+                res["removed"].append(name)
+        else:
+            res["kept"].append(name)
+    return res
+
+
 NPM_INSTALL_RE = re.compile(r"^npm (ci|install)( |$)")
 NODE_CACHE_KEEP = 2
 SHELL_OP_RE = re.compile(r"&&|\|\||[;|]")
@@ -13490,7 +16207,8 @@ def _remove_node_modules(nm: Path) -> None:
 def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> int:
     """Under the project lock: fill `key` once from target's package.json (root `scripts` removed), package-lock.json
     and .npmrc in a `.fill-*` temp dir (Install with --ignore-scripts, then `npm rebuild` for dependency install
-    scripts), renamed to `key` only when both exit 0. A hit refreshes the key's mtime. Returns 0, or the failing code."""
+    scripts), renamed to `key` only when both exit 0. A hit refreshes the key's mtime. Returns 0, or the Install step's failing
+    code; a failing `npm rebuild` raises OSError (cmd_install then falls back to the plain Install)."""
     if (key / "node_modules").is_dir() and not (key / "node_modules").is_symlink():
         os.utime(key)
         return 0
@@ -13506,6 +16224,8 @@ def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> 
         for cmd, shell in ((f"{install} --ignore-scripts", True), (["npm", "rebuild"], False)):
             rc = subprocess.run(cmd, shell=shell, cwd=tmp, env=env).returncode
             if rc != 0:
+                if cmd == ["npm", "rebuild"]:  # optional native builds can fail; plain Install only warns
+                    raise OSError(f"npm rebuild exited {rc}")
                 return rc
         (tmp / "node_modules").mkdir(exist_ok=True)  # `npm ci` with no dependencies writes none; empty is still a fill
         if key.exists():  # a key dir with no node_modules is no hit; the whole fill replaces it
@@ -13603,14 +16323,62 @@ def require_scrum_dir(d: Path) -> Path:
     return d
 
 
-def lilguy_prompt(root, job) -> str:
-    """Job 1869, moved here by job 1927: the prompt a `start` of a board job runs. A job that _lilguy_verdict calls fit
-    (no parent or a Run-all parent, lilguy_read() found its anchors, not an ops job) gets a slim prompt that loads
-    lanes/lilguy.md and only the read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B lilguy-fit`
-    itself (writes lilguy-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false.
-    Any job that is not fit, or whose files cannot be read, gets the plain `/trevskills-scrum start <id>`."""
+def _simple_reads():
+    """(lanes/simple.md, the command printing SKILL.md's Merge steps 1-2, the one printing its Headless sessions block):
+    what a slim simple session loads in place of SKILL.md."""
+    skill = shlex.quote(str(LANE_DIR.parent / "SKILL.md"))
+    merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
+    headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph simple.md step 3 waits on a background check by
+    return LANE_DIR / "simple.md", merge, headless
+
+
+def simple_resume_prompt(root, job) -> str:
+    """Job 3127: the prompt a note-less `resume` of a lane `simple` job runs, loading what simple_prompt loads instead of
+    SKILL.md, then simple.md's **Resume** paragraph. Only the states that paragraph covers get it: a held (stalled,
+    paused or limit-held) job with a worktree and base in build, check or merging, or in spec with a `pr`. Any other
+    resume (an answered question, a deploying or unbuilt spec stall, a BigBoy child) keeps the plain
+    `/trevskills-scrum resume <id>`."""
+    job_id, stage, base = job.get("id"), job.get("stage"), job.get("base")
+    plain = f"/trevskills-scrum resume {job_id}"
+    held = (job.get("stalled") or job.get("paused") or job.get("limitResetAt")
+            or str(job.get("reason") or "").startswith("stalled in "))
+    covered = stage in ("build", "check", "merging") or (stage == "spec" and job.get("pr"))
+    if job.get("lane") != "simple" or not (held and covered and job.get("worktree") and base):
+        return plain
+    try:
+        if job.get("parent") and find(read_board(root), job["parent"]).get("lane") != "runall":
+            return plain
+    except (SystemExit, OSError, ValueError, KeyError):
+        return plain
+    lane, merge, headless = _simple_reads()
+    root = os.path.abspath(root)
+    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
+            f"WT={shlex.quote(job['worktree'])}; BASE={shlex.quote(base)}; "
+            f"DEFAULT={shlex.quote(base.removeprefix('origin/'))}; "
+            f"B() {{ python3 {shlex.quote(str(Path(__file__).resolve()))} --dir \"$F\" \"$@\"; }}")
+    return (f"Slim simple session for /trevskills-scrum resume {job_id} (a stalled simple-lane job in stage {stage}). "
+            f"Do not invoke the trevskills-scrum skill and never read SKILL.md. In your first message make these three "
+            f"Bash calls together (one call each, so no output passes the 30,000-character preview cut), each starting "
+            f"with `{defs}; `: (1) `cat {shlex.quote(str(lane))}`; (2) `{merge}`; (3) `{headless}`. (2) prints SKILL.md's "
+            f"`## Merge` steps 1-2, which Merge needs; (3) prints its Headless sessions block, which says how to wait on "
+            f"a background check without ending the turn. If any of the three prints nothing, run the plain "
+            f"`/trevskills-scrum resume {job_id}` command instead, by invoking the trevskills-scrum skill with the "
+            f"argument `resume {job_id}`. Otherwise run `B set --unpause $ID stage={stage} reason=` (before any other "
+            f"write; if it is refused, stop), then run the **Resume** paragraph of {lane} for job {job_id}, reading no "
+            f"other lane or SKILL file except as that lane says.")
+
+
+def simple_prompt(root, job) -> str:
+    """Job 1869, moved here by job 1927: the prompt a `start` of a board job runs. A job that _simple_verdict calls fit
+    (no parent or a Run-all parent, simple_read() found its anchors, not an ops job) gets a slim prompt that loads
+    lanes/simple.md and only the read parts, not the whole SKILL.md every Bash turn would re-read. It runs `B simple-fit`
+    itself (writes simple-fit.json) and falls back to the full /trevskills-scrum command when that says fit: false.
+    Any job that is not fit, or whose files cannot be read, gets the plain `/trevskills-scrum start <id>`. A task job
+    (job_lane task, the Lilguy lane, job 2976) gets task_prompt, which loads lanes/task.md only."""
     job_id = job.get("id")
     plain = f"/trevskills-scrum start {job_id}"
+    if job_lane(root, job) == "task":
+        return task_prompt(root, job_id)
     try:
         jobs = read_board(root)["jobs"]
         parent = next((j for j in jobs if j["id"] == job.get("parent")), None) if job.get("parent") else None
@@ -13618,32 +16386,41 @@ def lilguy_prompt(root, job) -> str:
             return plain
         feature = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
         if ops_kind(feature) or job.get("kind") in ("ops-data", "ops-content"):
-            return plain  # New job step 1d (Ops route) runs in the full skill, never the lilguy build flow
-        read = lilguy_read()
-        if not read or not _lilguy_verdict(root, job_id)["fit"]:
+            return plain  # New job step 1d (Ops route) runs in the full skill, never the simple build flow
+        read = simple_read()
+        if not read or not _simple_verdict(root, job_id)["fit"]:
             return plain
     except (SystemExit, OSError, ValueError, KeyError):
         return plain
-    lane = LANE_DIR / "lilguy.md"
-    skill = shlex.quote(str(LANE_DIR.parent / "SKILL.md"))
-    merge = f"awk '/^## Merge/{{f=1}} f&&/^Read .*lanes\\/merge\\.md/{{exit}} f' {skill}"  # Merge steps 1-2, found by heading
-    headless = f"grep '^\\*\\*Headless sessions block\\.\\*\\*' {skill}"  # the paragraph lilguy.md step 3 waits on a background check by
+    lane, merge, headless = _simple_reads()
     boardpy = Path(__file__).resolve()
     root = os.path.abspath(root)  # job 1944: the session runs in root.parent, so a relative --dir must not reach $F (abspath keeps symlinks)
     defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
             f"B() {{ python3 {shlex.quote(str(boardpy))} --dir \"$F\" \"$@\"; }}")
-    return (f"Slim lilguy session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
+    return (f"Slim simple session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never read SKILL.md "
             f"(about 60k tokens re-read every turn). In your first message make these five Bash calls together (one call each, "
             f"so no output passes the 30,000-character preview cut), each starting with `{defs}; `: "
-            f"(1) `B lilguy-fit $ID`; (2) `cat {shlex.quote(str(lane))}`; (3) `{read}`; (4) `{merge}`; (5) `{headless}`. "
+            f"(1) `B simple-fit $ID`; (2) `cat {shlex.quote(str(lane))}`; (3) `{read}`; (4) `{merge}`; (5) `{headless}`. "
             f"The read command's New job steps set WT, BASE and DEFAULT (derive them as those steps say); the awk prints "
             f"SKILL.md's `## Merge` steps 1-2 (gh precondition, clean worktree, Schema guard, Main checkout guard, "
             f"`B set $ID stage=merging`, push), which Merge needs and the lane's merge.md read does not hold; (5) prints SKILL.md's "
             f"Headless sessions block, which says how to wait on the background check without ending the turn. "
-            f"When B lilguy-fit prints fit: true, follow the Lilguy lane in {lane} for job {job_id} (the job is already "
+            f"When B simple-fit prints fit: true, follow the Simple scrum lane in {lane} for job {job_id} (the job is already "
             f"claimed and its feature.md written: begin at its step 1), reading no other lane or SKILL file except as "
             f"that lane says. When it prints fit: false, run the plain `/trevskills-scrum start {job_id}` command "
             f"as your prompt would have been, by invoking the trevskills-scrum skill with the argument `start {job_id}`.")
+
+
+def task_prompt(root, job_id) -> str:
+    """Job 2976: the slim prompt a Lilguy lane (lane task) job's `start` runs: lanes/task.md only, never SKILL.md."""
+    lane = LANE_DIR / "task.md"
+    root = os.path.abspath(root)
+    defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
+            f"B() {{ python3 {shlex.quote(str(Path(__file__).resolve()))} --dir \"$F\" \"$@\"; }}")
+    return (f"Lilguy lane session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never "
+            f"read SKILL.md. Every Bash call that runs B starts with `{defs}; `. First run `cat {shlex.quote(str(lane))}`, "
+            f"then follow the Lilguy lane in it for job {job_id} (the job is already claimed and its feature.md written: "
+            f"begin at its step 1), reading no other lane or SKILL file except as that lane says.")
 
 
 def main(argv=None):
@@ -13678,13 +16455,26 @@ def main(argv=None):
     wo.add_argument("blocker", nargs="+")
     wo.add_argument("--then")
     sub.add_parser("dev-orphans").add_argument("id")
+    mo = sub.add_parser("migration-order")
+    mo.add_argument("id")
+    mo.add_argument("--fix", action="store_true")
     sub.add_parser("unblock-log").add_argument("id")
+    ac = sub.add_parser("approval-check")
+    ac.add_argument("id")
+    ac.add_argument("--to", required=True)
+    ac.add_argument("--message", required=True)
+    sub.add_parser("approve-sends").add_argument("id")
+    sub.add_parser("approval-audit").add_argument("--since", required=True, type=datetime.fromisoformat)
     sub.add_parser("stuck-start").add_argument("id")
     sub.add_parser("stuck-escalate").add_argument("id")
     an = sub.add_parser("answer")
     an.add_argument("id")
     an.add_argument("key", choices=("a", "b", "c"))
     sub.add_parser("project-note").add_argument("line")
+    sub.add_parser("confirm-scan")
+    ca = sub.add_parser("confirm-answer")
+    ca.add_argument("id")
+    ca.add_argument("answer")
     sub.add_parser("project-line").add_argument("line")
     fu = sub.add_parser("followup")
     fu.add_argument("id")
@@ -13736,6 +16526,7 @@ def main(argv=None):
     ab.add_argument("--reason")
     sub.add_parser("artifacts").add_argument("id")
     sub.add_parser("dev-clear").add_argument("id")
+    sub.add_parser("review-clean").add_argument("id")
     sub.add_parser("db-up").add_argument("--env", required=True)
     sub.add_parser("digest-due")
     sub.add_parser("digest-start")
@@ -13743,14 +16534,18 @@ def main(argv=None):
     sub.add_parser("pipeline-fit").add_argument("digest")
     sub.add_parser("digest-trevor").add_argument("digest")
     sub.add_parser("digest-questions").add_argument("digest")
+    sub.add_parser("weekly-stops").add_argument("digest")
     sub.add_parser("process-health").add_argument("digest")
     sub.add_parser("e2e-weekly").add_argument("--live", action="store_true")
     sub.add_parser("window-report")
+    sr = sub.add_parser("size-report")
+    sr.add_argument("--split", metavar="YYYY-MM-DD")
+    sr.add_argument("--file-backlog", action="store_true")
     sub.add_parser("move-ratio").add_argument("id")
     sub.add_parser("one-way-doors").add_argument("id")
     sub.add_parser("skip-markers").add_argument("id")
     sub.add_parser("build-criteria").add_argument("id")
-    sub.add_parser("lilguy-fit").add_argument("id")
+    sub.add_parser("simple-fit", aliases=["lilguy-fit"]).add_argument("id")  # legacy lilguy = simple
     sub.add_parser("lane-read").add_argument("part", choices=list(PIPELINE_READ_PARTS))
     sub.add_parser("claude-paths").add_argument("id")
     sub.add_parser("claude-batch").add_argument("id")
@@ -13808,7 +16603,9 @@ def main(argv=None):
     es2.add_argument("--since", type=float)
     sub.add_parser("check-reuse").add_argument("id")
     sub.add_parser("related-tests").add_argument("id")
-    sub.add_parser("lilguy-tests").add_argument("id")
+    sub.add_parser("guard-tests").add_argument("id")
+    sub.add_parser("guard-mutants").add_argument("id")
+    sub.add_parser("simple-tests", aliases=["lilguy-tests"]).add_argument("id")  # legacy lilguy = simple
     sub.add_parser("render-paths").add_argument("id")
     sub.add_parser("ui-sweep-record").add_argument("review")
     cu = sub.add_parser("chain-unlock")
@@ -13825,6 +16622,7 @@ def main(argv=None):
     sp.add_argument("--model")
     sp.add_argument("--cooldown-bypass", action="store_true")
     a = p.parse_args(argv)
+    a.cmd = {"lilguy-fit": "simple-fit", "lilguy-tests": "simple-tests"}.get(a.cmd, a.cmd)  # legacy lilguy = simple
     if a.cmd == "hook":
         # Never block Claude Code: no output, exit 0, whatever happens (exit 2 would block the tool call).
         try:
@@ -13874,8 +16672,8 @@ def main(argv=None):
         q = a.question.strip()  # cmd_ask stores it stripped
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
-            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) \
-            or a.title in ("SPEC_QUESTION", "PRODUCT_QUESTION")  # job 2494: its Answer=resume carries Trevor's typed answer as the note
+            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) or q.startswith(MAC_PERMISSION) \
+            or a.title in RESUME_ANSWER_TITLES
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')
@@ -13889,6 +16687,11 @@ def main(argv=None):
         print(json.dumps(cmd_wait_until(a.dir, a.id, a.when)))
     elif a.cmd == "wait-on":
         print(json.dumps(cmd_wait_on(a.dir, a.id, a.blocker if len(a.blocker) > 1 else a.blocker[0], a.then)))
+    elif a.cmd == "migration-order":
+        out = cmd_migration_order(a.dir, a.id, a.fix)
+        print(json.dumps(out))
+        if not out["ok"]:
+            sys.exit(1)
     elif a.cmd == "dev-orphans":
         try:
             print(json.dumps(cmd_dev_orphans(a.dir, a.id)))
@@ -13898,6 +16701,15 @@ def main(argv=None):
             raise SystemExit(1)
     elif a.cmd == "unblock-log":
         print(json.dumps(cmd_unblock_log(a.dir, a.id)))
+    elif a.cmd == "approval-check":
+        print(json.dumps(cmd_approval_check(a.dir, a.id, a.to, a.message)))
+    elif a.cmd == "approve-sends":
+        print(json.dumps(cmd_approve_sends(a.dir, a.id)))
+    elif a.cmd == "approval-audit":
+        code, lines = cmd_approval_audit(a.since.date().isoformat())
+        print("\n".join(lines))
+        if code:
+            sys.exit(code)
     elif a.cmd == "stuck-start":
         print(json.dumps(cmd_stuck_start(a.dir, a.id)))
     elif a.cmd == "stuck-escalate":
@@ -13908,6 +16720,10 @@ def main(argv=None):
         cmd_followup(a.dir, a.id, a.fix)
     elif a.cmd == "project-note":
         print(json.dumps(cmd_project_note(a.dir, a.line)))
+    elif a.cmd == "confirm-scan":
+        print(json.dumps(cmd_confirm_scan(a.dir)))
+    elif a.cmd == "confirm-answer":
+        print(json.dumps(cmd_confirm_answer(a.dir, a.id, a.answer)))
     elif a.cmd == "project-line":
         print(json.dumps(cmd_project_line(a.dir, a.line)))
     elif a.cmd == "next":
@@ -13940,6 +16756,12 @@ def main(argv=None):
     elif a.cmd == "dev-clear":
         wt = find(read_board(a.dir), a.id).get("worktree")
         print(json.dumps({"killed": stop_worktree_servers(Path(a.dir).resolve().parent, wt, wait=5, job_id=a.id)}))
+    elif a.cmd == "review-clean":
+        res = cmd_review_clean(find(read_board(a.dir), a.id).get("worktree"))
+        print(json.dumps(res))
+        if res["kept"]:
+            print("review-clean: uncommitted, left alone: " + ", ".join(res["kept"]), file=sys.stderr)
+            return 1
     elif a.cmd == "digest-due":
         print(json.dumps(cmd_digest_due(a.dir)))
     elif a.cmd == "digest-start":
@@ -13950,19 +16772,23 @@ def main(argv=None):
         print(json.dumps(cmd_pipeline_fit(a.dir, a.digest)))
     elif a.cmd == "digest-trevor":
         print(json.dumps(cmd_digest_trevor(a.dir, a.digest)))
+    elif a.cmd == "weekly-stops":
+        print(json.dumps(weekly_stops(a.digest)))
     elif a.cmd == "digest-questions":
         print(json.dumps(cmd_digest_questions(a.dir, a.digest)))
     elif a.cmd == "process-health":
         print(json.dumps(cmd_process_health(a.dir, a.digest)))
     elif a.cmd == "window-report":
         print(json.dumps(cmd_window_report(a.dir)))
+    elif a.cmd == "size-report":
+        print(cmd_size_report(a.dir, a.split, a.file_backlog))
     elif a.cmd == "move-ratio":
         out = cmd_move_ratio(a.dir, a.id)
         print(json.dumps(out))
         return 1 if out.get("ok") is False else 0
-    elif a.cmd == "lilguy-fit":
-        out = cmd_lilguy_fit(a.dir, a.id)
-        read = lilguy_read() if out.get("fit") else None
+    elif a.cmd == "simple-fit":
+        out = cmd_simple_fit(a.dir, a.id)
+        read = simple_read() if out.get("fit") else None
         if read:
             out = {**out, "read": read}
         print(json.dumps(out))
@@ -13985,6 +16811,8 @@ def main(argv=None):
     elif a.cmd == "item-status":
         print("\n".join(cmd_item_status(a.dir, a.id)))
     elif a.cmd == "manual-add":
+        for item in a.items:
+            check_item_length(item or "")  # nothing is written when any item is over the cap
         print(json.dumps(cmd_manual_add(a.dir, a.items)))
     elif a.cmd == "plan-apply":
         print(json.dumps(cmd_plan_apply(a.dir, a.id, a.fix)))
@@ -14024,8 +16852,14 @@ def main(argv=None):
     elif a.cmd == "related-tests":
         if files := cmd_related_tests(a.dir, a.id):
             print("\n".join(files))
-    elif a.cmd == "lilguy-tests":
-        if files := cmd_lilguy_tests(a.dir, a.id):
+    elif a.cmd == "guard-tests":
+        if files := cmd_guard_tests(a.dir, a.id):
+            print("\n".join(files))
+    elif a.cmd == "guard-mutants":
+        if missed := cmd_guard_mutants(a.dir, a.id):
+            print("\n".join(missed))
+    elif a.cmd == "simple-tests":
+        if files := cmd_simple_tests(a.dir, a.id):
             print("\n".join(files))
     elif a.cmd == "one-way-doors":
         print(json.dumps(cmd_one_way_doors(a.dir, a.id)))
@@ -14052,9 +16886,9 @@ def main(argv=None):
         if why := cooldown_spawn_refusal(a.dir, a.action, a.cooldown_bypass, caller):
             raise SystemExit(why)
         prompt = a.prompt
-        if prompt is None and a.action == "start":  # job 1927: a Run-all child's start gets the slim lilguy prompt, as serve.slim_prompt gives a queued one
+        if prompt is None and a.action == "start":  # job 1927: a Run-all child's start gets the slim simple prompt, as serve.slim_prompt gives a queued one
             try:
-                prompt = lilguy_prompt(a.dir, find(read_board(a.dir), a.id))
+                prompt = simple_prompt(a.dir, find(read_board(a.dir), a.id))
             except (SystemExit, OSError):
                 prompt = None  # not on the board, or a bare job number: spawn resolves it and runs the plain prompt
         proc, log = spawn(a.dir, a.id, a.action, prompt, model=a.model, caller=caller, hot_hold=False)
@@ -14143,19 +16977,26 @@ def _spec_model_score(root: Path, job_id: str) -> float:
 
 
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
-    """fable-ok: FABLE_AGENT or "none" for a new planner or spec-writer spawn. Only a job_complex job on the board is
-    eligible, and its spec-writer only when the board lane is missing, empty or standard and jev.log's spec-model score is
-    not under 0.5 (fully specified). An eligible call gets Fable
+    """fable-ok: FABLE_AGENT or "none" for a new planner, spec-writer or builder spawn (the builder on any lane, only
+    within FABLE_BUILDER_RESET_H of a known 7-day reset). Only a job on the board is eligible: for
+    planner and builder a job_complex one (feature.md's `Complex:`, else spec.md's); for spec-writer one whose feature.md
+    header says `Complex: yes` (spec.md is the file it is about to rewrite), and only when the board lane is missing, empty
+    or standard and jev.log's spec-model score is not under 0.5 (fully specified). An eligible call gets Fable
     only while fable_state is ok, and appends a tab-separated line to jobs/<id>/fable.log (skipped when that dir is
     missing); an ineligible one writes nothing."""
-    if role not in ("planner", "spec-writer"):
-        raise SystemExit(f"fable-ok: role must be planner or spec-writer, not {role!r}")
+    if role not in ("planner", "spec-writer", "builder"):
+        raise SystemExit(f"fable-ok: role must be planner, spec-writer or builder, not {role!r}")
     check_id(job_id)
     try:
         lane = find(read_board(root), job_id).get("lane")
     except SystemExit:  # not on the board, or a broken board.json
         return "none"
-    if not job_complex(root, job_id) or role == "spec-writer" and lane not in (None, "", "standard"):
+    if role == "spec-writer":
+        eligible = lane in (None, "", "standard") and header_value(
+            Path(root) / "jobs" / job_id / "feature.md", "Complex", ("yes", "no")) == "yes"
+    else:
+        eligible = job_complex(root, job_id)
+    if not eligible:
         return "none"
     if role == "spec-writer" and _spec_model_score(root, job_id) < SPEC_FULLY_SPECIFIED_BELOW:
         return "none"  # the feature text already names the files and the fix: the Jev sonnet/opus pick writes the spec
@@ -14166,6 +17007,13 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
         # a reset window reads 0 (fable_used) and a live one is a lower bound. ponytail: a stale 7d reading can undercount.
         usage = {**usage, "written_at": now}
     state = fable_state(usage, now)
+    if role == "builder":
+        try:
+            left = usage["rate_limits"]["seven_day"]["resets_at"] - now
+        except (KeyError, TypeError):
+            left = 0
+        if not 0 < left <= FABLE_BUILDER_RESET_H * 3600:
+            return "none"
     model = FABLE_AGENT if state == "ok" else "none"
     job = Path(root) / "jobs" / job_id
     if job.is_dir():
@@ -14511,19 +17359,20 @@ UNUSED_TOOLS = ("ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents")
 
 def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags=("--permission-mode", "acceptEdits"),
           model: str | None = None, account: str | None = None, nice: int = SESSION_NICE,
-          caller: int | None = None, hot_hold: bool = True) -> tuple[subprocess.Popen, str]:
+          caller: int | None = None, hot_hold: bool = True, now_task: bool = False,
+          pace_light: bool = False) -> tuple[subprocess.Popen, str]:
     """Start `claude -p <prompt> <flags>` in the repo, detached, logging to scrum/runs/, and set the job's runlog and account.
     A job on the board whose session reads alive (session_alive_fn, ps unreadable counting as alive) launches nothing:
     LiveSession (a SystemExit) names it. `caller` (`B spawn`'s caller_claude_pid) is left out of that scan, so the job's
-    own session may hand it off (a lilguy hand-off, a cloud-home auto-migrate). A job not on the board is never checked.
+    own session may hand it off (a simple hand-off, a cloud-home auto-migrate). A job not on the board is never checked.
     start/resume/run-all/cloud-home/rework/approve get `--model <Orchestrator model>` (or `<Big ticket model>`, see orchestrator_model) unless `model` is given.
     `account` None: pick_account, preferring the job's recorded account; with none free, the one whose limit ends soonest
     (the recorded account on a tie), else the first (Trevor's Play and Resume are never refused on usage). Any account but the first runs with
     CLAUDE_CONFIG_DIR=<its dir>; the first runs with CLAUDE_CONFIG_DIR removed. The session runs at `nice` (SESSION_NICE;
     the UI sweep passes 19). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
-    whose job_lane is not lilguy runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS. With `hot_hold` (the `B spawn` CLI passes
+    whose job_lane is not simple runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
-    reason, or heavy_cap_reason(root, job) gives one (job 1314: a heavy job at this Mac's heavy cap): queue_start queues it,
+    reason (with `now_task`, serve.spawn's now task, no CPU load reason), or heavy_cap_reason(root, job) gives one (job 1314: a heavy job at this Mac's heavy cap): queue_start queues it,
     note_queue_gate names it (heavy_cap or hot_mac, job 1780) and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
     root = Path(root)  # a chat hand-off passes a str
     if not SPAWN_ID_RE.fullmatch(job_id):
@@ -14552,9 +17401,11 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         pid = job.get("pid") if job.get("pid") != caller else None  # the caller's own pid is not the live one
         raise LiveSession(f"job {job_id} already has a live session (pid {pid or 'unknown'})")
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") \
-            and (why := hand_hold(root) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
-        why = (f"job {job_id} queued, not started on this Mac: {why}; the shop Mac takes it when a worker has "
-               "room, else it starts here once this Mac's guard clears")
+            and (why := hand_hold(root, now_task=now_task or pace_light) or heavy_cap_reason(root, job)) and queue_start(root, job_id, prompt):
+        only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
+        then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else
+                "the shop Mac takes it when a worker has room, else it starts here once this Mac's guard clears")
+        why = f"job {job_id} queued, not started on this Mac: {why}; {then}"
         note_queue_gate(root, job_id, "heavy_cap" if "heavy_cap(" in why else "hot_mac", reason=why)  # job 1780
         raise HeldStart(why)
     if account is None:
@@ -14569,8 +17420,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     env = dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1",  # board.py plays scrum's sounds
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
     account_env(acc, env)
-    env["SCRUM_SPAWN"] = "1"  # job 1261: lilguy-fit tells a spawn session from Trevor's interactive one
-    if job_lane(root, job) == "lilguy":  # its orchestrator writes the code, so it keeps CLAUDE.md and the rules
+    env["SCRUM_SPAWN"] = "1"  # job 1261: simple-fit tells a spawn session from Trevor's interactive one
+    if job_lane(root, job) in ("simple", "task"):  # its orchestrator writes the code (a task session runs skills by the global rules), so it keeps CLAUDE.md and the rules
         env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)  # a Run-all parent's own setting is inherited otherwise
         env.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None)  # job 1481: so is its memory setting (a spawned session sets it)
     else:  # job 1253: every other orchestrator writes no code; CLAUDE.md, rules and AGENTS.md cost ~30k tokens a start

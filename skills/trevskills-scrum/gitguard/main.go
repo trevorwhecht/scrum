@@ -112,7 +112,7 @@ func guardReason(ev event) string {
 	}
 	return "Refused: git commit on " + branch + " in the " + filepath.Base(top) + " main checkout from a chat. " +
 		"A commit left unpushed on main blocks every scrum merge in that repo. Save the change through a scrum job " +
-		"instead: /trevskills-scrum lilguy <what to save> (Lane: lilguy — knowledge save). " +
+		"instead: /trevskills-scrum simple <what to save> (Lane: simple — knowledge save). " +
 		"Trevor can still commit by hand from his own terminal."
 }
 

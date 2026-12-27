@@ -93,6 +93,12 @@ WEBKIT_INSTALL = "/bin/sh -c " + shlex.quote(
     'rc=0; ' + WEBKIT_EACH + '(cd "$p" && npx playwright install webkit) || rc=1; done; exit $rc')
 # A failed step here never holds a dispatch; setup() still prints and returns its real result.
 OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright", "webkit"}
+# The scrum's shared agent checks (review-checks.md, builder-rules.md) must resolve at ~/.claude/agents/shared, as
+# install.sh links them; a real folder there is refused, as install.sh's refuse_real does (job 2796).
+AGENT_LINKS_CHECK = "[ -f ~/.claude/agents/shared/review-checks.md ]"
+AGENT_LINKS_INSTALL = ('p=~/.claude/agents/shared; if [ -e "$p" ] && [ ! -L "$p" ]; then '
+                       'echo "refusing to replace real folder: $p" >&2; exit 1; fi; '
+                       'mkdir -p ~/.claude/agents && ln -sfn ~/code/scrum/agents/shared "$p"')
 GIT_HELPER = "git config --global --get-all credential.https://github.com.helper"
 # The global commit email: unset, git falls back to <user>@<hostname>.local, which GitHub links to no account (job 2231).
 GIT_EMAIL_CHECK = "git config --global user.email"
@@ -125,6 +131,9 @@ SHOP_PERMISSIONS = {
               "Edit(/{home}/.claude-owa/**/*.md)"],
     "deny": ["Bash(git reset:*)", "Bash(git rebase:*)", "Bash(git push --force:*)", "Bash(git push --force-with-lease:*)",
              "Bash(git push -f:*)", "Bash(prisma migrate reset:*)", "Bash(npx prisma migrate reset:*)",
+             "Bash(prisma migrate deploy:*)", "Bash(npx prisma migrate deploy:*)",
+             "Bash(prisma migrate dev:*)", "Bash(npx prisma migrate dev:*)",
+             "Bash(prisma migrate resolve:*)", "Bash(npx prisma migrate resolve:*)",
              "Edit(/{home}/.claude/CLAUDE.md)", "Edit(/{home}/.claude/rules/**)",
              "Edit(/{home}/.claude/projects/*/memory/**)", "Edit(/{home}/.claude-owa/CLAUDE.md)",
              "Edit(/{home}/.claude-owa/rules/**)", "Edit(/{home}/.claude-owa/projects/*/memory/**)"],
@@ -202,9 +211,12 @@ print("changed" if changed else "same")
 READY_TTL = 600
 PROJECT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # also every ssh alias: never `-`-led, never user@host
 MAX_RE = re.compile(r"[1-9][0-9]*")  # a workers.txt max jobs; fullmatch
+AUTO_CEILING = 8  # job 3098: shopmac's max with no workers.txt (no number set by hand); shoplimit.py finds the limit under it
 Worker = namedtuple("Worker", "alias max accounts")  # a workers.txt line; accounts: SHOP_ACCOUNTS names, dispatch order
 ENV_COPY = ("umask 077 && mkdir -p ~/scrum-work/{p} && cat > ~/scrum-work/{p}/.env.local.tmp"
             " && mv -f ~/scrum-work/{p}/.env.local.tmp ~/scrum-work/{p}/.env.local")
+PROD_ENV_COPY = ENV_COPY.replace(".env.local", ".env.prod")
+PROD_ENV_REMOVE = "rm -f ~/scrum-work/{p}/.env.prod ~/scrum-work/{p}/.env.prod.tmp"
 # profile_copy() writes HOME_TOKEN for this Mac's home; the shop's sed puts its own $HOME there.
 HOME_TOKEN = "@@SCRUM_SHOP_HOME@@"
 # Only into an existing clone: a fake .git would break the next clone(). Then setup step 2's exclude lines, each once.
@@ -250,13 +262,14 @@ exit 1
 """
 HOOK = ("mkdir -p \"$d/.git/hooks\" && printf %s '" + HOOK_SH + "' > \"$d/.git/hooks/pre-commit\""
         " && chmod 755 \"$d/.git/hooks/pre-commit\"")
-# An existing clone is put back on origin's default branch first (a lilguy shop job leaves it on scrum/<id>).
+# An existing clone is put back on origin's default branch first (a simple shop job leaves it on scrum/<id>).
 # The raw origin URL (config, not `remote get-url`, which expands insteadOf) must equal the one asked for. Never resets.
 # lowSpeed: git gives up on a fetch or clone under 1 KB/s for 60 s. fetch -q: a failure's stderr (clone()'s why) starts with git's error, not fetch's ref lines.
-CLONE = ('d="$HOME/scrum-work/{p}"; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" = {u} ]'
-         ' || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout -q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD'
-         ' | sed "s,^origin/,,")" && git -C "$d" merge --ff-only refs/remotes/origin/HEAD;'
-         ' else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- {u} "$d"; fi && ' + HOOK + " && " + TRUST)
+CLONE = ('d="$HOME/scrum-work/{p}"; b={b}; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" = {u} ]'
+         ' || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout -q "${{b:-$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD'
+         ' | sed "s,^origin/,,")}}" && git -C "$d" merge --ff-only "refs/remotes/origin/${{b:-HEAD}}";'
+         ' else mkdir -p "$HOME/scrum-work" && if [ -n "$b" ]; then git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone --branch "$b" -- {u} "$d"; else git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- {u} "$d"; fi; fi && ' + HOOK + " && " + TRUST)
+BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 WHY_MAX = 300  # clone()'s why: git's stderr on one line, cut here so a shop line stays one line
 # The clone's modified or staged tracked files go into one named stash (git diff HEAD); untracked files stay. Never
 # resets, cleans, checks files out, pops or drops. Paths follow the STASHED marker, so shell startup output is skipped.
@@ -343,6 +356,7 @@ for s in skills/*; do
 done'''))
 
 # ponytail: module globals with no lock; add one when a second thread calls probe(). Callers treat the dicts as read-only.
+TIMED_OUT: dict[str, float] = {}  # job 3137: alias -> time.monotonic() of its last timed-out run call (serve.py shop_tick reads it)
 _cache = {}  # alias -> (time.monotonic() of the probe, its result)
 _ready = {}  # alias -> (time.monotonic() of the ready() check, its result)
 REAL_RUN = subprocess.run  # run() refuses ssh under unittest unless a test replaced subprocess.run
@@ -371,6 +385,7 @@ def run(cmd: str, timeout: float, input: str | bytes | None = None, alias: str =
     try:
         r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **feed)
     except subprocess.TimeoutExpired:
+        TIMED_OUT[alias] = time.monotonic()
         _mark_down(alias)
         return subprocess.CompletedProcess(argv, 124, "", f"ssh {alias} timed out after {timeout} s")
     except OSError as e:
@@ -550,7 +565,8 @@ def setup(alias: str = ALIAS) -> dict[str, str]:
              "ruff": lambda: _install(RUFF_CHECK, RUFF_INSTALL, alias),
              "playwright": lambda: _install(PLAYWRIGHT_CHECK, PLAYWRIGHT_INSTALL, alias),
              "webkit": lambda: _install(WEBKIT_CHECK, WEBKIT_INSTALL, alias),
-             "chrome": lambda: _install(f'[ -x "{CFT_BIN}" ]', CFT_INSTALL, alias), "jev key": lambda: _jev_key(alias)}
+             "chrome": lambda: _install(f'[ -x "{CFT_BIN}" ]', CFT_INSTALL, alias),
+             "agent links": lambda: _install(AGENT_LINKS_CHECK, AGENT_LINKS_INSTALL, alias), "jev key": lambda: _jev_key(alias)}
     out = {}
     for name, step in steps.items():
         out[name], note = step()
@@ -581,22 +597,41 @@ def ready(alias: str = ALIAS) -> dict:
     return _ready[alias][1]
 
 
-def env_copy(project: str, repo: str, alias: str = ALIAS) -> str:
-    """Copy `<repo>/.env.local` to the shop's `~/scrum-work/<project>/.env.local` over stdin under umask 077:
-    "copied", "none" (no .env.local; no ssh) or "failed" (a bad project name, a down shop Mac or a failed copy).
-    Prints and logs nothing."""
-    if not PROJECT_RE.fullmatch(project):
-        return "failed"
+def _env_send(cmd: str, path: Path, alias: str) -> str:
+    """The bytes of `path` on stdin to `cmd` on worker `alias`: "copied", "none" (no such file; no ssh) or "failed"."""
     try:
-        data = (Path(repo) / ".env.local").read_bytes()
+        data = path.read_bytes()
     except FileNotFoundError:
         return "none"
     except OSError:
         return "failed"
     if not probe(alias)["up"]:
         return "failed"
-    return "copied" if run(ENV_COPY.format(p=project), STEP_TIMEOUT, input=data, alias=alias).returncode == 0 \
-        else "failed"
+    return "copied" if run(cmd, STEP_TIMEOUT, input=data, alias=alias).returncode == 0 else "failed"
+
+
+def env_copy(project: str, repo: str, alias: str = ALIAS) -> str:
+    """Copy `<repo>/.env.local` to the shop's `~/scrum-work/<project>/.env.local` over stdin under umask 077:
+    "copied", "none" (no .env.local; no ssh) or "failed" (a bad project name, a down shop Mac or a failed copy).
+    Prints and logs nothing."""
+    if not PROJECT_RE.fullmatch(project):
+        return "failed"
+    return _env_send(ENV_COPY.format(p=project), Path(repo) / ".env.local", alias)
+
+
+def prod_env_copy(project: str, repo: str, alias: str = ALIAS) -> str:
+    """env_copy for `<repo>/.env.prod` (job 3167). serve.shop_pass calls it for a board.shop_task only. Prints and logs
+    nothing."""
+    if not PROJECT_RE.fullmatch(project):
+        return "failed"
+    return _env_send(PROD_ENV_COPY.format(p=project), Path(repo) / ".env.prod", alias)
+
+
+def prod_env_remove(project: str, alias: str = ALIAS) -> bool:
+    """Delete the shop clone's .env.prod (and a half-sent copy) on worker `alias`: True when neither is left, False on a
+    failed call, a down shop Mac or a bad project name (no ssh then)."""
+    return bool(PROJECT_RE.fullmatch(project)) \
+        and run(PROD_ENV_REMOVE.format(p=project), STEP_TIMEOUT, alias=alias).returncode == 0
 
 
 def _render_auth(text: str) -> str | None:
@@ -680,15 +715,17 @@ def profile_copy(project: str, repo: str, alias: str = ALIAS) -> str:
     return "copied"
 
 
-def clone(project: str, url: str, alias: str = ALIAS) -> tuple[bool, str]:
+def clone(project: str, url: str, alias: str = ALIAS, branch: str | None = None) -> tuple[bool, str]:
     """Clone `url` into the shop's ~/scrum-work/<project>, or fetch and fast-forward that clone to origin's HEAD when
     its origin is `url`: (True, "") or (False, why). why is "bad project or URL" with no ssh for a name off PROJECT_RE
     or a URL off REPO_URL_RE (https GitHub only), `origin is not <url>` for another origin, else the call's stderr on
     one line (whitespace runs collapsed, cut to WHY_MAX), or `exit <code>` with none (a merge that is not a
-    fast-forward, local changes it would overwrite, a failed call). Never resets or deletes."""
-    if not PROJECT_RE.fullmatch(project) or not REPO_URL_RE.fullmatch(url):
+    fast-forward, local changes it would overwrite, a failed call). `branch` (the project's `- Base branch:`, job 2949) is
+    cloned, checked out and fast-forwarded instead of origin's HEAD; "bad project or URL" for one off BRANCH_RE.
+    Never resets or deletes."""
+    if not PROJECT_RE.fullmatch(project) or not REPO_URL_RE.fullmatch(url) or (branch and not BRANCH_RE.fullmatch(branch)):
         return False, "bad project or URL"
-    r = run(CLONE.format(p=project, u=shlex.quote(url)), INSTALL_TIMEOUT, alias=alias)
+    r = run(CLONE.format(p=project, u=shlex.quote(url), b=shlex.quote(branch or "")), INSTALL_TIMEOUT, alias=alias)
     if r.returncode == 0:
         return True, ""
     if r.returncode == 3:
@@ -824,11 +861,12 @@ def workers() -> list[Worker]:
     """One Worker(alias, max, accounts) per valid line of workers.txt beside projects.json, in file order. A line is
     `<alias> <max jobs> <account>[,<account>...]`; `#` starts a comment. A line without 3 fields, an alias off
     PROJECT_RE (never an ssh option) or already listed, a max off MAX_RE, or an empty, repeated or unknown
-    (SHOP_ACCOUNTS) account is skipped. No file: today's one shop Mac; an unreadable file or no valid line: []."""
+    (SHOP_ACCOUNTS) account is skipped. No file: today's one shop Mac with AUTO_CEILING as its max (job 3098: its
+    shoplimit.py limit starts at 2 and moves under it); an unreadable file or no valid line: []."""
     try:
         text = (_registry().parent / "workers.txt").read_text(encoding="utf-8")
     except FileNotFoundError:
-        return [Worker(ALIAS, 2, ("owa", "main"))]
+        return [Worker(ALIAS, AUTO_CEILING, ("owa", "main"))]
     except (OSError, ValueError):
         return []
     out = []

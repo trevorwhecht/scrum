@@ -46,8 +46,11 @@ class RenderWebkitTest(unittest.TestCase):
             (proj / "node_modules").symlink_to(root, target_is_directory=True)
         return proj
 
-    def run_script(self, proj, *paths, extra=(), timeout=120):
+    def run_script(self, proj, *paths, extra=(), timeout=120, registry=None):
         env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
+        reg = self.tmp / "registry.json"
+        reg.write_text(json.dumps(registry or []))
+        env["SCRUM_REGISTRY"] = str(reg)
         return subprocess.run([NODE, str(SCRIPT), "--url", self.url, "--out", str(self.out), "--project-dir", str(proj),
                                *extra, *paths], capture_output=True, text=True, timeout=timeout, env=env)
 
@@ -69,6 +72,23 @@ class RenderWebkitTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("npx playwright install webkit", self.manifest()["webkit"]["skipped"])
         self.assertEqual(list(self.out.glob("*.png")), [])
+
+    def test_registered_project_supplies_playwright(self):
+        if not playwright_dir():
+            self.skipTest("no Playwright found")
+        bare = self.project(False)
+        donor = self.tmp / "donor"
+        donor.mkdir()
+        (donor / "package.json").write_text('{"name": "d"}\n')
+        (donor / "node_modules").symlink_to(playwright_dir(), target_is_directory=True)
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        r = self.run_script(bare, "/", registry=[str(empty), str(donor)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        webkit = self.manifest()["webkit"]
+        self.assertNotIn("not installed", webkit.get("skipped", ""))  # webkit itself may be missing on this Mac
+        if "skipped" not in webkit:
+            self.assertEqual(webkit["pages"], [{"path": "/", "shot": "root-430-webkit.png", "status": "ok"}])
 
     def test_usage_error_exits_2(self):
         r = subprocess.run([NODE, str(SCRIPT), "--url", self.url], capture_output=True, text=True)

@@ -1,4 +1,4 @@
-import ast, contextlib, datetime, hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, types
+import ast, contextlib, datetime, hashlib, io, json, os, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, threading, time, types
 import unittest
 import zipfile
 from pathlib import Path
@@ -73,7 +73,7 @@ class RunTest(ShopCase):
         opts = " ".join(shop.SSH_OPTS)
         self.assertIn("ServerAliveInterval=15", opts)
         self.assertIn("ServerAliveCountMax=4", opts)
-        self.assertEqual(shop.CLONE.count("-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60"), 2)
+        self.assertEqual(shop.CLONE.count("-c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60"), 3)
         self.assertIn('git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch', shop.CLONE)
         self.assertIn("git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone", shop.CLONE)
 
@@ -113,6 +113,24 @@ class RunTest(ShopCase):
         r = shop.run("sleep 9", 3)
         self.assertEqual((r.returncode, r.stdout), (124, ""))
         self.assertIn("timed out after 3 s", r.stderr)
+
+    def test_timeout_is_recorded_per_alias(self):
+        """Job 3137: a timed-out call stamps shop.TIMED_OUT[alias]; exit 255, 127 and a plain failure stamp nothing."""
+        shop.TIMED_OUT.clear()
+        self.addCleanup(shop.TIMED_OUT.clear)
+        self.answer(255, stderr=b"ssh: no route")
+        shop.run("true", 5, alias="mac2")
+        self.answer(1)
+        shop.run("true", 5, alias="mac2")
+        self.sp.side_effect = FileNotFoundError(2, "no ssh", "ssh")
+        shop.run("true", 5, alias="mac2")
+        self.assertEqual(shop.TIMED_OUT, {})
+        shop._cache.clear()
+        self.sp.side_effect = subprocess.TimeoutExpired(cmd=["ssh"], timeout=3)
+        before = time.monotonic()
+        shop.run("sleep 9", 3, alias="mac3")
+        self.assertEqual(list(shop.TIMED_OUT), ["mac3"])
+        self.assertTrue(before <= shop.TIMED_OUT["mac3"] <= time.monotonic())
 
     def test_missing_ssh_returns_127(self):
         self.sp.side_effect = FileNotFoundError(2, "No such file or directory", "ssh")
@@ -218,9 +236,12 @@ class WorkersTest(unittest.TestCase):
             return shop.workers()
 
     def test_missing_file_is_shopmac_default(self):
+        """Job 3098: no workers.txt means no number was set by hand, so shopmac's max is the ceiling
+        shop.AUTO_CEILING (8); shoplimit.py's own limit starts at 2 under it."""
+        self.assertEqual(shop.AUTO_CEILING, 8)
         got = self.workers()
-        self.assertEqual(got, [("shopmac", 2, ("owa", "main"))])
-        self.assertEqual((got[0].alias, got[0].max, got[0].accounts), ("shopmac", 2, ("owa", "main")))
+        self.assertEqual(got, [("shopmac", 8, ("owa", "main"))])
+        self.assertEqual((got[0].alias, got[0].max, got[0].accounts), ("shopmac", 8, ("owa", "main")))
 
     def test_lines_parsed_and_bad_lines_skipped(self):
         text = ("# alias max accounts\n"
@@ -435,7 +456,7 @@ DONE = (("sysctl", 0, HAVE_ALL), ("gh auth status", 0, ""),
         ("credential.https://github.com.helper", 0, "\n!/u/.local/bin/gh auth git-credential\n"),
         ('mkdir -p "$HOME/.claude-owa"', 0, ""), ("python3 -", 0, "same\n"), ("claude -p", 0, "ok\n"))
 ALL_OK = ["node: ok", "gh: ok", "gh login: ok", "gh git: ok", "git email: ok", "permissions: ok", "owa links: ok",
-          "account main: ok", "account owa: ok", "codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"]
+          "account main: ok", "account owa: ok", "codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "agent links: ok", "jev key: ok"]
 CODEX_HINT = " (save a Codex access token to ~/.codex/access-token or run codex login on the shop)"
 GH_LOGIN = ("gh auth login --hostname github.com --git-protocol https --with-token --insecure-storage"
             " && chmod 600 ~/.config/gh/hosts.yml")
@@ -527,17 +548,17 @@ class SetupTest(SetupCase):
         self.assertEqual(lines, ["node: ok (changed)", "gh: ok", "gh login: ok", "gh git: failed (exit 1)",
                                  "git email: ok", "permissions: ok (changed)", "owa links: ok (changed)", "account main: ok",
                                  "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
-                                 "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"])
+                                 "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "agent links: ok", "jev key: ok"])
         self.assertEqual(got, {"node": "changed", "gh": "ok", "gh login": "ok", "gh git": "failed",
                                "git email": "ok", "permissions": "changed", "owa links": "changed", "account main": "ok",
                                "account owa": "not ready", "codex": "changed", "codex login": "not ready",
-                               "ruff": "ok", "playwright": "ok", "webkit": "ok", "chrome": "ok", "jev key": "ok"})
+                               "ruff": "ok", "playwright": "ok", "webkit": "ok", "chrome": "ok", "agent links": "ok", "jev key": "ok"})
         self.assertEqual(list(got), ["node", "gh", "gh login", "gh git", "git email", "permissions", "owa links",
-                                     "account main", "account owa", "codex", "codex login", "ruff", "playwright", "webkit", "chrome", "jev key"])
+                                     "account main", "account owa", "codex", "codex login", "ruff", "playwright", "webkit", "chrome", "agent links", "jev key"])
         self.assertEqual([(c[0].split()[0], c[1]) for c in self.calls[1:]],
                          [("d=$(mktemp", 600), ("gh", 60), ("git", 60), ("gh", 60), ("git", 60), ("python3", 60), ("mkdir", 60),
                           ("ln", 60), ("[", 120), ("[", 120), ("command", 60), ("npm", 600), ("codex", 60),
-                          ('f="$HOME/.codex/access-token";', 60), ("command", 60), ("[", 60), ("/bin/sh", 60), ("[", 60), ("[", 60)])
+                          ('f="$HOME/.codex/access-token";', 60), ("command", 60), ("[", 60), ("/bin/sh", 60), ("[", 60), ("[", 60), ("[", 60)])
         self.assertEqual(self.calls[-1], (JEV_CHECK, 60, None))
         self.assertEqual(self.setup_out(cli=True)[0], 1)
         self.shop(("setup-git", 0, ""), *answers)
@@ -546,7 +567,7 @@ class SetupTest(SetupCase):
             "permissions: ok (changed)",
             "owa links: ok (changed)", "account main: ok",
             "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
-            "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"]))
+            "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "agent links: ok", "jev key: ok"]))
 
     def test_worker_accounts_only(self):
         self.worker_file("shopmac 2 owa,main\nnewmac 1 owa\n")
@@ -559,7 +580,7 @@ class SetupTest(SetupCase):
                     got = shop.setup(alias=alias)
                 self.assertEqual(out.getvalue().splitlines(),
                                  base + [f"account {n}: ok" for n in accounts]
-                                 + ["codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "jev key: ok"])
+                                 + ["codex: ok", "codex login: ok", "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "agent links: ok", "jev key: ok"])
                 self.assertEqual([k for k in got if k.startswith("account ")], [f"account {n}" for n in accounts])
                 self.assertEqual(len(self.cmds("claude -p")), len(accounts))
                 self.assertEqual({a[1] for a in self.argv if a[0] == "ssh"}, {alias})
@@ -669,7 +690,7 @@ class SetupTest(SetupCase):
         self.assertNotIn("chrome", shop.OPTIONAL_STEPS)  # a failed chrome step holds the dispatch
         self.shop(("[ -x", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-2], got["chrome"]), ("chrome: ok (changed)", "changed"))
+        self.assertEqual((lines[-3], got["chrome"]), ("chrome: ok (changed)", "changed"))
         self.assertEqual(self.cmds("[ -x"), [('[ -x "$HOME/.local/share/chrome-for-testing-150.0.7871.125/chrome-mac-x64/'
                                               'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing" ]',
                                               60, None)])
@@ -684,7 +705,7 @@ class SetupTest(SetupCase):
                          '"$HOME/.local/share/chrome-for-testing-150.0.7871.125/"); rc=$?; rm -rf "$d"; exit $rc')
         self.shop(("[ -x", 1, ""), ("storage.googleapis.com", 7, ""), *DONE)
         rc, lines = self.setup_out(cli=True)
-        self.assertEqual((rc, lines[-2]), (1, "chrome: failed (exit 7)"))
+        self.assertEqual((rc, lines[-3]), (1, "chrome: failed (exit 7)"))
 
     @unittest.skipUnless(shutil.which("shasum") and shutil.which("unzip"), "needs shasum and unzip")
     def test_checksum_checked_before_install(self):
@@ -778,14 +799,14 @@ class SetupTest(SetupCase):
     def test_ruff_installed_into_local_when_missing(self):
         self.shop(("command -v ruff", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-5], got["ruff"]), ("ruff: ok (changed)", "changed"))
+        self.assertEqual((lines[-6], got["ruff"]), ("ruff: ok (changed)", "changed"))
         [(cmd, timeout, _)] = self.cmds("pip install")
         self.assertEqual((cmd, timeout), (shop.RUFF_INSTALL, 600))
         self.assertIn('PYTHONUSERBASE="$HOME/.local"', cmd)
         self.assertIn("/usr/bin/python3 -m pip install --user", cmd)  # never the shop's uv-managed ~/.local/bin/python3
         self.shop(("command -v ruff", 1, ""), ("pip install", 1, "error: externally-managed-environment"), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-5], got["ruff"]), ("ruff: failed (exit 1)", "failed"))
+        self.assertEqual((lines[-6], got["ruff"]), ("ruff: failed (exit 1)", "failed"))
         self.assertEqual(shop.OPTIONAL_STEPS, {"ruff", "codex", "codex login", "playwright", "webkit"})
 
     def test_codex_steps_optional(self):
@@ -799,12 +820,12 @@ class SetupTest(SetupCase):
     def test_playwright_installed_into_local_when_missing(self):
         self.shop(("$HOME/.local/lib/node_modules/playwright", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-4], got["playwright"]), ("playwright: ok (changed)", "changed"))
+        self.assertEqual((lines[-5], got["playwright"]), ("playwright: ok (changed)", "changed"))
         self.assertEqual(self.cmds("PLAYWRIGHT_SKIP"), [(
             'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --prefix "$HOME/.local" playwright@1.49.1', 600, None)])
         self.shop(("$HOME/.local/lib/node_modules/playwright", 1, ""), ("npm install -g --prefix", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-4], got["playwright"]), ("playwright: failed (exit 1)", "failed"))
+        self.assertEqual((lines[-5], got["playwright"]), ("playwright: failed (exit 1)", "failed"))
         self.shop(*DONE)  # already installed: no install call
         self.setup_out()
         self.assertEqual(self.cmds("PLAYWRIGHT_SKIP"), [])
@@ -813,13 +834,13 @@ class SetupTest(SetupCase):
         self.assertEqual(shop.WEBKIT_CHECK.count("install --dry-run webkit"), 1)
         self.shop(("--dry-run webkit", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-3], got["webkit"]), ("webkit: ok (changed)", "changed"))
+        self.assertEqual((lines[-4], got["webkit"]), ("webkit: ok (changed)", "changed"))
         [(cmd, timeout, _)] = self.cmds("playwright install webkit")
         self.assertEqual((cmd, timeout), (shop.WEBKIT_INSTALL, 600))
         self.assertIn('"$HOME"/scrum-work/*/node_modules/playwright', cmd)
         self.shop(("--dry-run webkit", 1, ""), ("playwright install webkit", 1, ""), *DONE)
         got, lines = self.setup_out()
-        self.assertEqual((lines[-3], got["webkit"]), ("webkit: failed (exit 1)", "failed"))
+        self.assertEqual((lines[-4], got["webkit"]), ("webkit: failed (exit 1)", "failed"))
         self.shop(*DONE)  # every clone has it: no install call
         self.setup_out()
         self.assertEqual(self.cmds("playwright install webkit"), [])
@@ -1037,6 +1058,27 @@ class SetupTest(SetupCase):
         self.assertEqual(sorted(p.name for p in owa.iterdir()),
                          ["CLAUDE.md", "agents", "commands", "rules", "settings.json", "skills"])
 
+    def test_agent_links_step(self):  # job 2796: a shop session ran without ~/.claude/agents/shared
+        self.assertNotIn("agent links", shop.OPTIONAL_STEPS)  # a failure holds the dispatch
+        h = Path(self.home)
+        src = h / "code" / "scrum" / "agents" / "shared"
+        src.mkdir(parents=True)
+        (src / "review-checks.md").write_text("checks\n")
+        dest = h / ".claude" / "agents" / "shared"
+
+        def line():
+            self.shop(("agents/shared", LOCAL, ""), *DONE)
+            got, lines = self.setup_out()
+            return got["agent links"], next(x for x in lines if x.startswith("agent links:"))
+        self.assertEqual(line(), ("changed", "agent links: ok (changed)"))
+        self.assertEqual(os.readlink(dest), f"{h}/code/scrum/agents/shared")
+        self.assertEqual(line(), ("ok", "agent links: ok"))  # the second run changes nothing
+        dest.unlink()  # a real folder without the file is refused and left alone
+        dest.mkdir()
+        (dest / "mine.md").write_text("mine\n")
+        self.assertEqual(line(), ("failed", "agent links: failed (exit 1)"))
+        self.assertEqual((dest.is_symlink(), (dest / "mine.md").read_text()), (False, "mine\n"))
+
     def test_account_check_loads_token_file_remotely(self):
         self.assertEqual(shop.account_env("main"), '[ -r "$HOME/.claude/oauth-token" ] && export '
                          'CLAUDE_CODE_OAUTH_TOKEN="$(cat "$HOME/.claude/oauth-token")"; ')
@@ -1109,7 +1151,11 @@ class PermissionsMergeTest(unittest.TestCase):
                       f"Edit(/{h}/.claude-owa/**/*.md)"],
             "deny": ["Bash(git reset:*)", "Bash(git rebase:*)", "Bash(git push --force:*)",
                      "Bash(git push --force-with-lease:*)", "Bash(git push -f:*)", "Bash(prisma migrate reset:*)",
-                     "Bash(npx prisma migrate reset:*)", f"Edit(/{h}/.claude/CLAUDE.md)", f"Edit(/{h}/.claude/rules/**)",
+                     "Bash(npx prisma migrate reset:*)",
+                     "Bash(prisma migrate deploy:*)", "Bash(npx prisma migrate deploy:*)",
+                     "Bash(prisma migrate dev:*)", "Bash(npx prisma migrate dev:*)",
+                     "Bash(prisma migrate resolve:*)", "Bash(npx prisma migrate resolve:*)",
+                     f"Edit(/{h}/.claude/CLAUDE.md)", f"Edit(/{h}/.claude/rules/**)",
                      f"Edit(/{h}/.claude/projects/*/memory/**)", f"Edit(/{h}/.claude-owa/CLAUDE.md)",
                      f"Edit(/{h}/.claude-owa/rules/**)", f"Edit(/{h}/.claude-owa/projects/*/memory/**)"],
             "ask": ["Bash(prisma db push:*)", "Bash(npx prisma db push:*)"],
@@ -1469,6 +1515,56 @@ class EnvCopyTest(SetupCase):
             with self.subTest(name=name):
                 self.assertEqual(self.copy(name), "failed")
         self.assertEqual(self.argv, [])
+
+    def prod(self, fn, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            got = fn(*args)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("PROD_3167", json.dumps(self.argv))
+        return got
+
+    def test_prod_env_only_for_onewitharts_task(self):
+        """Job 3167: .env.prod goes only by its own call (serve.py makes it for a One With Arts task alone:
+        ShopTickTest.test_task_dispatch_sends_env_prod), on stdin alone, mode 600, and comes off again."""
+        (self.repo / ".env.prod").write_bytes(b"PROD_3167=xyz789\n")
+        dest = Path(self.home) / "scrum-work" / "onewitharts"
+        self.shop(("scrum-work", LOCAL, ""), *DONE)
+        with self.subTest("env_copy never sends it"):
+            self.assertEqual(self.copy(), "copied")
+            self.assertEqual(os.listdir(dest), [".env.local"])
+        with self.subTest("sent"):
+            self.calls.clear()
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", str(self.repo)), "copied")
+            self.assertEqual([c for c in self.calls if c[0] != shop.PROBE_CMD], [(
+                "umask 077 && mkdir -p ~/scrum-work/onewitharts && cat > ~/scrum-work/onewitharts/.env.prod.tmp && "
+                "mv -f ~/scrum-work/onewitharts/.env.prod.tmp ~/scrum-work/onewitharts/.env.prod", 60,
+                b"PROD_3167=xyz789\n")])
+            self.assertEqual(sorted(os.listdir(dest)), [".env.local", ".env.prod"])
+            self.assertEqual((dest / ".env.prod").read_bytes(), b"PROD_3167=xyz789\n")
+            self.assertEqual(stat.S_IMODE((dest / ".env.prod").stat().st_mode), 0o600)
+        with self.subTest("removed, a half copy too"):
+            (dest / ".env.prod.tmp").write_text("PROD_3167=x")
+            self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), True)
+            self.assertEqual(os.listdir(dest), [".env.local"])
+            self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), True)  # nothing left to remove is no failure
+        with self.subTest("a bad project name"):
+            self.argv.clear()
+            for name in ("../onewitharts", "onewitharts\n", "x;rm -rf ~", ""):
+                self.assertEqual(self.prod(shop.prod_env_copy, name, str(self.repo)), "failed")
+                self.assertIs(self.prod(shop.prod_env_remove, name), False)
+            self.assertEqual(self.argv, [])
+        with self.subTest("missing here"):
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", self.home), "none")
+            self.assertEqual(self.argv, [])
+        with self.subTest("a failed call"):
+            self.shop(("scrum-work", 1, ""), *DONE)
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", str(self.repo)), "failed")
+            self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), False)
+        with self.subTest("the shop is down"):
+            self.shop(("sysctl", 255, ""))
+            shop._cache.clear()
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", str(self.repo)), "failed")
 
     def test_down_failed(self):
         self.shop(("sysctl", 255, ""))
@@ -2338,11 +2434,12 @@ START = ('cd ~/scrum-work/onewitharts && (umask 077 && mkdir -p .git/scrum-shop 
          'nohup claude -p "$(cat '
          '.git/scrum-shop/964-shop-x.prompt)" --permission-mode acceptEdits --model \'claude-opus-4-5[1m]\' < /dev/null > '
          '.git/scrum-shop/964-shop-x.log 2>&1 & echo $!')
-CLONE = ('d="$HOME/scrum-work/onewitharts"; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" '
+CLONE = ('d="$HOME/scrum-work/onewitharts"; b=\'\'; if [ -d "$d/.git" ]; then [ "$(git -C "$d" config --get remote.origin.url)" '
          '= https://github.com/trevorwhecht/onewitharts.git ] || exit 3; git -C "$d" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 fetch -q origin && git -C "$d" checkout '
-         '-q "$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")" && git -C "$d" merge '
-         '--ff-only refs/remotes/origin/HEAD; else mkdir -p "$HOME/scrum-work" && git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- '
-         'https://github.com/trevorwhecht/onewitharts.git "$d"; fi && ' + shop.HOOK + " && " + shop.TRUST)
+         '-q "${b:-$(git -C "$d" symbolic-ref --short refs/remotes/origin/HEAD | sed "s,^origin/,,")}" && git -C "$d" merge '
+         '--ff-only "refs/remotes/origin/${b:-HEAD}"; else mkdir -p "$HOME/scrum-work" && if [ -n "$b" ]; then git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone --branch "$b" -- '
+         'https://github.com/trevorwhecht/onewitharts.git "$d"; else git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 clone -- '
+         'https://github.com/trevorwhecht/onewitharts.git "$d"; fi; fi && ' + shop.HOOK + " && " + shop.TRUST)
 ENDED = shop.ENDED.format(pid=4242, p="onewitharts", d=shop.SHOP_LOGS, j="964-shop-x")
 
 
@@ -2696,12 +2793,49 @@ class DispatchTest(SetupCase):
         self.assertEqual((self.head(dest), self.head(dest, "refs/remotes/origin/main")), (mine, self.head(work)))
         self.assertEqual(self.calls, [(CLONE, 600, None)] * 3)
 
+    def test_clone_checks_out_and_fast_forwards_the_base_branch(self):
+        """Job 2949: a Base branch project's clone is on that branch, never origin's default branch."""
+        work, bare = self.origin()
+        self.git("checkout", "-q", "-b", "dev", cwd=work)
+        self.commit_branch(work, bare, "dev one", "dev")
+        dest = Path(self.home) / "scrum-work" / "onewitharts"
+        self.shop(("scrum-work", LOCAL, ""))
+        self.assertTrue(shop.clone("onewitharts", URL, branch="dev")[0])
+        self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("dev", self.head(work)))
+        self.git("checkout", "-q", "main", cwd=dest)  # a simple job left it elsewhere: back on the base branch
+        self.commit_branch(work, bare, "dev two", "dev")
+        self.assertTrue(shop.clone("onewitharts", URL, branch="dev")[0])
+        self.assertEqual((self.git("symbolic-ref", "--short", "HEAD", cwd=dest), self.head(dest)), ("dev", self.head(work)))
+        self.assertFalse(shop.clone("onewitharts", URL, branch="bad;id")[0])
+
+    def test_first_clone_of_a_base_branch_under_zsh(self):
+        """Job 2949: the shop's login shell is zsh, which never splits an unquoted ${b:+--branch "$b"} into two words."""
+        zsh = "/bin/zsh"
+        if not os.path.exists(zsh):
+            self.skipTest("no zsh here")
+        work, bare = self.origin()
+        self.git("checkout", "-q", "-b", "dev", cwd=work)
+        self.commit_branch(work, bare, "dev one", "dev")
+        env = {"HOME": self.home, "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"}
+        cmd = shop.CLONE[:-len(" && " + shop.HOOK + " && " + shop.TRUST)]  # the clone itself; the hook and trust steps are not under test
+        for b, want in (("dev", "dev"), ("", "main")):
+            dest = Path(self.home) / "scrum-work" / "onewitharts"
+            shutil.rmtree(dest, ignore_errors=True)
+            c = cmd.format(p="onewitharts", u=shlex.quote(URL), b=shlex.quote(b))
+            r = REAL_RUN([zsh, "-c", c], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.git("symbolic-ref", "--short", "HEAD", cwd=dest), want)
+
+    def commit_branch(self, work, bare, message, branch):
+        self.git("commit", "-q", "--allow-empty", "-m", message, cwd=work)
+        self.git("push", "-q", str(bare), branch, cwd=work)
+
     def test_clone_returns_to_default_branch(self):
         work, bare = self.origin()
         dest = Path(self.home) / "scrum-work" / "onewitharts"
         self.shop(("scrum-work", LOCAL, ""))
         self.assertTrue(shop.clone("onewitharts", URL)[0])
-        self.git("checkout", "-q", "-b", "scrum/081-x", cwd=dest)  # a lilguy job's branch, squash-merged so not an ancestor
+        self.git("checkout", "-q", "-b", "scrum/081-x", cwd=dest)  # a simple job's branch, squash-merged so not an ancestor
         self.git("commit", "-q", "--allow-empty", "-m", "branch work", cwd=dest)
         self.commit(work, bare, "two")
         self.assertTrue(shop.clone("onewitharts", URL)[0])
@@ -3027,6 +3161,28 @@ class StructureTest(unittest.TestCase):
                        "`~/md-sync-backup-<YYYY-MM-DD-HHMMSS>`", "`memory_key()`", "`Edit(/{home}/.claude/rules/**)`",
                        "`CLAUDE_CODE_DISABLE_AUTO_MEMORY`", "`~/.claude/skills/<name>`"):
             self.assertIn(phrase, sync, phrase)
+
+    def test_lane_shop_task(self):
+        """Job 3167: shop.md says when a One With Arts task goes to a worker, how .env.prod travels, and how it ends."""
+        text = (SKILL / "lanes" / "shop.md").read_text()
+        copy = text[text.index("## Env copy"):text.index("`profile_copy(project, repo)`")]
+        bullet = lambda name: text[text.index(f"- **{name}**"):].split("\n")[0]
+        for where, phrases in {
+            copy: ("`prod_env_copy()`", "`<repo>/.env.prod` to the clone's `.env.prod`", "`prod_env_remove()`"),
+            bullet("When."): ("**Shop task**", "folder is `onewitharts`", "no `For later: yes`", "no report.md",
+                              "low free RAM, memory pressure, swap, no RAM room or another running now task",
+                              "urgent or not"),
+            bullet("Runs on."): ("`.env.prod`, `prod data`, `/trevskills-datafix`, `Datafix:` and `Kind: ops-data`",
+                                 "never tag a shop task `main`"),
+            bullet("Steps, in order."): ("Right after `env_copy()` a shop task gets `.env.prod`",
+                                         "a missing or failed copy fails the `env copy` step",
+                                         "any other onewitharts job deletes the clone's",
+                                         "unless a shop task is in stage cloud on that worker"),
+            bullet("Results come home through GitHub."): ("A shop task has no PR", "`task-result.json`",
+                                                          "`done` or `needs-human`", "never aborted, requeued or rerun"),
+        }.items():
+            for phrase in phrases:
+                self.assertIn(phrase, where, phrase)
 
     def test_lane_stash_waits_only_on_its_own_clone(self):
         """Job 2252: a dirty clone is stashed unless a shop job of that same project runs on the worker."""

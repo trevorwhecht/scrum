@@ -45,7 +45,7 @@ class TerminalOpensInBackground(unittest.TestCase):
 
     def test_lane_terminal_command_carries_job_window_marker(self):
         newjob = (SKILL / "lanes" / "newjob.md").read_text()
-        self.assertIn("job-window.applescript \"$REPO\" <id> keep '' env SCRUM_JOB_WINDOW=<id> claude '/trevskills-scrum lilguy <id>'", newjob)
+        self.assertIn("job-window.applescript \"$REPO\" <id> keep '' env SCRUM_JOB_WINDOW=<id> claude '/trevskills-scrum simple <id>'", newjob)
         self.assertNotIn("keep '' claude", newjob)  # job_window_live needs the marker in claude's environment
 
 

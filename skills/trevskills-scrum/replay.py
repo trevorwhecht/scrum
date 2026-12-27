@@ -46,7 +46,13 @@ def replay_dir() -> Path:
     return board.weekly_dir().parent / "replay"
 
 
+REPO_GIT_LOCK = threading.Lock()  # worktree add/remove/prune write the shared repo's .git; two at once fail on its lock files under load
+
+
 def git(cwd, *args, timeout=300) -> subprocess.CompletedProcess:
+    if args[:1] == ("worktree",):
+        with REPO_GIT_LOCK:
+            return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=timeout)
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=timeout)
 
 

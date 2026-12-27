@@ -136,12 +136,12 @@ class MemoryHoldersTest(unittest.TestCase):
 
     def test_claude_chats_pids_are_its_largest_capped(self):
         rows = "".join(f"{200 + n}  {n + 1}00M  claude\n" for n in range(12)) + "300    1G     python3\n"
-        procs = ([(200 + n, 1, 1.0, f"/Users/x/.local/bin/claude /trevskills-scrum lilguy {n}-job") for n in range(11)]
+        procs = ([(200 + n, 1, 1.0, f"/Users/x/.local/bin/claude /trevskills-scrum simple {n}-job") for n in range(11)]
                  + [(211, 1, 1.0, "claude --resume mine"), (300, 1, 1.0, "python3 q.py")])
         got = self.holders("PID    MEM    COMMAND\n" + rows, procs)[0][0]
         self.assertEqual(got["name"], "claude chats")
         self.assertEqual(got["pids"], [211, 210, 209, 208, 207, 206, 205, 204, 203, 202])
-        self.assertEqual(got["cmds"][:2], ["claude --resume mine", "/Users/x/.local/bin/claude /trevskills-scrum lilguy 10-job"])
+        self.assertEqual(got["cmds"][:2], ["claude --resume mine", "/Users/x/.local/bin/claude /trevskills-scrum simple 10-job"])
         self.assertEqual(len(got["cmds"]), 10)
         self.assertEqual(serve.holder_text(got), "claude chats 7.6 GB")
 

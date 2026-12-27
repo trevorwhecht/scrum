@@ -5,7 +5,8 @@
 Ids are the ones `python3 -m unittest discover -s tests` uses (test_board.BoardTest.test_x), so sibling imports such as
 `import test_serve` keep working. With TEST_FILE paths (the fast-lane Check gate passes `board.py related-tests`' list)
 only those files' ids run; a missing file is refused, and one discovery skips is printed as `not in the suite: <path>`
-and runs nothing, as in the full run. After the shards end, each failing test id (from the `FAIL:` and `ERROR:` lines)
+and runs nothing, as in the full run. On Python 3.12+ the 10 slowest tests of the whole run are printed after the
+shard lines as `slow: <secs>s <test id>`, slowest first. After the shards end, each failing test id (from the `FAIL:` and `ERROR:` lines)
 is re-run once, alone and serially; one that passes then is printed as `flaky under load: <id>`. Exits 0 only when
 every test passed in its shard or on that re-run.
 """
@@ -15,8 +16,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-# `FAIL: name (module.Class.name)` or `ERROR: ...`; a trailing subtest suffix is ignored
-FAILED_ID = re.compile(r"^(?:FAIL|ERROR): \S+ \(([^\s()]+)\)", re.M)
+# `FAIL: name (module.Class.name)` or `ERROR: ...`; a trailing subtest suffix is ignored.
+# Before Python 3.11 the id stops at the class, see failed_ids.
+FAILED_ID = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([^\s()]+)\)", re.M)
+# a `--durations` row: `0.301s     name (module.Class.name)`
+DURATION = re.compile(r"^(\d+\.\d+)s +\S+ \(([^\s()]+)\)", re.M)
+SLOWEST = 10
 
 
 def jobs(value):
@@ -54,10 +59,28 @@ def pick(ids, paths, start):
     return kept, [path for path, m in mods.items() if not any(in_module(i, m) for i in kept)]
 
 
-def run_shard(ids, env):
+def failed_ids(out):
+    """The test ids on the FAIL and ERROR lines of `out`, with the method name added where Python left it off.
+    A setUpClass or setUpModule line keeps its class or module id."""
+    return [f"{tid}.{name}" if name.startswith("test") and tid.rsplit(".", 1)[-1] != name else tid
+            for name, tid in FAILED_ID.findall(out)]
+
+
+def slowest(outputs):
+    """The SLOWEST (secs, test id) rows over every shard output, slowest first; only each output's last durations table
+    is read, so a test's own printing is never taken for a row."""
+    rows = []
+    for out in outputs:
+        _, found, table = out.rpartition("\nSlowest test durations\n")
+        if found:
+            rows += [(float(secs), tid) for secs, tid in DURATION.findall(table.split("\n\n", 1)[0])]
+    return sorted(rows, reverse=True)[:SLOWEST]
+
+
+def run_shard(ids, env, opts=()):
     with tempfile.TemporaryFile("w+") as fh:
         start = time.monotonic()
-        code = subprocess.run([sys.executable, "-m", "unittest", *ids], cwd=ROOT, env=env, stdout=fh,
+        code = subprocess.run([sys.executable, "-m", "unittest", *opts, *ids], cwd=ROOT, env=env, stdout=fh,
                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
         secs = time.monotonic() - start
         fh.seek(0)
@@ -84,15 +107,18 @@ def main(argv=None):
         for path in missed:
             print(f"not in the suite: {path}")
     shards = [ids[i::a.j] for i in range(min(a.j, len(ids)))]
+    opts = ("--durations", str(SLOWEST)) if sys.version_info >= (3, 12) else ()
     with ThreadPoolExecutor(max_workers=max(1, len(shards))) as pool:
-        results = list(pool.map(lambda s: run_shard(s, env), shards))
+        results = list(pool.map(lambda s: run_shard(s, env, opts), shards))
     for n, (shard, (code, secs, _)) in enumerate(zip(shards, results), 1):
         print(f"shard {n}/{len(shards)}: {len(shard)} tests {'OK' if code == 0 else 'FAILED'} in {secs:.1f}s")
+    for secs, tid in slowest(out for _, _, out in results):
+        print(f"slow: {secs:.3f}s {tid}")
     for n, (code, _, out) in enumerate(results, 1):
         if code != 0:
             print(f"\n===== shard {n} output =====\n{out}")
     ok = all(code == 0 for code, _, _ in results)
-    failed = list(dict.fromkeys(i for code, _, out in results if code != 0 for i in FAILED_ID.findall(out)))
+    failed = list(dict.fromkeys(i for code, _, out in results if code != 0 for i in failed_ids(out)))
     finished = all(code == 0 or re.search(r"^FAILED \(", out, re.M) for code, _, out in results)  # no crashed shard
     if not ok and failed and finished:  # ponytail: one serial re-run each, no known-flaky list
         ok = True

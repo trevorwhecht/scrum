@@ -166,23 +166,31 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
   try { browser = await chromium.launch(); } catch (e) { console.log(JSON.stringify({skip: "chromium failed to launch: " + String(e.message).split("\n")[0]})); return; }
   try {
     const page = await browser.newPage({viewport: {width: 1600, height: 900}});
+    const WAIT_MS = 60000;  // a loaded run is slow; under browser_env.SCRIPT_CAP_S
     await page.goto(process.env.DASH_URL);
-    await page.waitForSelector('[data-col="done"] .card');
+    await page.waitForSelector('[data-col="done"] .card', {timeout: WAIT_MS});
     const look = () => page.evaluate(() => {
       const ids = col => [...document.querySelectorAll(`[data-col="${col}"] .card .id`)].map(e => e.textContent);
       return {done: ids("done"), build: ids("build"), more: !!document.querySelector('[data-col="done"] [data-more]'),
               header: document.querySelector('[data-col="done"] h2').textContent,
               focus: document.activeElement?.matches("[data-more]") ? "more" : document.activeElement?.querySelector?.(".id")?.textContent || ""};
     });
-    const more = async () => {  // Load more fetches the next page: wait for its cards before looking
-      const n = (await look()).done.length;
-      await page.click('[data-col="done"] [data-more]');
-      await page.waitForFunction(n => document.querySelectorAll('[data-col="done"] .card').length > n, n);
+    // Load more fetches the next page: wait for its cards before looking. The dashboard aborts a slow api/done (15 s)
+    // and enables the button again, so click again until more cards show.
+    const more = async () => {
+      const n = (await look()).done.length, end = Date.now() + WAIT_MS;
+      const left = () => Math.max(1, end - Date.now());
+      do {
+        await page.click('[data-col="done"] [data-more]:not([disabled])', {timeout: left()});
+        await page.waitForFunction(n => document.querySelectorAll('[data-col="done"] .card').length > n
+          || !!document.querySelector('[data-col="done"] [data-more]:not([disabled])'), n, {timeout: left()});
+      } while ((await look()).done.length <= n);
     };
     const first = await look();
     await more();
     const second = await look();
-    await page.waitForTimeout(2600);  // past one 2 s poll re-render
+    // Past one whole poll: polls never overlap, so once a second one starts, every request of the first has answered.
+    for (let i = 0; i < 2; i++) await page.waitForRequest(r => r.url().endsWith("/api/projects"), {timeout: WAIT_MS});
     const polled = await look();
     await more();
     const third = await look();

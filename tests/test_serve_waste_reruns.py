@@ -1,7 +1,7 @@
 """Job 1178 (BigBoy 1165, waste kind `same-tests`): serve.py stop_same_tests stops the newer of two identical full
 Test or E2E runs on one clean commit (keeping the older) and logs a full E2E run of a head e2e-full.json already holds
 a finished result for, without stopping it."""
-import io, json, os, signal, subprocess, sys, tempfile, unittest
+import io, json, os, signal, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -106,17 +106,30 @@ class SameTestsTest(unittest.TestCase):
         self.addCleanup(serve.SAME_TESTS_LOGGED.clear)
         self.cwds, self.ages, self.heads, self.rels = {}, {}, {}, {}
 
-    def run_pass(self, procs):
-        with mock.patch.object(serve, "proc_cwds", side_effect=lambda pids: {p: str(c) for p, c in self.cwds.items()
-                                                                             if p in pids}) as cwds, \
-                mock.patch.object(serve, "proc_times", side_effect=lambda pids: {p: (a, 0.0) for p, a in self.ages.items()
-                                                                                 if p in pids}) as ages, \
-                mock.patch.object(serve, "clean_head", side_effect=lambda cwd: self.heads.get(cwd, HEAD)), \
+    def run_pass(self, procs, during=None):
+        hooks = [during] if during else []
+
+        def head(cwd):
+            while hooks:
+                hooks.pop()()
+            return self.heads.get(cwd, HEAD)
+        cwd_callers, age_callers = [], []  # the thread of each call: both readers are patched process-wide
+
+        def read_cwds(pids):
+            cwd_callers.append(threading.get_ident())
+            return {p: str(c) for p, c in self.cwds.items() if p in pids}
+
+        def read_times(pids):
+            age_callers.append(threading.get_ident())
+            return {p: (a, 0.0) for p, a in self.ages.items() if p in pids}
+        with mock.patch.object(serve, "proc_cwds", side_effect=read_cwds), \
+                mock.patch.object(serve, "proc_times", side_effect=read_times), \
+                mock.patch.object(serve, "clean_head", side_effect=head), \
                 mock.patch.object(serve, "checkout_rel", side_effect=lambda cwd: self.rels.get(cwd, "")), \
                 mock.patch.object(serve.os, "kill") as kill:
             got = serve.stop_same_tests(procs)
-        self.assertLessEqual(cwds.call_count, 1)
-        self.assertLessEqual(ages.call_count, 1)
+        self.assertLessEqual(cwd_callers.count(threading.get_ident()), 1)  # only stop_same_tests' own thread
+        self.assertLessEqual(age_callers.count(threading.get_ident()), 1)
         # os.kill is patched process-wide, so a straggler thread of an earlier test can land a call here under load: count
         # only the pids this pass was given.
         mine = {p[0] for p in procs or ()}
@@ -124,11 +137,23 @@ class SameTestsTest(unittest.TestCase):
         self.assertTrue(all(c.args[1] == signal.SIGTERM for c in calls))
         return got, sorted(c.args[0] for c in calls)
 
-    def lines(self):
-        """The same-tests lines in waste.log: SCRUM_PULSE is patched process-wide, so a straggler thread of an earlier
-        test may append another kind of waste line here under load."""
-        every = [json.loads(l) for l in self.waste.read_text().splitlines()] if self.waste.exists() else []
-        return [l for l in every if l.get("kind") == "same-tests"]
+    def lines(self, want=0, wait=5.0):
+        """The same-tests lines in waste.log written for this test's own worktrees: SCRUM_PULSE is patched
+        process-wide, so a straggler thread of an earlier test may append another kind of waste line, or a same-tests
+        line for its own directory, here under load. With want, waits up to wait seconds (a deadline, never a fixed
+        sleep) until that many lines are in."""
+        mine = str(self.base)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                every = [json.loads(l) for l in self.waste.read_text().splitlines()] if self.waste.exists() else []
+            except ValueError:  # a line caught mid-append
+                every = []
+            got = [l for l in every if l.get("kind") == "same-tests"
+                   and any(str(c).startswith(mine) for c in [*(l.get("cwds") or {}).values(), l.get("cwd")])]
+            if len(got) >= want or time.monotonic() >= deadline:
+                return got
+            time.sleep(0.02)
 
     def assert_left_alone(self, procs):
         got, killed = self.run_pass(procs)
@@ -237,14 +262,14 @@ class SameTestsTest(unittest.TestCase):
         self.ages = {101: 5.0, 201: 30.0, 301: 10.0}
         got, killed = self.run_pass(procs)
         self.assertEqual(killed, [101, 102, 103, 301, 302, 303])
-        self.assertEqual(sorted((l["jobs"], l["kept"]) for l in self.lines()),
+        self.assertEqual(sorted((l["jobs"], l["kept"]) for l in self.lines(2)),
                          [(["2001-a", "2002-b"], 201), (["2003-c", "2002-b"], 201)])
         serve.SAME_TESTS_LOGGED.clear()
         self.waste.unlink()
         self.ages = {101: 7.0, 201: 7.0, 301: 7.0}  # equal ages: the lower pid is kept
         got, killed = self.run_pass(procs)
         self.assertEqual(killed, [201, 202, 203, 301, 302, 303])
-        self.assertEqual([l["kept"] for l in self.lines()], [101, 101])
+        self.assertEqual([l["kept"] for l in self.lines(2)], [101, 101])
 
     def test_wrapper_and_child_are_one_run(self):
         procs = [(100, 1, 5.0, cl("2001-a")), (101, 100, 0.1, zsh(f"python3 /x/buildlock.py {TEST}")),
@@ -292,10 +317,22 @@ class SameTestsTest(unittest.TestCase):
 
     def test_different_subdirectories_not_twins(self):
         procs = self.twin_pair()
+        ran = []
+
+        def straggler():
+            serve.proc_cwds([101])
+            serve.proc_times([101])
+            ran.append(True)
+
+        def other_thread():  # a straggler of an earlier test, calling the patched readers mid-pass
+            t = threading.Thread(target=straggler)
+            t.start()
+            t.join(60)
         self.rels = {str(self.wt["2002-b"]): "web"}
         self.assert_left_alone(procs)
         self.rels = {str(self.wt["2002-b"]): "web", str(self.wt["2001-a"]): "web"}
-        got, killed = self.run_pass(procs)
+        got, killed = self.run_pass(procs, during=other_thread)
+        self.assertEqual(ran, [True])
         self.assertIn(201, killed)
         self.assertNotIn(101, killed)
 

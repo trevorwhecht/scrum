@@ -174,7 +174,7 @@ class ProcessesDigestTest(unittest.TestCase):
                          "- 2023-11-14T22:15+00:00 freed slot=e2e.lock.0 pid=42 dead=true\nFiles: none\n\n")
         self.assertEqual(self.section(text, "Held items"),
                          "## Held items\nCode: none\nRuns: none logged since the last digest\nFiles:\n- held.md: missing\n\n")
-        self.assertEqual(text.count("\n## "), 33)
+        self.assertEqual(text.count("\n## "), 35)
         names = [l[3:] for l in text.splitlines() if l.startswith("## ")]
         self.assertEqual(names[0], "Session starts")
         self.assertEqual(names[-1], "Manual checks")
@@ -200,6 +200,14 @@ class ProcessesDigestTest(unittest.TestCase):
         self.assertEqual(sec.count("\n- "), 10)
         self.assertIn("freed removed=11\n", sec)
         self.assertNotIn("removed=1\n", sec)
+
+    def test_slowest_runs_of_a_result_with_no_newest_line(self):
+        line = lambda t, result, secs: {"t": S + t, "process": "Disk reclaim", "result": result, "secs": secs}
+        self.write_log(*(line(i, "fail", s) for i, s in enumerate((50, 900, None, 700, 800, 60))),
+                       line(6, "freed", 5000), *(line(7 + i, "freed", 1) for i in range(10)))
+        sec = self.section(self.processes(), "Disk reclaim")
+        listed = [l.split(" ", 2)[2] for l in sec.splitlines() if l.startswith("- ") and "secs=" in l]
+        self.assertEqual(listed, ["freed secs=1"] * 10 + ["fail secs=900", "fail secs=800", "fail secs=700"])
 
     def test_other_repo_lines_left_out(self):
         other = Path(self.tmp.name) / "lib"
@@ -253,13 +261,13 @@ class ProcessesDigestTest(unittest.TestCase):
 
     def test_malformed_and_missing_log(self):
         text = self.processes()  # no processes.log at all
-        self.assertEqual(text.count("Runs: none logged since the last digest\n"), 33)
+        self.assertEqual(text.count("Runs: none logged since the last digest\n"), 35)
         self.write_log("junk", "[1, 2]", {"t": "x", "process": "Disk reclaim", "result": "freed"},
                        {"t": True, "process": "Disk reclaim", "result": "freed"},
                        {"t": S, "process": 5, "result": "freed"}, {"t": S, "process": "Disk reclaim", "result": None},
                        {"t": S, "process": "Disk reclaim"})
         text = self.processes()
-        self.assertEqual(text.count("Runs: none logged since the last digest\n"), 33)
+        self.assertEqual(text.count("Runs: none logged since the last digest\n"), 35)
 
     def test_since_the_start(self):
         self.write_log({"t": 5, "process": "Disk reclaim", "result": "freed", "removed": 1})
@@ -304,7 +312,7 @@ class ProcessesDigestTest(unittest.TestCase):
 
 
 IGNORED_CALLS = {"live_sessions", "machine_ok", "projects", "ram_room", "session_alive_fn", "board_busy",
-                 "launched_since", "once", "run_exits", "running"}  # watchdog_tick helpers, no process of their own
+                 "launched_since", "once", "run_exits", "running", "zero_room"}  # watchdog_tick helpers, no process of their own
 EXEMPT_FILES = {"jobs", "board.json", "project.md", "digests", "backlog.md", ".board.lock", "backlog-specs",
                 "backlog-sources.done", "runs", ".claude", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md",
                 "backlog-spool.jsonl", "attachments"}  # backlog-spool.jsonl: serve.py's async backlog-add queue, backlog.md plumbing
@@ -404,7 +412,7 @@ class ProcessCoverageTest(unittest.TestCase):
             "Session starts", "Stalls and exits", "Full E2E on main", "UI sweep", "Prod error sweep", "Auto answer", "Stuck stops", "Port sweep", "Actions alerts",
             "Disk reclaim", "Idle cleanup", "Leftover sessions", "Two sessions", "Same tests", "CPU hogs", "E2E lock reaps", "E2E runaway stop", "Agent links", "Digest retry", "Digest",
             "Weekly digest", "Cloud jobs", "Usage windows", "Pulse", "Stuck alert", "Live checks", "Run all and triage", "Roadmap and BigBoy", "Backlog ranking", "Watchdog", "Held items",
-            "Vendor replies", "Manual checks"])
+            "Vendor replies", "Note taker", "Draft texts", "Manual checks"])
 
     def test_head_is_covered(self):
         self.assertEqual(uncovered(self.serve_src, self.board_src), [])
@@ -440,6 +448,55 @@ class WatchdogProcessTest(unittest.TestCase):
     def test_watchdog_entry_names_timed_step_and_loop(self):
         entry = [e for e in board.PROCESSES if e[0] == "Watchdog"]
         self.assertEqual(entry, [("Watchdog", ("timed_step", "watchdog_loop", "login_session_tick"), ())])
+
+
+class WatchdogInlineBlockingTest(unittest.TestCase):
+    """watchdog_tick runs on the watchdog thread: a subprocess call in a def it reaches in line stalls every tick
+    (jobs 2964, 2971, 2990). Defs handed to start_bg or named *_bg run on their own thread and are not walked."""
+    # Today's in-line callers (each already bounded by a timeout); a new one fails the suite until it moves to start_bg.
+    ALLOWED = {"proc_cwds", "process_scan", "proc_times", "prod_deployment_commit", "prod_errors_fetch",
+               "memory_holders", "job_window_live", "run_terminal", "stuck_deliver", "restart_notify", "git_run",
+               "port_listeners", "shop_tunnel_tick", "shop_tunnel_leftover", "e2e_lock_reap"}
+    BLOCKING = {"run", "check_output", "Popen"}
+
+    @staticmethod
+    def _body_nodes(node):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue  # a nested run() closure goes to start_bg
+            yield child
+            yield from WatchdogInlineBlockingTest._body_nodes(child)
+
+    def _reached_blockers(self):
+        tree = ast.parse((SKILL / "serve.py").read_text())
+        defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        seen, todo, blockers = set(), ["watchdog_tick"], set()
+        while todo:
+            name = todo.pop()
+            if name in seen or name.endswith("_bg"):
+                continue
+            seen.add(name)
+            for node in self._body_nodes(defs[name]):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn = node.func
+                if isinstance(fn, ast.Name) and fn.id in defs:
+                    todo.append(fn.id)
+                if (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)
+                        and fn.value.id == "subprocess" and fn.attr in self.BLOCKING):
+                    blockers.add(name)
+        return seen, blockers
+
+    def test_no_new_blocking_call_reached_in_line(self):
+        seen, blockers = self._reached_blockers()
+        self.assertIn("watchdog_tick", seen)
+        self.assertGreater(len(seen), 50)  # the walk really followed the calls
+        self.assertEqual(sorted(blockers - self.ALLOWED), [],
+                         "in-line subprocess call reachable from watchdog_tick: run it on a start_bg thread")
+
+    def test_allowlist_has_no_stale_entry(self):
+        _, blockers = self._reached_blockers()
+        self.assertEqual(sorted(self.ALLOWED - blockers), [])
 
 
 if __name__ == "__main__":
