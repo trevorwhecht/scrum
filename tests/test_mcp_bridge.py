@@ -3870,5 +3870,114 @@ class PrintingModeTest(PhoneStateBase):
         self.assertEqual(self.notes.parked_items(), [])
 
 
+class ParkedFlushTest(PhoneStateBase):
+    RUN = "Person A (order 1): running since 6:08 PM"
+
+    def setUp(self):
+        super().setUp()
+        self.sent = []
+        patch = unittest.mock.patch.object(mcp_bridge, "t_text", side_effect=lambda a: self.sent.append(a["message"]) or "Sent.")
+        self.t_text = patch.start()
+        self.addCleanup(patch.stop)
+
+    def park(self, *items):
+        for item in items:
+            self.notes.park(item)
+
+    def stop(self, line=RUN, new="Person A (order 1): stopped 7:10 PM"):
+        return self.reply(self.act("handoff", section="timers", op="change", line=line, new=new))
+
+    def test_last_timer_stopped_sends_one_text_and_clears(self):
+        self.timers(self.RUN)
+        self.park("Buy more plastisol white", "Email Person B (order 2) the proof")
+        out = self.stop()
+        self.assertEqual(self.sent, ["Parked while you printed:\n- Buy more plastisol white\n- Email Person B (order 2) the proof"])
+        self.assertEqual(self.notes.parked_items(), [])
+        self.assertTrue(STAMP.sub("", out["say"]) == "Saved to the left off note. Sent you the 2 parked items in one text.",
+                        out["say"])
+
+    def test_remove_of_last_running_timer_sends(self):
+        self.timers(self.RUN)
+        self.park("Buy more plastisol white")
+        self.reply(self.act("handoff", section="timers", op="remove", line=self.RUN))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_another_timer_still_running_sends_nothing(self):
+        self.timers(self.RUN, "Person C (order 3): running since 6:30 PM")
+        self.park("Buy more plastisol white")
+        out = self.stop()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.notes.parked_items(), ["Buy more plastisol white"])
+        self.assertEqual(STAMP.sub("", out["say"]), "Saved to the left off note.")
+
+    def test_flag_on_sends_nothing_until_cleared(self):
+        self.timers(self.RUN)
+        self.park("Buy more plastisol white")
+        self.notes.printing_flag(True)
+        self.stop()
+        self.assertEqual(self.sent, [])
+        out = self.reply(self.act("handoff", printing=False))
+        self.assertEqual(self.sent, ["Parked while you printed:\n- Buy more plastisol white"])
+        self.assertIn("Sent you the 1 parked item in one text.", out["say"])
+        self.assertIs(self.notes.printing_flag(), False)
+
+    def test_change_that_keeps_it_running_sends_nothing(self):
+        self.timers(self.RUN)
+        self.park("Buy more plastisol white")
+        self.stop(new="Person A (order 1): running since 6:15 PM")
+        self.assertEqual(self.sent, [])
+
+    def test_failed_send_keeps_items(self):
+        self.timers(self.RUN)
+        self.park("Buy more plastisol white")
+        self.t_text.side_effect = mcp_bridge.ToolError("Messages refused the send: x")
+        out = self.stop()
+        self.assertEqual(self.notes.parked_items(), ["Buy more plastisol white"])
+        self.assertIn("not sent (Messages refused the send: x); they stay parked", out["say"])
+
+    def test_nothing_parked_sends_nothing(self):
+        self.timers(self.RUN)
+        self.stop()
+        self.assertEqual(self.sent, [])
+        self.t_text.assert_not_called()
+
+    def test_two_flushes_at_once_send_once(self):
+        self.park("Buy more plastisol white")
+        gate = threading.Event()
+
+        def slow(a):
+            gate.wait(5)  # the other flush runs meanwhile and must wait on the note's lock
+            self.sent.append(a["message"])
+            return "Sent."
+        self.t_text.side_effect = slow
+        threads = [threading.Thread(target=mcp_bridge.flush_parked) for _ in range(2)]
+        for t in threads:
+            t.start()
+        time.sleep(0.2)
+        gate.set()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.notes.parked_items(), [])
+
+    def test_parked_input_and_printing_input(self):
+        out = self.reply(self.act("handoff", printing=True, parked="Call Person D (order 4) back"))
+        self.assertIs(self.notes.printing_flag(), True)
+        self.assertEqual(self.notes.parked_items(), ["Call Person D (order 4) back"])
+        self.assertIn("Printing mode is on.", out["say"])
+        before = (self.note.read_text(), self.notes.printing_flag())
+        for bad in (1, "maybe", [True]):
+            r = self.act("handoff", printing=bad, parked="Other item")
+            self.assertTrue(r["isError"], bad)
+            self.assertIn("printing", r["content"][0]["text"])
+        self.assertTrue(mcp_bridge.call_tool("handoff", {"printing": 1})["isError"])  # a bare call skips _typed's bool form
+        self.assertEqual((self.note.read_text(), self.notes.printing_flag()), before)
+        r = self.act("handoff", parked="door password: tiger22")
+        self.assertTrue(r["isError"])
+        self.assertIn("password or key", r["content"][0]["text"])
+        self.reply(self.act("handoff", section="parked", op="remove", line="Call Person D (order 4) back"))
+        self.assertEqual(self.notes.parked_items(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

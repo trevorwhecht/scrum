@@ -634,11 +634,15 @@ def handoff_open_part(limit):
     return shown_with(kept)
 
 
+def timer_running(item):
+    """Job 3158: True for a Timers item marked running: the whole word `running`, any case, without `paused` or
+    `stopped`."""
+    return bool(TIMER_RUNNING.search(item or "")) and not TIMER_STOPPED.search(item or "")
+
+
 def handoff_timers_running(text):
-    """Job 3158: True when the note `text` has a Timers item marked running: the whole word `running`, any case, on a
-    line without `paused` or `stopped`."""
-    items = handoff_items((text or "").split("\n")).get("timers", (0, []))[1]
-    return any(TIMER_RUNNING.search(item) and not TIMER_STOPPED.search(item) for _i, item in items)
+    """Job 3158: True when the note `text` has a Timers item marked running (timer_running)."""
+    return any(timer_running(item) for _i, item in handoff_items((text or "").split("\n")).get("timers", (0, []))[1])
 
 
 def printing_flag(value=None):

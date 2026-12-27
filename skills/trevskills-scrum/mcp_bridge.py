@@ -1029,7 +1029,62 @@ def t_memory_save(a):
 
 
 def t_handoff(a):
-    return notes_mod().handoff(a.get("section"), a.get("op"), a.get("line"), a.get("new"))
+    """The left off note (notes.handoff), plus job 3158's printing flag and parked items: every input is checked before
+    anything is saved. When this call stops the last running timer (a change or remove of a running Timers line) or
+    clears the flag, flush_parked sends what was parked, once printing is off."""
+    n = notes_mod()
+    printing, parked = a.get("printing"), a.get("parked")
+    if printing is not None and not isinstance(printing, bool):
+        raise ToolError("printing is true or false; nothing was saved")
+    if parked is not None and not isinstance(parked, str):
+        raise ToolError("parked is the thing to hold until he stops printing; nothing was saved")
+    item = n.park_line(parked) if parked is not None else None
+    edit = any(a.get(k) not in (None, "") for k in ("section", "op", "line", "new"))
+    if not edit and printing is None and parked is None:
+        return n.handoff()
+    said, stopped = [], False
+    if edit:
+        said.append(n.handoff(a.get("section"), a.get("op"), a.get("line"), a.get("new")))
+        stopped = (a.get("section") == "timers" and a.get("op") in ("change", "remove") and n.timer_running(a.get("line"))
+                   and not (a.get("op") == "change" and n.timer_running(a.get("new"))))
+    if printing is not None:
+        stopped |= n.printing_flag() and not printing
+        n.printing_flag(printing)
+        said.append("Printing mode is on." if printing else "The printing flag is off.")
+    if item is not None:
+        n.handoff("parked", "add", item)
+        said.append(f"Parked until you stop printing: {item.rstrip('.')}.")
+    if stopped:
+        said.append(flush_parked())
+    return " ".join(x for x in said if x)
+
+
+PARKED_HEAD = "Parked while you printed:"
+
+
+def flush_parked():
+    """Job 3158: send every parked item to Trevor as one text through t_text and clear them, once printing is off
+    (notes.parked_flush holds the note's lock over the read, the send and the clear, so two calls send once). Items
+    past TEXT_MAX wait for the next flush. Returns the sentence for the reply, "" when nothing was sent."""
+    left = []
+
+    def send(items):
+        kept = []
+        for item in items:
+            if len("\n- ".join([PARKED_HEAD, *kept, item])) > TEXT_MAX - 2 and kept:  # t_text adds its 2-character mark
+                break
+            kept.append(item)
+        left.append(len(items) - len(kept))
+        t_text({"message": "\n- ".join([PARKED_HEAD, *kept])})
+        return kept
+    try:
+        sent = notes_mod().parked_flush(send)
+    except ToolError as e:
+        return f"The parked items were not sent ({e}); they stay parked."
+    if not sent:
+        return ""
+    more = f" {left[0]} more stay parked for the next stop." if left and left[0] else ""
+    return f"Sent you the {len(sent)} parked item{'' if len(sent) == 1 else 's'} in one text.{more}"
 
 
 def t_take_note(a):
@@ -2077,13 +2132,19 @@ TOOLS = {
                   {"text": {"type": "string", "description": "The note, in Trevor's words"},
                    "save": {"type": "boolean", "description": "true files everything queued now"}}, [], RW),
     "handoff": (t_handoff, "The left off note every new chat opens with. With no inputs it returns the whole note. Keep it "
-                "current after every change: section, op and line edit one line (add puts it first; change also takes new).",
-                {"section": {"type": "string", "enum": ["open", "timers", "drafts", "sent"],
-                             "description": "sent is what already went out and must never be sent again"},
+                "current after every change: section, op and line edit one line (add puts it first; change also takes new). "
+                "printing true when he says he is printing (false when he stops) holds to dos and emails to him in the "
+                "parked section; stopping the last running timer, or printing false, texts him what was parked.",
+                {"section": {"type": "string", "enum": ["open", "timers", "drafts", "sent", "parked"],
+                             "description": "sent is what already went out and must never be sent again; parked is "
+                                            "what waits until he stops printing"},
                  "op": {"type": "string", "enum": ["add", "change", "remove"]},
                  "line": {"type": "string", "description": "The line, at most 200 characters; for change and remove, "
                                                           "exactly as the note has it"},
-                 "new": {"type": "string", "description": "change: the line it becomes"}}, [], RW),
+                 "new": {"type": "string", "description": "change: the line it becomes"},
+                 "printing": {"type": "boolean", "description": "true when he says he is printing, false when he "
+                                                                "stops; while printing, to dos and emails to him wait"},
+                 "parked": {"type": "string", "description": "One thing to hold until he stops printing"}}, [], RW),
     "mistake": (t_mistake, "Log one thing you got wrong, right after you say so. It adds one line to a log Scrum reads and "
                 "files no job, so never call scrum_add for it.",
                 {"words": {"type": "string", "description": "What Trevor said about it, in his words, at most 500 characters"},
