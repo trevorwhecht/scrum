@@ -63,7 +63,8 @@ class RunParallelTest(unittest.TestCase):
                           "        self.assertFalse(first, 'first run fails')\n"}
         r = self.run_on(mods, "-j", "2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("flaky under load: test_f.F.test_flaky\n", r.stdout)
+        self.assertIn("flaky under load: test_f.F.test_flaky\n"
+                      "flaky cause: test_f.F.test_flaky: AssertionError: True is not false : first run fails\n", r.stdout)
         self.assertNotIn("flaky under load: test_f.F.test_ok", r.stdout)
         self.assertIn("first run fails", r.stdout)  # the shard output stays printed
         self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("Ran 2 tests in "), r.stdout)
