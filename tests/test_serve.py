@@ -5040,8 +5040,99 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual((ram.call_count, swap.call_count), (0, 0), "Cool down read nothing again")
                 self.serve.MACHINE_CACHE["at"] -= 6  # older than MACHINE_TTL
                 ram.return_value = 12.0
-                self.assertEqual(self.req("GET", "/api/machine")[1]["free_ram_pct"], 12.0)
+                self.assertEqual(self.req("GET", "/api/machine")[1]["free_ram_pct"], 50.0, "job 3366: the last reading")
+                self.assertEqual(self.wait_until(lambda: self.req("GET", "/api/machine")[1]["free_ram_pct"],
+                                                 lambda v: v == 12.0), 12.0, "after the background refresh")
             self.assertEqual(self.raw_post("/api/cooldown", {"on": False}), (200, {"cooldown": False}))
+
+    def aged_machine_cache(self):
+        """An old MACHINE_CACHE reading {"read": 0} under a live MACHINE_TTL, cleared again afterwards."""
+        s = self.serve
+        ttl = mock.patch.object(s, "MACHINE_TTL", 5)
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        self.addCleanup(s.MACHINE_CACHE.clear)
+        s.MACHINE_CACHE.clear()
+        s.MACHINE_CACHE.update(at=time.monotonic() - 6, value={"read": 0})
+
+    def blocked_read(self, target, name, result):
+        """Patches target.name to block until the returned release is set; calls holds one entry per call."""
+        release, calls = threading.Event(), []
+
+        def read(*args, **kw):
+            calls.append(1)
+            release.wait(60)
+            return result
+
+        patch = mock.patch.object(target, name, side_effect=read)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(self.wait_machine_refresh)  # runs before the unpatch
+        self.addCleanup(release.set)  # runs first
+        return release, calls
+
+    def wait_machine_refresh(self):
+        self.wait_until(lambda: [t for t in threading.enumerate() if "refresh_machine_status" in t.name], lambda v: not v)
+
+    def read_machine_in_time(self):
+        got = []
+        reader = threading.Thread(target=lambda: got.append(self.serve.cached_machine_status()), daemon=True)
+        reader.start()
+        reader.join(30)
+        self.assertEqual(len(got), 1, "the request waited on the blocked read")
+        return got[0]
+
+    def test_api_machine_old_reading_never_waits(self):
+        """Job 3366: an old reading is returned at once while one background refresh waits on board.machine_ok."""
+        s = self.serve
+        self.aged_machine_cache()
+        s.MACHINE_CACHE["value"] = {"verdict": "old"}
+        release, calls = self.blocked_read(s.board, "machine_ok", "new")
+        self.assertEqual(self.read_machine_in_time()["verdict"], "old")
+        self.assertEqual(self.wait_until(lambda: len(calls), bool), 1)
+        self.assertEqual(self.read_machine_in_time()["verdict"], "old")
+        self.assertEqual(len(calls), 1, "only one refresh runs at a time")
+        release.set()
+        self.assertEqual(self.wait_until(lambda: s.cached_machine_status()["verdict"], lambda v: v == "new"), "new")
+
+    def test_api_machine_refresh_of_a_cleared_cache_is_dropped(self):
+        s = self.serve
+        self.aged_machine_cache()
+        release, calls = self.blocked_read(s, "machine_status", {"read": "late"})
+        self.assertEqual(self.read_machine_in_time()["read"], 0)
+        self.assertEqual(self.wait_until(lambda: len(calls), bool), 1)
+        with s.MACHINE_LOCK:
+            s.MACHINE_CACHE.clear()
+        release.set()
+        self.wait_machine_refresh()
+        self.assertEqual(s.MACHINE_CACHE, {}, "the next read is inline and shows the new value")
+
+    def test_api_machine_ttl_zero_reads_inline(self):
+        s = self.serve
+        self.addCleanup(s.MACHINE_CACHE.clear)
+        s.MACHINE_CACHE.clear()
+        with mock.patch.object(s, "machine_status", side_effect=[{"read": 1}, {"read": 2}, {"read": 3}]) as read:
+            self.assertEqual(s.cached_machine_status()["read"], 1)
+            self.assertEqual(s.cached_machine_status()["read"], 2)
+            self.wait_machine_refresh()
+        self.assertEqual(read.call_count, 2, "no background refresh")
+
+    def test_api_machine_failed_refresh_keeps_the_last_reading(self):
+        s = self.serve
+        self.aged_machine_cache()
+        with mock.patch.object(s, "machine_status", side_effect=OSError("no sysctl")) as read, \
+                mock.patch.object(s.sys, "stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(s.cached_machine_status()["read"], 0)
+            self.wait_machine_refresh()
+            self.assertEqual(s.cached_machine_status()["read"], 0)
+            self.wait_machine_refresh()
+        self.assertEqual(read.call_count, 1, "no retry until MACHINE_TTL has passed again")
+        self.assertIn("machine_status refresh failed", err.getvalue())
+        self.assertIn("no sysctl", err.getvalue())
+        s.MACHINE_CACHE["at"] -= 6
+        with mock.patch.object(s, "machine_status", return_value={"read": 1}):
+            self.assertEqual(self.wait_until(lambda: s.cached_machine_status()["read"], lambda v: v == 1), 1,
+                             "a failed refresh never stops the next one")
 
     def test_set_cooldown_answers_while_machine_read_is_slow(self):
         """Job 1994 bug 1a: a slow machine_status() holds MACHINE_LOCK; set_cooldown still answers within 1 s, writes
@@ -5127,6 +5218,77 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(ok.call_count, 1)
         for i in ids:
             self.assertIn("free RAM 5%", jobs[i]["resumeRefusal"])
+
+    def shared_reading(self, why, age, root=None):
+        """Install the shared board machine reading (job 3375) for `root`'s volume, `age` seconds old, TTL 15, and restore both after the test."""
+        s = self.serve
+        self.addCleanup(setattr, s, "BOARD_MACHINE_TTL", s.BOARD_MACHINE_TTL)
+        self.addCleanup(lambda saved=dict(s.BOARD_MACHINE): (s.BOARD_MACHINE.clear(), s.BOARD_MACHINE.update(saved)))
+        s.BOARD_MACHINE_TTL = 15
+        s.BOARD_MACHINE.clear()
+        s.BOARD_MACHINE[s.board_machine_key(root or self.root)] = {
+            "at": time.monotonic() - age, "memo": {(True, False): why, (False, False): why}, "refreshing": False}
+
+    def test_board_build_with_an_older_shared_reading_never_waits_on_machine_ok(self):
+        """job 3375: a board build whose shared reading is older than the TTL returns while board.machine_ok is blocked,
+        its paused job gets the older reading's refusal, and the background refresh then replaces the reading."""
+        b = self.serve.board
+        paused = b.cmd_new(self.root, "Paused older reading")
+        self.addCleanup(self.edit_job, paused, stage="aborted")
+        self.edit_job(paused, stage="build", paused=True)
+        self.shared_reading("free RAM 5%", age=60)
+        entered, release = threading.Event(), threading.Event()
+
+        def blocked(*a, **kw):
+            entered.set()
+            release.wait(60)
+            return "free RAM 70%"
+
+        self.addCleanup(release.set)
+        with mock.patch.object(b, "machine_ok", side_effect=blocked):
+            result = []
+            t = threading.Thread(target=lambda: result.append(self.serve.board_with_activity(self.root, "repo")), daemon=True)
+            t.start()
+            t.join(30)
+            self.assertFalse(t.is_alive(), "the board build waited on the blocked board.machine_ok")
+            jobs = {j["id"]: j for j in result[0]["jobs"]}
+            self.assertIn("free RAM 5%", jobs[paused]["resumeRefusal"])
+            self.assertTrue(entered.wait(30), "the background refresh never read the machine")
+            release.set()
+            self.assertTrue(self.wait_for(lambda: self.serve.BOARD_MACHINE[self.serve.board_machine_key(self.root)]["memo"].get((True, False)) == "free RAM 70%"))
+
+    def test_board_builds_on_two_volumes_keep_their_own_machine_reading(self):
+        """job 3375: machine_ok reads free disk per root, so a reading shared across volumes would show one project another's
+        full disk; a build on each device gets its own refusal, and a build on a device with no reading reads directly."""
+        s = self.serve
+        b = s.board
+        paused = b.cmd_new(self.root, "Paused two volumes")
+        self.addCleanup(self.edit_job, paused, stage="aborted")
+        self.edit_job(paused, stage="build", paused=True)
+        self.shared_reading("free disk 1 GB", age=0)  # saved and restored; moved to fake device 111 below
+        saved = s.BOARD_MACHINE.copy()
+        s.BOARD_MACHINE.clear()
+        s.BOARD_MACHINE[111] = next(iter(saved.values()))
+        devices = {str(self.root): 111}
+        with mock.patch.object(s, "board_machine_key", side_effect=lambda r: devices.get(str(r), 222)), \
+                mock.patch.object(b, "machine_ok", return_value="free disk 900 GB") as ok:
+            first = {j["id"]: j for j in s.board_with_activity(self.root, "repo")["jobs"]}
+            self.assertIn("free disk 1 GB", first[paused]["resumeRefusal"])
+            self.assertEqual(ok.call_count, 0)
+            devices[str(self.root)] = 222  # the same board seen from another volume: no reading there yet
+            other = {j["id"]: j for j in s.board_with_activity(self.root, "repo")["jobs"]}
+            self.assertIn("free disk 900 GB", other[paused]["resumeRefusal"])
+            self.assertGreaterEqual(ok.call_count, 1)
+
+    def test_resume_post_reads_machine_ok_directly_not_the_shared_reading(self):
+        """job 3375: the Resume POST gate calls board.machine_ok itself, ignoring a fresh shared reading that refuses."""
+        paused = self.paused_job("Resume ignores shared reading")
+        self.addCleanup(self.serve.board.cmd_abort, self.root, paused, False)
+        self.shared_reading("free RAM 5%", age=0)
+        with mock.patch.object(self.serve.board, "machine_ok", return_value=None) as ok, \
+                mock.patch.object(self.serve, "spawn"):
+            self.assertEqual(self.raw_post(f"/api/p/repo/jobs/{paused}/resume", {}), (202, {"id": paused, "action": "resume"}))
+        self.assertGreaterEqual(ok.call_count, 1)
 
     def test_board_with_activity_reads_ps_once_across_manual_and_queued_jobs(self):
         """job 3116: a manual paused job and a paused job with play_queued (no play_queued_manual) need two machine_ok
@@ -26640,6 +26802,11 @@ class _OwnServer:
         patch = mock.patch.object(serve.board, "projects", return_value={"repo": self.repo})
         patch.start()
         self.addCleanup(patch.stop)
+        ttl = mock.patch.object(serve, "MACHINE_TTL", 0)  # job 3366: never another test's /api/machine reading, however old
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        self.addCleanup(serve.MACHINE_CACHE.clear)
+        serve.MACHINE_CACHE.clear()
         self.server = serve.make_server(0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -28285,6 +28452,8 @@ class CreditTest(_OwnServer, unittest.TestCase):
             "main": None}, "the old flat file is owa's entry, its guessed end of day read as the Console's 18:27")
         self.write("cloud-credit.json", '{"usd": 20, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 7}')
         self.assertEqual(self.serve.credit_status(self.NOW)["cloud"]["left"], -15, "many dispatches: left goes negative")
+        # another test's old reading, which a live MACHINE_TTL would answer with (job 3366)
+        self.serve.MACHINE_CACHE.update(at=time.monotonic() - 60, value={"credits": {"cloud": None, "api": self.NONE}, "shop": []})
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="50"):
             code, out = self.call_json("GET", "/api/machine")
         self.assertEqual((code, out["credits"]["cloud"]["left"], out["credits"]["api"]["owa"]["left"]), (200, -15, 67.5))

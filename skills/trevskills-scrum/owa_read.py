@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Read the One With Arts prod database for the phone connector (owa_top_customers, owa_schema, owa_query) or the CLI.
+"""Read the One With Arts prod database for the phone connector (owa_top_customers, owa_schema, owa_query and the
+owa_customer, owa_order_detail and owa_recent_quotes lookups) or the CLI.
 
   python3 owa_read.py --setup [--dry-run]   make the claude_read role and its column grants, then verify them
   python3 owa_read.py --check-top           run the real top customers read and print only how many customers came back
@@ -488,6 +489,61 @@ def schema(table=None):
     head = ('Tables and columns owa_query may read. Keep the double quotes on names. Times are UTC. '
             f'"Order"."stateId": {states}.')
     return _fit(head, [f'"{t}": {", ".join(columns)}' for t, columns in tables.items()], "Give table to see one table.")
+
+
+# --- the dedicated lookups: fixed SELECTs run through query(), so every one passes the same gate ---
+
+NAME_MAX = 100
+STATE_NAMES = {**COLUMNS, **CLOSED_STATES}
+
+
+def _text(args, name):
+    """A search word as a SQL string literal, or OwaReadError. No backslash or % or _ , so it only ever matches itself."""
+    value = args.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise OwaReadError(f"{name} must be text: a name to look for.")
+    value = " ".join(value.split())
+    if len(value) > NAME_MAX or BAD_CHARACTER.search(value) or re.search(r"[\\%_]", value):
+        raise OwaReadError(f"{name} must be at most {NAME_MAX} characters, with no backslash, % or _.")
+    return "'" + value.replace("'", "''") + "'"
+
+
+def customer(args):
+    """Customers whose name or company holds the words, up to 10, each with their order count, total and difficulty."""
+    like = "'%' || " + _text(args, "name") + " || '%'"
+    return query(
+        'SELECT u."id" AS "customer id", u."firstName" AS "first name", u."lastName" AS "last name", '
+        'u."companyName" AS "company", u."difficultyScore" AS "difficulty", u."difficultyTrend" AS "trend", '
+        '(SELECT count(*) FROM "Order" o WHERE o."userId" = u."id") AS "orders", '
+        '(SELECT max(o."createdAt") FROM "Order" o WHERE o."userId" = u."id") AS "last order" FROM "User" u '
+        f'WHERE concat(u."firstName", \' \', u."lastName") ILIKE {like} OR u."companyName" ILIKE {like} '
+        'ORDER BY "last order" DESC NULLS LAST LIMIT 10')
+
+
+def order_detail(args):
+    """One order by its number: state, customer, size and money."""
+    number = _number(args, "order", 1, 2147483647)
+    if number is None:
+        raise OwaReadError("order must be a whole number: the order's number.")
+    return query(
+        'SELECT o."id" AS "order", o."stateId" AS "state id", o."createdAt" AS "made", o."totalQty" AS "pieces", '
+        'o."totalPrice" AS "total price", o."finalPrice" AS "final price", o."salesTax" AS "sales tax", '
+        'u."id" AS "customer id", u."firstName" AS "first name", u."lastName" AS "last name", u."companyName" AS "company" '
+        f'FROM "Order" o LEFT JOIN "User" u ON u."id" = o."userId" WHERE o."id" = {number}')
+
+
+def recent_quotes(args):
+    """The newest orders (quotes are orders), at most `limit`, optionally only those in one state."""
+    limit = _number(args, "limit", 1, 50) or 10
+    state = _number(args, "state", 0, 6)
+    where = "" if state is None else f' WHERE o."stateId" = {state}'
+    answer = query(
+        'SELECT o."id" AS "order", o."stateId" AS "state id", o."createdAt" AS "made", o."totalQty" AS "pieces", '
+        'o."totalPrice" AS "total price", u."firstName" AS "first name", u."lastName" AS "last name", '
+        'u."companyName" AS "company" FROM "Order" o LEFT JOIN "User" u ON u."id" = o."userId"'
+        f'{where} ORDER BY o."createdAt" DESC, o."id" DESC LIMIT {limit}')
+    states = ", ".join(f"{n} {name}" for n, name in sorted(STATE_NAMES.items()))
+    return f"{answer}\nState ids: {states}."
 
 
 # --- the CLI ---
