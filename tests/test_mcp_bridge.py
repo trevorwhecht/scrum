@@ -3873,8 +3873,26 @@ class PrintingModeTest(PhoneStateBase):
     def test_status_text_sent_while_printing(self):
         sent = self.texts()
         self.timers("Person A (order 1): running since 6:08 PM")
-        self.reply(self.act("send_me_text", message="Job 3100 is done and merged"))
-        self.assertEqual(sent, ["\U0001f916 Job 3100 is done and merged"])
+        reports = ("Job 3100 is done and merged", "Print done for Person A (order 1)", "Call from Person B (order 2) came in",
+                   "Checked the dryer belt, it is fine")
+        for msg in reports:
+            self.reply(self.act("send_me_text", message=msg))
+        self.assertEqual(sent, ["\U0001f916 " + m for m in reports])
+        self.assertEqual(self.notes.parked_items(), [])
+
+    def test_send_and_new_email_to_another_or_text_to_self_untouched_while_printing(self):
+        fake = self.helper()
+        self.notes.printing_flag(True)
+        out = self.reply(self.act("message_draft", query="nick", channel="gmail", subject="Proof", body="Here it is"))
+        self.assertEqual(out["person"], "Nick Poma")
+        record = {"id": "abcdefabcdefabcd", "person": "Trevor", "channel": "text", "to": "+15555550100",
+                  "text": "Reorder the 305 mesh", "created": time.time(), "sent": None}
+        (self.tmp / "drafts" / "abcdefabcdefabcd.json").write_text(json.dumps(record))
+        out = self.reply(self.act("message_send", draft_id="abcdefabcdefabcd", person="Trevor", channel="text",
+                                  message="Reorder the 305 mesh", send_right_away="just send it"))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual([c[0] for c in fake.calls], ["draft", "send"])
+        self.assertEqual(self.notes.parked_items(), [])
 
     def test_printing_off_sends(self):
         sent, fake = self.texts(), None

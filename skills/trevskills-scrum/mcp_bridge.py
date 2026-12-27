@@ -1262,11 +1262,12 @@ def draft_notice() -> str:
 
 
 SELF_NAMES = {"me", "myself", "self", "trevor", "trevor hecht"}  # job 3158: who a message to Trevor himself names
-# Job 3158: a text that asks him to do, buy, call, check or print something (verb first), or a "remind me"; a status
-# report or a result is no to do, and a doubt is sent.
-TODO_START = re.compile(r"^(?:please\s+)?(?:do|buy|call|check|print|order|reorder|email|text|reply|send|pick up|get|grab"
-                        r"|make|fix|look at|review|follow up|pay|book|schedule|ask|tell|bring|clean|mix|reclaim)\b", re.I)
-TODO_ANY = re.compile(r"\bremind me\b|\bdon'?t forget\b|\bto ?do\b", re.I)
+# Job 3158: a text that asks him to do, buy, call, check or print something (that verb first, not followed by a word
+# that makes it a report: "Print done", "Call from"), or a "remind me"; a status report or a result is no to do, and
+# a doubt is sent.
+TODO_START = re.compile(r"^(?:please\s+)?(?:do|buy|call|check|print|reorder|pick up|pay|book|schedule|follow up|remember to)"
+                        r"\b(?!\s+(?:done|finished|is|was|are|were|ready|from|failed|complete|completed|went|came|job)\b)", re.I)
+TODO_ANY = re.compile(r"\bremind me\b|\bdon'?t forget\b", re.I)
 
 
 def printing_mode():
@@ -2231,7 +2232,8 @@ TOOLS = {
                  "happened": {"type": "string", "description": "What went wrong, at most 500 characters"}},
                 ["words", "happened"], RW),
     "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
-                     "to be texted something, such as a handoff to open on his Mac.",
+                     "to be texted something, such as a handoff to open on his Mac. While he prints, a to do waits in "
+                     "the left off note (the reply says so) unless send_right_away holds his words asking for it now.",
                      {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"},
                       "send_right_away": {"type": "string", "description": "His words, only when he said to send a to "
                                                                           "do now while he prints, e.g. just send it"}},
