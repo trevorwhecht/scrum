@@ -6692,6 +6692,31 @@ class HeldWriteGuardTest(unittest.TestCase):
                   "        time.sleep(0.01)\n        serve.flush_held_writes()\n")
         self.assertEqual(held_write_faults(source), [])
 
+    def test_guard_counts_only_a_module_level_set_of_that_key_on_environ(self):
+        env = 'os.environ.setdefault("SCRUM_HELD_INLINE", "1")'
+        for line in ('d["SCRUM_HELD_INLINE"] = "1"', 'd.setdefault("SCRUM_HELD_INLINE", "1")', 'os.environ["SCRUM_MUTE"] = "1"',
+                     'os.environ.get("SCRUM_HELD_INLINE")', f"class C: {env}", f"async def other(): {env}", f"f = lambda: {env}"):
+            self.assertEqual(held_write_faults(line + "\n" + self.CALL % "start_ready"),
+                             ["T.test_a: calls start_ready without SCRUM_HELD_INLINE set"], line)
+
+    def test_guard_reads_a_from_import_and_an_async_test(self):
+        fault = ["test_a: calls note_held without SCRUM_HELD_INLINE set"]
+        self.assertEqual(held_write_faults("from serve import note_held\ndef test_a(): note_held('p', 'r')\n"), fault)
+        self.assertEqual(held_write_faults("import serve\nasync def test_a(): serve.note_held('p', 'r')\n"), fault)
+
+    def test_guard_ignores_a_sleeping_write_mock_without_a_flush(self):
+        source = ("def test_a():\n    def slow(*a): time.sleep(1)\n"
+                  '    with mock.patch.object(board, "note_queue_gate", side_effect=slow):\n        run()\n')
+        self.assertEqual(held_write_faults(source), [])
+
+    def test_guard_finds_the_mock_by_name_outside_and_inside_the_test(self):
+        test = ('def test_%s():\n%s    with mock.patch.object(board, "note_queue_gate", side_effect=slow):\n'
+                "        serve.flush_held_writes()\n")
+        fault = ["test_a: mocks the held write with a function that calls time.sleep"]
+        self.assertEqual(held_write_faults("def slow(*a): time.sleep(1)\n" + test % ("a", "")), fault)
+        both = test % ("a", "    def slow(*a): time.sleep(1)\n") + test % ("b", "    def slow(*a): release.wait(30)\n")
+        self.assertEqual(held_write_faults(both), fault)  # each test's own slow, not the file's last one
+
     def test_no_test_leaves_a_held_write_to_timing(self):
         found = [f"{p.name} {fault}" for p in sorted(Path(__file__).parent.glob("*.py"))
                  for fault in held_write_faults(p.read_text(encoding="utf-8"))]
