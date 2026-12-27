@@ -6668,9 +6668,12 @@ class HeldWriteGuardTest(unittest.TestCase):
             self.assertEqual(held_write_faults(setting + "\n" + self.CALL % "note_held"), [], setting)
         self.assertEqual(held_write_faults("import serve\ndef test_a(): board.wake_waiting('r')\n"), [])
         self.assertEqual(held_write_faults("def test_a(): s.note_held('r')\n"), [])
+        self.assertEqual(held_write_faults("import serve\ndef test_a(): b.wake_waiting('r')\n"), [])
 
     def test_guard_env_set_inside_a_function_does_not_count(self):
         source = "def other(): os.environ['SCRUM_HELD_INLINE'] = '1'\n" + self.CALL % "start_ready"
+        self.assertEqual(held_write_faults(source), ["T.test_a: calls start_ready without SCRUM_HELD_INLINE set"])
+        source = "was = os.environ['SCRUM_HELD_INLINE']\n" + self.CALL % "start_ready"
         self.assertEqual(held_write_faults(source), ["T.test_a: calls start_ready without SCRUM_HELD_INLINE set"])
 
     def test_guard_finds_a_sleeping_write_mock(self):
@@ -6678,7 +6681,8 @@ class HeldWriteGuardTest(unittest.TestCase):
         for patch in ('patch.object(board, "note_queue_gate", side_effect=slow)',
                       'patch.object(serve, "held_write", slow)', 'patch("board.note_queue_gate", new=slow)',
                       "patch.multiple(serve, held_write=slow)",
-                      'patch.object(board, "note_queue_gate", side_effect=lambda *a: time.sleep(1))'):
+                      'patch.object(board, "note_queue_gate", side_effect=lambda *a: time.sleep(1))',
+                      'patch.object(board, "note_queue_gate", side_effect=lambda *a: sleep(1))'):
             source = f"def test_a():\n    def slow(*a): time.sleep(1)\n    with mock.{patch}:\n        serve.flush_held_writes()\n"
             self.assertEqual(held_write_faults(source), fault, patch)
 
