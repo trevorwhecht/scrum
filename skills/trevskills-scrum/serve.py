@@ -10588,6 +10588,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     board.log_process("Stuck alert", sent / unsent / failed, reason=why); an imsg-send.sh that exits nonzero also logs
     failed, with its last output line (stderr, else stdout, else `exit <code>`) as error and exit=<code>, prints one
     `watchdog: stuck alert:` line and returns None (job 1420). Under unittest nothing is sent or run without `send`.
+    A free disk `why` sends nothing while disk_alert_tick's `ldsent` is under STUCK_ALERT_REPEAT_S old; a later held pulse texts.
     Returns the text it sent inline, else None. A pulse within STUCK_BOOT_GRACE_S of board.boot_time() never counts as held (the
     boot CPU spike; boot_time is read only on a pulse that would count, None means no grace); the idle trigger below is unchanged.
     Job 1498 adds a second trigger in this function: no `why`, 0 sessions, cool down off, no usage hold and no shop or cloud job
@@ -10610,6 +10611,9 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         last = sent if sent is not None else num("lsent")
         fire = held >= STUCK_ALERT_PULSES and (last is None or now - last >= STUCK_ALERT_REPEAT_S
                                                or sent is None and kind != old.get("lkind"))
+        ldsent = num("ldsent")  # disk_alert_tick's last low disk text: a free disk hold waits STUCK_ALERT_REPEAT_S after it
+        if why and why.startswith("free disk") and ldsent is not None and now - ldsent < STUCK_ALERT_REPEAT_S:
+            fire = False
         # job 1498: the idle trigger: 0 sessions, no `why` and nothing holding or running work, STUCK_IDLE_S in a row
         quiet = not why and sessions == 0 and stuck_idle_ok(now)
         idle = (num("idle") if num("idle") is not None else now) if quiet else None
@@ -13938,9 +13942,27 @@ def checkout_alert(repo: Path, jobs: list[dict]) -> str | None:
 HOG_CAUGHT: set[tuple[int, str]] = set()  # (pid, local date) pairs hog_alert already logged: one cpu-hog catch per pid per day
 
 
+DIAG_REPORTS = Path("/Library/Logs/DiagnosticReports")
+
+
+def crashing_program() -> str | None:
+    """The program with the most <name>-<date>*.ips files in DIAG_REPORTS changed in the last hour, JetsamEvent
+    skipped; None with no such file or an unreadable folder."""
+    counts = collections.Counter()
+    try:
+        for entry in os.scandir(DIAG_REPORTS):
+            m = re.match(r"(.+?)-\d{4}-\d{2}-\d{2}.*\.ips$", entry.name)
+            if m and m[1] != "JetsamEvent" and time.time() - entry.stat().st_mtime <= 3600:
+                counts[m[1]] += 1
+    except OSError:
+        return None
+    return counts.most_common(1)[0][0] if counts else None
+
+
 def hog_alert(today: str | None = None) -> str | None:
     """The machine-wide alert while HOGS is non-empty and a job on any board is held on cpu_load or cpu_busy (gate_held):
-    `<ids, at most 3>[ and N more] wait for the CPU. <top hog> uses <pct>% of one core, quit it to start them.`, else None. Each hog is
+    `<ids, at most 3>[ and N more] wait for the CPU. <top hog> uses <pct>% of one core, quit it to start them.`, else None. A top hog ReportCrash ends it
+    `<crashing_program> keeps crashing, quit it to start them.` instead, when there is one. Each hog is
     logged once per pid per local date as a cpu-hog waste line (caught=True, the held ids); never signalled."""
     hogs = list(HOGS)  # report_hogs' watchdog thread replaces HOGS whole; one read serves the whole call
     if not hogs or board.cooling_down():  # cool down holds the jobs, so quitting the hog would start none
@@ -13962,7 +13984,9 @@ def hog_alert(today: str | None = None) -> str | None:
                             name=h["name"], pid=h["pid"], pct=h["pct"], caught=True)
     top = hogs[0]
     more = f" and {len(held) - 3} more" if len(held) > 3 else ""
-    return f"{', '.join(held[:3])}{more} wait for the CPU. {top['name']} uses {top['pct']}% of one core, quit it to start them."
+    program = crashing_program() if top["name"] == "ReportCrash" else None
+    cause = f"{program} keeps crashing" if program else f"{top['name']} uses {top['pct']}% of one core"
+    return f"{', '.join(held[:3])}{more} wait for the CPU. {cause}, quit it to start them."
 
 
 MEM_CAUGHT: set[tuple[str, str]] = set()  # (holder name, local date) pairs mem_alert already logged: one mem-hog catch per holder per day
