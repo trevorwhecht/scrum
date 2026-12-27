@@ -5961,7 +5961,7 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         if tm("board.tag_runs_on", board.tag_runs_on, root, job["id"]) == "main":  # Jev says it needs this Mac: held here, no step, no backoff
             hold_start(root, job["id"])
             return False
-    if not new and (not child or by_id.get(job.get("parent"), {}).get("lane") == "runall"):  # job 2366: a Run-all child's home verdict, as new work; job 2695: so is a held queued launch (new work was pinned at its claim)
+    if not new and not board.shop_task(root, job) and (not child or by_id.get(job.get("parent"), {}).get("lane") == "runall"):  # job 2366: a Run-all child's home verdict, as new work; job 2695: so is a held queued launch (new work was pinned at its claim)
         pin_simple(job["id"])
     job_id, claimed = job["id"], "spec" if child else job["stage"]
     SHOP_SENDING["job"] = job_id  # job 1794: shop_tick_bg's thread puts it in SHOP_SENT once this pass ends
@@ -6064,7 +6064,11 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
     if timed("profile_copy", shop.profile_copy, repo.name, str(repo), alias=alias) == "failed":
         return fail("profile copy")
     try:
-        prompt = f"/trevskills-scrum cloud-job {job_id} " + (jobs_dir / job_id / "feature.md").read_text()
+        feature = (jobs_dir / job_id / "feature.md").read_text()
+        if board.shop_task(root, job) and board.header_in(feature, "Lane", board.LANES) != "task":  # job 3167: only this board knows
+            first, _, rest = feature.partition("\n")
+            feature = f"{first}\nLane: task\n{rest}"
+        prompt = f"/trevskills-scrum cloud-job {job_id} {feature}"
         if (jobs_dir / job_id / "spec.md").is_file():
             prompt += "\n\n## Pre-written spec\n\n" + (jobs_dir / job_id / "spec.md").read_text()
     except (OSError, ValueError):

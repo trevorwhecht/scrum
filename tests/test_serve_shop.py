@@ -1083,6 +1083,30 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(self.tick()[0], True)
                 self.assertEqual(steps(), env["none"])
 
+    def test_task_dispatch_prompt(self):
+        """Job 3167: the shop session reads a `Lane: task` header even when only the home board knows the lane, and the
+        home simple verdict never pins `Lane: simple` on it."""
+        cases = {"board lane only": ("Look up order 1200\nPoints: 1\n", "Look up order 1200\nLane: task\nPoints: 1\n"),
+                 "one line": ("Look up order 1200", "Look up order 1200\nLane: task\n"),
+                 "its own header": ("Look up order 1200\nLane: task\n", "Look up order 1200\nLane: task\n"),
+                 "another lane": ("Look up order 1200\nLane: fast\n", "Look up order 1200\nLane: task\nLane: fast\n")}
+        with self.room(SCRUM_FREE_RAM="5"), \
+                mock.patch.object(self.board, "cmd_simple_fit", return_value={"fit": True, "why": "x"}):
+            for why, (feature, want) in cases.items():
+                with self.subTest(why):
+                    self.sh.reset_mock()
+                    root = self.project(self.OWA, [self.owa_task(feature=feature)])
+                    self.assertEqual(self.tick(self.OWA), self.owa_started())
+                    self.assertEqual(self.sh.start.call_args.args[2], "/trevskills-scrum cloud-job 060-t " + want)
+                    self.assertEqual((root / "jobs" / "060-t" / "feature.md").read_text(), feature)
+            with self.subTest("a build keeps its text"):
+                self.sh.reset_mock()
+                self.limit(limit=6)
+                self.project(self.OWA, [self.fast("050-b", feature="Reword a label\nLane: fast\n")])
+                self.assertEqual(self.tick(self.OWA), self.owa_started("050-b"))
+                got = self.sh.start.call_args.args[2]
+                self.assertTrue(got.startswith("/trevskills-scrum cloud-job 050-b Reword a label\nLane: fast\n"), got)
+
     def test_offload_never_takes_a_shop_task(self):
         """Job 3167: the API runner and cloud claims never take a task job, though shop_excluded now lets one through."""
         with self.room(SCRUM_FREE_RAM="5"):
