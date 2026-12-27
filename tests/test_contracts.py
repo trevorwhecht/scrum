@@ -178,6 +178,32 @@ class Cross:
                        "Completed and archived orders are not in it"):
             self.assertIn(phrase, rule)
 
+    def test_task_lane_saves_drafts_in_one_shape(self):
+        """Job 3104: a stop that waits for his OK to send saves each draft where the watchdog reads it."""
+        bullet = next((ln for ln in self.lane("task").splitlines() if "**Drafts.**" in ln), "")
+        for phrase in ("waits for Trevor's OK to send first saves each message as `draft-<n>.md` in the job folder",
+                       "starting with `To:` and `Channel:` lines (`Subject:` for email)",
+                       "a `Draft id: <id>` line (the id `message_helper draft` returned)",
+                       "with the new draft's id",
+                       "a blank line, then the exact message", "a changed wording is written to the same file"):
+            self.assertIn(phrase, bullet, phrase)
+
+    def test_phone_rule_reads_a_waiting_draft(self):
+        """Job 3104: the chat reads a waiting draft aloud at once and never approves the job too."""
+        rules = (SKILL_DIR / "phone-chat-rules.md").read_text()
+        self.assertLess(len(rules.splitlines()), 150)
+        rule = next((ln for ln in rules.splitlines() if ln.startswith("62. ")), "")
+        for phrase in ("a reply says a draft is waiting, or `scrum_drafts` lists one",
+                       "who it goes to, the channel and the draft word for word right away",
+                       "once per call unless the wording changed",
+                       "rule 2 and rule 1's length limit do not shorten the draft",
+                       "send it the way rule 10 says, never also approve the waiting job",
+                       "first call `message_draft` with the file's `Draft id` alone",
+                       "If its words differ, read them and get his yes again",
+                       "expired, or the file has no id, start a new draft (query, channel and about, never the old id)",
+                       "ask once whether to remove that job"):
+            self.assertIn(phrase, rule, phrase)
+
     def test_skill_references_every_agent_and_board_command(self):
         text = self.rules()
         for name in AGENTS:

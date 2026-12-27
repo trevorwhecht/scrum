@@ -26174,9 +26174,6 @@ class FreeResetScanTickTest(unittest.TestCase):
         self.assertFalse(self.serve.FREE_RESET_SCANNING - ({"main"} if only_main else set()))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class SpawnCooldownTest(unittest.TestCase):
     """Job 842 refused an automatic start of a serve or runall job while cooling down; since job 1346 cool down never
@@ -30553,3 +30550,167 @@ class MacLimitTickTest(unittest.TestCase):
         self.assertEqual((lines, state["limit"], state["bad_since"]), ([], 5, T), "the tight run starts over")
         lines, state = self.tick(T + 30, ram=15)
         self.assertEqual(lines, ["mac limit: sessions 5 -> 4: lowered to 4: free RAM 15% (under 20%) (9 running)"])
+
+
+class DraftTextTickTest(unittest.TestCase):
+    """Job 3104: the watchdog texts Trevor each Message Helper draft that waits for his OK."""
+
+    def setUp(self):
+        import serve
+        from test_drafts import DRAFT, make_root, task_job
+        self.serve, self.draft, self.make_root, self.task_job = serve, DRAFT, make_root, task_job
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.sent = []
+        self.job = self.make_root(self.tmp, [task_job(1)], {"101-job/draft-1.md": DRAFT}) / "jobs" / "101-job"
+        self.root = self.job.parents[1]
+        patch = mock.patch("sys.stderr", new=io.StringIO())
+        self.err = patch.start()
+        self.addCleanup(patch.stop)
+
+    def tick(self, now, send=None):
+        return self.serve.draft_text_tick(self.root, now, send=send or self.sent.append)
+
+    def expected(self, text):
+        return ("\U0001F916 Draft waiting for your OK (job 101)\nTo: Dana <dana@example.com>\nChannel: email\n\n"
+                + text + "\n\nTo approve: say yes in the voice chat, or use the dashboard.")
+
+    def test_draft_text_tick_sends_through_send_me_text(self):
+        import mcp_bridge
+
+        class R:
+            returncode, stderr = 0, ""
+        calls = []
+        with mock.patch.object(mcp_bridge.subprocess, "run", lambda argv, **kw: calls.append(argv) or R()), \
+                mock.patch.dict(os.environ, {"SCRUM_NOTIFY_TO": "+15555550100"}), mock.patch.dict(sys.modules):
+            del sys.modules["unittest"]  # the default sender, with osascript faked above
+            self.assertEqual(self.serve.draft_text_tick(self.root, 1000.0), 1)
+        self.assertEqual([c[0] for c in calls], ["osascript"])
+        self.assertEqual(calls[0][-2:], [self.expected(self.draft), "+15555550100"])
+        self.assertNotIn("dana@example.com", calls[0][-1])
+
+    def test_draft_text_tick_once_then_again_only_on_new_wording(self):
+        self.assertEqual(self.tick(1000.0), 1)
+        self.assertEqual(self.tick(5000.0), 0)
+        self.assertEqual(self.sent, [self.expected(self.draft)])
+        board_path = self.root / "board.json"
+        board_path.write_text(json.dumps({"jobs": [self.task_job(1, stage="build")]}))
+        self.assertEqual(self.tick(6000.0), 0)
+        board_path.write_text(json.dumps({"jobs": [self.task_job(1)]}))  # a later stop, same words
+        self.assertEqual(self.tick(7000.0), 0)
+        new = self.draft + "One more line.\n"
+        (self.job / "draft-1.md").write_text(new, encoding="utf-8")
+        self.assertEqual(self.tick(7030.0), 1)
+        self.assertEqual(self.sent[-1], self.expected(new))
+        self.assertEqual(json.loads((self.job / "draft-told.json").read_text())["draft-1.md"], {"told": new})
+
+    def test_failed_send_resumes_at_unsent_part(self):
+        long = "To: a@b.co\n\n" + "word " * 700
+        (self.job / "draft-1.md").write_text(long)
+        attempts = []
+
+        def flaky(msg):
+            attempts.append(msg)
+            if len(attempts) == 2:
+                raise RuntimeError("Messages refused the send")
+            self.sent.append(msg)
+
+        self.assertEqual(self.tick(1000.0, flaky), 1)
+        self.assertEqual(self.err.getvalue().count("watchdog: draft text:"), 1)
+        self.assertEqual(self.tick(1599.0, flaky), 0)
+        self.assertEqual(len(attempts), 2, "held for 10 minutes")
+        self.assertEqual(self.tick(1600.0, flaky), 2)
+        self.assertEqual([m.split("\n")[0].split(", ")[1] for m in self.sent],
+                         ["part 1 of 3)", "part 2 of 3)", "part 3 of 3)"])
+        self.assertEqual(self.tick(9000.0, flaky), 0)
+
+    def test_draft_answered_before_send_is_not_texted(self):
+        long = "To: a@b.co\n\n" + "word " * 700
+        (self.job / "draft-1.md").write_text(long)
+        board_path = self.root / "board.json"
+
+        def answer(msg):
+            self.sent.append(msg)
+            board_path.write_text(json.dumps({"jobs": [self.task_job(1, queued_launch={"action": "resume"})]}))
+
+        self.assertEqual(self.tick(1000.0, answer), 1)
+        board_path.write_text(json.dumps({"jobs": [self.task_job(1)]}))
+        (self.job / "draft-1.md").write_text("To: a@b.co\n\nfirst\n")
+        (self.job / "draft-2.md").write_text("To: a@b.co\n\nsecond\n")
+
+        def reword(msg):
+            self.sent.append(msg)
+            (self.job / "draft-2.md").write_text("To: a@b.co\n\nsecond, changed\n")
+
+        del self.sent[:]
+        self.assertEqual(self.tick(2000.0, reword), 1)
+        self.assertNotIn("second", self.sent[0])
+        self.assertEqual(self.tick(2030.0), 1)
+        self.assertIn("second, changed", self.sent[-1])
+
+    def test_one_draft_failing_leaves_the_next_to_be_texted(self):
+        (self.job / "draft-2.md").write_text("To: a@b.co\n\nsecond\n")
+
+        def first_fails(msg):
+            if "second" not in msg:
+                raise ValueError("embedded null byte")
+            self.sent.append(msg)
+
+        self.assertEqual(self.tick(1000.0, first_fails), 1)
+        self.assertIn("watchdog: draft text:", self.err.getvalue())
+
+    def test_damaged_record_texts_the_draft_again(self):
+        for bad in ("{not json", "[1]", '{"draft-1.md": "x"}'):
+            (self.job / "draft-told.json").write_text(bad)
+            self.assertEqual(self.tick(1000.0), 1, bad)
+
+    def test_unwritable_record_sends_nothing(self):
+        (self.job / "draft-told.json.tmp").mkdir()  # the record cannot be written
+        self.assertEqual(self.tick(1000.0), 0)
+        self.assertEqual(self.sent, [])
+        self.assertIn("watchdog: draft text:", self.err.getvalue())
+
+    def test_draft_text_bg_one_thread_and_silent_under_unittest(self):
+        import mcp_bridge
+        s = self.serve
+        with mock.patch.object(mcp_bridge.subprocess, "run") as run:
+            self.assertEqual(s.draft_text_tick(self.root, 1000.0), 0)
+        run.assert_not_called()
+        self.assertFalse((self.job / "draft-told.json").exists())
+        release, started, threads = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def tick(root, now):
+            threads.append((root, threading.current_thread().name))
+            started.set()
+            release.wait(30)
+
+        with mock.patch.object(s, "draft_text_tick", side_effect=tick):
+            self.assertTrue(s.draft_text_bg(self.root))
+            self.assertTrue(started.wait(30))
+            self.assertFalse(s.draft_text_bg(self.root), "first pass still in flight")
+            release.set()
+            for t in list(s.DRAFT_TEXT_THREADS):
+                t.join(30)
+        self.assertEqual(threads, [(self.root, "draft-text")])
+        with mock.patch.object(s, "draft_text_tick", side_effect=RuntimeError("boom")):
+            self.assertTrue(s.draft_text_bg(self.root), "lock released")
+            for t in list(s.DRAFT_TEXT_THREADS):
+                t.join(30)
+        self.assertIn("watchdog: draft text: boom", self.err.getvalue())
+
+    def test_watchdog_tick_starts_the_draft_pass_for_messagemanager(self):
+        s = self.serve
+        with mock.patch.object(s.board, "projects", return_value={"messageManager": self.root.parent}), \
+                mock.patch.object(s, "draft_text_bg") as bg, mock.patch.object(s, "idle_cleanup"), \
+                mock.patch.object(s, "window_tick"), mock.patch.object(s, "weekly_tick"), \
+                mock.patch.object(s, "cooldown_chime"), mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(self.tmp / "p.json")}):
+            s.watchdog_tick()
+            for t in [*s.WINDOW_TICK_THREADS, *s.IDLE_CLEANUP_THREADS]:
+                t.join(30)
+        bg.assert_called_once_with(self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()

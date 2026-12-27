@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import http.client, io, json, os, re, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import http.client, io, json, os, re, shutil, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trev
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # test_claude_map's make_home, under `-m unittest tests.x` too
 import board  # noqa: E402
 import mcp_bridge  # noqa: E402
+from test_drafts import DRAFT, make_root, task_job  # noqa: E402
 
 BOARD = {"jobs": [
     {"id": "101", "title": "Vanguard login", "stage": "needs-human", "reason": "Which auth?", "stopTitle": "AUTH",
@@ -2377,7 +2378,8 @@ class BridgeTest(unittest.TestCase):
     READ_ONLY_TOOLS = {"scrum_status", "scrum_projects", "scrum_waiting", "scrum_board", "scrum_job", "scrum_backlog",
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
                        "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
-                       "sessions_read", "sessions_search", "botwork_needs", "owa_orders", "photos_search", "photos_view"}
+                       "sessions_read", "sessions_search", "botwork_needs", "owa_orders", "photos_search", "photos_view",
+                       "scrum_drafts"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "take_note", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
@@ -2500,6 +2502,58 @@ class BridgeTest(unittest.TestCase):
     def test_every_tool_is_in_exactly_one_pinned_set(self):
         self.assertFalse(self.READ_ONLY_TOOLS & self.WRITE_TOOLS)
         self.assertEqual(set(by_action(self.listed())), self.READ_ONLY_TOOLS | self.WRITE_TOOLS)
+
+    def draft_board(self, jobs, files):
+        """A registry whose one project is messageManager, holding these jobs and draft files; returns its scrum folder."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = make_root(tmp.name, jobs, files)
+        registry = Path(tmp.name) / "projects.json"
+        registry.write_text(json.dumps([str(root.parent)]))
+        patch = unittest.mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(registry)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return root
+
+    def test_scrum_drafts_returns_full_text(self):
+        self.draft_board([task_job(1)], {"101-job/draft-1.md": DRAFT})
+        r = self.call("read", {"action": "scrum_drafts"})
+        self.assertFalse(r["isError"])
+        self.assertEqual(len(r["content"]), 1)
+        self.assertEqual(json.loads(r["content"][0]["text"]),
+                         [{"project": "messageManager", "job_id": "101-job", "to": "Dana <dana@example.com>",
+                           "channel": "email", "text": DRAFT}])
+        self.draft_board([task_job(1, stage="done")], {"101-job/draft-1.md": DRAFT})
+        self.assertEqual(self.call("scrum_drafts")["content"], [{"type": "text", "text": "No draft is waiting."}])
+
+    def test_reply_carries_draft_notice_only_while_waiting(self):
+        plain = self.call("scrum_projects")["content"]
+        self.assertEqual(len(plain), 1)
+        root = self.draft_board([task_job(1), task_job(2)], {"101-job/draft-1.md": DRAFT,
+                                                             "102-job/draft-1.md": "To: 555-555-0100\n\nYo\n"})
+        content = self.call("scrum_projects")["content"]
+        self.assertEqual(content[0], plain[0])
+        self.assertEqual(content[1:], [{"type": "text", "text":
+            "A message draft is waiting for Trevor's OK (job 101, to Dana <dana@example.com>, email). "
+            "Read it to him now with read action scrum_drafts, once per call.\n"
+            "A message draft is waiting for Trevor's OK (job 102, to 555-555-0100, text). "
+            "Read it to him now with read action scrum_drafts, once per call."}])
+        self.assertEqual(len(self.call("scrum_board", {"project": "nope"})["content"]), 1, "a refused reply")
+        (root / "board.json").write_text(json.dumps({"jobs": []}))
+        self.assertEqual(self.call("scrum_projects")["content"], plain)
+
+    def test_unreadable_drafts_never_break_a_reply(self):
+        plain = self.call("scrum_projects")
+        root = self.draft_board([task_job(1)], {"101-job/draft-1.md": DRAFT})
+        for bad in ("{not json", "[1]"):
+            (root / "board.json").write_text(bad)
+            with unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
+                self.assertEqual(self.call("scrum_projects"), plain, bad)
+                self.assertTrue(self.call("scrum_drafts")["isError"], bad)
+            self.assertIn("drafts:", err.getvalue())
+        shutil.rmtree(root.parent)  # no messageManager project left
+        self.assertEqual(self.call("scrum_projects"), plain)
+        self.assertEqual(self.call("scrum_drafts")["content"], [{"type": "text", "text": "No draft is waiting."}])
 
     def test_dashboard_down_is_a_tool_error(self):
         old = os.environ["SCRUM_DASHBOARD_URL"]
