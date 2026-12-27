@@ -3869,6 +3869,68 @@ class BoardTest(unittest.TestCase):
                 if not parks:
                     self.assertNotEqual(job.get("reason"), board.STALL + board.COOLDOWN_PARK)
 
+    def heavy_cap_full(self, live=2):
+        """Job 3172: `live` other heavy jobs past spec with live sessions, this Mac's heavy limit 2; returns their ids."""
+        ids = []
+        for i in range(2):
+            other = board.cmd_new(self.root, f"other {i}", started_by="serve")
+            self.edit_jobs(**{other: {"stage": "build" if i else "check", "lane": "standard"}})
+            ids.append(other)
+        alive = set(ids[:live])
+        for p in (mock.patch.object(board, "heavy_limit", return_value=2),
+                  mock.patch.object(board, "session_alive_fn", side_effect=lambda *a, **k: (lambda job: job["id"] in alive))):
+            p.start()
+            self.addCleanup(p.stop)
+        return ids
+
+    def spec_job(self, name, **edits):
+        job_id = board.cmd_new(self.root, name, started_by="serve")
+        self.edit_jobs(**{job_id: {"stage": "spec", "pid": 4242, "lane": "standard", **edits}})
+        return job_id
+
+    def test_set_parks_heavy_job_leaving_spec_at_heavy_cap(self):
+        """Job 3172: with two other heavy jobs live past spec, a heavy job's own headless session moving it spec to build
+        leaves it at build, stalled with STALL + HEAVY_PARK in the one write, then gets SIGTERM."""
+        self.heavy_cap_full()
+        job_id = self.spec_job("heavy")
+        job, killed = self.park_set(job_id, ["stage=build", "reason="])
+        self.assertEqual((job["stage"], job.get("stalled"), job.get("reason")),
+                         ("build", True, "stalled: parked for a heavy slot; resumes when a heavy slot frees"))
+        self.assertEqual(board.STALL + board.HEAVY_PARK, job["reason"])
+        self.assertIsNotNone(killed, "no SIGTERM sent to the caller")
+        pid, sig, at_kill = killed
+        self.assertEqual((pid, sig), (4242, signal.SIGTERM))
+        self.assertEqual((at_kill["stage"], at_kill.get("stalled"), at_kill.get("reason")), ("build", True, job["reason"]))
+
+    def test_set_heavy_park_skips(self):
+        """Job 3172: no park and no SIGTERM when a slot is free, the job is light after its spec, it has manual_run, the
+        caller is not its headless session, the move does not start at spec or park is off; cool down parks as COOLDOWN_PARK."""
+        rows = (  # name, live others, edits, pairs, caller, cli, spec.md text, cooling, parks, reason
+            ("control: at the cap", 2, {}, ["stage=build"], 4242, True, None, False, True, board.HEAVY_PARK),
+            ("a slot is free", 1, {}, ["stage=build"], 4242, True, None, False, False, None),
+            ("board lane fast", 2, {"lane": "fast"}, ["stage=build"], 4242, True, None, False, False, None),
+            ("board lane simple", 2, {"lane": "simple"}, ["stage=build"], 4242, True, None, False, False, None),
+            ("spec.md Lane: fast", 2, {"lane": None}, ["stage=build"], 4242, True, "# Spec\nLane: fast\n", False, False, None),
+            ("manual_run", 2, {"manual_run": True}, ["stage=build"], 4242, True, None, False, False, None),
+            ("chat, not claude -p", 2, {}, ["stage=build"], None, True, None, False, False, None),
+            ("another job's session", 2, {"pid": 999}, ["stage=build"], 4242, True, None, False, False, None),
+            ("build to check", 2, {"stage": "build"}, ["stage=check"], 4242, True, None, False, False, None),
+            ("park off", 2, {}, ["stage=build"], 4242, False, None, False, False, None),
+            ("cooling down", 2, {}, ["stage=build"], 4242, True, None, True, True, board.COOLDOWN_PARK))
+        for name, live, edits, pairs, caller, cli, spec, cooling, parks, why in rows:
+            with self.subTest(name):
+                self.heavy_cap_full(live)
+                job_id = self.spec_job(name, **edits)
+                if spec:
+                    self.write(f"{job_id}/spec.md", spec)
+                ctx = self.cooling() if cooling else mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(Path(self.tmp.name) / "no-flag"))
+                with ctx:
+                    job, killed = self.park_set(job_id, pairs, caller=caller, cli=cli)
+                self.assertEqual((bool(job.get("stalled")), killed is not None), (parks, parks))
+                self.assertEqual(job.get("reason"), board.STALL + why if parks else job.get("reason"))
+                if not parks:
+                    self.assertNotIn(job.get("reason"), (board.STALL + board.HEAVY_PARK, board.STALL + board.COOLDOWN_PARK))
+
     def test_headless_caller_pid_reads_print_flag(self):
         """Job 1994: the caller's claude pid only when its argv holds -p or --print; None for an interactive chat,
         no claude ancestor, or a failed ps (no park on a guess)."""
@@ -10668,6 +10730,9 @@ print("stub err", file=sys.stderr)
     def job_row(self, job_id):
         return json.loads((self.root / "board.json").read_text())["jobs"][0]
 
+    def board_row(self, job_id):
+        return next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id)
+
     def test_spawn_start_held_on_hot_mac(self):
         """Job 1312: a chat hand-off start of a spec-stage job with no shop field queues a start launch on a hot Mac."""
         job_id = self.hot_job()
@@ -10827,16 +10892,34 @@ print("stub err", file=sys.stderr)
         with mock.patch.object(board, "projects", return_value={}):
             return "915-new"
 
-    def test_heavy_cap_holds_heavy_start(self):
-        """Job 1314: a heavy spec-stage start at the cap queues a start launch and raises HeldStart naming heavy_cap."""
+    def test_heavy_cap_lets_heavy_spec_start_through(self):
+        """Job 3172: at the heavy cap a heavy stage-spec start launches, raises no HeldStart and queues nothing."""
         job_id = self.heavy_board()
-        with mock.patch.object(board, "projects", return_value={}), mock.patch.object(board, "session_alive_fn", return_value=lambda job: job["id"] in ("901-a", "902-b")), \
-                self.assertRaises(board.HeldStart) as cm:  # jobs 1381, 2689: heavy_count counts jobs with a live session
-            board.spawn(self.root, job_id, "start", "/p start")
-        self.assertIn("heavy_cap(2/2): 2 heavy jobs on this Mac (901-a, 902-b)", str(cm.exception))
-        row = next(j for j in json.loads((self.root / "board.json").read_text())["jobs"] if j["id"] == job_id)
-        self.assertEqual(row["queued_launch"], {"action": "start", "prompt": "/p start", "stage": "spec"})
-        self.assertFalse(self.out.exists(), "the stub claude never ran")
+        with mock.patch.object(board, "projects", return_value={}), mock.patch.object(board, "session_alive_fn", return_value=lambda job: job["id"] in ("901-a", "902-b")):
+            self.assertEqual(board.heavy_cap_reason(self.root, {"id": "x", "stage": "build", "lane": "standard"}),
+                             "heavy_cap(2/2): 2 heavy jobs on this Mac (901-a, 902-b)")
+            proc, _ = board.spawn(self.root, job_id, "start", "/p start", model="sonnet")
+        proc.wait(timeout=self.WAIT_S)
+        self.assertEqual(len(self.records()), 1)
+        self.assertNotIn("queued_launch", self.board_row(job_id))
+
+    def test_spec_start_still_held_by_hand_hold_at_heavy_cap(self):
+        """Job 3172: hand_hold's reasons (CPU load, memory pressure, swap, free RAM, disk) still queue a spec start."""
+        for reason in ("CPU load is 400%", "memory pressure is critical", "swap is 90% used", "free RAM is 3%", "free disk is 2 GB"):
+            for capped in (True, False):
+                with self.subTest(reason=reason, capped=capped):
+                    job_id = self.heavy_board()
+                    alive = {"901-a", "902-b"} if capped else set()
+                    with mock.patch.object(board, "projects", return_value={}), \
+                            mock.patch.object(board, "session_alive_fn", return_value=lambda job: job["id"] in alive), \
+                            mock.patch.object(board, "hand_hold", return_value=reason), self.assertRaises(board.HeldStart) as cm:
+                        board.spawn(self.root, job_id, "start", "/p start")
+                    self.assertIn(reason, str(cm.exception))
+                    self.assertEqual(self.board_row(job_id)["queued_launch"], {"action": "start", "prompt": "/p start", "stage": "spec"})
+                    gates = (self.root / "jobs" / job_id / "queue-gates.txt").read_text()
+                    self.assertIn("hot_mac", gates)
+                    self.assertNotIn("heavy_cap", gates)
+                    self.assertFalse(self.out.exists())
 
     def test_heavy_cap_lets_fast_start_and_resume_through(self):
         for name, lane, action in (("fast start", "fast", "start"), ("heavy resume", "standard", "resume")):
@@ -23268,7 +23351,7 @@ class HeavyCapReasonTest(HeavyCapBase):
     def test_count_is_heavy_jobs_with_a_live_session(self):
         """Jobs 1381, 2689: a heavy job in a WATCHED stage with no running session never fills HEAVY_PER_MAC."""
         jobs = [{"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "debug"},
-                {"id": "003-c", "stage": "spec", "lane": "standard"}]
+                {"id": "003-c", "stage": "check", "lane": "standard"}]
         self.jobs(*jobs)
         for alive, want in (((), 0), (("001-a",), 1), (("001-a", "002-b"), 2), (("001-a", "002-b", "003-c"), 3)):
             with self.subTest(alive=alive):
@@ -23280,6 +23363,15 @@ class HeavyCapReasonTest(HeavyCapBase):
         self.assertTrue(board.heavy_cap_reason(self.root).startswith("heavy_cap(2/2): 2 heavy jobs on this Mac"))
         self.assertEqual(board.heavy_cap_reason(self.root, {"id": "001-a", "stage": "build", "lane": "standard"}),
                          "heavy_cap(2/2): 2 heavy jobs on this Mac (002-b, 003-c)")
+
+    def test_spec_stage_job_fills_no_heavy_slot(self):
+        """Job 3172: a heavy job at stage spec fills no heavy slot and is never named in the cap text."""
+        self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "spec", "lane": "standard"})
+        self.assertEqual(board.heavy_count(self.root), 1)
+        self.assertIsNone(board.heavy_cap_reason(self.root))
+        self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "spec", "lane": "standard"},
+                  {"id": "003-c", "stage": "check", "lane": "standard"})
+        self.assertEqual(board.heavy_cap_reason(self.root), "heavy_cap(2/2): 2 heavy jobs on this Mac (001-a, 003-c)")
 
     def test_light_sessions_fill_no_heavy_slot(self):
         """Job 2689: two heavy jobs in a WATCHED stage with no session of their own, plus two live light sessions
@@ -23294,7 +23386,7 @@ class HeavyCapReasonTest(HeavyCapBase):
 
     def test_no_git_project_job_is_never_heavy(self):
         """An edit job has no lane before its Route; it neither waits on the heavy cap nor fills it."""
-        job = {"id": "001-a", "stage": "spec"}
+        job = {"id": "001-a", "stage": "build"}
         self.jobs(job, {"id": "002-b", "stage": "build"}, {"id": "003-c", "stage": "build"})
         self.assertIsNotNone(board.heavy_cap_reason(self.root, job))
         (self.root / "project.md").write_text("- Git: none\n")
@@ -23323,7 +23415,7 @@ class HeavyCapReasonTest(HeavyCapBase):
         self.live.return_value = 0
         self.jobs({"id": "001-a", "stage": "build", "lane": "standard", "tty": "ttys001"},
                   {"id": "002-b", "stage": "check", "lane": "standard", "tty": "ttys002"},
-                  {"id": "003-c", "stage": "spec", "lane": "standard", "tty": "ttys003"})
+                  {"id": "003-c", "stage": "check", "lane": "standard", "tty": "ttys003"})
         me = {"id": "001-a", "stage": "build", "lane": "standard", "tty": "ttys001"}
         with mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
             self.assertEqual(board.heavy_cap_reason(self.root, me), "heavy_cap(2/2): 2 heavy jobs on this Mac (002-b, 003-c)")
@@ -23346,7 +23438,9 @@ class HeavyCapReasonTest(HeavyCapBase):
         self.assertIsNotNone(board.heavy_cap_reason(self.root))
         for lane in ("fast", "simple"):
             self.assertIsNone(board.heavy_cap_reason(self.root, {"id": "009-x", "stage": "spec", "lane": lane}))
-        self.assertIsNotNone(board.heavy_cap_reason(self.root, {"id": "009-x", "stage": "spec", "lane": "standard"}))
+        self.assertIsNone(board.heavy_cap_reason(self.root, {"id": "009-x", "stage": "spec", "lane": "standard"}))  # job 3172
+        self.assertEqual(board.heavy_cap_reason(self.root, {"id": "009-x", "stage": "build", "lane": "standard"}),
+                         "heavy_cap(2/2): 2 heavy jobs on this Mac (001-a, 002-b)")
         self.assertIsNone(board.heavy_cap_reason(self.root, {"text": "Fix it", "points": 2, "done": False}))
 
     def test_shop_jobs_and_other_stages_not_counted(self):
@@ -23357,7 +23451,7 @@ class HeavyCapReasonTest(HeavyCapBase):
 
     def test_other_registered_board_counts_and_a_job_leaves_itself_out(self):
         other = Path(self.tmp.name) / "other" / "scrum"
-        self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "spec", "lane": "standard"})
+        self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "standard"})
         self.jobs({"id": "001-z", "stage": "check", "lane": "standard"}, root=other)
         with mock.patch.object(board, "projects", return_value={"o": other.parent}):
             self.assertEqual(board.heavy_cap_reason(self.root), "heavy_cap(3/2): 3 heavy jobs on this Mac (001-a, 002-b, 001-z)")

@@ -4158,13 +4158,12 @@ class ShopTickTest(unittest.TestCase):
                                            self.queued("051-r", lane="fast", likely=["src/r.py"])])
             with mock.patch.object(serve, "spawn", return_value="runs/x.log") as spawn:
                 self.assertIs(serve.idle_claim("mm", root, board.read_board(root)["jobs"]), True)
-            self.assertEqual([c.args[2] for c in spawn.call_args_list], ["051-r"], "the heavy start waits for the shop")
+            self.assertEqual([c.args[2] for c in spawn.call_args_list], ["050-q"], "job 3172: the cap never holds a spec start")
             serve.IDLE_SINCE.clear()
-            root = self.project("mm", [*self.STARTED, self.queued("050-q")])
+            root = self.project("mm", [*self.STARTED, self.queued("050-q", likely=["src/q.py"])])
             with mock.patch.object(serve, "spawn", return_value="runs/x.log") as spawn:
-                self.assertIs(serve.idle_claim("mm", root, board.read_board(root)["jobs"]), False)
-            spawn.assert_not_called()
-            self.assertIn("queued_launch", self.job(root, "050-q"))
+                self.assertIs(serve.idle_claim("mm", root, board.read_board(root)["jobs"]), True)
+            self.assertEqual([c.args[2] for c in spawn.call_args_list], ["050-q"])
         for lane, started in (("standard", False), ("fast", True)):
             with self.subTest(f"wake_waiting {lane}"):
                 root = self.project("mm", [*self.STARTED, {"id": "059-d", "stage": "done"},

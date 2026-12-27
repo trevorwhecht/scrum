@@ -10811,6 +10811,58 @@ class AutoResumeTest(unittest.TestCase):
             self.jobs = [{"id": "h-err", "stage": "build", "stalled": True, "reason": plain}]
             self.assertEqual(self.sweep(), [])
 
+    def heavy_park_pass(self, job, why, cooling=False):
+        """One auto_resume pass over `job` with board.heavy_cap_reason giving `why`; (resumed ids, AUTO_RESUME tries)."""
+        s, b = self.serve, self.serve.board
+        (self.root / "jobs" / job["id"]).mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(b, "heavy_cap_reason", return_value=why), mock.patch.object(b, "cooling_down", return_value=cooling), \
+                mock.patch.object(b, "machine_ok", return_value=None), mock.patch.object(s, "resume_refusal", return_value=None), \
+                mock.patch.object(s, "RESUME_ROOM", None), mock.patch.object(s, "resume_job") as resume, \
+                mock.patch.object(s, "running", return_value=False):
+            s.auto_resume("p", self.root, [job])
+        return [c.args[2]["id"] for c in resume.call_args_list], s.AUTO_RESUME.get(f"p/{job['id']}", [0])[0]
+
+    def test_heavy_park_waits_for_a_heavy_slot(self):
+        """Job 3172: a HEAVY_PARK stall is held (noted heavy_cap, no try spent) while the heavy cap gives a reason, resumed
+        through the park branch (one try) once it is None; a COOLDOWN_PARK job at the heavy cap resumes as before."""
+        b = self.serve.board
+        job = {"id": "hp", "stage": "build", "stalled": True, "reason": b.STALL + b.HEAVY_PARK, "lane": "standard"}
+        self.assertEqual(self.heavy_park_pass(job, "heavy_cap(2/2): 2 heavy jobs on this Mac (a, b)"), ([], 0))
+        self.assertEqual((self.root / "jobs" / "hp" / "stall-holds.txt").read_text(), "heavy_cap\n")
+        self.assertEqual(self.heavy_park_pass(job, None), (["hp"], 1))
+        cool = dict(job, id="cp", reason=b.STALL + b.COOLDOWN_PARK)
+        self.assertEqual(self.heavy_park_pass(cool, "heavy_cap(2/2): 2 heavy jobs on this Mac (a, b)"), (["cp"], 1))
+
+    def test_heavy_park_hold_notes_one_gate(self):
+        """Job 3172: the numbers of the cap text move between passes; stall-holds.txt keeps the one token `heavy_cap`."""
+        b = self.serve.board
+        job = {"id": "hn", "stage": "build", "stalled": True, "reason": b.STALL + b.HEAVY_PARK}
+        with mock.patch.object(self.serve, "note_stall_hold", wraps=self.serve.note_stall_hold) as note:
+            self.heavy_park_pass(job, "heavy_cap(2/2): 2 heavy jobs on this Mac (a, b)")
+            self.heavy_park_pass(job, "heavy_cap(3/2): 3 heavy jobs on this Mac (a, b, c)")
+        self.assertEqual([c.args[2] for c in note.call_args_list], ["heavy_cap", "heavy_cap"])
+        self.assertEqual((self.root / "jobs" / "hn" / "stall-holds.txt").read_text(), "heavy_cap\n")
+
+    def test_one_heavy_slot_resumes_one_parked_job(self):
+        """Job 3172: one free heavy slot and two HEAVY_PARK jobs: one pass resumes the first only, the cap read again
+        with the resumed job live; the second stays stalled."""
+        s, b = self.serve, self.serve.board
+        live = {"900-a"}
+        park = lambda i, at: {"id": i, "stage": "build", "lane": "standard", "stalled": True, "reason": b.STALL + b.HEAVY_PARK, "updatedAt": at}
+        jobs = [{"id": "900-a", "stage": "build", "lane": "standard"}, park("901-old", "2026-12-01T00:00:00+00:00"),
+                park("902-new", "2026-12-02T00:00:00+00:00")]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for j in jobs:
+            (self.root / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(b, "heavy_limit", return_value=2), mock.patch.object(b, "projects", return_value={}), \
+                mock.patch.object(b, "session_alive_fn", side_effect=lambda *a, **k: (lambda job: job["id"] in live)), \
+                mock.patch.object(b, "machine_ok", return_value=None), mock.patch.object(s, "resume_refusal", return_value=None), \
+                mock.patch.object(s, "RESUME_ROOM", None), mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "resume_job", side_effect=lambda proj, root, job, jobs, **kw: live.add(job["id"])) as resume:
+            s.auto_resume("p", self.root, jobs)
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["901-old"])
+        self.assertEqual((s.AUTO_RESUME.get("p/902-new"), jobs[2]["reason"]), (None, b.STALL + b.HEAVY_PARK))
+
     def bc_job(self, **extra):
         return {"id": "bc", "stage": "needs-human", "reason": "Build check could not run: Build timed out",
                 "options": [{"key": "a", "label": "Try again", "command": "resume bc"},
@@ -16608,6 +16660,27 @@ class IdleClaimTest(unittest.TestCase):
             got, spawn = self.claim()
         self.assertEqual(held.call_count, 3)
         self.assertEqual(reads, [])
+
+    def test_heavy_spec_start_runs_at_heavy_cap(self):
+        """Job 3172: at the heavy cap heavy_held is False for a queued heavy `start` at stage spec and still True for a heavy
+        waiting child; idle_claim spawns the queued spec start; serve.spawn still queues it while ram_room is below 1."""
+        s, b = self.serve, self.board
+        start = {"id": "050-q", "stage": "spec", "lane": "standard",
+                 "queued_launch": {"action": "start", "prompt": "/p", "stage": "spec"}}
+        child = {"id": "051-w", "stage": "waiting", "lane": "standard"}
+        self.assertIs(s.heavy_held(self.root, start, "heavy_cap(2/2)"), False)
+        self.assertIs(s.heavy_held(self.root, child, "heavy_cap(2/2)"), True)
+        self.write(start)
+        with mock.patch.object(b, "heavy_cap_reason", return_value="heavy_cap(2/2)"), \
+                mock.patch.object(b, "machine_ok", return_value=None):
+            got, spawn = self.claim()
+        self.assertIs(got, True)
+        self.assertEqual([c[:2] for c in self.started(spawn)], [("050-q", "start")])
+        (self.root / "board.json").write_text(json.dumps({"jobs": [start]}))
+        (self.root / "jobs" / "050-q").mkdir(exist_ok=True)
+        with mock.patch.object(b, "ram_room", return_value=0), mock.patch.dict(s.RUNS, {}, clear=True), \
+                mock.patch.object(b, "spawn", side_effect=AssertionError("launched past the gate")):
+            self.assertIsNone(s.spawn("ic", self.root, "050-q", "start", "/p"))
 
     def test_heavy_held_reads_backlog_once(self):
         """Job 2323: at the heavy cap, 3 held no-lane children make one board.read_backlog call."""
@@ -27316,6 +27389,56 @@ class ParkedResumeTickTest(unittest.TestCase):
                 mock.patch.object(s, "resume_job", return_value="log") as resume:
             self.assertEqual(s.parked_resume_tick(), {"billmeez", "onewitharts"})
         self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["754-older", "2967-parked"])
+
+    def heavy_parked(self, job_id, project="onewitharts", at="2026-12-10T21:18:00+00:00"):
+        return dict(self.parked, id=job_id, stage="build", lane="standard", updatedAt=at,
+                    reason="stalled: " + self.serve.board.HEAVY_PARK)
+
+    def test_heavy_park_waits_for_a_heavy_slot(self):
+        """Job 3172: a HEAVY_PARK job is held (noted heavy_cap, no try spent) while the cap gives a reason, and resumes
+        once it is None (one try)."""
+        s = self.serve
+        s.RESUME_ROOM = 2
+        self.put("onewitharts", self.heavy_parked("3000-heavy"))
+        (self.roots["onewitharts"] / "jobs" / "3000-heavy").mkdir(exist_ok=True)
+        with mock.patch.object(s.board, "cooling_down", return_value=False), mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s.board, "heavy_cap_reason", return_value="heavy_cap(2/2): 2 heavy jobs on this Mac (a, b)"), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), set())
+        resume.assert_not_called()
+        self.assertNotIn("onewitharts/3000-heavy", s.AUTO_RESUME)
+        self.assertEqual((self.roots["onewitharts"] / "jobs" / "3000-heavy" / "stall-holds.txt").read_text(), "heavy_cap\n")
+        with mock.patch.object(s.board, "cooling_down", return_value=False), mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s.board, "heavy_cap_reason", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), {"onewitharts"})
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["3000-heavy"])
+        self.assertEqual(s.AUTO_RESUME["onewitharts/3000-heavy"][0], 1)
+
+    def test_one_heavy_slot_resumes_one_parked_job(self):
+        """Job 3172: one live heavy job past spec and two HEAVY_PARK jobs (in one project, then in two): one pass resumes
+        the older only, the cap read again with the resumed job live."""
+        s, b = self.serve, self.serve.board
+        live = {"900-a"}
+        running = {"id": "900-a", "stage": "build", "lane": "standard"}
+        for name, second_project in (("one project", "onewitharts"), ("two projects", "billmeez")):
+            with self.subTest(name):
+                s.AUTO_RESUME.clear(); live.clear(); live.add("900-a"); s.RESUME_ROOM = 5
+                older, newer = self.heavy_parked("3001-older", at="2026-12-10T10:00:00+00:00"), \
+                    self.heavy_parked("3002-newer", at="2026-12-10T11:00:00+00:00")
+                self.put("onewitharts", running, older, *([newer] if second_project == "onewitharts" else []))
+                self.put("billmeez", *([newer] if second_project == "billmeez" else []))
+                for r in self.roots.values():
+                    for jid in ("3001-older", "3002-newer"):
+                        (r / "jobs" / jid).mkdir(exist_ok=True)
+                with mock.patch.object(b, "heavy_limit", return_value=2), mock.patch.object(b, "cooling_down", return_value=False), \
+                        mock.patch.object(b, "session_alive_fn", side_effect=lambda *a, **k: (lambda job: job["id"] in live)), \
+                        mock.patch.object(b, "machine_ok", return_value=None), \
+                        mock.patch.object(s, "resume_job", side_effect=lambda proj, root, job, jobs: live.add(job["id"]) or "log") as resume:
+                    s.parked_resume_tick()
+                self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["3001-older"])
+                newest = b.find(b.read_board(self.roots[second_project]), "3002-newer")
+                self.assertEqual((newest["stalled"], newest["reason"]), (True, "stalled: " + b.HEAVY_PARK))
 
     def test_still_cooling_resumes_nothing(self):
         s = self.serve
