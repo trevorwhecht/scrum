@@ -155,6 +155,31 @@ class MessageJobAccountTest(MessageJobBase):
         root, job_id = self.job("MessageMANAGER")
         self.assertIsNotNone(self.spawn(root, job_id))
 
+    def test_queued_message_job_not_skipped_after_held_start(self):
+        """AC3: an earlier queued start held on hard_stop or hot_mac does not end the message job's turn."""
+        for gate in ("hard_stop", "hot_mac"):
+            with self.subTest(gate=gate):
+                root, first = self.job(lane="standard", title="Build held " + gate)
+                _, message = self.job(title="Text Sam " + gate)
+                _, later = self.job(lane="standard", title="Build later " + gate)
+                for at, job_id in enumerate((first, message, later)):
+                    self.edit(root, job_id, play_queued="2026-01-01T00:00:0%d+00:00" % at, play_queued_manual=True,
+                              queued_launch={"action": "start", "prompt": "p", "stage": self.stored(root, job_id)["stage"]})
+                board.note_queue_gate(root, first, gate, reason=gate)
+                started = []
+
+                def fake_spawn(project, root, job_id, *a, **k):
+                    if job_id == first:
+                        return None
+                    started.append(job_id)
+                    return "runs/" + job_id
+                jobs = [j for j in board.read_board(root)["jobs"] if j["id"] in (first, message, later)]
+                with mock.patch.object(serve, "running", return_value=False), \
+                        mock.patch.object(serve, "take_room", return_value=True), \
+                        mock.patch.object(serve, "spawn", side_effect=fake_spawn):
+                    serve.play_queue_tick("messageManager", root, jobs)
+                self.assertEqual(started, [message], "the other build stays skipped, as before")
+
 
 class MessageJobHardStopTest(unittest.TestCase):
     """AC2: real process groups whose argv reads like a scrum `claude -p`, as in test_serve.HardStopTickTest."""

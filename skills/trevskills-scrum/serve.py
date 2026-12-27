@@ -1792,8 +1792,8 @@ def play_queue_tick(project, root, jobs) -> bool:
             manual = bool(job.get("play_queued_manual"))
             if job.get("queued_launch"):
                 is_start = (job["queued_launch"] or {}).get("action") == "start" if isinstance(job["queued_launch"], dict) else False
-                if is_start and (
-                        skip_starts or (skip_heavy and not board.light_job(root, job))):
+                if is_start and (skip_starts and not board.message_job(root, job)  # job 3109: no hard stop holds it
+                                 or (skip_heavy and not board.light_job(root, job))):
                     continue  # job 2405: it would be held for the same reason; it stays queued
                 result = launch_queued(project, root, job, jobs, timed)
                 if result in ("waits", "capped") and is_start:
