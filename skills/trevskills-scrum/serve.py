@@ -14610,12 +14610,13 @@ def routed_flag(root, job_id, stale_ok=False) -> bool:
 
 def board_with_activity(root, project):
     """board.json plus a computed `activity` on every job that isn't done or aborted, and `routed` on every job
-    (its jobs/<id>/routing.log exists, so the dashboard knows to fetch it). A job whose Play/Resume could show (the
+    (its jobs/<id>/routing.log exists, so the dashboard knows to fetch it; routed_flag, cached_runs_on and
+    held_by_cached each have a per-build time budget and read the oldest saved answer first). A job whose Play/Resume could show (the
     Resume POST's gate) also gets `resumeRefusal` (what a click would be refused with, or null) and `waitingOn`; so does a
     waiting job with a dependency not yet done or aborted ("not merged yet"), else one cmd_ready held on an overlap
     (its `overlap_hold`, live holders only). A job not done or aborted whose
     board.orchestrator_model names a Fable model gets `fable: True` (the card's Fable chip). Every job gets `runsOn`
-    (board.stored_runs_on; a done or aborted job its board `runs_on`), and one not done or aborted tagged shop that is
+    (cached_runs_on; a done or aborted job its board `runs_on`), and one not done or aborted tagged shop that is
     waiting or has a queued `start` launch gets `shopWait: True` (job 1155). An urgent queued job only this Mac can run
     gets `mainOnly` (board.main_only_reason, job 3106). A stalled or limit-held job gets
     `nextRetryAt` (epoch seconds, or None). A cpu_held job without ram_hold gets `cpuHeldSecs` (seconds since play_queued).
@@ -14654,13 +14655,22 @@ def board_with_activity(root, project):
             began = time.monotonic()
             held[job.get("id")] = timed("held_by", held_by_cached, root, job, stage, gate_memo, held_by_secs >= HELD_BY_BUDGET_SECS)
             held_by_secs += time.monotonic() - began
+        unfinished = [j for j in data["jobs"] if j.get("stage") not in ("done", "aborted")]
+        routed = {}  # {job id: routed_flag}, read in held's order, by ROUTED_CACHE's check time
+        for job in sorted(unfinished, key=lambda j: ROUTED_CACHE.get((str(root), str(j.get("id"))), (0,))[0]):
+            began = time.monotonic()
+            routed[job.get("id")] = timed("routing_log", routed_flag, root, job.get("id"), routed_secs >= ROUTED_BUDGET_SECS)
+            routed_secs += time.monotonic() - began
+        runs_on = {}  # {job id: cached_runs_on}, the same order by RUNS_ON_CACHE's check time
+        for job in sorted(unfinished, key=lambda j: RUNS_ON_CACHE.get((str(root), j.get("id")), (None, None, 0))[2]):
+            began = time.monotonic()
+            runs_on[job.get("id")] = timed("stored_runs_on", cached_runs_on, root, job, runs_on_secs >= RUNS_ON_BUDGET_SECS)
+            runs_on_secs += time.monotonic() - began
         for job in data["jobs"]:
             if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
                 job["costTokens"], job["costUsd"] = cost
             if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
-                began = time.monotonic()
-                job["routed"] = timed("routing_log", routed_flag, root, job.get("id"), routed_secs >= ROUTED_BUDGET_SECS)
-                routed_secs += time.monotonic() - began
+                job["routed"] = routed[job.get("id")]
                 began = time.monotonic()
                 over = activity_secs >= ACTIVITY_BUDGET_SECS
                 if over and not stale_queued and not activity_fresh(root, job):  # one refresh per build, the first stale job in list order
@@ -14673,9 +14683,7 @@ def board_with_activity(root, project):
                     act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
                 if any_fable and "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
                     job["fable"] = True  # the card's Fable chip
-                began = time.monotonic()
-                job["runsOn"] = timed("stored_runs_on", cached_runs_on, root, job, runs_on_secs >= RUNS_ON_BUDGET_SECS)  # the card's Runs on chip
-                runs_on_secs += time.monotonic() - began
+                job["runsOn"] = runs_on[job.get("id")]  # the card's Runs on chip
                 if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                                 or (job.get("queued_launch") or {}).get("action") == "start"):
                     job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line

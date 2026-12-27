@@ -4731,6 +4731,35 @@ class ServeTest(unittest.TestCase):
         under = runs_on()
         self.assertEqual((under[tagged], under[plain]), ("shop", "shop"))
 
+    def test_board_budgets_read_oldest_answer_first(self):
+        """Both budgeted reads go to a job with no saved answer, then the oldest, whatever the board order (job 3363)."""
+        s = self.serve
+        first, later = (s.board.cmd_new(self.root, name) for name in ("oldest one", "oldest two"))
+        for job_id in (first, later):
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+        for cache in (s.ROUTED_CACHE, s.RUNS_ON_CACHE):
+            cache.clear()
+            self.addCleanup(cache.clear)
+        root = str(self.root)
+
+        def order():
+            with mock.patch.object(s, "routed_flag", wraps=s.routed_flag) as rf, \
+                    mock.patch.object(s, "cached_runs_on", wraps=s.cached_runs_on) as ro:
+                s.board_with_activity(self.root, "repo")
+            return ([c.args[1] for c in rf.call_args_list if c.args[1] in (first, later)],
+                    [c.args[1]["id"] for c in ro.call_args_list if c.args[1]["id"] in (first, later)])
+        for label, later_at in (("no saved answer", None), ("the older answer", 100)):
+            with self.subTest(label):
+                for cache in (s.ROUTED_CACHE, s.RUNS_ON_CACHE):
+                    cache.clear()
+                s.ROUTED_CACHE[(root, first)] = (200, False)
+                s.RUNS_ON_CACHE[(root, first)] = (None, None, 200)
+                if later_at is not None:
+                    s.ROUTED_CACHE[(root, later)] = (later_at, False)
+                    s.RUNS_ON_CACHE[(root, later)] = (None, None, later_at)
+                self.assertEqual(order(), ([later, first], [later, first]))
+
     def test_activity_reused_for_30s_while_updated_at_unchanged(self):
         job = {"id": "act-reuse", "stage": "build", "worktree": str(self.root), "updatedAt": "2026-12-13T06:00:00+00:00"}
         self.serve.ACTIVITY_CACHE.clear()
