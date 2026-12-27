@@ -293,9 +293,165 @@ class NotesTest(unittest.TestCase):
         self.assertIn("](quote-rounding.md)", (self.mem / "MEMORY.md").read_text())
         self.assertTrue((self.mem / "quote-rounding.md").is_file())
 
-    def race(self, first, second, pause_on):
-        """Run save(**first) until it writes `pause_on`, then save(**second) in another thread, and let the first go
-        on once the second has finished or 2 s have passed (it cannot finish while the first holds the lock)."""
+    HANDOFF = ('---\nname: voice-chat-handoff\ndescription: "where the last voice chat left off: open work, timers, drafts '
+               'waiting on his yes and what was already sent"\nmetadata:\n  type: project\n---\n\n## Open\n\n## Timers\n\n'
+               '## Drafts waiting on his yes\n\n## Already sent, never send again\n')
+    HANDOFF_INDEX = ("- [Voice chat handoff](voice-chat-handoff.md) — where the last voice chat left off: open work, timers, "
+                     "drafts waiting on his yes and what was already sent\n")
+
+    def handoff(self, **params):
+        """(is an error, text) of the connector's act action handoff."""
+        r = mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                            "params": {"name": "act", "arguments": {"action": "handoff", "params": params}}})["result"]
+        return r["isError"], r["content"][0]["text"]
+
+    def test_handoff_action_adds_changes_removes_and_reads(self):
+        note, saved = self.mem / "voice-chat-handoff.md", (False, "Saved to the left off note.")
+        head, tail = self.HANDOFF.split("## Open\n")
+        self.assertEqual(self.handoff(), (False, self.HANDOFF))
+        self.assertEqual(self.handoff(section="open", op="add", line="Zebra banner: needs a size"), saved)
+        self.assertEqual(self.handoff(section="open", op="add", line="- Lion caps:\n  waiting\ton art "), saved)
+        self.assertEqual(self.handoff(section="sent", op="add", line="Tiger email, 4:00 PM 1-2"), saved)
+        whole = (head + "## Open\n- Lion caps: waiting on art\n- Zebra banner: needs a size\n" + tail
+                 + "- Tiger email, 4:00 PM 1-2\n")
+        self.assertEqual(note.read_text(), whole)
+        self.assertEqual(self.handoff(), (False, whole))
+        stamp = note.stat().st_ino  # a save replaces the file, so the same inode means nothing was written
+        self.assertEqual(self.handoff(section="open", op="add", line="Zebra banner: needs a size"), saved)
+        self.assertEqual((note.read_text(), note.stat().st_ino), (whole, stamp))
+        change = {"section": "open", "op": "change", "line": "Zebra banner: needs a size", "new": "Zebra banner: 24 inches"}
+        for _ in range(2):  # the retry finds the change made
+            self.assertEqual(self.handoff(**change), saved)
+            self.assertEqual(note.read_text(), whole.replace("needs a size", "24 inches"))
+        self.assertEqual(self.handoff(section="open", op="change", line="Lion caps: waiting on art",
+                                      new="Zebra banner: 24 inches"), saved)  # never the same line twice
+        self.assertEqual(note.read_text(), whole.replace("- Lion caps: waiting on art\n", "").replace("needs a size", "24 inches"))
+        self.assertEqual(self.handoff(section="open", op="remove", line="Zebra banner: 24 inches"), saved)
+        self.assertEqual(note.read_text(), self.HANDOFF + "- Tiger email, 4:00 PM 1-2\n")
+        self.assertEqual(self.handoff(section="timers", op="add", line="x" * 200), saved)
+        before = self.files()
+        for params, said in (
+                ({"section": "closed", "op": "add", "line": "a line"}, "section is one of open, timers, drafts, sent"),
+                ({"section": "open", "op": "clear", "line": "a line"}, "op is one of add, change, remove"),
+                ({"op": "add", "line": "a line"}, "section is one of"),
+                ({"section": "open", "line": "a line"}, "op is one of"),
+                ({"section": "open", "op": "add"}, "line is 1 to 200 characters"),
+                ({"section": "open", "op": "add", "line": " \n "}, "line is 1 to 200 characters"),
+                ({"section": "open", "op": "add", "line": "- "}, "line is 1 to 200 characters"),
+                ({"section": "open", "op": "add", "line": "x" * 201}, "line is 1 to 200 characters"),
+                ({"section": "timers", "op": "change", "line": "x" * 200}, "new is 1 to 200 characters"),
+                ({"section": "timers", "op": "change", "line": "x" * 200, "new": "y" * 201}, "new is 1 to 200 characters"),
+                ({"section": "timers", "op": "change", "line": "x" * 200, "new": "door password: tiger22"}, "password or key"),
+                ({"section": "open", "op": "add", "line": "door password: tiger22"}, "password or key"),
+                ({"section": "open", "op": "change", "line": "No such line", "new": "b"}, "not in the open section"),
+                ({"section": "open", "op": "remove", "line": "Tiger email, 4:00 PM 1-2"}, "not in the open section"),
+                ({"line": "a line"}, "section is one of")):
+            err, text = self.handoff(**params)
+            self.assertEqual((err, said in text), (True, True), (params, text))
+            self.assertNotIn("tiger22", text)
+            self.assertEqual(self.files(), before, params)
+        note.write_text("---\nname: voice-chat-handoff\n---\nTyped by hand\n\n# Old\n- not an item\n\n## Timers\n- one\n")
+        self.assertEqual(self.handoff(section="drafts", op="add", line="Panda draft"), saved)  # its heading was gone
+        self.assertEqual(note.read_text(), "---\nname: voice-chat-handoff\n---\nTyped by hand\n\n# Old\n- not an item\n\n"
+                                           "## Timers\n- one\n\n## Drafts waiting on his yes\n- Panda draft\n")
+        note.write_bytes(b"## Open\n- caf\xe9\n")
+        before = self.files()
+        for params in ({}, {"section": "open", "op": "add", "line": "a line"}):
+            err, text = self.handoff(**params)
+            self.assertEqual((err, "could not read" in text), (True, True), text)
+            self.assertEqual(self.files(), before)
+
+    def test_handoff_two_adds_at_once_both_land(self):
+        note = self.mem / "voice-chat-handoff.md"
+        self.handoff()
+        self.race({"section": "open", "op": "add", "line": "First"}, {"section": "open", "op": "add", "line": "Second"},
+                  note.name, call=notes.handoff)
+        self.assertIn("## Open\n- Second\n- First\n\n## Timers\n", note.read_text())
+
+    def test_handoff_never_refused_as_same_topic(self):
+        put(self.mem / "last-voice.md", '---\nname: last-voice\ndescription: "where the last voice chat left off: open work, '
+                                        'timers, drafts waiting on his yes and what was already sent"\n---\n\nOld.\n')
+        note = self.mem / "voice-chat-handoff.md"
+        about = "where the last voice chat left off: open work and timers"
+        fact = "A typed fact.\n\nMore of it - with a dash."
+        self.assertEqual(notes.save("voice-chat-handoff", fact, title="Voice chat handoff", description=about, type="project"),
+                         f"Saved {self.mem_shown}/voice-chat-handoff.md and added its line to MEMORY.md.")
+        out = notes.save("voice-chat-notes", "Other.", title="Voice notes", description=about, type="project")
+        self.assertEqual(out["saved"], False)
+        self.assertEqual([m["name"] for m in out["matches"]], ["last-voice", "voice-chat-handoff"])
+        note.unlink()
+        self.assertEqual(self.handoff(section="open", op="add", line="Zebra banner"), (False, "Saved to the left off note."))
+        with mock.patch.object(notes, "today", return_value="2026-03-04"):
+            notes.save("voice-chat-handoff", "He liked the panda proof.")
+            notes.save("voice-chat-handoff", "- a dashed fact")
+        self.assertIn("2026-03-04: He liked the panda proof.\n\n2026-03-04: - a dashed fact\n", note.read_text())
+        self.assertEqual(notes.handoff_open_part(400), "Left off:\nOpen: Zebra banner\nWhole note: act action handoff.")
+        notes.save("voice-chat-handoff", "Two went out:\n- Tiger email")  # a real `- ` line under the last heading
+        self.assertEqual(notes.handoff_open_part(400), "Left off:\nNever send again: Tiger email\nOpen: Zebra banner\n"
+                                                       "Whole note: act action handoff.")
+
+    def test_handoff_seed_holds_the_facts(self):
+        """Job 3156: the seed is empty headings only (the repo is public); facts come in through handoff."""
+        def start():
+            return mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})["result"]["instructions"]
+        note, index = self.mem / "voice-chat-handoff.md", self.mem / "MEMORY.md"
+        for first in (start, self.handoff):
+            first()
+            self.assertEqual(note.read_text(), self.HANDOFF)
+            self.assertEqual(index.read_text(), self.INDEX + self.HANDOFF_INDEX)
+            start(), self.handoff()
+            self.assertEqual(index.read_text().count("voice-chat-handoff.md"), 1)
+            note.unlink()
+            index.write_text(self.INDEX)
+        for section, line in (("open", "Zebra banner: needs a size"), ("timers", "Lion crews: paused 1:00 PM 1-2"),
+                              ("drafts", "Panda draft"), ("sent", "Tiger email, 4:00 PM 1-2")):
+            self.handoff(section=section, op="add", line=line)
+        self.assertIn("\n\nLeft off:\nTimers: Lion crews: paused 1:00 PM 1-2\nDrafts waiting on his yes: Panda draft\n"
+                      "Never send again: Tiger email, 4:00 PM 1-2\nOpen: Zebra banner: needs a size\n"
+                      "Whole note: act action handoff.\n\n", start())
+        self.handoff(section="timers", op="remove", line="Lion crews: paused 1:00 PM 1-2")
+        kept = self.files()
+        start(), self.handoff()
+        self.assertEqual(self.files(), kept)
+        note.write_text("")  # emptied by hand: still his note
+        start(), self.handoff()
+        self.assertEqual(note.read_text(), "")
+
+    def test_handoff_seed_failures(self):
+        note, index = self.mem / "voice-chat-handoff.md", self.mem / "MEMORY.md"
+        before, real = self.files(), notes.claude_map.replace
+
+        def no_note(path, text):
+            if path.name == note.name:
+                raise OSError("disk full")
+            real(path, text)
+        with mock.patch.object(notes.claude_map, "replace", no_note):
+            self.assertEqual(self.handoff()[0], True)
+        self.assertFalse(note.exists())
+        self.assertEqual(self.handoff(), (False, self.HANDOFF))  # the next call finishes it, with one index line
+        self.assertEqual(index.read_text(), self.INDEX + self.HANDOFF_INDEX)
+        note.unlink()
+        index.write_text(self.INDEX)
+        self.assertEqual(self.files(), before)
+        note.symlink_to(self.outside)
+        kept = self.outside.read_text()
+        for params in ({}, {"section": "open", "op": "add", "line": "a line"}):
+            err, text = self.handoff(**params)
+            self.assertEqual((err, "leads outside the memory folder" in text), (True, True), text)
+        with self.assertRaises(mcp_bridge.ToolError):
+            notes.handoff_open_part(400)
+        self.assertEqual(self.outside.read_text(), kept)
+        note.unlink()
+        self.mem.rename(self.mem.with_name("gone"))
+        err, text = self.handoff()
+        self.assertEqual((err, "no memory folder" in text), (True, True), text)
+        mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertFalse(self.mem.exists())
+
+    def race(self, first, second, pause_on, call=None):
+        """Run save(**first), or `call`, until it writes `pause_on`, then the same with `second` in another thread, and
+        let the first go on once the second has finished or 2 s have passed (it cannot finish while the first holds the
+        lock)."""
         real, paused, second_done, errors = notes.claude_map.replace, threading.Event(), threading.Event(), []
 
         def slow(path, text):
@@ -306,7 +462,7 @@ class NotesTest(unittest.TestCase):
 
         def run(kw, done=None):
             try:
-                notes.save(**kw)
+                (call or notes.save)(**kw)
             except Exception as e:  # noqa: BLE001 - reported below
                 errors.append(e)
             if done:

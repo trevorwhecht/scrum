@@ -24,8 +24,12 @@ secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made 
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
 scrum_map note "phone rules" returns phone-chat-rules.md beside this file, the one rule set a phone or voice chat
 follows; it ends with the whole "Open orders" block of open_order.orders_digest_text, read from a cache file. The
-initialize instructions (opening_text) start with its key lines (KNOW_THIS) and the orders in queue or ready, cut to end
-by OPENING_KEEP characters, then the tool hints and the other open orders. scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
+initialize instructions (opening_text) start with that file's 27 numbered rules, a line pointing at the note, and the open
+part of the left off note, all within OPENING_KEEP characters, since claude.ai cuts them near character 4,000; then the
+know-this part (KNOW_THIS), the "Waiting on you" line, the tool hints, the actions and the whole "Open orders" block.
+handoff reads or edits one line of the left off note, the memory note voice-chat-handoff (notes.handoff; a missing note is
+made with empty sections), and mistake appends one line to phone-mistakes.log beside projects.json, never a job.
+scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
 knows which repo or folder Trevor means before it hands work off. With a note name it instead returns that note of the
 linked map of his whole Claude setup (claude_map.py), built fresh from the files and writing nothing; a chat starts at
 note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read.
@@ -632,31 +636,11 @@ def orders_block():
         return ORDERS_UNLOADED.format(e.__class__.__name__)
 
 
-def orders_parts():
-    """open_order.orders_digest_parts with the other orders led by their label line, or one head line saying the
-    block could not be loaded."""
-    try:
-        import open_order  # beside this file, so on sys.path when the connector runs as a script
-        head, printing, others = open_order.orders_digest_parts()
-        return head, printing, [open_order.OTHERS_HEAD, *others] if others else []
-    except Exception as e:  # noqa: BLE001 - a chat still starts without it
-        return ORDERS_UNLOADED.format(e.__class__.__name__), [], []
-
-
-# What every new chat must know before its first word (8r5g): the app may cut the opening text, so this comes first.
-# It ends with job 3084's lane glossary, so the lane words sit before the cut and live in one place.
-KNOW_THIS = ("Know this already. Trevor talks to this chat while he prints, hands busy and away from the screen, and "
-             "every answer is read aloud: keep it to a few sentences and ask at most one question. You are his line to "
-             "Scrum: file what he asks in his words, and never build or fix it yourself. Every message to anyone but "
-             "Trevor goes through Message Helper, which also writes the wording, even an email you could send "
-             "yourself. Say queued, blocked or done, held, started or sent only as the connector's reply says it, "
-             "never before; scrum_add's reply gives the words to say. \"print notes\" means hold his notes in his "
-             "words and file them in one save when he is done; never name an employee in them. A print run is timed "
-             "in three parts (lining up, printing, finishing, cleanup included), with start, stop and pause only on "
-             "his words. Music is this connector's sonos actions (act tool): sonos_play, sonos_pause, sonos_resume, "
-             "sonos_next (skip the song) and sonos_volume, and sonos_rooms lists the rooms; room OWA is the shop "
-             "group; never the separate Sonos app. Read scrum_map note \"phone rules\" at the start of every chat and "
-             "follow it; his corrections go into that file through Scrum. " + LANE_GLOSSARY.rstrip())
+# What the 27 rules do not say (job 3156). It ends with job 3084's lane glossary, so the lane words live in one place.
+KNOW_THIS = ("Know this already. Trevor talks to this chat while he prints, and every answer is read aloud. Never name "
+             "an employee in print notes. Music is this connector's sonos actions (act tool): sonos_play, "
+             "sonos_pause, sonos_resume, sonos_next (skip the song) and sonos_volume, and sonos_rooms lists the rooms; room "
+             "OWA is the shop group; never the separate Sonos app. " + LANE_GLOSSARY.rstrip())
 TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum_status, notes_read ...), act (action "
               "scrum_add, sonos_play, send_me_text ...) and decide (action scrum_answer or scrum_job_action); every name "
               "in these instructions is an action of one of them, passed as action. Wait until he stops talking, then "
@@ -681,33 +665,41 @@ TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum
               "knowledge save job through scrum_add, never in claude.ai memory. While he teaches several facts, or a shop "
               "fact, pass each one to take_note as he says it, and save true when he says save. Never save a password or key. The "
               'local files win over chat memory; the full rule is scrum_map note "what lives where".')
-# Characters: the know-this part and the in queue and ready orders end by here. The app cut the old opening text
-# inside order #522, at character 4,078 of it (8r5g).
-OPENING_KEEP = 3500
-MORE_ORDERS = "more orders: read scrum_map note phone rules"
+# The most characters the 27 rules, the pointer line and the left off note's open part take together, at the start of the
+# opening text. claude.ai cut the old opening text inside order #522, at character 4,078 of it (measured by job 8r5g, not
+# measured again since), so everything a chat must have sits before that.
+OPENING_KEEP = 3999
+RULES_POINTER = 'Read action scrum_map note "phone rules" now: newer rules and the open orders.'
+
+
+def opening_rules():
+    """The numbered lines of phone-chat-rules.md, or one line saying the rules could not be read."""
+    try:
+        lines = PHONE_RULES.read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    return ("\n".join(ln for ln in lines if re.match(r"\d+\. ", ln))
+            or "The phone chat rules could not be read: tell Trevor before anything else.")
+
+
+def opening_left_off(limit):
+    """The left off note's open part in at most `limit` characters, or a line saying the note could not be read."""
+    try:
+        return notes_mod().handoff_open_part(limit)
+    except Exception as e:  # noqa: BLE001 - a chat still starts without it
+        sys.stderr.write(f"the left off note could not be read for the opening text: {e.__class__.__name__}: {e}\n")
+        return ("The left off note could not be read: say so when he asks where you left off, and never guess.\n"
+                "Whole note: act action handoff.")
 
 
 def opening_text():
-    """The initialize instructions: KNOW_THIS, the in queue and ready orders cut to end by OPENING_KEEP (Garments and
-    Prints lines go first, latest due first, then the last orders, named by MORE_ORDERS), then TOOL_HINTS and the
-    other open orders. The phone rules note ends with the whole block, uncut."""
-    head, printing, others = orders_parts()
-    printing = list(printing)
-    waiting = waiting_line()  # its own paragraph after KNOW_THIS, counted in OPENING_KEEP (job 3134)
-    lead = len(KNOW_THIS) + 2 + (len(waiting) + 2 if waiting else 0)
-
-    def fits(lines):
-        return lead + len("\n".join([head, *lines])) <= OPENING_KEEP
-    for i in reversed(range(len(printing))):
-        if fits(printing):
-            break
-        printing[i] = printing[i].split("\n", 1)[0]
-    if not fits(printing):
-        while printing and not fits([*printing, MORE_ORDERS]):
-            printing.pop()
-        printing.append(MORE_ORDERS)
-    return "\n\n".join([KNOW_THIS, *([waiting] if waiting else []), "\n".join([head, *printing]), TOOL_HINTS, action_index(),
-                        *(["\n".join(others)] if others else [])])
+    """The initialize instructions, built from the files at each call. By OPENING_KEEP characters: the 27 rules,
+    RULES_POINTER and the left off note's open part. After them, where claude.ai may cut: KNOW_THIS, the "Waiting on
+    you" line, TOOL_HINTS, the actions and the whole "Open orders" block, which the phone rules note ends with too."""
+    start = opening_rules() + "\n\n" + RULES_POINTER + "\n\n"
+    waiting = waiting_line()  # its own paragraph after KNOW_THIS (job 3134)
+    return "\n\n".join([start + opening_left_off(OPENING_KEEP - len(start)), KNOW_THIS, *([waiting] if waiting else []),
+                        TOOL_HINTS, action_index(), orders_block()])
 
 
 def map_note(note):
@@ -839,6 +831,10 @@ def t_memory_save(a):
                             a.get("type") or "", a.get("replace") or "", bool(a.get("force")))
 
 
+def t_handoff(a):
+    return notes_mod().handoff(a.get("section"), a.get("op"), a.get("line"), a.get("new"))
+
+
 def t_take_note(a):
     """Queue one note, ask for a save, or both. The reply is one short line, then the oldest question waiting for him."""
     import note_contradiction  # beside this file, imported on first use
@@ -861,6 +857,34 @@ def t_take_note(a):
     except (ValueError, OSError):  # the note is queued; a question that can't be read waits
         asked = None
     return reply + (f"\nAsk Trevor: {asked['question']}" if asked else "")
+
+
+MISTAKE_MAX = 500  # characters in each input of one phone-mistakes.log line
+
+
+def t_mistake(a):
+    """Append one mistake to phone-mistakes.log beside projects.json; it files no job and changes nothing else."""
+    line = {"at": datetime.fromtimestamp(int(time.time()), ZoneInfo("America/Los_Angeles")).isoformat()}
+    for field in ("words", "happened"):
+        text = str(a.get(field) or "").strip()
+        if not 1 <= len(text) <= MISTAKE_MAX:
+            raise ToolError(f"{field} is 1 to {MISTAKE_MAX} characters; nothing was logged")
+        if notes_mod().redact(text) != text:
+            raise ToolError(f"{field} looks like it holds a password or key, so nothing was logged; send it without the secret")
+        line[field] = text
+    raw = (json.dumps(line, ensure_ascii=False) + "\n").encode()
+    try:
+        path = state_dir() / "phone-mistakes.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            if os.write(fd, raw) != len(raw):
+                raise OSError("the line was cut short")
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise ToolError(f"could not log that mistake ({e.__class__.__name__}); tell Trevor it was not logged")
+    return "Logged."
 
 
 TEXT_MAX = 1500
@@ -1775,6 +1799,19 @@ TOOLS = {
                   "is about. Skip a question he already answered in this chat.",
                   {"text": {"type": "string", "description": "The note, in Trevor's words"},
                    "save": {"type": "boolean", "description": "true files everything queued now"}}, [], RW),
+    "handoff": (t_handoff, "The left off note every new chat opens with. With no inputs it returns the whole note. Keep it "
+                "current after every change: section, op and line edit one line (add puts it first; change also takes new).",
+                {"section": {"type": "string", "enum": ["open", "timers", "drafts", "sent"],
+                             "description": "sent is what already went out and must never be sent again"},
+                 "op": {"type": "string", "enum": ["add", "change", "remove"]},
+                 "line": {"type": "string", "description": "The line, at most 200 characters; for change and remove, "
+                                                          "exactly as the note has it"},
+                 "new": {"type": "string", "description": "change: the line it becomes"}}, [], RW),
+    "mistake": (t_mistake, "Log one thing you got wrong, right after you say so. It adds one line to a log Scrum reads and "
+                "files no job, so never call scrum_add for it.",
+                {"words": {"type": "string", "description": "What Trevor said about it, in his words, at most 500 characters"},
+                 "happened": {"type": "string", "description": "What went wrong, at most 500 characters"}},
+                ["words", "happened"], RW),
     "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
                      "to be texted something, such as a handoff to open on his Mac.",
                      {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),

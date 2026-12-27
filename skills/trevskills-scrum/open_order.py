@@ -267,7 +267,7 @@ def orders_digest_parts():
 
 
 def orders_digest_text():
-    """The whole "Open orders" block, uncapped: the phone rules note ends with it (mcp_bridge.opening_text caps it)."""
+    """The whole "Open orders" block, uncapped: the phone rules note and the connector's opening text end with it."""
     head, printing, others = orders_digest_parts()
     return "\n".join([head, *printing, *([OTHERS_HEAD, *others] if others else [])])
 
