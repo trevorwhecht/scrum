@@ -1516,6 +1516,55 @@ class EnvCopyTest(SetupCase):
                 self.assertEqual(self.copy(name), "failed")
         self.assertEqual(self.argv, [])
 
+    def prod(self, fn, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            got = fn(*args)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("PROD_3167", json.dumps(self.argv))
+        return got
+
+    def test_prod_env_only_for_onewitharts_task(self):
+        """Job 3167: .env.prod goes on stdin alone, mode 600, for the onewitharts clone and no other, and comes off again."""
+        (self.repo / ".env.prod").write_bytes(b"PROD_3167=xyz789\n")
+        dest = Path(self.home) / "scrum-work" / "onewitharts"
+        self.shop(("scrum-work", LOCAL, ""), *DONE)
+        with self.subTest("env_copy never sends it"):
+            self.assertEqual(self.copy(), "copied")
+            self.assertEqual(os.listdir(dest), [".env.local"])
+        with self.subTest("sent"):
+            self.calls.clear()
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", str(self.repo)), "copied")
+            self.assertEqual([c for c in self.calls if c[0] != shop.PROBE_CMD], [(
+                "umask 077 && mkdir -p ~/scrum-work/onewitharts && cat > ~/scrum-work/onewitharts/.env.prod.tmp && "
+                "mv -f ~/scrum-work/onewitharts/.env.prod.tmp ~/scrum-work/onewitharts/.env.prod", 60,
+                b"PROD_3167=xyz789\n")])
+            self.assertEqual(sorted(os.listdir(dest)), [".env.local", ".env.prod"])
+            self.assertEqual((dest / ".env.prod").read_bytes(), b"PROD_3167=xyz789\n")
+            self.assertEqual(stat.S_IMODE((dest / ".env.prod").stat().st_mode), 0o600)
+        with self.subTest("removed, a half copy too"):
+            (dest / ".env.prod.tmp").write_text("PROD_3167=x")
+            self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), True)
+            self.assertEqual(os.listdir(dest), [".env.local"])
+            self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), True)  # nothing left to remove is no failure
+        with self.subTest("another project"):
+            self.argv.clear()
+            for name in ("billmeez", "onewitharts-2", "../onewitharts", "onewitharts\n"):
+                self.assertEqual(self.prod(shop.prod_env_copy, name, str(self.repo)), "failed")
+                self.assertIs(self.prod(shop.prod_env_remove, name), False)
+            self.assertEqual(self.argv, [])
+        with self.subTest("missing here"):
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", self.home), "none")
+            self.assertEqual(self.argv, [])
+        with self.subTest("a failed call"):
+            self.shop(("scrum-work", 1, ""), *DONE)
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", str(self.repo)), "failed")
+            self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), False)
+        with self.subTest("the shop is down"):
+            self.shop(("sysctl", 255, ""))
+            shop._cache.clear()
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", str(self.repo)), "failed")
+
     def test_down_failed(self):
         self.shop(("sysctl", 255, ""))
         self.assertEqual(self.copy(), "failed")

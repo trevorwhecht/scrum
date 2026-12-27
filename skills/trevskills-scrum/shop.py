@@ -215,6 +215,9 @@ AUTO_CEILING = 8  # job 3098: shopmac's max with no workers.txt (no number set b
 Worker = namedtuple("Worker", "alias max accounts")  # a workers.txt line; accounts: SHOP_ACCOUNTS names, dispatch order
 ENV_COPY = ("umask 077 && mkdir -p ~/scrum-work/{p} && cat > ~/scrum-work/{p}/.env.local.tmp"
             " && mv -f ~/scrum-work/{p}/.env.local.tmp ~/scrum-work/{p}/.env.local")
+SHOP_TASK_REPO = "onewitharts"  # job 3167: the one repo folder whose now tasks (board.shop_task) a worker runs, with its .env.prod
+PROD_ENV_COPY = ENV_COPY.replace(".env.local", ".env.prod")
+PROD_ENV_REMOVE = "rm -f ~/scrum-work/{p}/.env.prod ~/scrum-work/{p}/.env.prod.tmp"
 # profile_copy() writes HOME_TOKEN for this Mac's home; the shop's sed puts its own $HOME there.
 HOME_TOKEN = "@@SCRUM_SHOP_HOME@@"
 # Only into an existing clone: a fake .git would break the next clone(). Then setup step 2's exclude lines, each once.
@@ -595,22 +598,41 @@ def ready(alias: str = ALIAS) -> dict:
     return _ready[alias][1]
 
 
-def env_copy(project: str, repo: str, alias: str = ALIAS) -> str:
-    """Copy `<repo>/.env.local` to the shop's `~/scrum-work/<project>/.env.local` over stdin under umask 077:
-    "copied", "none" (no .env.local; no ssh) or "failed" (a bad project name, a down shop Mac or a failed copy).
-    Prints and logs nothing."""
-    if not PROJECT_RE.fullmatch(project):
-        return "failed"
+def _env_send(cmd: str, path: Path, alias: str) -> str:
+    """The bytes of `path` on stdin to `cmd` on worker `alias`: "copied", "none" (no such file; no ssh) or "failed"."""
     try:
-        data = (Path(repo) / ".env.local").read_bytes()
+        data = path.read_bytes()
     except FileNotFoundError:
         return "none"
     except OSError:
         return "failed"
     if not probe(alias)["up"]:
         return "failed"
-    return "copied" if run(ENV_COPY.format(p=project), STEP_TIMEOUT, input=data, alias=alias).returncode == 0 \
-        else "failed"
+    return "copied" if run(cmd, STEP_TIMEOUT, input=data, alias=alias).returncode == 0 else "failed"
+
+
+def env_copy(project: str, repo: str, alias: str = ALIAS) -> str:
+    """Copy `<repo>/.env.local` to the shop's `~/scrum-work/<project>/.env.local` over stdin under umask 077:
+    "copied", "none" (no .env.local; no ssh) or "failed" (a bad project name, a down shop Mac or a failed copy).
+    Prints and logs nothing."""
+    if not PROJECT_RE.fullmatch(project):
+        return "failed"
+    return _env_send(ENV_COPY.format(p=project), Path(repo) / ".env.local", alias)
+
+
+def prod_env_copy(project: str, repo: str, alias: str = ALIAS) -> str:
+    """env_copy for `<repo>/.env.prod`, for a board.shop_task's dispatch only (job 3167): "failed" with no ssh for any
+    project but SHOP_TASK_REPO. Prints and logs nothing."""
+    if project != SHOP_TASK_REPO:
+        return "failed"
+    return _env_send(PROD_ENV_COPY.format(p=project), Path(repo) / ".env.prod", alias)
+
+
+def prod_env_remove(project: str, alias: str = ALIAS) -> bool:
+    """Delete the SHOP_TASK_REPO clone's .env.prod (and a half-sent copy) on worker `alias`: True when neither is left,
+    False on a failed call, a down shop Mac or any other project (no ssh then)."""
+    return project == SHOP_TASK_REPO \
+        and run(PROD_ENV_REMOVE.format(p=project), STEP_TIMEOUT, alias=alias).returncode == 0
 
 
 def _render_auth(text: str) -> str | None:

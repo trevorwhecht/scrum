@@ -6022,6 +6022,19 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         SHOP_SETUP_AT[alias] = time.monotonic()
         return True
 
+    def prod_env():  # job 3167: why the clone's .env.prod is not as this job needs it, else ""
+        if board.shop_task(root, job):
+            got = timed("env_copy", shop.prod_env_copy, repo.name, str(repo), alias=alias)
+            return {"copied": "", "none": "no .env.prod in the main checkout"}.get(got, ".env.prod not copied")
+        if repo.name != shop.SHOP_TASK_REPO:
+            return ""
+        try:
+            tasks = any(j.get("stage") == "cloud" and j.get("shop") and (j.get("worker") or shop.ALIAS) == alias
+                        and board.shop_task(root, j) for j in board.read_board(root)["jobs"])
+        except SystemExit as e:
+            return str(e)
+        return "" if tasks or timed("env_copy", shop.prod_env_remove, repo.name, alias=alias) else ".env.prod not removed"
+
     if not timed("md_sync", shop.md_sync, alias=alias):
         return fail("md-sync")
     if not timed("setup", setup):
@@ -6046,6 +6059,8 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         return fail("clone", why)
     if timed("env_copy", shop.env_copy, repo.name, str(repo), alias=alias) == "failed":
         return fail("env copy")
+    if why := prod_env():
+        return fail("env copy", why)
     if timed("profile_copy", shop.profile_copy, repo.name, str(repo), alias=alias) == "failed":
         return fail("profile copy")
     try:

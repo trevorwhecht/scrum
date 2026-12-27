@@ -27,8 +27,8 @@ SPEC = "# Spec\n## Likely files\n- `src/a.py`\n"
 READY = {"ready": True, "up": True, "gh": True, "node": True, "claude": True, "accounts": {"main": True, "owa": True}}
 SETUP = {"node": "ok", "gh": "ok", "gh login": "ok", "gh git": "ok", "owa links": "ok", "permissions": "ok",
          "account main": "ok", "account owa": "ok", "jev key": "ok"}
-SHOP_FNS = ("probe", "ready", "md_sync", "setup", "clone", "stash_dirty", "env_copy", "profile_copy", "start", "run",
-            "ended", "stop")
+SHOP_FNS = ("probe", "ready", "md_sync", "setup", "clone", "stash_dirty", "env_copy", "prod_env_copy",
+            "prod_env_remove", "profile_copy", "start", "run", "ended", "stop")
 PAR = "041-run-all"
 AUTO = "# Project\n- Test: x\n- Auto continue: 1\n"
 
@@ -72,6 +72,8 @@ class ShopTickTest(unittest.TestCase):
         self.sh.clone.return_value = (True, "")
         self.sh.stash_dirty.return_value = []
         self.sh.env_copy.return_value = "copied"
+        self.sh.prod_env_copy.return_value = "copied"
+        self.sh.prod_env_remove.return_value = True
         self.sh.profile_copy.return_value = "copied"
         self.sh.start.return_value = 4242
         self.sh.run.return_value = subprocess.CompletedProcess(["ssh"], 0, "", "")
@@ -1036,6 +1038,50 @@ class ShopTickTest(unittest.TestCase):
             with self.subTest("the shop is down"):
                 self.sh.ready.return_value = {**READY, "ready": False, "up": False}
                 self.owa_home(self.project(self.OWA, [self.owa_task()]))
+
+    def test_task_dispatch_sends_env_prod(self):
+        """Job 3167: only a One With Arts task's dispatch sends .env.prod; a later non-task one takes it off again."""
+        env = {"copy": ["env_copy", "prod_env_copy", "profile_copy"], "none": ["env_copy", "profile_copy"],
+               "remove": ["env_copy", "prod_env_remove", "profile_copy"]}
+
+        def steps():
+            return [c for c in self.calls() if c in ("env_copy", "prod_env_copy", "prod_env_remove", "profile_copy")]
+        with self.room(SCRUM_FREE_RAM="5"):
+            with self.subTest("a task"):
+                self.project(self.OWA, [self.owa_task()])
+                self.assertEqual(self.tick(self.OWA), self.owa_started())
+                self.assertEqual(steps(), env["copy"])
+                self.sh.prod_env_copy.assert_called_once_with("onewitharts", str(self.projects[self.OWA]), alias="shopmac")
+            for got, why in (("none", "no .env.prod in the main checkout"), ("failed", ".env.prod not copied")):
+                with self.subTest("copy " + got):
+                    self.sh.reset_mock()
+                    self.sh.prod_env_copy.return_value = got
+                    self.owa_home(self.project(self.OWA, [self.owa_task()]),
+                                  err=f"shop: onewitharts: 060-t: env copy failed on shopmac: {why}\n")
+                    self.assertEqual(self.serve.SHOP_JOB_HOLD.pop(("shopmac", "060-t"))[1], "env copy")
+                    self.assertNotIn("shopmac", self.serve.SHOP_RETRY_AT)  # the job is held, never the worker
+            self.limit(limit=6)  # room for a build beside the reserved slot
+            task = {"id": "061-t", "stage": "cloud", "shop": "77", "lane": "task", "started_by": "hand", "likely": ["src/t.py"]}
+            for why, other, want in (("no task there", [], "remove"), ("a task runs there", [task], "none"),
+                                     ("a task on another worker", [{**task, "worker": "mac2"}], "remove"),
+                                     ("a finished task", [{**task, "stage": "done"}], "remove"),
+                                     ("a build runs there", [{**task, "lane": "fast"}], "remove")):
+                with self.subTest("a build, " + why):
+                    self.sh.reset_mock()
+                    self.project(self.OWA, [self.fast("050-b"), *other])
+                    self.assertEqual(self.tick(self.OWA), self.owa_started("050-b"))
+                    self.assertEqual(steps(), env[want])
+            with self.subTest("a build, removal failed"):
+                self.sh.reset_mock()
+                self.sh.prod_env_remove.return_value = False
+                self.owa_home(self.project(self.OWA, [self.fast("050-b")]), "050-b",
+                              "shop: onewitharts: 050-b: env copy failed on shopmac: .env.prod not removed\n")
+                self.serve.SHOP_JOB_HOLD.clear()
+            with self.subTest("another project"):
+                self.sh.reset_mock()
+                self.project("mm", [self.fast("050-b")])
+                self.assertEqual(self.tick()[0], True)
+                self.assertEqual(steps(), env["none"])
 
     def test_offload_never_takes_a_shop_task(self):
         """Job 3167: the API runner and cloud claims never take a task job, though shop_excluded now lets one through."""

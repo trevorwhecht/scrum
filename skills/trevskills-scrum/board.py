@@ -11107,14 +11107,12 @@ def now_task(root, job: dict, manual: bool = False) -> bool:
     return bool(trevors) and job_lane(root, job) == "task"
 
 
-SHOP_TASK_REPO = "onewitharts"  # job 3167: the one repo folder whose now tasks a shop worker may run
-
-
 def shop_task(root, job: dict) -> bool:
-    """A Lilguy lane job a shop worker may run (job 3167): a now_task of the SHOP_TASK_REPO repo with no `For later: yes`
+    """A Lilguy lane job a shop worker may run (job 3167): a now_task of the shop.SHOP_TASK_REPO repo with no `For later: yes`
     header and no report.md (its steps may have run already). One already in stage cloud stays one, as only a shop_task
     is ever sent there. A waiting Run all or BigBoy child is not one: cmd_ready claims it here."""
-    if Path(root).resolve().parent.name != SHOP_TASK_REPO or not job.get("id") or job_lane(root, job) != "task":
+    import shop  # shop.py never imports board.py
+    if Path(root).resolve().parent.name != shop.SHOP_TASK_REPO or not job.get("id") or job_lane(root, job) != "task":
         return False
     if job.get("stage") == "cloud":
         return True
