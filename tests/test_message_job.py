@@ -40,9 +40,13 @@ class MessageJobBase(unittest.TestCase):
             self.patch(board, name, value)
         self.launches = []  # (argv, env)
 
+        self.claude_missing = False
+
         def popen(argv, *a, **k):
             if argv[0] != board.CLAUDE:
                 return REAL_POPEN(argv, *a, **k)
+            if self.claude_missing:
+                raise FileNotFoundError("claude")
             proc = FakeProc()
             self.launches.append((argv, k.get("env"), proc))
             return proc
@@ -181,6 +185,223 @@ class MessageJobAccountTest(MessageJobBase):
                         mock.patch.object(serve, "spawn", side_effect=fake_spawn):
                     serve.play_queue_tick("messageManager", root, jobs)
                 self.assertEqual(started, [message], "the other build stays skipped, as before")
+
+
+class MessageJobTextTest(MessageJobBase):
+    def setUp(self):
+        super().setUp()
+        self.sent, self.send_ok = [], True
+
+        def send(text):
+            self.sent.append(text)
+            return self.send_ok
+
+        p = mock.patch.object(serve, "MESSAGE_SEND", send)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def settle(self):
+        for thread in list(serve.MESSAGE_THREADS):
+            thread.join(30)
+            self.assertFalse(thread.is_alive())
+
+    def full(self):
+        self.usage("main", 100)
+        self.usage("owa", 100)
+
+    def test_told_once_when_no_account_has_room(self):
+        self.full()
+        root, job_id = self.job(title="Text Sam about pickup")
+        for _ in range(3):
+            self.assertIsNone(self.spawn(root, job_id, manual=True))
+            self.settle()
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith("Message job " + job_id + " (Text Sam about pickup) has not run: "), self.sent)
+        self.assertIn("both Claude accounts are used up: main weekly until ", self.sent[0])
+        self.assertIn("Nothing has been sent yet.", self.sent[0])
+        self.usage("main", 10)
+        self.assertIsNotNone(self.spawn(root, job_id, manual=True))  # starts once one is free, clearing the mark
+        self.launches[-1][2].code = 0
+        self.full()
+        self.assertIsNone(self.spawn(root, job_id, "resume", manual=True))
+        self.settle()
+        self.assertEqual(len(self.sent), 2, "a later hold texts again")
+        self.assertIn("A message may already have gone out: check report.md before resending.", self.sent[1])
+
+    def test_told_on_machine_hold(self):
+        cases = (("this Mac is low on memory", lambda: mock.patch.object(board, "ram_room", return_value=0), False),
+                 ("the network is down", lambda: mock.patch.object(serve, "net_down", return_value=True), False),
+                 ("this Mac's CPU is busy", lambda: mock.patch.object(board, "cpu_load_pct", return_value=999), False),
+                 ("this Mac is too busy or low on memory",
+                  lambda: mock.patch.object(board, "hand_hold", return_value="swap is 99% full"), True))
+        for words, patch, manual in cases:
+            with self.subTest(words=words):
+                del self.sent[:]
+                root, job_id = self.job(title="Text " + words)
+                self.edit(root, job_id, stage="spec", started_by="runall")
+                with patch(), mock.patch.object(serve, "cpu_exempt", return_value=False):
+                    self.assertIsNone(self.spawn(root, job_id, manual=manual))
+                    self.settle()
+                self.assertEqual(len(self.sent), 1, self.sent)
+                self.assertIn("has not run: " + words + ". It stays queued", self.sent[0])
+        self.assertEqual(self.launches, [])
+
+    def test_told_when_claude_is_missing(self):
+        root, job_id = self.job()
+        self.claude_missing = True
+        with mock.patch.object(serve, "claude_missing_note"), self.assertRaises(OSError):
+            self.spawn(root, job_id, manual=True)
+        self.settle()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("the claude CLI is missing on this Mac", self.sent[0])
+
+    def test_no_text_for_other_jobs(self):
+        self.usage("main", 100)
+        self.usage("owa", 100)
+        root, job_id = self.job("onewitharts")
+        with mock.patch.object(board, "ram_room", return_value=0):
+            self.assertIsNone(self.spawn(root, job_id, manual=True))
+        self.settle()
+        self.assertEqual(self.sent, [])
+
+    def test_no_text_when_the_job_is_gone_before_the_send(self):
+        self.full()
+        root, job_id = self.job()
+        later = []
+        with mock.patch.object(serve, "message_thread", side_effect=later.append):
+            self.assertIsNone(self.spawn(root, job_id, manual=True))
+        self.edit(root, job_id, stage="aborted")
+        for send_now in later:
+            send_now()
+        self.assertEqual((len(later), self.sent), (1, []))
+
+    def test_no_hold_text_when_the_job_left_the_queue_before_the_send(self):
+        self.full()
+        root, job_id = self.job()
+        later = []
+        with mock.patch.object(serve, "message_thread", side_effect=later.append):
+            self.assertIsNone(self.spawn(root, job_id, manual=True))
+        with board.locked_board(root) as b:
+            board.find(b, job_id).pop("play_queued")
+        for send_now in later:
+            send_now()
+        self.assertEqual((len(later), self.sent), (1, []))
+
+    def run_of(self, action, log=""):
+        root, job_id = self.job(title="Text Sam " + action)
+        self.edit(root, job_id, stage="build")
+        path = self.spawn(root, job_id, action, manual=True)
+        self.settle()
+        if log:
+            (root / path).write_text(log)
+        self.launches[-1][2].code = 1
+        return root, job_id
+
+    def ended(self, root):
+        flagged = serve.respawn_exited(root.parent.name, root)
+        self.settle()
+        return flagged
+
+    def test_told_when_run_ends_on_limit(self):
+        for action in ("start", "resume", "approve", "rework"):
+            with self.subTest(action=action):
+                del self.sent[:]
+                root, job_id = self.run_of(action, "You've hit your weekly limit. resets 5pm\n")
+                self.ended(root)
+                self.ended(root)
+                self.assertEqual(len(self.sent), 1, self.sent)
+                self.assertIn(job_id, self.sent[0])
+                self.assertIn("stopped on a usage limit", self.sent[0])
+                self.assertIn("check report.md before resending", self.sent[0])
+                self.assertIn("Nothing restarts it by itself", self.sent[0])
+        self.assertEqual(len(self.launches), 4, "nothing restarted")
+
+    def test_told_when_run_ends_mid_job(self):
+        root, job_id = self.run_of("approve")
+        self.ended(root)
+        self.assertEqual(len(self.sent), 1, self.sent)
+        self.assertIn("ended before finishing", self.sent[0])
+
+    def test_no_run_end_text_when_it_finished_or_asked_or_was_paused(self):
+        for fields in ({"stage": "done"}, {"stage": "needs-human"}, {"paused": True}):
+            with self.subTest(fields=fields):
+                root, job_id = self.run_of("resume " and "resume")
+                self.edit(root, job_id, **fields)
+                self.ended(root)
+        self.assertEqual(self.sent, [])
+
+    def test_no_run_end_text_while_the_run_is_live_or_another_session_has_it(self):
+        root, job_id = self.run_of("resume")
+        self.launches[-1][2].code = None
+        self.ended(root)
+        self.launches[-1][2].code = 0
+        with mock.patch.object(board, "session_alive_fn", return_value=lambda job: True):
+            self.ended(root)
+        self.assertEqual(self.sent, [])
+        self.ended(root)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_failed_tell_is_retried(self):
+        self.full()
+        root, job_id = self.job()
+        self.send_ok = False
+        self.spawn(root, job_id, manual=True)
+        self.settle()
+        self.send_ok = True
+        self.spawn(root, job_id, manual=True)
+        self.settle()
+        self.spawn(root, job_id, manual=True)
+        self.settle()
+        self.assertEqual(len(self.sent), 2)
+
+    def test_failed_run_end_tell_is_retried(self):
+        root, job_id = self.run_of("resume")
+        self.send_ok = False
+        self.ended(root)
+        self.send_ok = True
+        self.ended(root)
+        self.ended(root)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_a_start_during_the_send_leaves_no_mark(self):
+        root, job_id = self.job()
+
+        def send(text):
+            self.sent.append(text)
+            serve.clear_message_told(root, job_id)
+            return True
+
+        self.assertTrue(serve.tell_message_held(root, job_id, "has not run: x.", send=send))
+        self.assertTrue(serve.tell_message_held(root, job_id, "has not run: x.", send=send))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_one_send_at_a_time(self):
+        root, job_id = self.job()
+
+        def send(text):
+            self.sent.append(text)
+            serve.tell_message_held(root, job_id, "has not run: x.", send=send)  # a second attempt mid-send
+            return True
+
+        serve.tell_message_held(root, job_id, "has not run: x.", send=send)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_default_send_texts_through_imsg_send(self):
+        home = self.tmp / "home"
+        script = home / ".claude" / "scripts" / "imsg-send.sh"
+        script.parent.mkdir(parents=True)
+        out = self.tmp / "sent.txt"
+        script.write_text('#!/bin/sh\nprintf "%s|%s" "$1" "$2" > "' + str(out) + '"\nexit "${FAIL:-0}"\n')
+        script.chmod(0o755)
+        (self.tmp / "alert-to.txt").write_text("alert-handle\n")
+        root, job_id = self.job()
+        env = {"HOME": str(home), "SCRUM_PULSE": str(self.tmp / "pulse.log")}
+        with mock.patch.object(serve, "MESSAGE_SEND", None), mock.patch.dict(os.environ, env):
+            with mock.patch.dict(os.environ, FAIL="1"):
+                self.assertFalse(serve.tell_message_held(root, job_id, "has not run: x."))
+            self.assertTrue(serve.tell_message_held(root, job_id, "has not run: x."))
+        self.assertEqual(out.read_text().split("|")[0], "alert-handle")
+        self.assertIn("Message job " + job_id, out.read_text().split("|")[1])
 
 
 class MessageJobHardStopTest(unittest.TestCase):

@@ -821,6 +821,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     stop_live_idle, slim_prompt, board.spawn, note_queue_gate and locked_board; untimed by default."""
     timed = timed or board.untimed
     reason, on_board, queued_at, hold, refused_live, held = None, False, None, None, None, None
+    message_why = None  # job 3109: why a message job did not run, texted once
     now, marked = False, False
     niced = {} if nice is None else {"nice": nice}
     if action in GATED:
@@ -873,6 +874,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     note_ram_hold(root, job_id)
                 if ram_short and not net_short and not reinstall_short and held_over(queued_at):
                     hold = ram_hold_text()
+                message_why = ("the network is down" if net_short else None if reinstall_short else
+                               "this Mac is low on memory" if ram_short else None if holder else "this Mac's CPU is busy")
             else:
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
                     timed("launch_queued.spawn.stop_live_idle", stop_live_idle, project, job)
@@ -890,11 +893,15 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     claude_missing_clear()
                 except OSError:  # job 1497: no claude CLI; recorded for claude_missing_tick, raised as before
                     claude_missing_note(time.time())
+                    if board.message_job(root, job):
+                        tell_message_queued(project, root, job_id, "the claude CLI is missing on this Mac")
                     raise
                 except board.LiveSession as e:  # job 1275: a second session would fight the live one
                     refused_live = e
                 except (board.HeldStart, board.HardStop) as e:  # job 1312: a hot Mac queued this start for the shop Mac
                     proc, held = None, e  # a HardStop stays queued the same way, so it starts once the stop lifts
+                    message_why = (str(e).partition("not started: ")[2] if isinstance(e, board.HardStop)
+                                   else "this Mac is too busy or low on memory")
                     if isinstance(e, board.HardStop):  # job 1780: board.spawn notes a HeldStart's gate itself
                         timed("launch_queued.spawn.note_queue_gate", board.note_queue_gate, root, job_id, "hard_stop", reason=str(e))
         finally:
@@ -935,7 +942,11 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 else:
                     live.pop("manual_run", None)
         if proc is None:
+            if message_why and board.message_job(root, job):
+                tell_message_queued(project, root, job_id, message_why)
             return None
+        if board.message_job(root, job):
+            clear_message_told(root, job_id)
         if action == "start" and not manual:  # a serve.py start, with the CPU reading its gate passed, for pulse_tick
             with PULSE_STARTS_LOCK:
                 PULSE_STARTS.append({"project": project, "job": job_id, "cpu": cpu})
@@ -6439,6 +6450,7 @@ def respawn_exited(project, root):
     or a job resume_refusal blocks, is only flagged and left for Resume/auto_resume. A run killed by the usage limit
     is held in its stage instead (hold_limited): no flag, no sound, no respawn; one killed by Claude Code's subscription
     refusal (billing_in) is held the same way by billing_hold, with no limit marker. Returns the flagged ids."""
+    message_run_ended(project, root)  # job 3109: before a no_pr_job run is dropped
     with RUNS_LOCK:
         runs = [(k, r) for k, r in RUNS.items() if k.startswith(f"{project}/") and r.get("action") in ("start", "resume")
                 and not r.get("handled") and r["proc"].poll() is not None]
@@ -10616,6 +10628,134 @@ def alert_argv(text: str) -> list | None:
     """The imsg-send.sh argv that texts text to alert-to.txt's handle (stuck_alert, live_check_fail), or None when
     alert_missing names a missing piece. text never starts `<word>: `: messageManager reads those self-texts as commands."""
     return None if alert_missing() else [str(alert_script()), alert_handle(), applescript_safe(text)]
+
+
+# Job 3109: texts about a message job (board.message_job) that can't run. jobs/<id>/<mark> holds "already told".
+MESSAGE_MARKS = ("message-told", "message-ended")  # a queued hold; a run that exited unfinished
+MESSAGE_LOCK = threading.Lock()  # the check, mark and clear; never held across a send
+MESSAGE_SENDING: dict = {}  # (root, job id, mark) -> token of the send in flight
+MESSAGE_SEND = None  # send(text) -> bool in place of message_send (tests)
+MESSAGE_THREADS: list = []
+
+
+def message_send(text: str) -> bool:
+    """Text Trevor through imsg-send.sh (alert_argv). False, logged, on a missing piece, a failed or a timed-out run."""
+    argv = alert_argv(text)
+    if argv is None:
+        print(f"message job: not texted, no {alert_missing()}", file=sys.stderr, flush=True)
+        return False
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=STUCK_ALERT_SEND_S,
+                              check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"message job: not texted: {e}", file=sys.stderr, flush=True)
+        return False
+
+
+def tell_message_held(root, job_id: str, why: str, send=None, mark: str = MESSAGE_MARKS[0], still=None) -> bool:
+    """Text Trevor once that message job `job_id` `why` (a sentence). True when told now or before (jobs/<id>/<mark>);
+    False when nothing was sent: a send is in flight, `still()` no longer holds right before it, or it failed, which
+    leaves no mark so the next attempt sends again. clear_message_told during a send leaves no mark either."""
+    folder = Path(root) / "jobs" / job_id
+    key = (str(root), job_id, mark)
+    token = object()
+    with MESSAGE_LOCK:
+        if (folder / mark).exists():
+            return True
+        if key in MESSAGE_SENDING:
+            return False
+        MESSAGE_SENDING[key] = token
+    sent = False
+    try:
+        try:
+            job = board.find(board.read_board(root), job_id)
+        except (SystemExit, OSError, ValueError):
+            job = None
+        if job is None or (still and not still()):
+            return False
+        risk = ("A message may already have gone out: check report.md before resending."
+                if job.get("runlog") or (folder / "report.md").exists() else "Nothing has been sent yet.")
+        sent = (send or MESSAGE_SEND or message_send)(f"Message job {job_id} ({str(job.get('title'))[:60]}) {why} {risk}")
+    finally:
+        with MESSAGE_LOCK:
+            current = MESSAGE_SENDING.get(key) is token
+            if current:
+                del MESSAGE_SENDING[key]
+                if sent:
+                    try:
+                        folder.mkdir(parents=True, exist_ok=True)
+                        (folder / mark).write_text(f"{int(time.time())}\n")
+                    except OSError as e:
+                        print(f"message job: {job_id}: {mark} not written: {e}", file=sys.stderr, flush=True)
+    board.log_process("Stuck alert", "sent" if sent else "failed", reason=f"message job: {why}", job=job_id)
+    return sent
+
+
+def clear_message_told(root, job_id: str) -> None:
+    """A start of the job succeeded: forget what Trevor was told, so a later hold texts again."""
+    with MESSAGE_LOCK:
+        for mark in MESSAGE_MARKS:
+            MESSAGE_SENDING.pop((str(root), job_id, mark), None)
+            with contextlib.suppress(OSError):
+                (Path(root) / "jobs" / job_id / mark).unlink()
+
+
+def message_thread(target) -> None:
+    """Run target() off the caller's thread: a send takes up to STUCK_ALERT_SEND_S and spawn runs on the watchdog's."""
+    thread = threading.Thread(target=target, daemon=True)
+    MESSAGE_THREADS[:] = [t for t in MESSAGE_THREADS if t.is_alive()] + [thread]
+    thread.start()
+
+
+def tell_message_queued(project, root, job_id: str, reason: str) -> None:
+    """serve.spawn queued (or could not launch) a message job: text the reason, unless by send time it runs, ended or
+    left the queue."""
+    def still():
+        try:
+            job = board.find(board.read_board(root), job_id)
+        except (SystemExit, OSError, ValueError):
+            return False
+        return (not running(project, job_id) and job.get("stage") not in ("done", "aborted")
+                and bool(job.get("play_queued") or "claude CLI" in reason))
+
+    why = f"has not run: {reason}. It stays queued and starts by itself once it can."
+    if "claude CLI" in reason:
+        why = f"has not run: {reason}."
+    message_thread(lambda: tell_message_held(root, job_id, why, still=still))
+
+
+def message_run_ended(project, root) -> None:
+    """A message job's start, resume, approve or rework run exited on a usage limit, or with its job still in a WATCHED
+    stage: text Trevor once. Nothing restarts a task job, so respawn_exited would drop it silently."""
+    with RUNS_LOCK:
+        runs = [(k, r) for k, r in RUNS.items() if k.startswith(f"{project}/") and r.get("action") in GATED
+                and not r.get("message_checked") and r["proc"].poll() is not None]
+    if not runs or not (root / "board.json").exists():
+        return
+    jobs = board.read_board(root)["jobs"]
+    alive = None
+    for key, run in runs:
+        job = next((j for j in jobs if j["id"] == key.split("/", 1)[1]), None)
+        if not job or not board.message_job(root, job) or job.get("paused"):
+            run["message_checked"] = True
+            continue
+        hit = limit_in(*run_log_tail(root, {"runlog": run.get("log")}))[0]
+        if not hit:
+            if job.get("stage") not in board.WATCHED:
+                run["message_checked"] = True
+                continue
+            alive = alive or board.session_alive_fn()
+            if alive(job):
+                continue  # another session has the job; look again next tick
+        how = "stopped on a usage limit" if hit else "ended"
+        why = f"{how} before finishing. Nothing restarts it by itself."
+        run["message_checked"] = True
+
+        def tell(job_id=job["id"], why=why, run=run):
+            if not tell_message_held(root, job_id, why, mark=MESSAGE_MARKS[1], still=lambda: not running(project, job_id)):
+                run["message_checked"] = False  # not sent: the next tick tries again
+
+        message_thread(tell)
 
 
 def stuck_idle_ok(now: float) -> bool:
