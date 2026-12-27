@@ -16,7 +16,7 @@ Live from `mcp_bridge.py`, so it needs no paste. `opening_text` builds the instr
 
 1. The 27 rules, read from `phone-chat-rules.md`.
 2. One line that points at scrum_map note "phone rules", for the newer rules and the open orders.
-3. The open part of the left off note, the memory note `voice-chat-handoff` that the act action `handoff` keeps. Parts 1 to 3 end by `OPENING_KEEP` characters, because claude.ai cuts the text near character 4,000.
+3. The open part of the left off note, the memory note `voice-chat-handoff` that the act action `handoff` keeps; of its already sent lines only the newest show, with a count of the older ones. Parts 1 to 3 end by `OPENING_KEEP` characters, because claude.ai cuts the text near character 4,000.
 4. The Know this already part, then the "Waiting on you" line.
 5. The tool hints and the list of actions.
 6. After those, the open orders, whole.

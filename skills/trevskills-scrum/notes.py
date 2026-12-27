@@ -525,6 +525,7 @@ HANDOFF_SHOWN = (("timers", "Timers"), ("drafts", "Drafts waiting on his yes"), 
                  ("open", "Open"))  # the opening text's order: what goes wrong first when a chat does not know it
 HANDOFF_OPS = ("add", "change", "remove")
 HANDOFF_LINE_MAX = 200
+SENT_SHOWN_CHARS = 150  # the opening text's room for sent lines, so a long list never pushes Open out
 HANDOFF_ABOUT = ("where the last voice chat left off: open work, timers, drafts waiting on his yes and what was "
                  "already sent")
 # A missing note starts with no items: this repo is public, so no fact about his work is written here. The parked
@@ -614,20 +615,28 @@ def handoff(section=None, op=None, line=None, new=None):
 
 def handoff_open_part(limit):
     """The left off note's items as a new chat gets them in the initialize instructions, one line per section that has
-    any: whole items are left off the end to stay within `limit` characters, and the closing pointer always stays."""
+    any: whole items are left off the end to stay within `limit` characters, and the closing pointer always stays. Of
+    the sent items only the newest (an add goes first) within SENT_SHOWN_CHARS, at least one, are shown, then how many
+    older ones the whole note holds; the note itself keeps them all."""
     folder, note, index = memory_paths(HANDOFF_NAME)
     text = load(note)  # each save replaces the file whole, so reading needs no lock
     if text is None:
         with locked(folder):
             text = handoff_seeded(note, index)
-    found = handoff_items(text.split("\n"))
+    found = {key: [item for _i, item in items] for key, (_heading, items) in handoff_items(text.split("\n")).items()}
+    sent = found.get("sent", [])
+    newest = 1
+    while newest < len(sent) and len("; ".join(sent[:newest + 1])) <= SENT_SHOWN_CHARS:
+        newest += 1
+    if len(sent) > newest:
+        found["sent"] = [*sent[:newest], f"{len(sent) - newest} older in the whole note"]
 
     def shown_with(kept):
         rows = [f"{label}: " + "; ".join(item for k, item in kept if k == key)
                 for key, label in HANDOFF_SHOWN if any(k == key for k, _item in kept)]
         return "\n".join(["Left off:", *rows, "Whole note: act action handoff."])
     kept = []
-    for one in [(key, item) for key, _label in HANDOFF_SHOWN for _i, item in found.get(key, (0, []))[1]]:
+    for one in [(key, item) for key, _label in HANDOFF_SHOWN for item in found.get(key, [])]:
         if len(shown_with([*kept, one])) > limit:
             break
         kept.append(one)
