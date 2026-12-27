@@ -28,6 +28,16 @@ os.environ["SCRUM_FREE_DISK_GB"] = "1000"
 os.environ["SCRUM_REPLAY_DIR"] = tempfile.mkdtemp()  # job 2628: no frozen replay cases, so digest_auto applies as before
 os.environ["SCRUM_HEAVY_STEPS_LOG"] = os.path.join(tempfile.mkdtemp(), "heavy-steps.log")  # e2e_full_run's buildlock.py
 os.environ.setdefault("SCRUM_USAGE", os.path.join(os.devnull, "no-usage.json"))  # never Trevor's real usage.json
+import serve  # noqa: E402  (after the env pins)
+
+
+def no_login_exit():
+    """Job 3347: serve.login_exit is os._exit(0), which ends the whole shard when a tick meets a "Not logged in" run log
+    (the Mac has no Claude sign in) outside a test's own mock."""
+    print("test_serve: serve.login_exit reached and ignored", file=sys.stderr)
+
+
+serve.login_exit = no_login_exit
 
 # A fake `claude`: records its argv, and answers estimate prompts with a fixed estimate.
 STUB = r'''#!/usr/bin/env python3
@@ -13231,6 +13241,16 @@ class MassSpentTest(unittest.TestCase):
             s.auto_resume("p", root, [live])
             self.assertEqual(resume.call_count, 1, "the next tick gives it its one resume")
         self.assertEqual(len(self.sent), 1)
+
+
+class LoginExitGuardTest(unittest.TestCase):
+    def test_login_exit_never_ends_a_test_process(self):
+        """Job 3347: on a Mac with no Claude sign in a tick reaches login_hold_alert unmocked; it must not end the shard."""
+        code = ("import sys, time; from unittest import mock; sys.path.insert(0, sys.argv[1]); import test_serve, serve\n"
+                "with mock.patch.object(serve, 'alert_dispatch'): serve.login_hold_alert(time.time())\n"
+                "print('still alive')")
+        got = subprocess.run([sys.executable, "-c", code, str(ROOT / "tests")], capture_output=True, text=True, timeout=120)
+        self.assertEqual((got.returncode, got.stdout), (0, "still alive\n"), got.stderr)
 
 
 class BillingHoldTest(unittest.TestCase):
