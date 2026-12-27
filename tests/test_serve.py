@@ -4685,10 +4685,11 @@ class ServeTest(unittest.TestCase):
             with mock.patch.object(self.serve.time, "time", return_value=later):
                 self.assertEqual(self.serve.cached_runs_on(self.root, jobs[0], stale_ok=True), "shop")
                 self.assertEqual(fk.call_count, 0, "a build over the runs-on budget stats a job that has a hit")
-                self.assertEqual(self.serve.cached_runs_on(self.root, jobs[1], stale_ok=True), "shop")
-                self.assertEqual((fk.call_count, sro.call_count), (1, 1), "a job with no hit still reads its header")
+                self.assertIsNone(self.serve.cached_runs_on(self.root, jobs[1], stale_ok=True))
+                self.assertEqual(self.serve.cached_runs_on(self.root, {**jobs[1], "runs_on": "main"}, stale_ok=True), "main")
+                self.assertEqual((fk.call_count, sro.call_count), (0, 0), "a job with no hit reads no header")
                 self.serve.cached_runs_on(self.root, jobs[0])
-                self.assertEqual(fk.call_count, 2, "under budget, an old hit is stat-ed again")
+                self.assertEqual(fk.call_count, 1, "under budget, an old hit is stat-ed again")
 
     def test_board_over_runs_on_budget_stats_no_further_hit(self):
         job = self.serve.board.cmd_new(self.root, "Runs on budget")
@@ -4704,6 +4705,31 @@ class ServeTest(unittest.TestCase):
             self.serve.board_with_activity(self.root, "repo")
         stats = [c for c in fk.call_args_list if str(c.args[0]).endswith("feature.md")]
         self.assertEqual(stats, [], "a build over the budget calls file_key for no job that already has a hit")
+
+    def test_board_over_runs_on_budget_reads_no_uncached_header(self):
+        """Past the budget a job with no cached value shows the board's runs_on, feature.md unread (job 3363)."""
+        s = self.serve
+        tagged, plain = (s.board.cmd_new(self.root, name) for name in ("runs on tagged", "runs on plain"))
+        for job_id in (tagged, plain):
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+            (self.root / "jobs" / job_id / "feature.md").write_text("Header\nRuns on: shop\n")
+        self.edit_job(tagged, runs_on="main")
+        s.RUNS_ON_CACHE.clear()
+        self.addCleanup(s.RUNS_ON_CACHE.clear)
+
+        def runs_on():
+            return {j["id"]: j["runsOn"] for j in s.board_with_activity(self.root, "repo")["jobs"]}
+        with mock.patch.object(s, "RUNS_ON_BUDGET_SECS", -1), \
+                mock.patch.object(s, "file_key", wraps=s.file_key) as fk, \
+                mock.patch.object(s.board, "stored_runs_on", wraps=s.board.stored_runs_on) as sro:
+            over = runs_on()
+        stats = [c for c in fk.call_args_list if str(c.args[0]).endswith("feature.md")]
+        self.assertEqual((stats, sro.call_args_list), ([], []), "a build over the budget reads no feature.md for Runs on")
+        self.assertEqual((over[tagged], over[plain]), ("main", None))
+        self.assertEqual(s.RUNS_ON_CACHE, {})
+        under = runs_on()
+        self.assertEqual((under[tagged], under[plain]), ("shop", "shop"))
 
     def test_activity_reused_for_30s_while_updated_at_unchanged(self):
         job = {"id": "act-reuse", "stage": "build", "worktree": str(self.root), "updatedAt": "2026-12-13T06:00:00+00:00"}

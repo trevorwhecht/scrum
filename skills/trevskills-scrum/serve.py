@@ -13646,7 +13646,7 @@ def last_commit(wt, branch):
 
 RUNS_ON_CACHE = {}  # (root, job id) -> (file_key of feature.md, its `Runs on:` header or None, checked_at); no lock, a race only reads twice
 ACTIVITY_REUSE_SECS = 30
-RUNS_ON_BUDGET_SECS = 1  # one board.json build's time in cached_runs_on; past it, a job with a hit reuses it of any age, no file_key stat (job 3066: 3 to 4 s of a 633-job build)
+RUNS_ON_BUDGET_SECS = 1  # one board.json build's time in cached_runs_on; past it, no feature.md is stat-ed or read: a hit of any age is reused (job 3066: 3 to 4 s of a 633-job build), and a job with none shows its board `runs_on` (job 3363: the cache is empty after a reload)
 
 
 def cached_runs_on(root, job, stale_ok=False):
@@ -13654,18 +13654,18 @@ def cached_runs_on(root, job, stale_ok=False):
     board.json build). A hit younger than ACTIVITY_REUSE_SECS is reused without the file_key stat too (job 2995: the
     stats alone were 3 to 6 s of a 636-job build). The board `runs_on` fallback is applied after the cache, so a board
     edit shows at once. `stale_ok` (board_with_activity's build has spent RUNS_ON_BUDGET_SECS) reuses a hit of any age
-    without the stat; a job with no hit still reads its header."""
+    without the stat; a job with no hit gets the board `runs_on` or None, nothing read or stored."""
     ck = (str(root), job.get("id"))
     hit = RUNS_ON_CACHE.get(ck)
     now = time.time()
-    if hit is None or (not stale_ok and now - hit[2] >= ACTIVITY_REUSE_SECS):
+    if not stale_ok and (hit is None or now - hit[2] >= ACTIVITY_REUSE_SECS):
         key = file_key(Path(root) / "jobs" / str(job.get("id")) / "feature.md")
         if hit is None or hit[0] != key:
             hit = (key, board.stored_runs_on(root, {"id": job.get("id")}), now)  # no `runs_on`: the header alone
         else:
             hit = (key, hit[1], now)
         RUNS_ON_CACHE[ck] = hit
-    return hit[1] or (job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None)
+    return (hit and hit[1]) or (job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None)
 
 
 ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
