@@ -196,6 +196,9 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
             {"name": "owa", "seven_day_pct": 90, "resets_at": time.time() + 86400, "max_pct": 90}], "allowance": None, "fable": "ok", "hold_until": None})
         usage.start()
         self.addCleanup(usage.stop)
+        ttl = mock.patch.object(serve, "MACHINE_USAGE_TTL", 0)  # job 3350: each page reads the patched machine_usage inline
+        ttl.start()
+        self.addCleanup(ttl.stop)
         t = time.time()
         history = mock.patch.dict(serve.HISTORY, {key: collections.deque([(t - 120, 50.0, 30.0), (t - 60, 45.0, 60.0)], maxlen=serve.HISTORY_LEN)
                                                   for key in ("mac", ("shop", "shopmac"))})
