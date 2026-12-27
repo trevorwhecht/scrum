@@ -22091,6 +22091,11 @@ class MigrationOrderTest(ScratchBoardCase):
         self.assertEqual(self.folders(wt), ["20300101000001_mine", old])
         self.assertEqual(self.run_order(), {"ok": True})
 
+    def test_no_timestamped_base_folder_passes(self):
+        self.BASE_NEWEST = "add_wishlist_column_1757900000000"
+        self.make(first="add_favorite_blanks_column_1757802190871")
+        self.assertEqual(self.run_order(), {"ok": True})
+
     def test_fix_keeps_branch_folder_order(self):
         self.make(added=("20290101000000_one", "20300101000000_two"))
         out = self.run_order(fix=True)
