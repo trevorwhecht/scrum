@@ -103,6 +103,143 @@ class E2eViewScopeTest(unittest.TestCase):
         self.assertEqual(json.loads(out.stdout)["command"], "npm run test:e2e -- e2e/a.spec.ts")
 
 
+class E2eOverBudgetNextRoundTest(unittest.TestCase):
+    """Job 3379: a round after an over-budget E2E with no failed test runs the unfinished and changed specs only."""
+
+    ONE = "test('one', async ({ page }) => { await page.goto('/orders') })\n"
+    TWO = ONE + "test('two', async ({ page }) => { await page.goto('/orders') })\n"
+    FILES = {
+        "src/app/orders/page.tsx": "export default () => <table />\n",
+        "src/app/inks/page.tsx": "export default () => <table />\n",
+        "playwright.config.ts": "export default { testDir: './e2e' }\n",
+        "e2e/done.spec.ts": TWO + "  test.skip(isMobile, 'desktop only')\n",
+        "e2e/helpers/warm.test.ts": "test('warm', () => {})\n",
+        "e2e/half.spec.ts": TWO,
+        "e2e/never.spec.ts": ONE,
+        "e2e/inks.spec.ts": "test('i', async ({ page }) => { await page.goto('/inks') })\n",
+    }
+    LOG = """Running 5 tests using 1 worker
+
+  ✓  1 [chromium] › e2e/done.spec.ts:1:1 › one (1.0s)
+  -  2 [chromium] › e2e/done.spec.ts:2:1 › two
+  ✓  3 [chromium] › e2e/half.spec.ts:1:1 › one (1.0s)
+Timed out waiting 600s for the test suite to run
+
+  2 did not run
+  1 skipped
+  2 passed (10.0m)
+"""
+    WHOLE = ["e2e/done.spec.ts", "e2e/half.spec.ts", "e2e/never.spec.ts"]
+    NEXT = ["e2e/half.spec.ts", "e2e/inks.spec.ts", "e2e/never.spec.ts"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"SCRUM_PW_CHANNEL": "",
+                                           "SCRUM_REGISTRY": str(Path(self.tmp.name) / "projects.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.repo = Path(self.tmp.name) / "repo"
+        for rel, text in self.FILES.items():
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text(text)
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "base")
+        git(self.repo, "checkout", "-q", "-b", "job")
+        self.root = Path(self.tmp.name) / "scrum"
+        self.root.mkdir()
+        (self.root / "project.md").write_text(f"# Project\n- E2E: {E2E_CMD}\n- UI globs: *.tsx src/app/\n")
+        self.job = board.cmd_new(self.root, "Budget")
+        board.cmd_set(self.root, self.job, [f"worktree={self.repo}", "base=main", "round=1"])
+
+    def change(self, rel):
+        p = self.repo / rel
+        p.write_text(p.read_text() + "// changed\n")
+        git(self.repo, "commit", "-q", "-am", "edit")
+
+    def round_one(self, log=None, specs=None, extra="", budget=True):
+        self.change("src/app/orders/page.tsx")
+        rd = self.root / "jobs" / self.job / "round-1"
+        rd.mkdir(parents=True)
+        out = Path(self.tmp.name) / "out.log"
+        out.write_text(log or self.LOG)
+        if budget:
+            board.cmd_e2e_budget(self.root, self.job, out)
+        head = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout
+        (rd / "head.txt").write_text(head)
+        (rd / "check.md").write_text(f"CHECK: PASS\nE2E: over budget, 2 passed, 2 not run\n{extra}"
+                                     f"E2E specs: {specs or ' '.join(self.WHOLE)}\n")
+        board.cmd_set(self.root, self.job, ["round=2"])
+
+    def round_two(self):
+        self.change("src/app/inks/page.tsx")
+        return board.cmd_e2e_specs(self.root, self.job)
+
+    def whole(self):
+        return ["e2e/done.spec.ts", "e2e/half.spec.ts", "e2e/inks.spec.ts", "e2e/never.spec.ts"]
+
+    def test_round_two_runs_unfinished_and_changed_specs(self):
+        self.round_one()
+        out = self.round_two()
+        self.assertEqual((out["mode"], out["specs"]), ("scoped", self.NEXT))
+        self.assertEqual(out["command"], "npm run test:e2e -- --global-timeout=600000 " + " ".join(self.NEXT))
+
+    def test_unfinished_specs_run_with_no_new_change(self):
+        self.round_one()
+        out = board.cmd_e2e_specs(self.root, self.job)
+        self.assertEqual((out["mode"], out["specs"]), ("scoped", ["e2e/half.spec.ts", "e2e/never.spec.ts"]))
+
+    def test_interrupted_spec_is_unfinished(self):
+        log = self.LOG.replace("  2 did not run", "  ✘  4 [chromium] › e2e/half.spec.ts:2:1 › two (9.0s)\n\n"
+                               "  1 interrupted\n    [chromium] › e2e/half.spec.ts:2:1 › two\n  1 did not run")
+        self.round_one(log)
+        self.assertEqual(self.round_two()["specs"], self.NEXT)
+
+    def test_spec_missed_by_one_of_its_projects_is_unfinished(self):
+        log = self.LOG.replace("Timed out", "  ✓  4 [mobile] › e2e/done.spec.ts:1:1 › one (1.0s)\nTimed out")
+        self.round_one(log)
+        self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_full_run_leaves_out_only_finished_specs(self):
+        self.round_one(specs="all")
+        self.assertEqual(self.round_two()["specs"], self.NEXT)
+
+    def test_job_changed_spec_is_not_listed_as_unfinished(self):
+        self.change("e2e/never.spec.ts")
+        self.round_one()
+        self.assertEqual(self.round_two()["specs"], ["e2e/half.spec.ts", "e2e/inks.spec.ts"])
+
+    def test_variable_title_counts_as_a_declared_test(self):
+        p = self.repo / "e2e/done.spec.ts"
+        p.write_text(self.TWO + "test(name, async ({ page }) => {})\n")
+        git(self.repo, "commit", "-q", "-am", "loop")
+        git(self.repo, "branch", "-f", "main", "HEAD")
+        self.round_one()
+        self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_missing_log_maps_whole_diff(self):
+        self.round_one(specs="e2e/half.spec.ts", budget=False)
+        self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_failed_test_maps_whole_diff(self):
+        self.round_one()
+        log = self.root / "jobs" / self.job / "round-1" / "e2e-run.log"
+        log.write_text(log.read_text().replace("  2 did not run", "  1 failed\n  2 did not run"))
+        self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_stopped_run_maps_whole_diff(self):
+        self.round_one(extra="E2E stopped: disk\n")
+        self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_head_not_ancestor_maps_whole_diff(self):
+        self.change("src/app/inks/page.tsx")
+        self.round_one()
+        git(self.repo, "commit", "-q", "--amend", "-m", "rewritten")
+        self.assertEqual(board.cmd_e2e_specs(self.root, self.job)["specs"], self.whole())
+
+
 class E2eBudgetCommandTest(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ, {"SCRUM_PW_CHANNEL": ""})  # a shop Mac sets it

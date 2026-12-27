@@ -220,7 +220,8 @@
                                    nothing printed for an .md-only diff (lanes/simple.md step 3)
   board.py e2e-budget <id> <log>   print {"over_budget","passed","failed","not_run","slowest","line","backlog"} for a
                                    job E2E run's output; over budget with no failed test files one deduped
-                                   "Speed up the slowest job E2E spec files" backlog item (lanes/newjob.md Check gate)
+                                   "Speed up the slowest job E2E spec files" backlog item (lanes/newjob.md Check gate),
+                                   and keeps that output as round-<N>/e2e-run.log for the next round's e2e-specs
   board.py e2e-stopped <id> [--since <epoch>]  print {"stopped","count","reason","line"} from jobs/<id>/e2e-stopped.json, the marker
                                    serve.py's e2e_runaway_tick writes when it stops the job's E2E (lanes/newjob.md Check gate)
   board.py render-paths <id>       print {"paths","skipped"}: the app paths the diff's UI runtime files render plus spec.md
@@ -6431,6 +6432,15 @@ def changed_routes(wt: Path, ui: list[str]) -> dict[str, set[tuple[str, bool]]]:
     return out
 
 
+def _e2e_spec_files(wt) -> list[Path]:
+    """The spec and test files under wt's E2E folder."""
+    tdir = Path(wt) / _e2e_dir(Path(wt))
+    if not tdir.is_dir():
+        return []
+    return [p for p in sorted(tdir.rglob("*"))
+            if p.is_file() and "node_modules" not in p.parts and re.search(r"\.(spec|test)\.", p.name)]
+
+
 def e2e_specs(wt, base: str, project_file, budget=False) -> dict:
     """{"mode", "command", "specs", "uncovered", "trigger"} for the diff base...HEAD in wt (lanes/newjob.md Check gate
     step 2). full: a diff file matches `- E2E full globs:` (default E2E_FULL_DEFAULT; `none` = never); scoped: the specs
@@ -6458,12 +6468,8 @@ def e2e_specs(wt, base: str, project_file, budget=False) -> dict:
     ui = sorted(f for f in files if f and not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, globs))
     if not ui:
         return out
-    tdir = _e2e_dir(wt)
-    spec_text = {}
-    if (wt / tdir).is_dir():
-        for p in sorted((wt / tdir).rglob("*")):
-            if p.is_file() and "node_modules" not in p.parts and re.search(r"\.(spec|test)\.", p.name):
-                spec_text[p.relative_to(wt).as_posix()] = p.read_text(encoding="utf-8", errors="replace")
+    spec_text = {p.relative_to(wt).as_posix(): p.read_text(encoding="utf-8", errors="replace")
+                 for p in _e2e_spec_files(wt)}
     specs = set()
     for f, routes in changed_routes(wt, ui).items():
         view = VIEW_DIR_RE.search(f)
@@ -6489,9 +6495,50 @@ def worktree_job(root, job_id) -> dict:
     return job
 
 
+E2E_RUN_LOG = "e2e-run.log"  # round-<N>/: the output of an over-budget run with no failed test (cmd_e2e_budget)
+E2E_OVER_LINE_RE = re.compile(r"E2E: over budget, \d+ passed, \d+ not run")
+# a list reporter result line: mark, number, [project], spec file, line
+PW_RESULT_RE = re.compile(r"^\s*(?:✓|✘|-|ok|x)\s+\d+\s+(?:\[([^\]]*)\]\s+›\s+)?([^\s›]+?):(\d+):\d+\s+›", re.M)
+PW_INTERRUPTED_RE = re.compile(r"^\s*\d+ interrupted\n((?:[ \t]+[^\n]*›[^\n]*\n)+)", re.M)
+# a test declaration: a literal title, or a title variable followed by its callback (never `test.skip(isMobile, "why")`)
+PW_DECL_RE = re.compile(r"^[ \t]*(test)(?:\.(?:only|skip|fixme|fail|slow))?\(\s*"
+                        r"(?:['\"`]|[\w.\[\]]+\s*,\s*(?:async\b|\(|\{))", re.M)
+
+
+def _e2e_unfinished(wt, log: str, listed) -> set[str]:
+    """The listed spec files (all of them for None) that the run's output does not show as finished. Finished: no test of
+    it interrupted, and every project that ran it has a result line for each test declared in it. A `.test.` file in a
+    run whose results are all `.spec.` files is a unit test Playwright never collects."""
+    wt = Path(wt)
+    files = {p.relative_to(wt).as_posix(): p for p in _e2e_spec_files(wt)}
+
+    def owner(logged):
+        hits = [s for s in files if s == logged or s.endswith("/" + logged)]
+        return hits[0] if len(hits) == 1 else None
+
+    ran = {}
+    for project, logged, line in PW_RESULT_RE.findall(log):
+        ran.setdefault(owner(logged), {}).setdefault(project, set()).add(int(line))
+    cut = {owner(f) for block in PW_INTERRUPTED_RE.findall(log) for f in re.findall(r"([^\s›]+?):\d+:\d+", block)}
+    results = [s for s in ran if s]
+    units_only = any(".spec." in s for s in results) and not any(".test." in s for s in results)
+    out = set()
+    for s in files if listed is None else set(listed) & set(files):
+        if units_only and ".test." in s:
+            continue
+        text = files[s].read_text(encoding="utf-8", errors="replace")
+        declared = {text.count("\n", 0, m.start(1)) + 1 for m in PW_DECL_RE.finditer(text)}
+        if s in cut or not declared or s not in ran or not all(declared <= lines for lines in ran[s].values()):
+            out.add(s)
+    return out
+
+
 def _e2e_passed_head(root, job_id, job):
-    """The earlier round's head.txt commit when round N >= 2 and the latest earlier round-<k>/check.md is `CHECK: PASS`
-    with an `E2E:` line that has no `not run` or `skipped`, and that commit is an ancestor of the worktree's HEAD; else None."""
+    """(head, unfinished) when round N >= 2, the latest earlier round-<k>/check.md is `CHECK: PASS` and that round's
+    head.txt commit is an ancestor of the worktree's HEAD. Its `E2E:` lines either have no `not run` or `skipped`
+    (unfinished is empty), or are over budget with that round's e2e-run.log readable and showing no failed test
+    (unfinished: the spec files that run did not finish, without those the job diff changes, which the Check gate runs on
+    their own). Else None."""
     try:
         n = int(job.get("round") or 0)
     except (TypeError, ValueError):
@@ -6506,30 +6553,49 @@ def _e2e_passed_head(root, job_id, job):
     else:
         return None
     try:
-        lines = (rd / "check.md").read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = [l.strip() for l in (rd / "check.md").read_text(encoding="utf-8", errors="replace").splitlines()]
         head = (rd / "head.txt").read_text(encoding="utf-8", errors="replace").strip()
-        if not head or head.startswith("-") or not lines or lines[0].strip() != "CHECK: PASS":
+        if not head or head.startswith("-") or not lines or lines[0] != "CHECK: PASS":
             return None
-        e2e = [l for l in lines if l.strip().startswith("E2E:")]
-        if not e2e or any("not run" in l.lower() or "skipped" in l.lower() for l in e2e):
+        e2e = [l for l in lines if l.startswith("E2E:")]
+        over = [l for l in e2e if E2E_OVER_LINE_RE.fullmatch(l)]
+        if not e2e or any("not run" in l.lower() or "skipped" in l.lower() for l in e2e if l not in over):
             return None
         subprocess.run(["git", "-C", str(job["worktree"]), "merge-base", "--is-ancestor", head, "HEAD"],
                        check=True, capture_output=True, timeout=30)
+        if not over:
+            return head, set()
+        if any(l.startswith("E2E stopped") for l in lines):
+            return None
+        log = (rd / E2E_RUN_LOG).read_text(encoding="utf-8", errors="replace")
+        run = e2e_budget(log)
+        listed = next((l.partition(":")[2].split() for l in lines if l.startswith("E2E specs:")), None)
+        changed = _names(Path(job["worktree"]), f"{job['base']}...{head}")
+        if not run["over_budget"] or run["failed"] or not listed or changed is None:
+            return None
+        unfinished = _e2e_unfinished(job["worktree"], log, None if listed == ["all"] else listed)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    return head
+    return head, unfinished - set(changed)
 
 
 def cmd_e2e_specs(root, job_id) -> dict:
     """e2e_specs for the job's worktree and base with root/project.md, with the job E2E time budget. A later round whose
-    latest earlier check passed its E2E in full maps only the files changed since that round's head (full globs still
-    give full); an over-budget or not-run E2E, or a head that is not an ancestor of HEAD, maps the whole diff. With the
+    latest earlier check passed its E2E maps only the files changed since that round's head (full globs still give
+    full), plus, after an over-budget run with no failed test, the spec files it did not finish. A failed, stopped,
+    skipped or not-run E2E, an unreadable log, or a head that is not an ancestor of HEAD, maps the whole diff. With the
     delta base, `uncovered` still lists the whole job diff's uncovered UI files."""
     job = worktree_job(root, job_id)
-    base = _e2e_passed_head(root, job_id, job) or job["base"]
-    out = e2e_specs(job["worktree"], base, Path(root) / "project.md", budget=True)
+    project = Path(root) / "project.md"
+    base, unfinished = _e2e_passed_head(root, job_id, job) or (job["base"], set())
+    out = e2e_specs(job["worktree"], base, project, budget=True)
+    if unfinished and out["mode"] != "full":
+        specs = sorted(set(out["specs"]) | unfinished)
+        cmd = project_value(project.read_text(encoding="utf-8", errors="replace"), "E2E")
+        out.update(mode="scoped", specs=specs,
+                   command=None if cmd.lower() in ("", "none") else _e2e_command(cmd, specs, budget=True))
     if base != job["base"]:  # a UI file an earlier round left uncovered stays uncovered (review step 3 must not skip)
-        whole = e2e_specs(job["worktree"], job["base"], Path(root) / "project.md", budget=True)
+        whole = e2e_specs(job["worktree"], job["base"], project, budget=True)
         out["uncovered"] = sorted(set(out["uncovered"]) | set(whole["uncovered"]))
     return out
 
@@ -6892,6 +6958,18 @@ def e2e_slow_in_flight(root) -> bool:
     return False
 
 
+def _keep_e2e_log(root, job_id, text):
+    """Keep an over-budget run's output in the job's current round folder, for the next round's cmd_e2e_specs. A job or
+    round folder that is not there keeps nothing, so that next round maps the whole diff."""
+    try:
+        n = int(find(read_board(root), job_id).get("round") or 0)
+        rd = Path(root) / "jobs" / job_id / f"round-{n}"
+        if rd.is_dir():
+            (rd / E2E_RUN_LOG).write_text(text, encoding="utf-8")
+    except (OSError, ValueError, SystemExit) as e:
+        print(f"e2e-budget: run log not kept: {e}", file=sys.stderr)
+
+
 def cmd_e2e_budget(root, job_id, log) -> dict:
     """e2e_budget of the log file plus "backlog": when over budget with no failed test, the one E2E_SLOW_ITEM backlog
     item this run filed (None when one is already open or in flight as a job, or nothing is filed). On a worker (on_worker) the item is
@@ -6902,6 +6980,8 @@ def cmd_e2e_budget(root, job_id, log) -> dict:
     except OSError:
         raise SystemExit(f"cannot read {log}")
     out = {**e2e_budget(text), "backlog": None}
+    if out["over_budget"] and not out["failed"]:
+        _keep_e2e_log(root, job_id, text)
     if out["over_budget"] and not out["failed"] and not e2e_slow_in_flight(root):
         times = ", ".join(f"{f} {s:g}s" for f, s in out["slowest"]) or "no per-test times in the log"
         item = f"{E2E_SLOW_ITEM}: {times} (job {job_id} E2E ran past the {E2E_BUDGET_MS // 60000} min budget)"
