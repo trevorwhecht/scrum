@@ -1076,6 +1076,57 @@ class BridgeTest(unittest.TestCase):
                 unittest.mock.patch.object(mcp_bridge, "jobs_of", return_value=[job]):
             self.assertEqual([d["id"] for d in mcp_bridge.open_work("vanguard", ask)], ["8-y"])
 
+    def test_the_phone_tag_is_left_out_of_duplicate_matching(self):
+        item = {"id": "n3", "text": "print the tags" + TAG, "done": False}
+        job = {"id": "9-z", "title": "print the tags [FROM PHONE: no access to home rules/MD\u2026", "stage": "building"}
+        other = {"id": "10-w", "title": "labels", "stage": "building"}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+        (repo / "scrum" / "jobs" / "10-w").mkdir(parents=True)
+        (repo / "scrum" / "jobs" / "10-w" / "feature.md").write_text("print the labels" + TAG + "\n")
+        with unittest.mock.patch.object(board, "projects", return_value={"vanguard": repo}), \
+                unittest.mock.patch.object(mcp_bridge, "call_dashboard", return_value=(200, [item])), \
+                unittest.mock.patch.object(mcp_bridge, "jobs_of", return_value=[job, other]):
+            for query in ("fix the MD files", "update the rules files", "phone home screen"):
+                with self.subTest(query=query):
+                    self.assertEqual(mcp_bridge.open_work("vanguard", query), [])
+            self.assertEqual([d["id"] for d in mcp_bridge.open_work("vanguard", "print the tags")], ["9-z", "n3"])
+        self.assertFalse(mcp_bridge.matches("phone chat", "order the labels (via phone chat)"))  # the older mark
+
+    def test_a_tagged_item_does_not_swallow_an_unrelated_add(self):
+        listing = [{"id": "n3", "text": "print the tags" + TAG, "done": False}]
+        real = mcp_bridge.call_dashboard
+
+        def fake(method, path, body=None):
+            return (200, listing) if method == "GET" and path.endswith("/backlog") else real(method, path, body)
+
+        with unittest.mock.patch.object(mcp_bridge, "call_dashboard", side_effect=fake):
+            self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "fix the MD files"})["isError"])
+            self.assertEqual(FakeDashboard.seen[-1][3]["op"], "add")
+            found = self.call("scrum_find", {"project": "vanguard", "query": "update the rules files"})["content"][0]["text"]
+            self.assertEqual(found, "No open job or backlog item matches.")
+
+    def test_merge_into_an_open_item_on_an_edit_board_gives_it_a_kind(self):
+        ask = "new back print for the surf shop"
+        for n, (old, saved) in enumerate((
+                ("surf shop back print", "Kind: edit-vector surf shop back print"),
+                ("Kind: edit-photo surf shop back print", "Kind: edit-photo surf shop back print"),
+                ("Lane: task. surf shop back print", "Lane: task. surf shop back print"),
+                ("Lane: simple \u2014 knowledge save. surf shop back print",
+                 "Kind: knowledge Lane: simple \u2014 knowledge save. surf shop back print"))):
+            with self.subTest(old=old):
+                self.edit_world("edit-vector")
+                self.forget_adds()
+                found = [{"kind": "backlog", "id": "n3", "text": old}]
+                with unittest.mock.patch.object(mcp_bridge, "open_work", return_value=found):
+                    self.call("scrum_add", {"project": "vanguard", "text": ask})
+                self.assertEqual(FakeDashboard.seen[-1][3], {"op": "edit", "id": "n3", "text": f"{saved} Also: {ask}" + TAG})
+
+    def test_a_job_title_leaves_the_phone_tag_off(self):
+        self.assertEqual(board.short_title("csv export" + TAG), "csv export")
+        self.assertEqual(board.short_title("csv export" + TAG + " {needs #s37g}"), "csv export {needs #s37g}")
+
     def test_merged_words_carry_one_tag(self):
         self.assertEqual(mcp_bridge.tagged("old (via phone chat) Also: new"), "old Also: new" + TAG)
         self.assertEqual(mcp_bridge.tagged(f"old{TAG} Also: new"), "old Also: new" + TAG)

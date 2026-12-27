@@ -545,9 +545,14 @@ def slug(title):
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-") or "job"
 
 
+# mcp_bridge.PHONE_TAG, whole or cut partway by a title; it is not part of what the request says
+PHONE_MARK_RE = re.compile(r"\s*\[FROM PHONE:[^\]\n\u2026]*(?:\](?: \(via phone chat\))?|\u2026|$)", re.M)
+
+
 def short_title(text, n=60) -> str:
     """text when it fits in n chars, else cut at the last space in the first n-1 chars (trailing spaces and punctuation
-    stripped) plus "…"; with no such space, the first n-1 chars plus "…". Never longer than n."""
+    stripped) plus "…"; with no such space, the first n-1 chars plus "…". Never longer than n. The phone tag is left off."""
+    text = PHONE_MARK_RE.sub("", text)
     if len(text) <= n:
         return text
     head = text[:n - 1]

@@ -756,7 +756,12 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             item = next((d for d in dupes if d["kind"] == "backlog" and d.get("id") and not d.get("job")), None)
             if job is None and item and approval is None:  # open and not started: his words join it
                 path = f"/api/p/{p(project)}/backlog"
-                ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": item["id"], "text": tagged(f"{item['text']} Also: {a['text']}")}))
+                lead = kind
+                if re.search(r"\bKind: \S", item["text"]) or item["text"].startswith("Lane: task."):
+                    lead = ""
+                elif lead and item["text"].startswith(KNOWLEDGE_SAVE):
+                    lead = KNOWLEDGE_LEAD  # an older note stays a note, so open_note_item still finds it
+                ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": item["id"], "text": tagged(f"{lead}{item['text']} Also: {a['text']}")}))
                 out = {"added": True, "id": item["id"], "merged": "into the open backlog item, not started yet",
                        "say": f"Added to backlog item {item['id']}, which has not started."}
                 self_record(project, words_now, out["id"], file, day)
@@ -922,7 +927,9 @@ def words(s):
 
 def matches(query, text):
     """True when most of the query's words are in text: every word for 1-2 words, all but one for more."""
-    q, t = words(query), words(text)
+    import board  # beside this file
+    # the phone tag's words are on every phone-filed item, so they match nothing
+    q, t = (words(board.PHONE_MARK_RE.sub("", str(s or "")).replace("(via phone chat)", "")) for s in (query, text))
     return bool(q) and len(q & t) >= (len(q) if len(q) <= 2 else len(q) - 1)
 
 
