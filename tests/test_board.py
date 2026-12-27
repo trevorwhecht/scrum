@@ -24539,6 +24539,71 @@ class ForLaterSendsTest(unittest.TestCase):
         self.assertEqual(self.record(jid)["recorded"], 1)
         self.assertEqual(self.approval(jid)["sends"], [{"recipient": "Mayela", "message": "Second ask."}])
 
+    def test_approve_sends_records_nothing(self):
+        def parked(write=True):
+            jid = self.job()
+            if write:
+                self.pending(jid)
+            self.ask(jid)
+            return jid
+
+        def log(jid, **entry):
+            with board.locked_board(self.root):
+                board.questions_log(self.root, {"job": jid, **entry})
+
+        def lane_changed():
+            jid = parked()
+            data = json.loads((self.root / "board.json").read_text())
+            next(j for j in data["jobs"] if j["id"] == jid)["lane"] = "standard"
+            (self.root / "board.json").write_text(json.dumps(data))
+            return jid
+
+        def header_gone():
+            jid = parked()
+            (self.root / "jobs" / jid / "feature.md").write_text("New year texts\n\n## Request\nSend them.\n")
+            return jid
+
+        def never_asked():
+            jid = self.job()
+            self.pending(jid)
+            return jid
+
+        def asked_again_without_sends():
+            jid = parked()
+            (self.root / "jobs" / jid / "pending-send.json").unlink()
+            self.ask(jid)
+            return jid
+
+        def no_approve_option():
+            jid = parked()
+            log(jid, options=[{"key": "a", "command": f"resume {jid}"}], sends=self.SENDS)
+            return jid
+
+        def picked(**entry):
+            jid = parked()
+            log(jid, pick="Approve", **entry)
+            return jid
+
+        cases = {"lane not task": lane_changed, "no For later line": header_gone, "never asked": never_asked,
+                 "latest ask has no sends": asked_again_without_sends, "latest ask has no approve": no_approve_option,
+                 "picked by auto-answer": lambda: picked(by="auto-answer"), "auto pick": lambda: picked(auto=True)}
+        old = '{"sends": [{"recipient": "Old", "message": "Old words."}]}'
+        for why, make in cases.items():
+            with self.subTest(why):
+                jid = make()
+                (self.root / "jobs" / jid / "approval.json").write_text(old)
+                out = self.record(jid)
+                self.assertEqual(out["recorded"], 0)
+                self.assertTrue(out["reason"].strip())
+                self.assertEqual((self.root / "jobs" / jid / "approval.json").read_text(), old)
+        for jid in ("..", "no good", "999-unknown"):
+            with self.subTest(jid=jid):
+                self.assertEqual(self.record(jid)["recorded"], 0)
+                self.assertFalse((self.root / "jobs" / jid / "approval.json").exists())
+        jid = picked(by="auto-answer")  # an auto pick on an older ask does not spoil the next ask
+        self.ask(jid)
+        self.assertEqual(self.record(jid)["recorded"], 2)
+
 
 class ApprovalAuditTest(unittest.TestCase):
     """Job 3130: approval-audit checks every filed send approval against its Message Helper draft."""

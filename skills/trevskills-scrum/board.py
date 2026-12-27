@@ -13214,12 +13214,28 @@ def _same_words(text):
 def cmd_approve_sends(root, job_id) -> dict:
     """Write approval.json from the sends on the job's latest ask with options (the pending_sends snapshot), for the
     approve of a For later task job (job 3143). Records nothing when that ask is not Trevor's to approve."""
-    with locked_board(root):
-        ask = None
+    def nothing(why):
+        return {"recorded": 0, "reason": why}
+
+    with locked_board(root) as board:
+        job = next((j for j in board["jobs"] if j["id"] == job_id), None)
+        if job is None:
+            return nothing(f"no job {job_id!r} on the board")
+        ask, auto_picked = None, False
         for q in _json_lines(Path(root) / "questions.log"):
-            if q.get("job") == job_id and q.get("options"):
-                ask = q
-        sends = ask["sends"]
+            if q.get("job") != job_id:
+                continue
+            if q.get("options"):
+                ask, auto_picked = q, False
+            elif "pick" in q and (q.get("by") == "auto-answer" or q.get("auto") is True):
+                auto_picked = True
+        if ask is None or not awaits_send_approval(root, job, ask["options"]):
+            return nothing("the job's latest question is not a For later task job's approval")
+        sends = ask.get("sends")
+        if not valid_sends(sends):
+            return nothing("the job's latest question holds no sends")
+        if auto_picked:
+            return nothing("the approval was picked automatically, not by Trevor")
         _write_json(Path(root) / "jobs" / job_id / APPROVAL_FILE,
                     {"sends": sends, "approved_by": "trevor", "at": now()})
     return {"recorded": len(sends), "reason": "recorded the sends the job asked about"}
