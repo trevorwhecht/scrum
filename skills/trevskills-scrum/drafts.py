@@ -1,5 +1,7 @@
 """Message Helper drafts that wait for Trevor's OK (job 3104): a task lane job on the messageManager board stopped at
-needs-human with a jobs/<id>/draft*.md file. serve.py texts each one to him; the phone connector reads them out."""
+needs-human with a jobs/<id>/draft*.md file. serve.py texts each one to him; the phone connector reads them out.
+
+    python3 drafts.py check    exit 0 once a draft was texted and none waits untexted, else 75. Reads only."""
 import json, os, re, sys  # noqa: E401
 from pathlib import Path
 
@@ -97,3 +99,27 @@ def message_parts(item: dict, limit: int = LIMIT) -> list[str]:
     k = len(chunks)
     return [f"{title}, part {i} of {k})\n{top if i == 1 else ''}{chunk}{APPROVE_LINE if i == k else ''}"
             for i, chunk in enumerate(chunks, 1)]
+
+
+def main(argv=None) -> int:
+    if (sys.argv[1:] if argv is None else argv) != ["check"]:
+        print("usage: drafts.py check", file=sys.stderr)
+        return 2
+    try:
+        root = project_root()
+        if root is None:
+            print(f"no {PROJECT_NAME} project")
+            return 75
+        told = [e for p in (root / "jobs").glob(f"*/{TOLD_FILE}") for e in read_told(p).values()
+                if isinstance(e.get("told"), str)]
+        untold = [d for d in waiting(root)
+                  if read_told(root / "jobs" / d["job_id"] / TOLD_FILE).get(d["file"], {}).get("told") != d["text"]]
+    except (Exception, SystemExit) as e:
+        print(f"drafts: {e}", file=sys.stderr)
+        return 75
+    print(f"{len(told)} texted, {len(untold)} waiting untexted")
+    return 0 if told and not untold else 75
+
+
+if __name__ == "__main__":
+    sys.exit(main())

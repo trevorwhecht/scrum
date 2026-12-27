@@ -1,5 +1,5 @@
 """drafts.py: which Message Helper drafts wait for Trevor's OK, and the texts that carry them."""
-import json, os, sys, tempfile, unittest, unittest.mock  # noqa: E401
+import io, json, os, sys, tempfile, unittest, unittest.mock  # noqa: E401
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"))
@@ -80,6 +80,35 @@ class PartsTest(Base):
         body[0] = body[0][len(top):]
         body[-1] = body[-1][:-len(end)]
         self.assertEqual("".join(body), text)
+
+
+class CheckTest(Base):
+    def run_check(self, root):
+        registry = self.tmp / "projects.json"
+        registry.write_text(json.dumps([str(root.parent)]))
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(registry)}), \
+                unittest.mock.patch("sys.stdout", new=io.StringIO()), unittest.mock.patch("sys.stderr", new=io.StringIO()):
+            return drafts.main(["check"])
+
+    def test_check_exit_codes(self):
+        root = make_root(self.tmp, [task_job(1)], {"101-job/draft-1.md": DRAFT})
+        told = root / "jobs" / "101-job" / "draft-told.json"
+        self.assertEqual(self.run_check(root), 75, "nothing texted")
+        self.assertFalse(told.exists(), "check only reads")
+        told.write_text(json.dumps({"draft-1.md": {"told": None, "partial": DRAFT, "sent": 1}}))
+        self.assertEqual(self.run_check(root), 75, "part way")
+        told.write_text(json.dumps({"draft-1.md": {"told": DRAFT}}))
+        self.assertEqual(self.run_check(root), 0)
+        (root / "board.json").write_text(json.dumps({"jobs": [task_job(1, stage="done")]}))
+        self.assertEqual(self.run_check(root), 0, "a texted draft of a finished job still counts")
+        (root / "board.json").write_text(json.dumps({"jobs": [task_job(1), task_job(2)]}))
+        (root / "jobs" / "102-job").mkdir()
+        (root / "jobs" / "102-job" / "draft-1.md").write_text("To: a@b.co\n\nnew\n")
+        self.assertEqual(self.run_check(root), 75, "one waiting draft untexted")
+        (root / "board.json").write_text("{not json")
+        self.assertEqual(self.run_check(root), 75)
+        other = make_root(self.tmp, [], project="billmeez")
+        self.assertEqual(self.run_check(other), 75, "no messageManager project")
 
 
 if __name__ == "__main__":
