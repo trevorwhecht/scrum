@@ -4542,6 +4542,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
     "stop at needs-human" (not right after "never" or "not"): no stops_per_job hit.
     An ask repeating the job's previous stopTitle and question with no pick between adds no second stops_per_job hit.
     A macOS permission ask (MAC_PERMISSION), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
+    A message job's send approval (message_send_ask) is no waiting_on_job_stops, resume_abort_stops or unreadable_asks hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
     root = Path(root)
@@ -4631,6 +4632,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
         if not planned and i not in repeats and not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
+        if message_send_ask(root, {**board.get(job, {}), "id": job}, q.get("stopTitle"), q.get("options")):
+            continue  # job 3109: Trevor's send approval holds the draft's own words and offers only resume and abort
         if HEALTH_WAITING_RE.search(str(q.get("reason") or q.get("question") or "")):
             hits["waiting_on_job_stops"].append(job)
         if kind not in (None, "ask"):
@@ -9265,6 +9268,8 @@ def resume_first(jobs: list[dict], root=None) -> int:
 # Trevor 2026-12-19: OWA as backup runs scrum to 97% 7d too ("we should allow to get to 97%"; main spent, owa held at 90).
 # Trevor 2026-12-21: main as backup too, so 90-97% runs in BAND_PCT's limp mode instead of parking ("we should be in
 # limp mode where they are just not running on highest effort"; owa used up, main parked at 92%).
+# Message jobs (message_job, job 3109) are the exception to every reserve and to HARD_STOP_PCT: message_account runs
+# one on any account without a fresh window at 100%.
 ACCOUNTS = (("main", "~/.claude", (None, 97)), ("owa", "~/.claude-owa", (None, 97)))
 # (5h, 7d) used % at which an account is held while it is primary_account; an unlisted account has no primary cap.
 # Trevor 2026-11-18 (job 1208): OWA as primary hands new work to main at 97% 7d, keeping room for messageManager and his chats.
@@ -10071,6 +10076,36 @@ def seven_day_reset(account):
     """The account's seven_day resets_at as an int string, "" when usage.json has none."""
     at = (seven_day_window(account) or {}).get("resets_at")
     return str(int(at)) if is_num(at) else ""
+
+
+def message_account(now):
+    """(account, None) for a message job (job 3109): any account without a fresh window at 100% and a reset ahead, past
+    every reserve, HARD_STOP_PCT and pace; one with no limit_until marker first, then pick_account's choice, then
+    ACCOUNTS order. Else (None, a plain reason naming every account and when it is back). A missing or stale reading
+    counts as under 100%."""
+    names = [a.name for a in accounts()]
+    free, used = [], []
+    for name in names:
+        usage = read_usage(name) or {}
+        limits, at = usage.get("rate_limits"), usage.get("written_at")
+        full = []
+        if isinstance(limits, dict) and is_num(at) and now - at <= USAGE_STALE_SECS:
+            for key, label in WINDOWS:
+                w = limits.get(key)
+                if not (isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at"))):
+                    continue
+                end = effective_reset(name, w["resets_at"], now) if key == "seven_day" else w["resets_at"]
+                if w["used_percentage"] >= 100 and end > now:
+                    full.append((end, "weekly" if key == "seven_day" else "5-hour"))
+        if full:
+            end, window = max(full)
+            used.append(f"{name} {window} until {datetime.fromtimestamp(end):%a %-I:%M %p}")
+        else:
+            free.append(name)
+    if not free:
+        return None, f"both Claude accounts are used up: {', '.join(used)}"
+    best = pick_account(now)[0]
+    return min(free, key=lambda n: (limited_until(n, now) is not None, n != best)), None
 
 
 def fallback_account(now, recorded):
@@ -11107,6 +11142,25 @@ def job_lane(root, job: dict):
         d = Path(root) / "jobs" / str(job["id"])
         lane = header_value(d / "feature.md", "Lane", LANES) or header_value(d / "spec.md", "Lane", LANES)
     return legacy_lane(lane)
+
+
+MESSAGE_REPO = "messagemanager"  # job 3109: this repo folder's task jobs are message jobs (any letter case)
+
+
+def message_job(root, job: dict) -> bool:
+    """A Lilguy lane job of the MESSAGE_REPO repo (job 3109): it runs on any account under 100%, in a lean session, and
+    Trevor is texted when it can't run."""
+    return Path(root).resolve().parent.name.lower() == MESSAGE_REPO and job_lane(root, job) == "task"
+
+
+def message_send_ask(root, job: dict, title, options) -> bool:
+    """True when an ask is a message job's send approval (job 3109): titled BUILDER_BLOCKED, with an option labelled
+    "Send these words" that runs `resume <its id>`. Its question quotes the whole draft, so no word limit, path check or
+    failure-text match applies to it, and only Trevor may pick it."""
+    if title != "BUILDER_BLOCKED" or not isinstance(job, dict) or not job.get("id"):
+        return False
+    return any(isinstance(o, dict) and o.get("label") == "Send these words" and o.get("command") == f"resume {job['id']}"
+               for o in options or []) and message_job(root, job)
 
 
 def now_task(root, job: dict, manual: bool = False) -> bool:
@@ -12580,11 +12634,12 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             if not any(t[0] for t in tries) and not serve.preview_files(r, after):
                 raise SystemExit("EDIT_APPROVE needs something to open: " + "; ".join(t[2] for t in tries)
                                  + "; and preview.md lists no valid picture. Write view.md or preview.md first, then ask again")
+        send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too
         # job 2063: unless the question itself says the failure is on main or not from load
         loaded = title == "CHECKS_FAILING" and job["stage"] in WATCHED and job["stage"] not in ("merging", "deploying") \
             and not NOT_LOAD_RE.search(question) and checks_load(job)
-        if job["stage"] in WATCHED and (_load_ask(question, title) or loaded):  # the machine, not the bug: wait, no unblocker
+        if not send_ask and job["stage"] in WATCHED and (_load_ask(question, title) or loaded):  # the machine, not the bug: wait, no unblocker
             if job.get("loadParked"):  # Trevor picked Carry on after a park: start the counts over, stall until load drops
                 for k in ("loadWaits", "loadSolo", "loadParked"):
                     job.pop(k, None)
@@ -12636,8 +12691,9 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
         # a session that did not load the scrum agent types is a session fault: stalled in its stage, so
         # auto_resume retries it; not a human stop, so no question and no sound. A GitHub billing CI refusal stalls
         # the same way: its answer is always Try again, which auto_resume gives
-        billing = was in WATCHED and CI_BILLING_RE.search(question)
-        if billing or (was in WATCHED and AGENT_TYPES_RE.search(question)):
+        failure = was in WATCHED and not send_ask
+        billing = failure and CI_BILLING_RE.search(question)
+        if billing or (failure and AGENT_TYPES_RE.search(question)):
             reason = f"{STALL}{CI_BILLING_WAIT if billing else question}"
             hit = [job]
             if billing:  # one refusal parks every job waiting on CI, and alerts Trevor once (the first time only)
@@ -16448,15 +16504,22 @@ def simple_prompt(root, job) -> str:
 
 
 def task_prompt(root, job_id) -> str:
-    """Job 2976: the slim prompt a Lilguy lane (lane task) job's `start` runs: lanes/task.md only, never SKILL.md."""
+    """Job 2976: the slim prompt a Lilguy lane (lane task) job's `start` runs: lanes/task.md only, never SKILL.md. A
+    message job's session (job 3109) has no CLAUDE.md, rules, memory, Skill or Agent, so its prompt says what to read."""
     lane = LANE_DIR / "task.md"
     root = os.path.abspath(root)
     defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
             f"B() {{ python3 {shlex.quote(str(Path(__file__).resolve()))} --dir \"$F\" \"$@\"; }}")
+    never, lean = "read SKILL.md", ""
+    if message_job(root, {"id": job_id, "lane": "task"}):
+        never = "read the trevskills-scrum SKILL.md"
+        lean = (" The Skill and Agent tools are off and no CLAUDE.md, rules or memory are loaded: when the task names a "
+                "skill, read its SKILL.md by path (under $REPO/.claude/skills or ~/.claude/skills), and read "
+                "$REPO/CLAUDE.md first when the task is not a single text, email or DM.")
     return (f"Lilguy lane session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never "
-            f"read SKILL.md. Every Bash call that runs B starts with `{defs}; `. First run `cat {shlex.quote(str(lane))}`, "
+            f"{never}. Every Bash call that runs B starts with `{defs}; `. First run `cat {shlex.quote(str(lane))}`, "
             f"then follow the Lilguy lane in it for job {job_id} (the job is already claimed and its feature.md written: "
-            f"begin at its step 1), reading no other lane or SKILL file except as that lane says.")
+            f"begin at its step 1), reading no other lane or SKILL file except as that lane says.{lean}")
 
 
 def main(argv=None):
@@ -16701,15 +16764,19 @@ def main(argv=None):
     elif a.cmd == "raise-red":
         cmd_raise_red(a.dir, a.id)
     elif a.cmd == "ask":
-        if unreadable_question(a.question):
+        options = [{"label": label.strip(), "command": command.strip()} for label, _, command in
+                   (o.partition("=") for o in (a.a, a.b, a.c) if o is not None)]
+        asker = next((j for j in read_board(a.dir)["jobs"] if j["id"] == a.id), None)
+        send_ask = message_send_ask(a.dir, asker, a.title, options)
+        if unreadable_question(a.question) and not send_ask:
             raise SystemExit("ask refused: keep the question to 40 words or fewer, with no file path or "
                              "\"rule N\"; move the detail into stop.md and ask again.")
-        commands = [o.partition("=")[2].strip() for o in (a.a, a.b, a.c) if o is not None]
+        commands = [o["command"] for o in options]
         q = a.question.strip()  # cmd_ask stores it stripped
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
             or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) or q.startswith(MAC_PERMISSION) \
-            or a.title in RESUME_ANSWER_TITLES
+            or a.title in RESUME_ANSWER_TITLES or send_ask
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')
@@ -17391,6 +17458,8 @@ def edit_mcp_config(root: Path, kind: str) -> Path | None:
 # Job 1469: tools no scrum session uses (headless ScheduleWakeup dies with the process; scrum runs no Workflow, review
 # findings go to files). Dropping their schemas cuts ~5k tokens from every turn's re-read, measured with `claude -p`.
 UNUSED_TOOLS = ("ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents")
+# Job 3109: a message job's lean session also drops these (and CLAUDE.md, rules and memory): a text costs little to send.
+MESSAGE_UNUSED_TOOLS = ("Agent", "Skill")
 
 
 def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags=("--permission-mode", "acceptEdits"),
@@ -17406,7 +17475,10 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     (the recorded account on a tie), else the first (Trevor's Play and Resume are never refused on usage). Any account but the first runs with
     CLAUDE_CONFIG_DIR=<its dir>; the first runs with CLAUDE_CONFIG_DIR removed. The session runs at `nice` (SESSION_NICE;
     the UI sweep passes 19). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
-    whose job_lane is not simple runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS. With `hot_hold` (the `B spawn` CLI passes
+    whose job_lane is not simple or task, and every message job (message_job), runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1
+    and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS (a message job also
+    MESSAGE_UNUSED_TOOLS). A message job runs on message_account's account whatever `account` says, past every reserve
+    and hard_stop; HardStop only when every account is used up. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
     reason (with `now_task`, serve.spawn's now task, no CPU load reason): queue_start queues it (job 3172: the heavy cap
     never holds a spec start, heavy_cap_reason gives None at stage spec; it holds the build, see heavy_park),
@@ -17445,6 +17517,11 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         why = f"job {job_id} queued, not started on this Mac: {why}; {then}"
         note_queue_gate(root, job_id, "hot_mac", reason=why)  # job 1780
         raise HeldStart(why)
+    messages = bool(job) and message_job(root, job)
+    if messages:  # job 3109: past every reserve and the hard stop; only a used-up account holds it
+        account, why = message_account(time.time())
+        if account is None:
+            raise HardStop(f"job {job_id} not started: {why}")
     if account is None:
         recorded = job.get("account")
         if recorded and str(job.get("reset") or "").isdigit() and time.time() >= int(job["reset"]):
@@ -17452,13 +17529,13 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         # job 1184: never prefer the recorded account, so a restart takes the primary whenever it has room
         account = pick_account(time.time())[0] or fallback_account(time.time(), recorded)
     acc = next((a for a in accs if a.name == account), accs[0])  # an unlisted account (its dir gone) runs on the first
-    if why := hard_stop(acc.name, time.time()):
+    if not messages and (why := hard_stop(acc.name, time.time())):
         raise HardStop(f"job {job_id} not started: {why}")
     env = dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1",  # board.py plays scrum's sounds
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
     account_env(acc, env)
     env["SCRUM_SPAWN"] = "1"  # job 1261: simple-fit tells a spawn session from Trevor's interactive one
-    if job_lane(root, job) in ("simple", "task"):  # its orchestrator writes the code (a task session runs skills by the global rules), so it keeps CLAUDE.md and the rules
+    if job_lane(root, job) in ("simple", "task") and not messages:  # its orchestrator writes the code (a task session runs skills by the global rules), so it keeps CLAUDE.md and the rules
         env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)  # a Run-all parent's own setting is inherited otherwise
         env.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None)  # job 1481: so is its memory setting (a spawned session sets it)
     else:  # job 1253: every other orchestrator writes no code; CLAUDE.md, rules and AGENTS.md cost ~30k tokens a start
@@ -17479,7 +17556,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
             *(() if "--strict-mcp-config" in flags else ("--strict-mcp-config",)),  # job 1253: no MCP server loads
             *(("--mcp-config", str(mcp)) if mcp else ()),
             *(() if "--settings" in flags else ("--settings", spawn_settings(acc.dir, root.parent, "medium" if band else None))),
-            *(() if {"--disallowedTools", "--disallowed-tools"} & set(flags) else ("--disallowedTools", *UNUSED_TOOLS))]  # job 1469
+            *(() if {"--disallowedTools", "--disallowed-tools"} & set(flags)
+              else ("--disallowedTools", *UNUSED_TOOLS, *(MESSAGE_UNUSED_TOOLS if messages else ())))]  # job 1469
     try:
         with open(log, "w") as fh:
             proc = subprocess.Popen(argv, cwd=root.parent,
