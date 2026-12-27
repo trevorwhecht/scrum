@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """defect_photo.py on a fixture chat database: it saves the photo Trevor texted to himself, or says nothing was saved."""
-import os, sqlite3, sys, tempfile, unittest, unittest.mock  # noqa: E401
+import os, shutil, sqlite3, sys, tempfile, unittest, unittest.mock  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -87,6 +87,60 @@ class DefectPhotoTest(unittest.TestCase):
         with unittest.mock.patch.object(defect_photo.time, "time", return_value=summer):
             self.text([self.source("july.jpg", JPEG + b"july")], minutes_ago=(NOW - summer) / 60)
             self.assertIn("_2026-07-01-1300.jpg", self.save()[0])
+
+    # criterion 2
+    def refused(self, *words, **more):
+        with self.assertRaises(defect_photo.DefectPhotoError) as caught:
+            self.save(**more)
+        for word in ("Nothing was saved", *words):
+            self.assertIn(word, str(caught.exception))
+
+    def test_refuses_without_a_recent_self_photo(self):
+        self.refused("text it to yourself")
+        self.text([self.source("old.jpg", JPEG)], minutes_ago=61)
+        self.text([self.source("other.jpg", JPEG)], guid="iMessage;-;+15555550999")
+        self.refused("text it to yourself")
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_NOTIFY_TO": ""}), \
+                unittest.mock.patch.object(Path, "home", return_value=self.tmp):
+            self.refused("notify-to")
+        self.assertEqual(self.saved_files(), [])
+
+    def test_missing_or_failed_copy_saves_nothing(self):
+        self.text([self.source("earlier.jpg", JPEG + b"previous shirt")], minutes_ago=20)
+        self.text([self.source("here.jpg", JPEG + b"here"), self.tmp / "not-downloaded.jpg"])
+        self.refused("not on the Mac yet")
+        self.text([None], minutes_ago=4)
+        self.refused("not on the Mac yet")
+        self.text([self.source("empty.jpg", b"")], minutes_ago=3)
+        self.refused("not on the Mac yet")
+        self.assertEqual(self.saved_files(), [])
+
+        self.text([self.source("a.jpg", JPEG + b"a"), self.source("b.jpg", JPEG + b"b")], minutes_ago=2)
+        real_copy = shutil.copyfile
+        copies = []
+
+        def disk_fills(source, target):
+            copies.append(source)
+            if len(copies) == 2:
+                Path(target).write_bytes(b"half")
+                raise OSError(28, "No space left on device")
+            return real_copy(source, target)
+
+        with unittest.mock.patch.object(defect_photo.shutil, "copyfile", disk_fills):
+            self.refused("No space left")
+        self.assertEqual(self.saved_files(), [])
+
+        with unittest.mock.patch.object(defect_photo.shutil, "copyfile",
+                                        lambda source, target: Path(target).write_bytes(b"short")):
+            self.refused("copy failed")
+        self.assertEqual(self.saved_files(), [])
+
+    def test_unreadable_chat_db_says_full_disk_access(self):
+        self.db.write_bytes(b"not a database, " * 100)
+        self.refused("Full Disk Access")
+        self.db.unlink()
+        self.refused("Full Disk Access")
+        self.assertFalse(self.db.exists())
 
 
 if __name__ == "__main__":
