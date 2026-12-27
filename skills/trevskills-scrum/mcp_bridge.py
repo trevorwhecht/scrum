@@ -86,6 +86,9 @@ front or opens the staff dashboard link through open-link, and reads the front t
 owa_orders lists One With Arts' live orders under the dashboard's column titles, all five or the one named, through
 open_order.orders_by_column: read from prod read-only, no older than open_order.DIGEST_REFRESH unless another read is
 running, with no price or contact detail.
+owa_top_customers, owa_schema and owa_query read One With Arts' prod database through owa_read.py (imported only
+when one is called): the top customers or businesses, the columns a query may read, and one checked SELECT run
+read-only as the claude_read role, which owa_read.py --setup makes and which no secret column is granted to.
 owa_order_discount sets a discount or credit on one One With Arts order through the app's POST
 /api/orders/agent/discount with AGENT_API_TOKEN from the checkout's .env.prod: without confirm it only previews; with
 confirm (the previewed totals, after Trevor's spoken yes) it saves, and a 409 previews the changed numbers again.
@@ -787,7 +790,7 @@ TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum
               "print_ink_label (an ink or a tub id, upstairs or downstairs) and tell him its answer: printed, waiting "
               "or the choices. Put an order on a Mac's screen with open_order (an order number or a customer name, on "
               "the main or shop Mac) and read him its answer as it is. For his live orders in a dashboard column "
-              "(Print Ready and the rest), with due dates, pieces, garments and prints, call owa_orders. botwork_needs says what waits in Chang's, "
+              "(Print Ready and the rest), with due dates, pieces, garments and prints, call owa_orders. For his best customers or businesses call owa_top_customers; for any other question about One With Arts' data call owa_schema, then owa_query with one SELECT. botwork_needs says what waits in Chang's, "
               "Weslee's or Korbin's Needs you lane. Search the local notes with notes_search before answering about "
               "Trevor's work, and read one with notes_read; notes_list lists a folder under ~/Developer, and "
               "notes_read reads any text file there. When he teaches a fact, save it with memory_save, or as a "
@@ -1180,6 +1183,26 @@ def t_owa_orders(a):
         return open_order.orders_by_column(a.get("column"))
     except open_order.OrderError as e:
         raise ToolError(str(e)) from None
+
+
+def _owa_read(function, *args):
+    import owa_read  # beside this file, so on sys.path when the connector runs as a script
+    try:
+        return getattr(owa_read, function)(*args)
+    except owa_read.OwaReadError as e:
+        raise ToolError(str(e)) from None
+
+
+def t_owa_top_customers(a):
+    return _owa_read("top_customers", a)
+
+
+def t_owa_schema(a):
+    return _owa_read("schema", a.get("table"))
+
+
+def t_owa_query(a):
+    return _owa_read("query", a.get("sql"))
 
 
 OWA_URL = "https://onewitharts.vercel.app"
@@ -2037,6 +2060,30 @@ TOOLS = {
                    "Read from prod read-only; the answer says when it was read. No prices or contact details.",
                    {"column": {"type": "string", "description": "One column title, e.g. Print Ready; omit for all five"}},
                    [], RO),
+    "owa_top_customers": (t_owa_top_customers, "One With Arts' top customers or businesses by money or by orders, from "
+                          "orders in production, ready or completed. Each row: name, company, order count, total before "
+                          "sales tax, last order day, difficulty 1 to 10 (10 is hardest; trend up is getting harder), and "
+                          "any opt-out from texts or marketing email. Read-only from prod; no phone or email address.",
+                          {"group_by": {"type": "string", "enum": ["customer", "business"],
+                                        "description": "Default customer"},
+                           "sort": {"type": "string", "enum": ["total", "orders"], "description": "Default total"},
+                           "from": {"type": "string", "description": "First Pacific day orders were made, YYYY-MM-DD"},
+                           "to": {"type": "string", "description": "Last Pacific day, included, YYYY-MM-DD"},
+                           "min_order_total": {"type": "number", "description": "Leave out orders under this many dollars"},
+                           "min_order_pieces": {"type": "integer", "description": "Leave out orders under this many pieces"},
+                           "max_difficulty": {"type": "integer", "description": "1 to 10: leave out harder customers; "
+                                                                                "unrated ones stay"},
+                           "limit": {"type": "integer", "description": "1 to 200, default 25; ties with the last row "
+                                                                       "are added"}}, [], RO),
+    "owa_schema": (t_owa_schema, "The One With Arts tables and columns owa_query may read, with types and the order "
+                   "state ids. Call it before owa_query. Password, token and other secret columns are not readable.",
+                   {"table": {"type": "string", "description": "One table's name, e.g. Order; omit for all"}}, [], RO),
+    "owa_query": (t_owa_query, "Answer any other question about One With Arts' data with SQL, read-only from prod. One "
+                  "SELECT (or WITH ... SELECT) in PostgreSQL, no comments. Quote mixed-case names such as \"User\", "
+                  "and give each output column a distinct name. When rows are customers, also select the difficulty "
+                  "columns (User.difficultyScore, User.difficultyTrend, and Lead.difficultyScore, Lead.difficultyTrend, "
+                  "Lead.difficultyEdited, linked by Lead.userId). Times are UTC. At most 200 rows come back.",
+                  {"sql": {"type": "string", "description": "The SELECT, at most 5,000 characters"}}, ["sql"], RO),
     "owa_order_discount": (t_owa_order_discount, "Set a discount or credit on a One With Arts order. Call it without "
                            "confirm first: it saves nothing and returns the order, customer, note, and discount, total "
                            "and balance before and after. Read Trevor all of them. Call again with confirm only after "
