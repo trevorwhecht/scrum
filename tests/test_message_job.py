@@ -302,6 +302,19 @@ class MessageJobTextTest(MessageJobBase):
                 self.assertIn("has not run: " + words + ". It stays queued", self.sent[0])
         self.assertEqual(self.launches, [])
 
+    def test_no_text_for_a_reinstall_or_now_task_wait(self):
+        cases = (("reinstalling", lambda: mock.patch.object(serve, "reinstall_async", return_value="wait"), False),
+                 ("now_task", lambda: mock.patch.object(serve, "now_task_holder", return_value="messageManager/9"), True))
+        for name, patch, manual in cases:
+            with self.subTest(name=name):
+                root, job_id = self.job(title="Text " + name)
+                self.edit(root, job_id, stage="spec", started_by="hand")
+                with patch():
+                    self.assertIsNone(self.spawn(root, job_id, manual=manual))
+                    self.settle()
+                self.assertEqual(self.sent, [])
+        self.assertEqual(self.launches, [])
+
     def test_told_when_claude_is_missing(self):
         root, job_id = self.job()
         self.claude_missing = True
