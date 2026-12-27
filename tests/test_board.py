@@ -24485,6 +24485,31 @@ class ForLaterSendsTest(unittest.TestCase):
                 self.ask(jid, option and option.format(jid))
                 self.assertNotIn("sends", self.lines(jid)[-1])
 
+    def test_ask_refuses_malformed_pending_sends(self):
+        good = {"recipient": "Nick Poma", "message": "Hi."}
+        cases = {"not JSON": b"{nope", "not UTF-8": b"\xff\xfe[", "an object": json.dumps(good).encode(),
+                 "a string": b'"hi"', "empty list": b"[]", "entry not an object": b'["hi"]',
+                 "no recipient": b'[{"message": "Hi."}]', "blank recipient": b'[{"recipient": " ", "message": "Hi."}]',
+                 "no message": b'[{"recipient": "Nick Poma"}]', "blank message": b'[{"recipient": "Nick Poma", "message": ""}]',
+                 "message not a string": b'[{"recipient": "Nick Poma", "message": 3}]',
+                 "one bad entry after a good one": json.dumps([good, {"recipient": "Callie"}]).encode(),
+                 "unreadable": None}
+        jid = self.job()
+        before = (self.root / "board.json").read_text()
+        for why, raw in cases.items():
+            with self.subTest(why):
+                path = self.root / "jobs" / jid / "pending-send.json"
+                if raw is None:
+                    path.unlink()
+                    path.mkdir()
+                else:
+                    self.pending(jid, raw=raw)
+                with self.assertRaises(SystemExit) as caught:
+                    self.ask(jid)
+                self.assertIn("pending-send.json", str(caught.exception))
+                self.assertEqual((self.root / "board.json").read_text(), before)
+                self.assertEqual(self.lines(jid), [])
+
 
 class ApprovalAuditTest(unittest.TestCase):
     """Job 3130: approval-audit checks every filed send approval against its Message Helper draft."""
