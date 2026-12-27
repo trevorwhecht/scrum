@@ -876,6 +876,36 @@ def notify_to():
     return f.read_text().strip() if f.is_file() else ""
 
 
+def _waiting_drafts():
+    """drafts.waiting on the messageManager board, [] with no such project; raises when it can't be read."""
+    import drafts  # beside this file
+    root = drafts.project_root()
+    return drafts.waiting(root) if root else []
+
+
+def t_drafts(a):
+    import drafts  # beside this file
+    try:
+        items = _waiting_drafts()
+    except (Exception, SystemExit) as e:
+        raise ToolError(f"the drafts can't be read: {e}")
+    return [{"project": drafts.PROJECT_NAME, **{k: d[k] for k in ("job_id", "to", "channel", "text")}}
+            for d in items] or "No draft is waiting."
+
+
+def draft_notice() -> str:
+    """Job 3104: the line a reply carries while a Message Helper draft waits, one per draft; "" with none, or when they
+    can't be read (logged), so a reply never fails over it."""
+    try:
+        import drafts  # beside this file
+        return "\n".join(f"A message draft is waiting for Trevor's OK (job {drafts.number(d['job_id'])}, to {d['to']}, "
+                         f"{d['channel']}). Read it to him now with read action scrum_drafts, once per call."
+                         for d in _waiting_drafts())
+    except (Exception, SystemExit) as e:
+        print(f"drafts: can't read the waiting drafts: {e}", file=sys.stderr, flush=True)
+        return ""
+
+
 def t_text(a):
     msg = (a.get("message") or "").strip()
     if not msg:
@@ -1558,6 +1588,8 @@ TOOLS = {
     "scrum_waiting": (t_waiting, "Jobs stopped at needs-human, waiting on Trevor, with each one's question and "
                       "options. Omit project for every project."
                       " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT}, [], RO),
+    "scrum_drafts": (t_drafts, "Message drafts waiting for Trevor's OK, each with who it goes to, the channel and the "
+                     "full text. Read them to him word for word.", {}, [], RO),
     "scrum_board": (t_board, "A project's jobs (id, title, stage, reason, PR). Done and aborted jobs are left out "
                     "unless include_done."
                     " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
@@ -1986,9 +2018,12 @@ def _call_tool(name, args):
         with _INFLIGHT_LOCK:
             _INFLIGHT -= 1
     if isinstance(result, Blocks):
-        return {"content": list(result), "isError": False}
-    text = result if isinstance(result, str) else json.dumps(result, indent=1)
-    return {"content": [{"type": "text", "text": text}], "isError": False}
+        content = list(result)
+    else:
+        content = [{"type": "text", "text": result if isinstance(result, str) else json.dumps(result, indent=1)}]
+    if name != "scrum_drafts" and (notice := draft_notice()):
+        content.append({"type": "text", "text": notice})
+    return {"content": content, "isError": False}
 
 
 ACTIONS_LOG_MAX = 1_000_000  # bytes of mcp-actions.log before it moves to mcp-actions.log.1
