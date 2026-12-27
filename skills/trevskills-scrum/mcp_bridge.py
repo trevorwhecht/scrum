@@ -1446,6 +1446,15 @@ def t_scrum_messages(a):
     out = (r.stdout or "").strip()
     if r.returncode != 0:
         raise ToolError("message digest failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+    try:
+        digest = json.loads(out)
+    except ValueError:
+        digest = None
+    names = digest.get("unavailable") if isinstance(digest, dict) else None
+    if isinstance(names, list) and ("text" in names or "calls" in names):  # job 3109: say why, and what to switch on
+        why = ("Texts or calls could not be read because the connector has no Full Disk Access. Turn it on for "
+               f"{sys.executable} in System Settings, Privacy & Security, Full Disk Access, then restart the connector.")
+        return Blocks([{"type": "text", "text": out}, {"type": "text", "text": why}])
     return out or "{}"
 
 

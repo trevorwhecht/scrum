@@ -2390,6 +2390,30 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(tool["name"], "read")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
+    def test_scrum_messages_explains_unavailable(self):
+        """Job 3109: texts or calls in `unavailable` also get plain words: which setting, for which program."""
+        def reply(out, code=0):
+            class R:
+                returncode, stdout, stderr = code, out, ""
+            with unittest.mock.patch.object(mcp_bridge.subprocess, "run", return_value=R()), \
+                    unittest.mock.patch.object(mcp_bridge, "_find_uv", return_value="/x/uv"), \
+                    unittest.mock.patch.object(mcp_bridge, "draft_notice", return_value=""):
+                return self.call("scrum_messages", {})
+
+        for names in (["text"], ["calls"], ["gmail", "text", "calls"]):
+            out = json.dumps({"people": [], "unavailable": names})
+            r = reply(out)
+            self.assertFalse(r["isError"])
+            self.assertEqual(r["content"][0]["text"], out)
+            self.assertEqual(len(r["content"]), 2, names)
+            words = r["content"][1]["text"]
+            self.assertIn("the connector has no Full Disk Access", words)
+            self.assertIn("System Settings, Privacy & Security, Full Disk Access", words)
+            self.assertIn(sys.executable, words)
+        for out in ('{"people": [], "unavailable": ["gmail"]}', '{"people": [], "unavailable": []}',
+                    '{"people": []}', "not json text calls", '["text"]', '{"unavailable": "text"}'):
+            self.assertEqual(reply(out)["content"], [{"type": "text", "text": out}], out)
+
     def test_scrum_messages_runs_recent_activity_read_only(self):
         calls = []
 
