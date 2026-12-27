@@ -260,9 +260,51 @@ class BridgeTest(unittest.TestCase):
         def boom(_a):
             raise RuntimeError("x")
         with unittest.mock.patch.dict(mcp_bridge.TOOLS, {"boom_x": (boom, "d", {}, [], mcp_bridge.RO)}):
-            with self.assertRaises(RuntimeError):
-                mcp_bridge.call_tool("boom_x", {})
+            self.assertTrue(mcp_bridge.call_tool("boom_x", {})["isError"])
         self.assertEqual(mcp_bridge.inflight_count(), 0)
+
+    def test_tool_exception_is_error_result(self):
+        """Job 3109: an exception in a tool answers HTTP 200 with isError, naming no argument, path or secret."""
+        for error in (RuntimeError("SECRET /Users/x/key"), SystemExit("SECRET /Users/x/key"), AttributeError("SECRET")):
+            def boom(_a, error=error):
+                raise error
+            with unittest.mock.patch.dict(mcp_bridge.TOOLS, {"boom_x": (boom, "d", {}, [], mcp_bridge.RO)}):
+                code, reply = self.post({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                         "params": {"name": "boom_x", "arguments": {"note": "SECRET arg"}}})
+            self.assertEqual(code, 200)
+            self.assertEqual(reply["result"], {"content": [{"type": "text", "text": f"boom_x failed ({type(error).__name__})"}],
+                                               "isError": True})
+        code, reply = self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": ["boom_x"]})
+        self.assertEqual((code, reply["result"]["isError"]), (200, True))
+
+    def test_non_string_message_query(self):
+        """Job 3109: a message find or read with a query that is not text says so and runs nothing."""
+        with unittest.mock.patch.object(mcp_bridge, "_message_helper", return_value="RAN") as helper:
+            for name in ("scrum_message_find", "scrum_message_read"):
+                for query in (5, 2.5, True, ["Sam"], {"name": "Sam"}):
+                    r = self.call(name, {"query": query})
+                    self.assertEqual((r["isError"], r["content"][0]["text"]), (True, "query must be text"), (name, query))
+                    r = self.call("read", {"action": name, "params": {"query": query}})
+                    self.assertEqual((r["isError"], r["content"][0]["text"]), (True, "query must be text"), (name, query))
+            self.assertFalse(helper.called)
+            self.assertFalse(self.call("scrum_message_find", {"query": "560"})["isError"])
+
+    def test_tool_call_logged_without_args(self):
+        """Job 3109: each tools/call leaves one line with the action, the time taken and ok or error, never arguments."""
+        def boom(_a):
+            raise RuntimeError("SECRET body")
+
+        log = Path(tempfile.mkdtemp()) / "mcp-actions.log"
+        self.addCleanup(shutil.rmtree, log.parent, True)
+        tools = {"boom_x": (boom, "d", {}, [], mcp_bridge.RO), "fine_x": (lambda _a: "ok", "d", {}, [], mcp_bridge.RO)}
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_MCP_ACTIONS_LOG": str(log)}), \
+                unittest.mock.patch.dict(mcp_bridge.TOOLS, tools):
+            self.call("fine_x", {"note": "SECRET arg"})
+            self.call("boom_x", {"note": "SECRET arg"})
+        lines = [json.loads(ln) for ln in log.read_text().splitlines()]
+        self.assertEqual([(x["action"], x["outcome"]) for x in lines], [("fine_x", "ok"), ("boom_x", "error")])
+        self.assertTrue(all(isinstance(x["ms"], int) for x in lines))
+        self.assertNotIn("SECRET", log.read_text())
 
     def test_inflight_method_needs_secret(self):
         msg = {"jsonrpc": "2.0", "id": 1, "method": "scrum/inflight"}
@@ -3401,8 +3443,7 @@ class ActionLogTest(unittest.TestCase):
             mcp_bridge.call_tool("read", {"action": "scrum_board", "params": {"project": "A"}})  # ToolError
             mcp_bridge.call_tool("act", {"action": "scrum_add", "params": {"project": "A", "text": "t"}})
             mcp_bridge.call_tool("no_such_tool", {})
-            with self.assertRaises(RuntimeError):
-                mcp_bridge.call_tool("scrum_waiting", {})
+            self.assertTrue(mcp_bridge.call_tool("scrum_waiting", {})["isError"])
         self.assertEqual([l["outcome"] for l in self.lines()],
                          ["refused", "refused", "refused", "refused", "refused", "refused", "error"])
         self.assertEqual(self.lines()[-1]["chars"], 0)

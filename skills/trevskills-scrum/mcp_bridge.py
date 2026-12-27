@@ -108,7 +108,7 @@ any text) to mcp-actions.log beside projects.json ($SCRUM_MCP_ACTIONS_LOG moves 
 file moves to mcp-actions.log.1. board.write_phone reads it for the digest's phone.md.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, contextlib, fcntl, hashlib, hmac, http.client, json, os, plistlib, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, contextlib, fcntl, hashlib, hmac, http.client, json, os, plistlib, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2146,6 +2146,8 @@ def _as_type(name, v, spec):
 
 def _typed(action, args):
     """The open params object carries no types for the client, so the server holds each input to its type in TOOLS."""
+    if action in ("scrum_message_find", "scrum_message_read") and not isinstance(args.get("query", ""), (str, type(None))):
+        raise ToolError("query must be text")  # job 3109: a name is never a number, so none is turned into text here
     for k, spec in TOOLS[action][2].items():
         if args.get(k) is not None:
             args[k] = _as_type(_pub(k), args[k], spec)
@@ -2289,13 +2291,17 @@ def _log_call(name, args, result, started, began, outcome):
 
 
 def call_tool(name, args):
-    """_call_tool, then one line in mcp-actions.log (log_action); the reply and any exception are unchanged."""
+    """_call_tool, then one line in mcp-actions.log (log_action). An exception in it never drops the connection (job
+    3109): the reply is an isError result naming the action and the exception's type, nothing of its text."""
     started, began = time.time(), time.monotonic()
     try:
         result = _call_tool(name, args)
-    except Exception:
+    except (Exception, SystemExit) as e:  # board.py refuses with SystemExit
         _log_call(name, args, None, started, began, "error")
-        raise
+        called = args.get("action") if isinstance(name, str) and name in TOOL_GROUPS and isinstance(args, dict) else name
+        label = called if isinstance(called, str) and called in TOOLS else "the tool"
+        sys.stderr.write(f"{label}: {type(e).__name__}\n{''.join(traceback.format_tb(e.__traceback__))}")
+        return {"content": [{"type": "text", "text": f"{label} failed ({type(e).__name__})"}], "isError": True}
     _log_call(name, args, result, started, began, "refused" if result.get("isError") else "ok")
     return result
 
@@ -2307,7 +2313,8 @@ def rpc(msg):
                 "error": {"code": -32600, "message": "invalid request"}}
     if "id" not in msg:
         return None
-    mid, method, params = msg["id"], msg["method"], msg.get("params") or {}
+    mid, method, params = msg["id"], msg["method"], msg.get("params")
+    params = params if isinstance(params, dict) else {}
     if method == "initialize":
         asked = params.get("protocolVersion")
         result = {"protocolVersion": asked if asked in SUPPORTED else PROTOCOL, "capabilities": {"tools": {}},
