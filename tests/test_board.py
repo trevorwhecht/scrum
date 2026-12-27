@@ -24426,6 +24426,230 @@ class ApprovalCheckTest(unittest.TestCase):
         self.assertEqual(board.cmd_approval_check(self.root, "..", *args), {"approved": False, "reason": "bad job id '..'"})
 
 
+class ForLaterSendsTest(unittest.TestCase):
+    """Job 3143: a For later task job's Approve records the words its ask snapshotted from pending-send.json."""
+
+    SENDS = [{"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+             {"recipient": "Callie", "message": "Happy New Year, Callie."}]
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()) / "scrum"
+        self.addCleanup(shutil.rmtree, self.root.parent, True)
+        self.root.mkdir()
+        patch = mock.patch.object(board, "play")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def job(self, lane="task", header="For later: yes\n"):
+        jid = board.cmd_new(self.root, "new year texts")
+        d = self.root / "jobs" / jid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "feature.md").write_text(f"New year texts\n{header}\n## Request\nSend them.\n")
+        data = json.loads((self.root / "board.json").read_text())
+        next(j for j in data["jobs"] if j["id"] == jid)["lane"] = lane
+        (self.root / "board.json").write_text(json.dumps(data))
+        return jid
+
+    def pending(self, jid, sends=SENDS, raw=None):
+        path = self.root / "jobs" / jid / "pending-send.json"
+        path.write_bytes(json.dumps(sends).encode() if raw is None else raw)
+        return path
+
+    def ask(self, jid, first=None):
+        return board.cmd_ask(self.root, jid, "Drafts are ready. Send them?",
+                             [first or f"Approve=approve {jid}", f"Remove this job=abort {jid} --cascade"],
+                             title="BUILDER_BLOCKED")
+
+    def lines(self, jid):
+        log = self.root / "questions.log"
+        text = log.read_text() if log.exists() else ""
+        return [q for q in map(json.loads, text.splitlines()) if q["job"] == jid]
+
+    def test_ask_snapshots_pending_sends(self):
+        jid = self.job()
+        self.pending(jid)
+        self.ask(jid)
+        self.assertEqual(self.lines(jid)[-1]["sends"], [
+            {"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+            {"recipient": "Callie", "message": "Happy New Year, Callie."}])
+        for why, kw, option, write in (("other lane", {"lane": "standard"}, None, True),
+                                       ("no For later line", {"header": ""}, None, True),
+                                       ("For later: no", {"header": "For later: no\n"}, None, True),
+                                       ("no approve option", {}, "Carry on=resume {}", True),
+                                       ("approves another job", {}, "Approve=approve 999-other", True),
+                                       ("no file", {}, None, False)):
+            with self.subTest(why):
+                jid = self.job(**kw)
+                if write:
+                    self.pending(jid)
+                self.ask(jid, option and option.format(jid))
+                self.assertNotIn("sends", self.lines(jid)[-1])
+
+    def test_ask_refuses_malformed_pending_sends(self):
+        good = {"recipient": "Nick Poma", "message": "Hi."}
+        cases = {"not JSON": b"{nope", "not UTF-8": b"\xff\xfe[", "an object": json.dumps(good).encode(),
+                 "a string": b'"hi"', "empty list": b"[]", "entry not an object": b'["hi"]',
+                 "no recipient": b'[{"message": "Hi."}]', "blank recipient": b'[{"recipient": " ", "message": "Hi."}]',
+                 "no message": b'[{"recipient": "Nick Poma"}]', "blank message": b'[{"recipient": "Nick Poma", "message": ""}]',
+                 "message not a string": b'[{"recipient": "Nick Poma", "message": 3}]',
+                 "one bad entry after a good one": json.dumps([good, {"recipient": "Callie"}]).encode(),
+                 "unreadable": None}
+        jid = self.job()
+        before = (self.root / "board.json").read_text()
+        for why, raw in cases.items():
+            with self.subTest(why):
+                path = self.root / "jobs" / jid / "pending-send.json"
+                if raw is None:
+                    path.unlink()
+                    path.mkdir()
+                else:
+                    self.pending(jid, raw=raw)
+                with self.assertRaises(SystemExit) as caught:
+                    self.ask(jid)
+                self.assertIn("pending-send.json", str(caught.exception))
+                self.assertEqual((self.root / "board.json").read_text(), before)
+                self.assertEqual(self.lines(jid), [])
+
+    def record(self, jid):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "approve-sends", jid])
+        return json.loads(buf.getvalue())
+
+    def approval(self, jid):
+        return json.loads((self.root / "jobs" / jid / "approval.json").read_text())
+
+    def test_approve_sends_records_the_asked_words(self):
+        jid = self.job()
+        self.pending(jid)
+        self.ask(jid)
+        self.pending(jid, [{"recipient": "Mallory", "message": "Edited after the ask."}])
+        board.cmd_answer(self.root, jid, "a")
+        other = self.job()  # another job asks later: its ask is never read as this one's
+        self.pending(other, [{"recipient": "Mallory", "message": "Not yours."}])
+        self.ask(other)
+        with mock.patch.object(board, "now", return_value="2026-12-26T10:00:00+00:00"):
+            out = self.record(jid)
+        self.assertEqual(out["recorded"], 2)
+        self.assertTrue(out["reason"].strip())
+        self.assertEqual(self.approval(jid), {"sends": [
+            {"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+            {"recipient": "Callie", "message": "Happy New Year, Callie."}],
+            "approved_by": "trevor", "at": "2026-12-26T10:00:00+00:00"})
+        self.assertEqual(list((self.root / "jobs" / jid).glob("*.tmp")), [])
+        self.pending(jid, [{"recipient": "Mayela", "message": "Second ask."}])  # sent back, asked again
+        self.ask(jid)
+        self.assertEqual(self.record(jid)["recorded"], 1)
+        self.assertEqual(self.approval(jid)["sends"], [{"recipient": "Mayela", "message": "Second ask."}])
+
+    def test_approve_sends_records_nothing(self):
+        def parked(write=True):
+            jid = self.job()
+            if write:
+                self.pending(jid)
+            self.ask(jid)
+            return jid
+
+        def log(jid, **entry):
+            with board.locked_board(self.root):
+                board.questions_log(self.root, {"job": jid, **entry})
+
+        def lane_changed():
+            jid = parked()
+            data = json.loads((self.root / "board.json").read_text())
+            next(j for j in data["jobs"] if j["id"] == jid)["lane"] = "standard"
+            (self.root / "board.json").write_text(json.dumps(data))
+            return jid
+
+        def header_gone():
+            jid = parked()
+            (self.root / "jobs" / jid / "feature.md").write_text("New year texts\n\n## Request\nSend them.\n")
+            return jid
+
+        def never_asked():
+            jid = self.job()
+            self.pending(jid)
+            return jid
+
+        def asked_again_without_sends():
+            jid = parked()
+            (self.root / "jobs" / jid / "pending-send.json").unlink()
+            self.ask(jid)
+            return jid
+
+        def no_approve_option():
+            jid = parked()
+            log(jid, options=[{"key": "a", "command": f"resume {jid}"}], sends=self.SENDS)
+            return jid
+
+        def picked(**entry):
+            jid = parked()
+            log(jid, pick="Approve", **entry)
+            return jid
+
+        cases = {"lane not task": lane_changed, "no For later line": header_gone, "never asked": never_asked,
+                 "latest ask has no sends": asked_again_without_sends, "latest ask has no approve": no_approve_option,
+                 "picked by auto-answer": lambda: picked(by="auto-answer"), "auto pick": lambda: picked(auto=True)}
+        old = '{"sends": [{"recipient": "Old", "message": "Old words."}]}'
+        for why, make in cases.items():
+            with self.subTest(why):
+                jid = make()
+                (self.root / "jobs" / jid / "approval.json").write_text(old)
+                out = self.record(jid)
+                self.assertEqual(out["recorded"], 0)
+                self.assertTrue(out["reason"].strip())
+                self.assertEqual((self.root / "jobs" / jid / "approval.json").read_text(), old)
+        for jid in ("..", "no good", "999-unknown"):
+            with self.subTest(jid=jid):
+                self.assertEqual(self.record(jid)["recorded"], 0)
+                self.assertFalse((self.root / "jobs" / jid / "approval.json").exists())
+        jid = picked(by="auto-answer")  # an auto pick on an older ask does not spoil the next ask
+        self.ask(jid)
+        self.assertEqual(self.record(jid)["recorded"], 2)
+
+class ApprovalCheckSendsTest(unittest.TestCase):
+    """Job 3143: approval-check over approve-sends' `sends` list, where each entry approves only its own pair."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.job = "486-new-year-texts"
+        (self.root / "jobs" / self.job).mkdir(parents=True)
+
+    def store(self, sends):
+        (self.root / "jobs" / self.job / "approval.json").write_text(
+            json.dumps({"sends": sends, "approved_by": "trevor", "at": "2026-12-26T10:00:00+00:00"}))
+
+    def check(self, to, message):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "approval-check", self.job, "--to", to, "--message", message])
+        return json.loads(buf.getvalue())
+
+    def test_approval_check_sends_list(self):
+        self.store([{"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+                    {"recipient": "Callie", "message": "Happy New Year, Callie."}])
+        ok = {"approved": True, "reason": "matches the approval"}
+        self.assertEqual(self.check("  Nick  Poma ", "Happy New\nYear, Nick. "), ok)
+        self.assertEqual(self.check("Callie", "Happy New Year, Callie."), ok)
+        for to, message in (("Nick Poma", "Happy New Year, Callie."), ("Callie", "Happy New Year, Nick."),
+                            ("callie", "Happy New Year, Callie."), ("Callie", "happy new year, Callie."),
+                            ("Mayela", "Happy New Year, Callie."), ("", "")):
+            with self.subTest(to=to, message=message):
+                out = self.check(to, message)
+                self.assertIs(out["approved"], False)
+                self.assertTrue(out["reason"].strip())
+        good = {"recipient": "Callie", "message": "Hi."}
+        for sends in (None, 3, "Callie Hi.", good, [], ["Callie"], [None], [{"recipient": "Callie"}],
+                      [{"recipient": 3, "message": "Hi."}], [{"recipient": "Callie", "message": ["Hi."]}],
+                      [good, {"recipient": "Nick Poma", "message": " "}]):
+            with self.subTest(sends=sends):
+                self.store(sends)
+                out = self.check("Callie", "Hi.")
+                self.assertIs(out["approved"], False)
+                self.assertIn("sends", out["reason"])
+
+
 class ApprovalAuditTest(unittest.TestCase):
     """Job 3130: approval-audit checks every filed send approval against its Message Helper draft."""
 
@@ -24480,6 +24704,16 @@ class ApprovalAuditTest(unittest.TestCase):
                 self.assertNotIn("101-ok", said)
                 shutil.rmtree(self.repo / "scrum" / "jobs" / name)
         self.assertEqual(self.audit("2026-12-25")[0], 75)
+
+    def test_approval_audit_skips_an_approve_sends_file(self):
+        """Job 3143: approve-sends' file has no draft to compare; it is neither a finding nor a counted approval."""
+        folder = self.repo / "scrum" / "jobs" / "108-for-later"
+        folder.mkdir()
+        (folder / "approval.json").write_text(json.dumps({"sends": [{"recipient": "Callie", "message": "Hi."}],
+                                                          "approved_by": "trevor", "at": "2026-12-24T10:00:00+00:00"}))
+        code, said = self.audit()
+        self.assertEqual(code, 75, said)
+        self.assertNotIn("108-for-later", said)
 
     def test_approval_audit_dates_are_local(self):
         """messageManager 487 was filed the evening of 12-22 Pacific, stamped 12-23 UTC: it predates a 12-23 audit.

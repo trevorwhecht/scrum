@@ -61,7 +61,12 @@
                                    serve.py from scrum_add's approved_by_trevor) holds this person and message, each
                                    compared after trimming and collapsing whitespace, case-sensitive, and its Message
                                    Helper draft is still unsent, under an hour old and the same; a yes also carries
-                                   draft_id, person, channel and message. Anything else is false (stop for Trevor)
+                                   draft_id, person, channel and message. An approve-sends file instead approves a
+                                   person and message held by one entry of its `sends` list (no draft fields).
+                                   Anything else is false (stop for Trevor)
+  board.py approve-sends <id>      the approve of a For later task job: write approval.json from the pending-send.json
+                                   list its latest ask snapshotted, print {"recorded": N, "reason"}; records nothing
+                                   (0) when that ask is not one or the pick after it was automatic
   board.py approval-audit --since <YYYY-MM-DD>
                                    read every registered project's jobs/*/approval.json dated on or after that day, write
                                    nothing; exit 1 naming a job with no draft_id or words unlike its draft file, 75 when
@@ -12351,10 +12356,43 @@ def is_guard_ask(reason) -> bool:
     return reason.startswith(GUARD_ASK_PREFIXES) or GUARD_ASK_WRONG_BRANCH in reason[:80]
 
 
-def park(root, job, question, parsed, title, recommend=None, auto=False, runlog=None):
+PENDING_SEND_FILE = "pending-send.json"  # jobs/<id>/: the sends a For later task job asks Trevor to approve
+
+
+def awaits_send_approval(root, job: dict, options: list) -> bool:
+    """True when `job` is a task lane job whose feature.md header says `For later: yes` and `options` offers
+    `approve <its id>`: its Approve is Trevor's send approval, so only Trevor may pick it (job 3143)."""
+    command = f"approve {job.get('id')}"
+    return any(isinstance(o, dict) and o.get("command") == command for o in options) and job_lane(root, job) == "task" \
+        and header_value(Path(root) / "jobs" / str(job.get("id")) / "feature.md", "For later", ("yes",)) == "yes"
+
+
+def valid_sends(sends) -> bool:
+    """True for a non-empty list of objects that each hold a non-blank `recipient` and `message` string."""
+    return isinstance(sends, list) and bool(sends) and all(
+        isinstance(s, dict) and all(isinstance(s.get(k), str) and s[k].strip() for k in ("recipient", "message"))
+        for s in sends)
+
+
+def pending_sends(root, job_id):
+    """jobs/<id>/pending-send.json as its list, None when there is no such file, SystemExit when it is malformed."""
+    try:
+        sends = json.loads((Path(root) / "jobs" / job_id / PENDING_SEND_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        sends = None
+    if not valid_sends(sends):
+        raise SystemExit(f"{PENDING_SEND_FILE} must be a readable JSON list of one or more objects with a non-blank "
+                         '"recipient" and "message" string; fix it and ask again')
+    return sends
+
+
+def park(root, job, question, parsed, title, recommend=None, auto=False, runlog=None, sends=None):
     """The needs-human field update and questions.log line of cmd_ask. Caller holds the board lock and plays the sound.
     auto: the scrum answers it itself (claude_batch's Terminal batch), so the line carries "auto": true.
-    runlog: the run log the stop names (park_spent), so the line carries "runlog" for process_health's sign-out check."""
+    runlog: the run log the stop names (park_spent), so the line carries "runlog" for process_health's sign-out check.
+    sends: a For later job's pending_sends snapshot, kept on the line for approve-sends."""
     if job.get("reason") != question:
         job.pop("outcome", None)  # a new blocker: the last run's outcome no longer applies
     job.update(stage="needs-human", reason=question, question=question, options=parsed, stopTitle=title,
@@ -12370,6 +12408,8 @@ def park(root, job, question, parsed, title, recommend=None, auto=False, runlog=
         entry["auto"] = True  # the scrum resumes or answers it itself: no stop for process_health
     if runlog:
         entry["runlog"] = runlog
+    if sends:
+        entry["sends"] = sends
     if recommend:
         job["recommend"] = entry["recommend"] = recommend
     else:
@@ -12559,7 +12599,8 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             if billing and alert:
                 play(sound("needs-human"))
             return {"stalled": True}
-        park(root, job, question, parsed, title, recommend)
+        sends = pending_sends(root, job_id) if awaits_send_approval(root, job, parsed) else None
+        park(root, job, question, parsed, title, recommend, sends=sends)
     if was != "needs-human":
         play(sound("needs-human"))
     return parsed
@@ -13175,9 +13216,40 @@ def _same_words(text):
     return " ".join(text.split())
 
 
+def cmd_approve_sends(root, job_id) -> dict:
+    """Write approval.json from the sends on the job's latest ask with options (the pending_sends snapshot), for the
+    approve of a For later task job (job 3143). Records nothing when that ask is not Trevor's to approve."""
+    def nothing(why):
+        return {"recorded": 0, "reason": why}
+
+    with locked_board(root) as board:
+        job = next((j for j in board["jobs"] if j["id"] == job_id), None)
+        if job is None:
+            return nothing(f"no job {job_id!r} on the board")
+        ask, auto_picked = None, False
+        for q in _json_lines(Path(root) / "questions.log"):
+            if q.get("job") != job_id:
+                continue
+            if q.get("options"):
+                ask, auto_picked = q, False
+            elif "pick" in q and (q.get("by") == "auto-answer" or q.get("auto") is True):
+                auto_picked = True
+        if ask is None or not awaits_send_approval(root, job, ask["options"]):
+            return nothing("the job's latest question is not a For later task job's approval")
+        sends = ask.get("sends")
+        if not valid_sends(sends):
+            return nothing("the job's latest question holds no sends")
+        if auto_picked:
+            return nothing("the approval was picked automatically, not by Trevor")
+        _write_json(Path(root) / "jobs" / job_id / APPROVAL_FILE,
+                    {"sends": sends, "approved_by": "trevor", "at": now()})
+    return {"recorded": len(sends), "reason": "recorded the sends the job asked about"}
+
+
 def cmd_approval_check(root, job_id, recipient, message):
     """Whether jobs/<id>/approval.json approves sending this message to this recipient, and its Message Helper draft
-    still holds those words; never raises (job 2983). A yes carries what `message_helper send` needs."""
+    still holds those words; never raises (job 2983). A yes carries what `message_helper send` needs. An approve-sends
+    file (a `sends` list, job 3143) names no draft: its yes is one entry holding both this recipient and message."""
     if not isinstance(job_id, str) or not ID_RE.match(job_id):
         return {"approved": False, "reason": f"bad job id {job_id!r}"}
     try:
@@ -13186,6 +13258,13 @@ def cmd_approval_check(root, job_id, recipient, message):
         return {"approved": False, "reason": "no approval recorded for this job; ask Trevor"}
     except (OSError, UnicodeDecodeError, ValueError):
         return {"approved": False, "reason": "approval.json is unreadable or not JSON; ask Trevor"}
+    if isinstance(stored, dict) and "sends" in stored:  # approve-sends' list: a For later job's asked words
+        if not valid_sends(stored["sends"]):
+            return {"approved": False, "reason": "approval.json's sends list is malformed; ask Trevor"}
+        pair = (_same_words(recipient or ""), _same_words(message or ""))
+        if any(pair == (_same_words(s["recipient"]), _same_words(s["message"])) for s in stored["sends"]):
+            return {"approved": True, "reason": "matches the approval"}
+        return {"approved": False, "reason": "no approved send has this recipient and message; ask Trevor"}
     if not isinstance(stored, dict) or not stored.get("draft_id"):
         return {"approved": False, "reason": "approval.json names no Message Helper draft; ask Trevor"}
     if not all(isinstance(stored.get(k), str) and stored[k].strip() for k in ("person", "channel", "message")):
@@ -13204,7 +13283,7 @@ def cmd_approval_check(root, job_id, recipient, message):
 def cmd_approval_audit(since):
     """(exit code, lines) for every registered project's jobs/*/approval.json dated on or after `since` (YYYY-MM-DD):
     1 with a line per job whose approval has no draft_id or differs from its draft file (sent or expired drafts still
-    count), 75 when there are none yet, else 0. Reads only."""
+    count), 75 when there are none yet, else 0. An approve-sends file (a `sends` list) is left out. Reads only."""
     checked, bad = 0, []
     for name, repo in projects().items():
         for path in sorted((repo / "scrum" / "jobs").glob(f"*/{APPROVAL_FILE}")):
@@ -13215,7 +13294,7 @@ def cmd_approval_audit(since):
             except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
                 bad.append(f"{job}: approval.json is unreadable or has no date")
                 continue
-            if at < since:
+            if at < since or "sends" in stored:  # approve-sends' list (job 3143) has no draft to compare
                 continue
             checked += 1
             if not stored.get("draft_id"):
@@ -16289,6 +16368,7 @@ def main(argv=None):
     ac.add_argument("id")
     ac.add_argument("--to", required=True)
     ac.add_argument("--message", required=True)
+    sub.add_parser("approve-sends").add_argument("id")
     sub.add_parser("approval-audit").add_argument("--since", required=True, type=datetime.fromisoformat)
     sub.add_parser("stuck-start").add_argument("id")
     sub.add_parser("stuck-escalate").add_argument("id")
@@ -16528,6 +16608,8 @@ def main(argv=None):
         print(json.dumps(cmd_unblock_log(a.dir, a.id)))
     elif a.cmd == "approval-check":
         print(json.dumps(cmd_approval_check(a.dir, a.id, a.to, a.message)))
+    elif a.cmd == "approve-sends":
+        print(json.dumps(cmd_approve_sends(a.dir, a.id)))
     elif a.cmd == "approval-audit":
         code, lines = cmd_approval_audit(a.since.date().isoformat())
         print("\n".join(lines))

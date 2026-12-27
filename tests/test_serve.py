@@ -28668,6 +28668,26 @@ class AutoAnswerTest(unittest.TestCase):
         self.log = log
         return gate, ans
 
+    def for_later(self, jid, header="For later: yes\n"):
+        """feature.md for the job, with `header` above its first heading."""
+        d = self.root / "jobs" / jid
+        d.mkdir(exist_ok=True)
+        (d / "feature.md").write_text(f"x\n{header}\n## Request\nSend the texts.\n")
+        return jid
+
+    def test_for_later_approval_is_never_auto_answered(self):
+        """Job 3143: a For later task job's Approve sends messages, so none of its options is ever picked for Trevor."""
+        kw = {"command": "approve {id}", "lane": "task"}
+        approve = self.for_later(self.ask(**kw))
+        removal = self.for_later(self.ask(recommend="b", **kw))  # nor its Remove this job option
+        no_line = self.for_later(self.ask(**kw), header="")
+        other_lane = self.for_later(self.ask(command="approve {id}"))
+        no_approve = self.for_later(self.ask(lane="task"))  # a For later job's blocked stop: resume or abort
+        gate, ans = self.tick(yes={approve, removal, no_line, other_lane, no_approve})
+        self.assertEqual({c.args[2]["id"] for c in ans.call_args_list}, {no_line, other_lane, no_approve})
+        self.assertNotIn(approve, gate.call_args.args[1])
+        self.assertNotIn(removal, gate.call_args.args[1])
+
     def test_first_person_label_is_not_a_candidate(self):
         for label in ("Carry on after I clean dev", "I switched on Local Network for python3.14, carry on",
                       "Carry on, I've cleaned dev"):
@@ -29190,6 +29210,14 @@ class StuckTickTest(unittest.TestCase):
     def items(self):
         p = self.root / "backlog.md"
         return [l for l in p.read_text().splitlines() if l.startswith("- [")] if p.exists() else []
+
+    def test_for_later_approval_is_never_stuck(self):
+        """Job 3143: the approval auto-answer leaves alone gets no stuck pass and no `parked as stuck` item either."""
+        jid = AutoAnswerTest.for_later(self, self.ask(command="approve {id}", lane="task"))
+        self.assertFalse(self.serve.stuck_eligible(self.root, self.job(jid), self.NOW, "reg", self.NOW))
+        self.tick(sweep=self.NOW).assert_not_called()
+        self.assertNotIn("stuck", self.job(jid))
+        self.assertEqual(self.items(), [])
 
     def test_blocked_stop_gets_one_pass(self):
         jid = self.ask(title="DATABASE_CHANGE")
