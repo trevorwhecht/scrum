@@ -1813,6 +1813,11 @@ class Cross:
                        "it runs `B approve-sends $ID` first and does not edit `pending-send.json`",
                        "each send still going through **Send approval.**", "carries no draft_id"):
             self.assertIn(phrase, rule, phrase)  # job 3143
+        for phrase in ("writes each entry's recipient, channel, draft id and exact words to the job's `stop.md`",
+                       "overwritten or deleted together with `pending-send.json`",
+                       "quotes the words, person and channel of each message when they fit, else says they are in the stop.md tab"):
+            self.assertIn(phrase, rule, phrase)  # job 3143: Trevor can read the words before he approves them
+        self.assertLess(rule.index("the job's `stop.md`"), rule.index("`B ask $ID"))
         self.assertLess(rule.index("pending-send.json"), rule.index("`B ask $ID"))
         self.assertLess(rule.index("B approve-sends $ID"), rule.index("runs the held action once"))
         self.assertLess(task.index("**Do the task.**"), task.index("**For later.**"))
