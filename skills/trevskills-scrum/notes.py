@@ -18,8 +18,9 @@ folder anywhere in the path, by the name used or the real target, in any case an
 (paßwords.txt is passwords.txt); a path with a .. part; a link whose real target is outside the real ~/Developer and
 not a note on the list; a media file, a file with a NUL in its first PEEK bytes and a file over SIZE_MAX bytes
 (checked before it is opened). Secret values in what comes back are redacted.
-A note on the list keeps its own rules and comes back as it is. save() writes only to the home memory folder, under
-one lock, replacing each file whole. Nothing here writes, moves or runs anything under ~/Developer. Stdlib only;
+A note on the list keeps its own rules and comes back as it is. save() and handoff() (the left off note a new voice
+chat opens with, made empty when it is missing) write only to the home memory folder, under one lock, replacing each
+file whole. Nothing here writes, moves or runs anything under ~/Developer. Stdlib only;
 errors are mcp_bridge.ToolError.
 """
 import contextlib, datetime, fcntl, functools, json, os, re, stat, sys  # noqa: E401
@@ -441,6 +442,24 @@ def locked(folder):
         os.close(fd)
 
 
+def memory_paths(name):
+    """(folder, note, index) of the memory note `name`; a ToolError when there is no memory folder, or when the note or
+    MEMORY.md leads outside it."""
+    folder = memory_dir()
+    if not folder.is_dir():
+        raise ToolError(f"no memory folder at {shown(folder)}; nothing was saved")
+    note, index = folder / f"{name}.md", folder / "MEMORY.md"
+    for path in (note, index):  # a link there would be followed and its target overwritten
+        if not claude_map.under(claude_map.realpath(path), claude_map.realpath(folder)):
+            raise ToolError(f"{shown(path)} leads outside the memory folder; nothing was saved")
+    return folder, note, index
+
+
+def with_line(idx, name, title, description):
+    """MEMORY.md's text `idx` with the note's line added at the end."""
+    return (idx if not idx or idx.endswith("\n") else idx + "\n") + f"- [{title}]({name}.md) — {description}\n"
+
+
 def save(name, fact, title="", description="", type="", replace="", force=False, dry=False):  # noqa: A002 - the tool's field name
     """Save `fact` as the memory note `name` in the home memory folder and list it in MEMORY.md; returns the reply.
     `dry` runs every refusal and writes nothing (note_filing.py checks a whole plan before its first write)."""
@@ -454,19 +473,13 @@ def save(name, fact, title="", description="", type="", replace="", force=False,
     if type and type not in TYPES:
         raise ToolError(f"type is one of {', '.join(TYPES)}")
     title, description = one_line(title), one_line(description)
-    folder = memory_dir()
-    if not folder.is_dir():
-        raise ToolError(f"no memory folder at {shown(folder)}; nothing was saved")
-    note, index = folder / f"{name}.md", folder / "MEMORY.md"
-    for path in (note, index):  # a link there would be followed and its target overwritten
-        if not claude_map.under(claude_map.realpath(path), claude_map.realpath(folder)):
-            raise ToolError(f"{shown(path)} leads outside the memory folder; nothing was saved")
+    folder, note, index = memory_paths(name)
     with locked(folder):
         old, idx = load(note), load(index) or ""
         if old is None:
             if not (title and description and type):
                 raise ToolError("a new note needs title, description and type")
-            if not force and (dupes := same_topic(folder, idx, title, description)):
+            if not force and name != HANDOFF_NAME and (dupes := same_topic(folder, idx, title, description)):
                 return {"saved": False, "matches": dupes,
                         "reason": "a memory note on this topic exists: add to one of them (memory_save with its name), "
                                   "or pass force: true only when Trevor says it is a different topic"}
@@ -494,7 +507,7 @@ def save(name, fact, title="", description="", type="", replace="", force=False,
         if not listed:  # a new note, or one whose earlier save stopped before its index line
             fm = claude_map.frontmatter(text)
             title, description = title or one_line(fm.get("name")) or name, description or one_line(fm.get("description"))
-            idx = (idx if not idx or idx.endswith("\n") else idx + "\n") + f"- [{title}]({name}.md) — {description}\n"
+            idx = with_line(idx, name, title, description)
             write(index, idx)
     reply = f"Saved {shown(note)}" + ("." if listed else " and added its line to MEMORY.md.")
     lines = len(idx.splitlines())
@@ -502,3 +515,115 @@ def save(name, fact, title="", description="", type="", replace="", force=False,
         reply += (f" MEMORY.md now has {lines} lines and Claude Code loads only the first "
                   f"{claude_map.MEMORY_INDEX_MAX_LINES}, so the new line will not load until the index is trimmed.")
     return reply
+
+
+HANDOFF_NAME = "voice-chat-handoff"
+HANDOFF_SECTIONS = {"open": "Open", "timers": "Timers", "drafts": "Drafts waiting on his yes",
+                    "sent": "Already sent, never send again"}  # the handoff action's section: its heading in the note
+HANDOFF_SHOWN = (("timers", "Timers"), ("drafts", "Drafts waiting on his yes"), ("sent", "Never send again"),
+                 ("open", "Open"))  # the opening text's order: what goes wrong first when a chat does not know it
+HANDOFF_OPS = ("add", "change", "remove")
+HANDOFF_LINE_MAX = 200
+HANDOFF_ABOUT = ("where the last voice chat left off: open work, timers, drafts waiting on his yes and what was "
+                 "already sent")
+# A missing note starts with no items: this repo is public, so no fact about his work is written here.
+HANDOFF_SEED = (f'---\nname: {HANDOFF_NAME}\ndescription: "{HANDOFF_ABOUT}"\nmetadata:\n  type: project\n---\n\n'
+                + "\n".join(f"## {h}\n" for h in HANDOFF_SECTIONS.values()))
+
+
+def handoff_seeded(note, index):
+    """The left off note's text; a missing note is first made with its empty headings and its MEMORY.md line. Call it
+    inside locked(). The index line goes first, so a seed that stops half way is finished by the next call."""
+    text = load(note)
+    if text is not None:
+        return text
+    idx = load(index) or ""
+    if f"]({HANDOFF_NAME}.md)" not in idx:
+        write(index, with_line(idx, HANDOFF_NAME, "Voice chat handoff", HANDOFF_ABOUT))
+    write(note, HANDOFF_SEED)
+    return HANDOFF_SEED
+
+
+def handoff_items(lines):
+    """{section: (its heading's line number, [(line number, item), ...])} of the note's `lines`. An item is a `- ` line
+    under one of the four headings; any other heading ends the section."""
+    out, now = {}, None
+    for i, ln in enumerate(lines):
+        if re.match(r"##?\s", ln):
+            now = next((k for k, h in HANDOFF_SECTIONS.items() if ln.strip() == f"## {h}" and k not in out), None)
+            if now:
+                out[now] = (i, [])
+        elif now and ln.startswith("- ") and (item := one_line(ln[2:])):
+            out[now][1].append((i, item))
+    return out
+
+
+def handoff_line(field, text):
+    """The `text` of input `field` as one item: one line, without a leading dash."""
+    item = re.sub(r"^-(?: |$)", "", one_line(text))
+    if not 1 <= len(item) <= HANDOFF_LINE_MAX:
+        raise ToolError(f"{field} is 1 to {HANDOFF_LINE_MAX} characters; nothing was saved")
+    if redact(item) != item:
+        raise ToolError(f"{field} looks like it holds a password or key, so nothing was saved; send it without the secret")
+    return item
+
+
+def handoff(section=None, op=None, line=None, new=None):
+    """The left off note: whole with no inputs, else one line of one section added (first), changed to `new` or
+    removed. A repeated add or change saves nothing new and gives the same reply."""
+    if section in (None, "") and op in (None, "") and line in (None, "") and new in (None, ""):
+        folder, note, index = memory_paths(HANDOFF_NAME)
+        with locked(folder):
+            return handoff_seeded(note, index)
+    if section not in HANDOFF_SECTIONS:
+        raise ToolError(f"section is one of {', '.join(HANDOFF_SECTIONS)}; nothing was saved")
+    if op not in HANDOFF_OPS:
+        raise ToolError(f"op is one of {', '.join(HANDOFF_OPS)}; nothing was saved")
+    line = handoff_line("line", line)
+    new = handoff_line("new", new) if op == "change" else line
+    folder, note, index = memory_paths(HANDOFF_NAME)
+    with locked(folder):
+        old = handoff_seeded(note, index)
+        lines = old.split("\n")
+        heading, items = handoff_items(lines).get(section, (None, []))
+        hits, there = [i for i, item in items if item == line], any(item == new for _i, item in items)
+        if op == "add":
+            if not there:
+                if heading is None:  # its heading was taken out by hand
+                    lines = [*old.rstrip("\n").split("\n"), "", f"## {HANDOFF_SECTIONS[section]}", ""]
+                    heading = len(lines) - 2
+                lines.insert(heading + 1, f"- {new}")
+        elif not hits and not (op == "change" and there):
+            raise ToolError(f"that line is not in the {section} section, so nothing was saved; act action handoff with "
+                            "no inputs reads the whole note")
+        elif op == "remove" or new != line:
+            if op == "change" and not there:
+                lines[hits.pop(0)] = f"- {new}"
+            for i in reversed(hits):
+                del lines[i]
+        text = "\n".join(lines)
+        if text != old:
+            write(note, text)
+    return "Saved to the left off note."
+
+
+def handoff_open_part(limit):
+    """The left off note's items as a new chat gets them in the initialize instructions, one line per section that has
+    any: whole items are left off the end to stay within `limit` characters, and the closing pointer always stays."""
+    folder, note, index = memory_paths(HANDOFF_NAME)
+    text = load(note)  # each save replaces the file whole, so reading needs no lock
+    if text is None:
+        with locked(folder):
+            text = handoff_seeded(note, index)
+    found = handoff_items(text.split("\n"))
+
+    def shown_with(kept):
+        rows = [f"{label}: " + "; ".join(item for k, item in kept if k == key)
+                for key, label in HANDOFF_SHOWN if any(k == key for k, _item in kept)]
+        return "\n".join(["Left off:", *rows, "Whole note: act action handoff."])
+    kept = []
+    for one in [(key, item) for key, _label in HANDOFF_SHOWN for _i, item in found.get(key, (0, []))[1]]:
+        if len(shown_with([*kept, one])) > limit:
+            break
+        kept.append(one)
+    return shown_with(kept)

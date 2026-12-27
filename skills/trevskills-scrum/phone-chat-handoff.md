@@ -1,22 +1,10 @@
 # Phone chat handoff
 
-The short text for each place a Claude app chat can see, ready to paste. `phone-chat-rules.md` (scrum_map note "phone rules") stays the one home for the rules; the preferences block below is a short copy of its checks a, c, e and l (rules 48, 46, 50 and 57), so a chat that sees nothing else still gets them.
-
-## Claude app personal preferences
-
-Paste this block into Settings, Profile, personal preferences on both Claude accounts.
-
-```text
-When the Scrum phone connector is connected: every message to anyone but me goes through Message Helper, which also writes the wording, even an email you could send yourself. Give message_draft who and the facts, read me its exact words, send with message_send after my yes, and never offer to send around it.
-At the start of every chat, read scrum_map note phone rules first and follow it; my corrections go into that file through Scrum.
-You are my line to Scrum: do only what those rules let a chat do, and never fix or build a thing from the chat; Scrum does that.
-Say queued, held, started, sent or done only as the connector's reply says it (scrum_add's reply has a say line), never "under way", "pushed" or "flagged" before the reply shows it.
-Until Scrum says otherwise, never build or edit a quote or an order yourself, not by browser either: the answer is "not yet, Scrum has it", except a discount or credit with owa_order_discount, saved only after my yes to the numbers you read me.
-```
+What a new Claude app chat can see, and where each part lives. The Scrum phone connector sends the rules and the left off note to every new chat on both accounts, so nothing is pasted into either one. `phone-chat-rules.md` (scrum_map note "phone rules") stays the one home for the rules.
 
 ## Claude app memory
 
-Claude app memory holds no fact about his work (rule 29). If a memory line is wanted at all, it is this one sentence:
+Claude app memory holds no fact about his work. If a memory line is wanted at all, it is this one sentence:
 
 ```text
 My Scrum phone connector rules live in scrum_map note phone rules, never in this memory.
@@ -24,4 +12,13 @@ My Scrum phone connector rules live in scrum_map note phone rules, never in this
 
 ## Connector opening text
 
-Live from `mcp_bridge.py`, so it needs no paste. `opening_text` builds the instructions every new chat gets: the Know this already part, the orders in queue or ready (cut to end by `OPENING_KEEP` characters), the tool hints, then the other open orders. `TOOL_RULES` puts one rule line first in each tool's description. Both change when a merge changes `mcp_bridge.py` and `bridge_restart.py` restarts the connector.
+Live from `mcp_bridge.py`, so it needs no paste. `opening_text` builds the instructions from the files each time a chat connects, in this order:
+
+1. The 27 rules, read from `phone-chat-rules.md`.
+2. One line that points at scrum_map note "phone rules", for the newer rules and the open orders.
+3. The open part of the left off note, the memory note `voice-chat-handoff` that the act action `handoff` keeps. Parts 1 to 3 end by `OPENING_KEEP` characters, because claude.ai cuts the text near character 4,000.
+4. The Know this already part, then the "Waiting on you" line.
+5. The tool hints and the list of actions.
+6. After those, the open orders, whole.
+
+A rule or left off line reaches the next new chat as soon as the file on the Mac changes. A change to `mcp_bridge.py` does once it merges and `bridge_restart.py` restarts the connector.

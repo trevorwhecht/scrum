@@ -170,14 +170,6 @@ class Cross:
         self.assertIn("runs `/trevskills-migrate` at merge", builder)
         self.assertNotIn("after Trevor approves", builder)
 
-    def test_phone_rule_37_answers_orders_from_the_open_orders_block(self):
-        rules = (SKILL_DIR / "phone-chat-rules.md").read_text()
-        self.assertLess(len(rules.splitlines()), 150)
-        rule = next((ln for ln in rules.splitlines() if ln.startswith("37. ")), "")
-        for phrase in ('"Open orders" block', "read time", "missing, failed or old", "never invent an order",
-                       "Completed and archived orders are not in it"):
-            self.assertIn(phrase, rule)
-
     def test_task_lane_saves_drafts_in_one_shape(self):
         """Job 3104: a stop that waits for his OK to send saves each draft where the watchdog reads it."""
         bullet = next((ln for ln in self.lane("task").splitlines() if "**Drafts.**" in ln), "")
@@ -191,13 +183,12 @@ class Cross:
     def test_phone_rule_reads_a_waiting_draft(self):
         """Job 3104: the chat reads a waiting draft aloud at once and never approves the job too."""
         rules = (SKILL_DIR / "phone-chat-rules.md").read_text()
-        self.assertLess(len(rules.splitlines()), 150)
-        rule = next((ln for ln in rules.splitlines() if ln.startswith("62. ")), "")
+        rule = next((ln for ln in rules.splitlines() if ln.startswith("- When a reply says a draft is waiting")), "")
         for phrase in ("a reply says a draft is waiting, or `scrum_drafts` lists one",
                        "who it goes to, the channel and the draft word for word right away",
                        "once per call unless the wording changed",
-                       "rule 2 and rule 1's length limit do not shorten the draft",
-                       "send it the way rule 10 says, never also approve the waiting job",
+                       "rule 12's length limit does not shorten the draft",
+                       "send it the way rules 6 and 7 say, never also approve the waiting job",
                        "first call `message_draft` with the file's `Draft id` alone",
                        "If its words differ, read them and get his yes again",
                        "expired, or the file has no id, start a new draft (query, channel and about, never the old id)",
@@ -2500,7 +2491,7 @@ class Cross:
                        "`why` starting `Phone chat:`", "counted in the at-most-8 cap", "refusals, errors, long replies",
                        "a claimed send or filing with no matching call", "aborted, replaced, parked or wrong-lane jobs",
                        "still broken goes to the **Backlog fallback** instead of getting another line",
-                       "Never edit its `## Safety` rules", "under 150 lines", "every phrase `tests/test_mcp_bridge.py` and `tests/test_contracts.py` pin",
+                       "Never edit its 27 numbered rules", "under 150 lines", "every phrase `tests/test_mcp_bridge.py` and `tests/test_contracts.py` pin",
                        "no customer name, number or message text"):
             self.assertIn(phrase, rule, phrase)
         step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))

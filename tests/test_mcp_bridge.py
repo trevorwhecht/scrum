@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import http.client, io, json, os, re, shutil, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import contextlib, http.client, io, json, os, re, shutil, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,6 +11,7 @@ import board  # noqa: E402
 import mcp_bridge  # noqa: E402
 from test_drafts import DRAFT, make_root, task_job  # noqa: E402
 
+PHONE_RULES_FILE = Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md"
 BOARD = {"jobs": [
     {"id": "101", "title": "Vanguard login", "stage": "needs-human", "reason": "Which auth?", "stopTitle": "AUTH",
      "question": "Which auth?", "options": [{"key": "a", "label": "Approve", "command": "approve 101"},
@@ -177,6 +178,13 @@ class BridgeTest(unittest.TestCase):
         os.environ.pop("SCRUM_DASHBOARD_URL", None)
 
     def setUp(self):
+        home = tempfile.TemporaryDirectory()  # job 3156: initialize reads, and may create, the left off note under HOME
+        self.addCleanup(home.cleanup)
+        patch = unittest.mock.patch.dict(os.environ, {"HOME": home.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+        import notes
+        notes.memory_dir().mkdir(parents=True)
         FakeDashboard.seen.clear()
         mcp_bridge.WAITING_CACHE.update(at=None, line="")  # job 3134: the opening text's waiting line is cached
         for name in ("projects", "boards", "board_delay"):  # a test that changes one gets the default back
@@ -842,31 +850,78 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("never a password or key", about)
         self.assertIn("already answered in this chat", about)
         self.assertIn("take_note", mcp_bridge.TOOL_HINTS)
-        rule = next(ln for ln in (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text().splitlines()
-                    if ln.startswith("18. "))
-        for phrase in ("call take_note for each one as he says it", "never holding them for later",
-                       "save true when he says save", "A later correction goes to take_note too",
-                       "missing or failing", "never drop a detail"):
-            self.assertIn(phrase, rule)
-        # Job 3114: the note taker's queue replaced job 3083's hold-and-batch rule.
-        for phrase in ("in your head", "about 10 notes", "1,800 characters"):
-            self.assertNotIn(phrase, rule)
+
+    def test_rules_file_has_27_unique_rules_under_150_lines(self):
+        """Job 3156: the 27 rules Trevor approved on 2026-12-22, one a line under their six headings."""
+        lines = PHONE_RULES_FILE.read_text().splitlines()
+        self.assertLess(len(lines), 150)
+        rules = [ln for ln in lines if re.match(r"\d+\. ", ln)]
+        self.assertEqual([ln.split(". ", 1)[0] for ln in rules], [str(n) for n in range(1, 28)])
+        self.assertEqual(len({ln.split(". ", 1)[1] for ln in rules}), 27)
+        found = []
+        for ln in lines:
+            if ln.startswith("## "):
+                found.append([ln, 0])
+            elif re.match(r"\d+\. ", ln):
+                found[-1][1] += 1
+        self.assertEqual(found, [["## Your job", 3], ["## Messages", 5], ["## The truth", 3], ["## While he prints", 6],
+                                 ["## Notes, timers, where we left off", 4], ["## Deciding", 6], ["## Newer than the 27", 0]])
+        for n, phrase in enumerate((
+                "no browser, no change to an order, quote, price, rule or code. \"You're my communication to Scrum. And "
+                "Scrum handles things.\"",
+                "If a job or item on it exists, add to that one. Never a second.",
+                '"OWA now", "in OWA asap", "OWA and Billmeez".',
+                "Give his words to Message Helper as he said them. It writes.",
+                "Before reading a draft, check every point he asked for is in it.",
+                "A yes to the idea is not a yes.",
+                "Then tell him what went out. It never carries to the next message.",
+                "Email only when he asks for that one thing by email.",
+                'Never "on it" or "taking care of that".',
+                "Work a customer is waiting on is filed urgent and goes ahead of audits.",
+                "One log, never a new job each time.",
+                "Never say again what you already said, unless he asks.",
+                "Ask only what only he knows, one question at a time.",
+                "Hold them and give them when he asks what is waiting.",
+                "it waits until he is off the press, then one text.",
+                "The second copy is not a new ask.",
+                "Music at 45 or more means he is working: stay quiet until he speaks.",
+                "One job a day per topic files them into the guides, never one job per note.",
+                "split into setup, printing and cleanup, with floods and hits per screen. Save each start time at once.",
+                "what already went out and must never be sent again.",
+                'Asked "where did we leave off", it answers from the note.',
+                "A yes or no about something else is not the answer.",
+                '"High, just not next" is not low.',
+                "Scrum writes them. \"whenever you try to add rules yourself, you still don't add it right\"",
+                "only after rule 2 found no job for it.",
+                "The vendor and the customer are told every time, through Message Helper.",
+                "until a tool for them exists and you have passed its test."), 1):
+            self.assertTrue(rules[n - 1].endswith(phrase), rules[n - 1])
+        self.assertNotRegex("\n".join(rules), r"\b(code|new)$|<|&\w+;")  # no chip or markup left from the page
+
+    def test_rules_file_keeps_newer_corrections(self):
+        """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
+        newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 10)
+        for bullet, phrases in zip(newer, (
+                ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
+                 "save only after his spoken yes to them"),
+                ("When a reply says a draft is waiting, or `scrum_drafts` lists one",),
+                ("When he sends a photo of a bad shirt",),
+                ("remind him to wear a mask only when", "polyester = yellow with the pink filters"),
+                ("that is his overall pace for the run",),
+                ("claude-notes", "index.md", "ask the Mac first", "an hour old", "say you are reading the copy"),
+                ("sessions_send", "only when he asks for that send aloud", "only as the reply says it",
+                 "never an approval", "cannot answer a permission prompt", "sessions_watch for a chat he did not send to"),
+                ("one call per note as he says it", "save true when he says save", "A later correction goes to take_note too",
+                 "missing or failing", "never drop a detail"),
+                ("replaces=<old job id> so the old one is paused",),
+                ("without `OWA now: yes` in its text", "in the words of rule 3")), strict=True):
+            for phrase in phrases:
+                self.assertIn(phrase, bullet)
 
     def test_phone_rules_no_cannot_remove(self):
         text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
         self.assertNotIn("cannot be removed", text)
-
-    def test_phone_rules_notes_copy(self):
-        """Job 3162: rule 58, under Who does what, says when a chat reads the GitHub copy of the notes."""
-        text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
-        lines = text.splitlines()
-        rule = next(l for l in lines if l.startswith("58. "))
-        for phrase in ("claude-notes", "index.md", "ask the Mac first", "an hour old", "say you are reading the copy"):
-            self.assertIn(phrase, rule)
-        at = lines.index(rule)
-        self.assertLess(lines.index("## Who does what"), at)
-        self.assertLess(at, lines.index("## Act or ask"))
-        self.assertLess(len(lines), 150)
 
     def test_add_and_backlog(self):
         self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
@@ -1008,9 +1063,6 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(mcp_bridge.repo_note_edit("Run it. Then write the rules file entry"))
 
     def test_phone_rules_note_routing(self):
-        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertEqual(rules.count("routes it to a docs-only scrum job"), 1)
-        self.assertEqual(rules.count("sent to the Lilguy lane is routed to a docs-only scrum job"), 1)
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertIn("routed for him to a docs-only scrum job", tools["scrum_add"]["description"])
 
@@ -1066,12 +1118,6 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(json.loads(raw), {"added": True, "started": False})
         self.assertEqual(json.loads(self.add_with_reply({"queued": True, "id": "q9"})),
                          {"added": True, "id": "q9", "started": False, "say": "On the backlog, not started."})
-
-    def test_phone_rules_drop_whole_backlog_gap(self):
-        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertNotIn("scrum_add returns the whole backlog", rules)
-        self.assertNotIn("cannot be removed from here", rules)
-        self.assertIn("scrum_job_action abort removes a parked or paused job", rules)
 
     def test_add_for_later_marks_text(self):
         """Job 2987: for_later=true with lane=lilguy writes the `{for-later}` marker after the Lane prefix."""
@@ -1554,12 +1600,12 @@ class BridgeTest(unittest.TestCase):
         self.assertIn('scrum_map with note "index"', r["result"]["instructions"])
 
     def test_open_orders_follow_know_this_and_end_phone_rules_note(self):
-        """Job 3100: the in queue and ready orders sit straight after the know-this part, the tool hints and the other
-        open orders after them; the phone rules note still ends with the whole block."""
+        """Job 3156: the orders come last and whole, after the know-this part, the tool hints and the actions; the phone
+        rules note still ends with the same block."""
         import open_order
         cache = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "digest.json"
         cache.write_text(json.dumps({"at": time.time(), "ok": True, "orders": [
-            {"id": 12, "stateId": 3, "stateName": "In production", "nickname": "Necessity", "firstName": "Jane",
+            {"id": 12, "stateId": 3, "stateName": "In production", "nickname": "Zebra", "firstName": "Jane",
              "lastName": "Doe", "company": None, "due": None, "totalQty": 50, "items": [], "prints": []},
             {"id": 13, "stateId": 1, "stateName": "Order Created", "nickname": "Banner", "firstName": "Bo",
              "lastName": "Ray", "company": None, "due": "Dec 30, 2026", "totalQty": 8,
@@ -1571,12 +1617,11 @@ class BridgeTest(unittest.TestCase):
             note = self.call("scrum_map", {"note": "phone rules"})["content"][0]["text"]
         self.assertTrue(note.endswith(block), note[-300:])
         self.assertIn("50 pieces", note)
-        know = init.split("\n\n", 1)[0]
-        printing = init[len(know) + 2:].split("\n\n", 1)[0]
-        self.assertRegex(printing, r"^Open orders, read at .*\n#12 \"Necessity\" Jane Doe: In production, no due date, 50 pieces$")
-        self.assertTrue(init.endswith('\n\nAlso open (in review, quoted or picked up):\n#13 "Banner" Bo Ray: 8 pieces'), init[-200:])
-        self.assertLess(init.index(printing), init.index("This connector has three tools"))
-        self.assertLess(init.index("This connector has three tools"), init.index("Also open (in review"))
+        self.assertRegex(init, r'\n\nOpen orders, read at .*\n#12 "Zebra" Jane Doe: In production, no due date, 50 pieces\n'
+                               r'Also open \(in review, quoted or picked up\):\n#13 "Banner" Bo Ray: 8 pieces\Z')
+        at = [init.index(x) for x in ("1. You are Trevor's line", "\n\nLeft off:", "\n\nKnow this already.",
+                                      "\n\nThis connector has three tools", "\n\nActions by tool", "\n\nOpen orders, read at")]
+        self.assertEqual(at, sorted(at))
 
     def init_text(self, orders=None, waiting=False, **data):
         """The initialize instructions with the "Open orders" cache holding `orders` and `data`; neither: no cache file.
@@ -1592,32 +1637,99 @@ class BridgeTest(unittest.TestCase):
             return mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})["result"]["instructions"]
 
     def test_opening_text_know_this_part(self):
-        """Job 3100: the instructions open with what every new chat must know, in order, before any order or tool hint;
-        a missing cache, an empty list and a failed read still say so straight after it."""
+        """Job 3156: only what the 27 rules do not say, after the open part and before the waiting line and tool hints;
+        a missing orders cache, an empty list and a failed read still say so at the end."""
         init = self.init_text(waiting=True)  # no cache file
-        self.assertTrue(init.startswith("Know this already"), init[:80])
-        know = init.split("\n\n", 1)[0]
-        self.assertLessEqual(len(know), 1800)
-        opened = init.index("Open orders")
-        waiting = init[len(know) + 2:opened - 2]  # job 3134: its own paragraph between the know-this part and the orders
-        self.assertEqual(waiting, "Waiting on you: 2 (vanguard Vanguard login, owner/repo Vanguard login)")
-        self.assertEqual(opened, len(know) + 2 + len(waiting) + 2)
-        for phrase in ("Message Helper", "print notes", "sonos_next", "OWA"):
-            self.assertLess(init.index(phrase), 1800, phrase)
-            self.assertLess(init.index(phrase), opened, phrase)
-        at = [know.index(p) for p in ("read aloud", "line to Scrum", "Message Helper", "connector's reply", '"print notes"',
-                                      "three parts", "sonos_next", 'scrum_map note "phone rules"')]
-        self.assertEqual(at, sorted(at))
-        for phrase in ("sonos_play", "sonos_pause", "sonos_resume", "sonos_volume", "room OWA is the shop group",
-                       "never the separate Sonos app", "never name an employee", "one save"):
+        know = init[init.index("Know this already."):].split("\n\n", 1)[0]
+        for phrase in ("every answer is read aloud", "Never name an employee in print notes", "sonos_play", "sonos_pause",
+                       "sonos_resume", "sonos_next", "sonos_volume", "sonos_rooms", "room OWA is the shop group",
+                       "never the separate Sonos app"):
             self.assertIn(phrase, know)
+        for gone in ('print notes" means hold', "one save", "three parts", "Message Helper", "line to Scrum", "spoken yes"):
+            self.assertNotIn(gone, know)
         self.assertTrue(know.endswith("A scrum task is never a little guy, and only fast is called quick."), know[-120:])
-        self.assertEqual(init.count("Scrum words ("), 1)  # job 3084's lane glossary, once, before the cut
-        self.assertTrue(init[opened:].startswith("Open orders: not loaded yet. Say so"), init[opened:opened + 80])
-        empty = self.init_text([])
-        self.assertRegex(empty[len(know) + 2:], r"^Open orders, read at [^\n]*\(Pacific\)\nNo open orders\. ")
-        failed = self.init_text(ok=False, error="boom")
-        self.assertRegex(failed[len(know) + 2:], r"^Open orders, read at [^\n]*\nopen orders could not be read at .*: boom\n")
+        self.assertEqual(init.count("Scrum words ("), 1)  # job 3084's lane glossary, once
+        self.assertIn("\nWhole note: act action handoff.\n\n" + know + "\n\nWaiting on you: 2 (vanguard Vanguard login, "
+                      "owner/repo Vanguard login)\n\nThis connector has three tools", init)
+        self.assertRegex(init, r"\n\nOpen orders: not loaded yet\. Say so[^\n]*\Z")
+        self.assertRegex(self.init_text([]), r"\n\nOpen orders, read at [^\n]*\(Pacific\)\nNo open orders\. [^\n]*\Z")
+        self.assertRegex(self.init_text(ok=False, error="boom"),
+                         r"\n\nOpen orders, read at [^\n]*\nopen orders could not be read at .*: boom\Z")
+
+    # Invented facts, one for each line the real note starts with, of the same length.
+    LEFT_OFF = (("open", ("Zebra deposit is not paid yet", "Lion and Sons 101: back print too high, needs a new film and date",
+                          "Vector art from Bo R.")),
+                ("timers", ("Panda hoodies (order 102): paused at 11:05 PM 1-2",)),
+                ("sent", ("Jane's email, 2:15 PM 1-2 ok", "Omar's email, 3:20 PM 11-22", "Priya's email, quote 103, job 104, 1-2-26",
+                          "Wendell's email, #10555, 1-22")))
+
+    def left_off_note(self, sections):
+        """Make the temp home's memory folder and add each (section, lines) of `sections` through handoff, in order."""
+        import notes
+        notes.memory_dir().mkdir(parents=True, exist_ok=True)
+        for section, lines in sections:
+            for line in reversed(lines):  # an add goes first
+                self.assertEqual(notes.handoff(section, "add", line), "Saved to the left off note.")
+        return notes.memory_dir() / "voice-chat-handoff.md"
+
+    def test_opening_text_starts_with_rules_and_open_part_before_4000(self):
+        """Job 3156: claude.ai cuts these instructions near character 4,000, so the 27 rules, the pointer to the newer ones
+        and what was left open all sit before it, on every chat the same."""
+        self.assertEqual(mcp_bridge.OPENING_KEEP, 3999)
+        self.left_off_note(self.LEFT_OFF)
+        init = self.init_text(waiting=True)
+        self.assertTrue(init.startswith("1. You are Trevor's line to Scrum"), init[:80])
+        rules = [ln for ln in PHONE_RULES_FILE.read_text().splitlines() if re.match(r"\d+\. ", ln)]
+        self.assertEqual(len(rules), 27)
+        start = "\n".join(rules) + (
+            '\n\nRead action scrum_map note "phone rules" now: newer rules and the open orders.\n\n'
+            "Left off:\nTimers: Panda hoodies (order 102): paused at 11:05 PM 1-2\n"
+            "Never send again: Jane's email, 2:15 PM 1-2 ok; Omar's email, 3:20 PM 11-22; "
+            "Priya's email, quote 103, job 104, 1-2-26; Wendell's email, #10555, 1-22\n"
+            "Open: Zebra deposit is not paid yet; Lion and Sons 101: back print too high, needs a new film and date; "
+            "Vector art from Bo R.\nWhole note: act action handoff.")
+        self.assertEqual(init[:len(start)], start)
+        self.assertLessEqual(len(start), 3999)
+        rest = init[len(start):]
+        at = [rest.index(x) for x in ("\n\nKnow this already.", "\n\nWaiting on you: 2", "\n\nThis connector has three tools",
+                                      "\n\nActions by tool", "\n\nOpen orders")]
+        self.assertEqual((at[0], at), (0, sorted(at)))
+        for text in ("Newer than the 27", "## ", "Exception to rules 1 and 27"):  # titles and bullets stay in the note
+            self.assertNotIn(text, init)
+        self.assertEqual(self.init_text(waiting=True), init)
+        for action in ("handoff(section?, op?, line?, new?)", "mistake(words, happened)"):
+            self.assertIn(action, rest)
+
+    def test_opening_text_caps_open_part_and_survives_unreadable_files(self):
+        whole = self.LEFT_OFF + (("open", tuple(f"Open item number {n} waits on art" for n in range(40))),)
+        note = self.left_off_note(whole)
+        init = self.init_text()
+        end = init.index("Whole note: act action handoff.") + len("Whole note: act action handoff.")
+        self.assertLessEqual(end, 3999)
+        opened = re.search(r"\nOpen: (.*)\nWhole note", init)[1].split("; ")
+        self.assertEqual(opened, [f"Open item number {n} waits on art" for n in range(len(opened))])
+        self.assertGreater(len(opened), 0)
+        self.assertGreater(end + len(f"; Open item number {len(opened)} waits on art"), 3999)  # one more would not fit
+        self.assertIn("Wendell's email, #10555, 1-22\nOpen: ", init)  # dropped from the end only
+        start = 'Read action scrum_map note "phone rules" now: newer rules and the open orders.\n\n'
+        for spoil in (lambda: note.write_bytes(b"\xff\xfe"), lambda: shutil.rmtree(note.parent)):
+            spoil()
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                init = self.init_text()
+            self.assertTrue(init.startswith("1. You are Trevor's line to Scrum"))
+            self.assertIn(start + "The left off note could not be read: say so when he asks where you left off, and never "
+                          "guess.\nWhole note: act action handoff.\n\nKnow this already.", init)
+            self.assertIn("left off note", err.getvalue())
+        gone = Path(self.tmp.name) / "no-rules.md"
+        empty = Path(self.tmp.name) / "empty-rules.md"
+        empty.write_text("# Phone chat rules\n- a bullet\n")
+        self.left_off_note(self.LEFT_OFF[1:2])
+        for path in (gone, empty):
+            with unittest.mock.patch.object(mcp_bridge, "PHONE_RULES", path), contextlib.redirect_stderr(io.StringIO()):
+                init = self.init_text()
+            self.assertTrue(init.startswith("The phone chat rules could not be read: tell Trevor before anything else.\n\n"
+                                            + start + "Left off:\nTimers: Panda hoodies"), init[:300])
+            self.assertIn("\n\nThis connector has three tools", init)
 
     def test_scrum_add_replaces(self):
         """Job 3134: `replaces` goes to the dashboard as the job's full id (a leading number resolved when one job has it),
@@ -1667,38 +1779,32 @@ class BridgeTest(unittest.TestCase):
     def waiting_boards(self, n, project="vanguard"):
         return {"jobs": [{"id": f"{i}-w", "title": f"Waiting job number {i} " + "long " * 12, "stage": "needs-human"} for i in range(n)]}
 
+    def after_know(self, init):
+        """The paragraph after the know-this part."""
+        return init[init.index("\n\nKnow this already."):].split("\n\n")[2]
+
     def test_opening_text_waiting_line(self):
         """Job 3134: one paragraph straight after the know-this part, the count of needs-human jobs that are not paused
-        (the scrum_waiting collector), whole entries cut to 300 characters ending `+<k> more`, inside OPENING_KEEP."""
+        (the scrum_waiting collector), whole entries cut to 300 characters ending `+<k> more`."""
         FakeDashboard.boards = {"vanguard": {"jobs": [
             {"id": "1", "title": "Short one", "stage": "needs-human"},
             {"id": "2", "title": "Held by a replace", "stage": "needs-human", "paused": True},
             {"id": "3", "title": "Building", "stage": "build"}]},
             "owner%2Frepo": {"jobs": [{"id": "4", "title": "Title   with\n\nspaces " + "x" * 80, "stage": "needs-human"}]}}
         init = self.init_text(waiting=True)
-        know = init.split("\n\n", 1)[0]
-        line = init[len(know) + 2:].split("\n\n", 1)[0]
+        line = self.after_know(init)
         self.assertEqual(line, "Waiting on you: 2 (vanguard Short one, owner/repo Title with spaces " + "x" * 21 + "\u2026)")
         out = json.loads(self.call("scrum_waiting")["content"][0]["text"])
         self.assertEqual(sorted(j["id"] for j in out), ["1", "4"])  # the same collector: the paused job is in neither
         # many jobs: whole entries dropped, the count stays whole, at most 300 characters
         FakeDashboard.boards = {"vanguard": self.waiting_boards(30), "owner%2Frepo": self.waiting_boards(5)}
         mcp_bridge.WAITING_CACHE.update(at=None, line="")
-        line = self.init_text(waiting=True).split("\n\n", 2)[1]
+        line = self.after_know(self.init_text(waiting=True))
         self.assertTrue(line.startswith("Waiting on you: 35 (vanguard Waiting job number 0 "), line)
         self.assertRegex(line, r", \+\d+ more\)$")
         self.assertLessEqual(len(line), 300)
         kept = line.count("Waiting job number")
         self.assertEqual(int(re.search(r"\+(\d+) more", line)[1]), 35 - kept)
-        # the orders are cut so know-this, the line and the orders end by OPENING_KEEP
-        big = ["Open orders, read at now", *[f"#{i} \"Name\" Jane Doe: In production, due Dec 30, 100 pieces" + "x" * 150 for i in range(40)]]
-        mcp_bridge.WAITING_CACHE.update(at=None, line="")
-        with unittest.mock.patch.object(mcp_bridge, "orders_parts", return_value=(big[0], big[1:], [])):
-            init = self.init_text(waiting=True)
-        know, line, orders = init.split("\n\n", 3)[:3]
-        self.assertLessEqual(len(know) + 2 + len(line) + 2 + len(orders), 3500)
-        self.assertTrue(orders.endswith(mcp_bridge.MORE_ORDERS), orders[-80:])
-        self.assertGreater(len(orders.splitlines()), 5)
 
     def test_opening_text_waiting_line_cache_and_failures(self):
         """Job 3134: the line is read once a minute, waits at most WAITING_WAIT seconds, is absent with nothing waiting or no
@@ -1718,7 +1824,7 @@ class BridgeTest(unittest.TestCase):
         # no dashboard answer: absent, and initialize still works
         mcp_bridge.WAITING_CACHE.update(at=None, line="")
         with unittest.mock.patch.object(mcp_bridge, "project_names", side_effect=mcp_bridge.ToolError("down")):
-            self.assertTrue(self.init_text(waiting=True).startswith("Know this already"))
+            self.assertTrue(self.after_know(self.init_text(waiting=True)).startswith("This connector has three tools"))
             self.assertNotIn("Waiting on you", self.init_text(waiting=True))
         # a board that hangs: the answer comes in time, from the other, and says so
         FakeDashboard.hang.clear()
@@ -1728,7 +1834,7 @@ class BridgeTest(unittest.TestCase):
         mcp_bridge.WAITING_CACHE.update(at=None, line="")
         with unittest.mock.patch.object(mcp_bridge, "WAITING_WAIT", 0.5):
             started = time.monotonic()
-            line = self.init_text(waiting=True).split("\n\n", 2)[1]
+            line = self.after_know(self.init_text(waiting=True))
         self.assertLess(time.monotonic() - started, 3)
         self.assertTrue(line.startswith("Waiting on you: 1 (vanguard Waiting job number 0"), line)
         self.assertTrue(line.endswith("some boards unread"), line)
@@ -1803,77 +1909,79 @@ class BridgeTest(unittest.TestCase):
                          ("/api/p/vanguard/backlog", "text Nick Poma hi (via phone chat)"))
 
     def test_opening_text_survives_a_broken_digest(self):
-        """Job 3100: when the digest code itself fails, the chat still starts, saying so straight after the know-this part."""
+        """Job 3100: when the digest code itself fails, the chat still starts, saying so where the orders go."""
         import open_order
         with unittest.mock.patch.object(open_order, "orders_digest_parts", side_effect=RuntimeError("bad cache")):
             init = self.init_text()
-        know = init.split("\n\n", 1)[0]
-        self.assertTrue(init[len(know) + 2:].startswith(
-            "Open orders: could not be loaded (RuntimeError). Say so; never guess at an order.\n\nThis connector has three tools"),
-            init[len(know):len(know) + 200])
+        self.assertTrue(init.startswith("1. You are Trevor's line to Scrum"))
+        self.assertTrue(init.endswith("\n\nOpen orders: could not be loaded (RuntimeError). Say so; never guess at an order."),
+                        init[-200:])
 
     def test_opening_text_keeps_printing_orders_under_the_cut(self):
-        """Job 3100: the know-this part and the in queue and ready orders end by character 3,500; Garments and Prints
-        lines go first from the latest due order, then whole orders, named by one line. The phone rules note is uncut."""
+        """Job 3156: the orders are never trimmed, whatever their number: they sit after the cut, whole, as the pointer line
+        sends the chat to the phone rules note for them."""
         import open_order
-        self.assertEqual(mcp_bridge.OPENING_KEEP, 3500)
-
-        def order(n):
-            return {"id": 600 + n, "stateId": 3, "stateName": "Order In Queue", "nickname": f"Run {n}", "firstName": "Ann",
-                    "lastName": "Lee", "company": None, "due": f"{('Jan', 'Feb', 'Mar')[n // 28]} {n % 28 + 1}, 2027",
-                    "totalQty": 50, "items": [{"style": "Gildan 5000", "color": c, "qty": 10}
-                                              for c in ("Black", "White", "Navy", "Red", "Sand")],
-                    "prints": [{"location": "front", "colorCount": 2, "inkType": "plastisol"}]}
-        init = self.init_text([order(n) for n in range(1, 13)])
-        cut = init.index("\n\nThis connector has three tools")
-        self.assertLessEqual(cut, 3500)
-        for n in range(1, 13):
-            self.assertLess(init.index(f"#{600 + n} "), cut, n)
-        self.assertIn('#601 "Run 1" Ann Lee: Order In Queue, due Jan 2, 2027, 50 pieces\n  Garments: 10 Gildan 5000 Black;', init)
-        self.assertIn('#612 "Run 12" Ann Lee: Order In Queue, due Jan 13, 2027, 50 pieces\n\nThis connector', init)
+        orders = [{"id": 600 + n, "stateId": 3, "stateName": "Order In Queue", "nickname": f"Run {n}", "firstName": "Ann",
+                   "lastName": "Lee", "company": None, "due": f"{('Jan', 'Feb', 'Mar')[n // 28]} {n % 28 + 1}, 2027",
+                   "totalQty": 50, "items": [{"style": "Gildan 5000", "color": c, "qty": 10}
+                                             for c in ("Black", "White", "Navy", "Red", "Sand")],
+                   "prints": [{"location": "front", "colorCount": 2, "inkType": "plastisol"}]} for n in range(1, 81)]
+        init = self.init_text(orders)
+        for n, due in ((1, "Jan 2"), (80, "Mar 25")):
+            self.assertIn(f'#{600 + n} "Run {n}" Ann Lee: Order In Queue, due {due}, 2027, 50 pieces\n  Garments: 10 Gildan '
+                          "5000 Black;", init)
+        self.assertEqual(init.count("\n  Garments: "), 80)
         self.assertNotIn("more orders", init)
-        self.assertNotIn("Also open", init)  # no other open order: no label line and no empty part after the hints
-        self.assertTrue(init.endswith('the full rule is scrum_map note "what lives where".\n\n' + mcp_bridge.action_index()), init[-80:])
-        many = self.init_text([order(n) for n in range(1, 81)])
-        cut = many.index("\n\nThis connector has three tools")
-        self.assertLessEqual(cut, 3500)
-        self.assertEqual(many.index("\nmore orders: read scrum_map note phone rules\n\n") + 45, cut)
-        self.assertLess(many.index("#601 "), cut)
-        self.assertNotIn("#680 ", many)
+        self.assertNotIn("Also open", init)  # no other open order: no label line
         cache = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "digest.json"
-        cache.write_text(json.dumps({"at": time.time(), "ok": True, "orders": [order(n) for n in range(1, 81)]}))
+        cache.write_text(json.dumps({"at": time.time(), "ok": True, "orders": orders}))
         with unittest.mock.patch.dict(os.environ, {"SCRUM_ORDERS_DIGEST_CACHE": str(cache)}):
             note = self.call("scrum_map", {"note": "phone rules"})["content"][0]["text"]
             self.assertTrue(note.endswith(open_order.orders_digest_text()))
-        self.assertIn('#680 "Run 80" Ann Lee: Order In Queue, due Mar 25, 2027, 50 pieces\n  Garments: 10 Gildan 5000 Black;', note)
-        self.assertNotIn("more orders", note)
+        self.assertEqual(note.count("\n  Garments: "), 80)
+
+    def test_mistake_action_logs_one_line_and_files_no_job(self):
+        """Job 3156: rule 11's log: one line in phone-mistakes.log, Pacific time, and never a job."""
+        folder = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "state"
+        log = folder / "phone-mistakes.log"
+        FakeDashboard.seen.clear()
+
+        def mistake(**params):
+            r = self.call("act", {"action": "mistake", "params": params})
+            return r["isError"], r["content"][0]["text"]
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(folder / "projects.json")}):
+            for at, words, happened in ((1793521800.9, " You read me\nthe wrong order. ", "Read order 101, not 102."),
+                                        (1793525400, "caf\u00e9", "x" * 500)):  # 1:30 AM twice, as the clocks go back
+                with unittest.mock.patch.object(mcp_bridge.time, "time", return_value=at):
+                    self.assertEqual(mistake(words=words, happened=happened), (False, "Logged."))
+            kept = log.read_bytes()
+            self.assertEqual([json.loads(ln) for ln in kept.decode().splitlines()], [
+                {"at": "2026-11-01T01:30:00-07:00", "words": "You read me\nthe wrong order.", "happened": "Read order 101, not 102."},
+                {"at": "2026-11-01T01:30:00-08:00", "words": "caf\u00e9", "happened": "x" * 500}])
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+            good = {"words": "Wrong order.", "happened": "Read 101."}
+            for field in ("words", "happened"):
+                for bad, said in ((" \n ", f"{field} is 1 to 500 characters"), ("x" * 501, f"{field} is 1 to 500 characters"),
+                                  ("the door password: tiger22", "password or key"), (None, f"mistake needs {field}")):
+                    err, text = mistake(**{**good, field: bad})
+                    self.assertEqual((err, said in text, "tiger22" in text), (True, True, False), text)
+            self.assertEqual(log.read_bytes(), kept)
+            with unittest.mock.patch.object(mcp_bridge.os, "write", return_value=3):  # a full disk
+                self.assertEqual(mistake(**good), (True, "could not log that mistake (OSError); tell Trevor it was not logged"))
+            log.unlink()
+            log.mkdir()
+            err, text = mistake(**good)
+            self.assertEqual((err, text.startswith("could not log that mistake (")), (True, True), text)
+        self.assertEqual(FakeDashboard.seen, [])
 
     def test_phone_rules_read_aloud_and_right_away(self):
         """Job 3130: the chat drafts with message_draft, reads the words aloud, and only then sends."""
-        here = Path(mcp_bridge.__file__).resolve().parent
-        rules = (here / "phone-chat-rules.md").read_text()
-        rule = {l.split(". ")[0]: l for l in rules.splitlines() if re.match(r"\d+\. ", l)}
-        for phrase in ("never write the wording", "message_draft", "with the draft id",
-                       "check it against everything he said about that message", "how he wants the person to feel",
-                       "redraft what is missing", "Read the exact words aloud and get his yes after that",
-                       "a summary or text on a screen does not count", "changed words are read again",
-                       "right away", "then tell him what went out", "is not right away",
-                       "Texts and emails to Trevor himself stay allowed"):
-            self.assertIn(phrase, rule["10"], phrase)
-        self.assertIn("unless he said to send that one right away (rule 10)", rule["25"])
-        self.assertIn("draft he heard and said yes to", rule["27"])
-        self.assertIn("message_send", rule["48"])
-        self.assertIn("a message draft or send (rule 10)", rule["7"])
+        rules = PHONE_RULES_FILE.read_text()
         self.assertNotIn("Message Helper job", rules)
-        self.assertNotIn("(a text to a customer)", rules)
-        self.assertIn("with the words he said yes to", rule["31"])
-        handoff = (here / "phone-chat-handoff.md").read_text()
-        for text in (handoff, mcp_bridge.__doc__):
-            self.assertIn("message_draft", text)
-            self.assertIn("message_send", text)
-            self.assertNotIn("Message Helper job", text)
-            self.assertNotIn("a scrum job that writes it", text)
-        self.assertIn("draft_id, person, channel, message", mcp_bridge.__doc__)
+        self.assertNotIn("Message Helper job", mcp_bridge.__doc__)
+        self.assertNotIn("a scrum job that writes it", mcp_bridge.__doc__)
+        for name in ("message_draft", "message_send", "draft_id, person, channel, message"):
+            self.assertIn(name, mcp_bridge.__doc__)
         self.assertIn("goes through Message Helper", mcp_bridge.tool_list()[1]["description"])
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
         line = next(l for l in readme.splitlines() if "Add custom connector" in l)
@@ -1883,19 +1991,15 @@ class BridgeTest(unittest.TestCase):
 
     def test_phone_rules_note_and_instruction_lines(self):
         import open_order
-        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertLess(len(rules.splitlines()), 150)
+        rules = PHONE_RULES_FILE.read_text()
         for name in ("phone rules", "Phone Rules", "phone-chat-rules"):  # no structure map is needed to serve it
             with unittest.mock.patch.dict(sys.modules, {"claude_map": None}):
-                self.assertEqual(self.call("scrum_map", {"note": name})["content"][0]["text"],
-                                 rules + "\n\n" + open_order.orders_digest_text())
+                note = self.call("scrum_map", {"note": name})["content"][0]["text"]
+            self.assertEqual(note, rules + "\n\n" + open_order.orders_digest_text())
+            self.assertIn("\n## Newer than the 27\n- Exception to rules 1 and 27: a discount", note)
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
-        for phrase in ('scrum_map note "phone rules"', "at most one question", "queued, blocked or done",
-                       "never lane=lilguy", "need his spoken yes", "his corrections go into that file"):
+        for phrase in ('scrum_map note "phone rules"', "never lane=lilguy", "need his spoken yes"):
             self.assertIn(phrase, init)
-        for phrase in ("never loosened", "Sends, buys, merges", "under 100 words", "Message Helper", "UTC",
-                       "A new correction goes in here"):
-            self.assertIn(phrase, rules)
         self.assertIn('scrum_map note "phone rules"', mcp_bridge.__doc__)
 
     def test_map_unknown_note_is_refused(self):
@@ -2384,7 +2488,7 @@ class BridgeTest(unittest.TestCase):
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send",
-                   "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo"}
+                   "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo", "handoff", "mistake"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
@@ -2991,87 +3095,15 @@ class SessionsTest(unittest.TestCase):
         for m in re.finditer(r"\bopen\(([^)]*)\)", src):
             self.assertRegex(m[1], r'^"rb?"$', m[0])
 
-    def test_phone_rules_check_open_agents_first(self):
-        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertLess(len(rules.splitlines()), 150)
-        rule = next((ln for ln in rules.splitlines() if "sessions_search" in ln), "")
-        self.assertRegex(rule, r"^\d+\. ")
-        self.assertIn("an agent open in his terminal", rule)
-        self.assertIn("instead of filing a second job", rule)
-        act = rules.split("## Act or ask", 1)[1].split("\n## ", 1)[0]
-        self.assertIn(rule, act)
-
-    def test_phone_rules_2026_12_21_corrections(self):
-        """Job 3080: nine voice corrections of 2026-12-21 live in phone-chat-rules.md."""
-        lines = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text().splitlines()
-        self.assertLess(len(lines), 150)
-
-        def rule(n):
-            return next((ln for ln in lines if ln.startswith(f"{n}. ")), "")
-
-        def having(word):
-            return next((ln for ln in lines if word in ln and ln[:1].isdigit()), "")
-        for n in (9, 16):
-            self.assertIn("what he wants and why in his words", rule(n))
-            self.assertIn("never how to build it", rule(n))
-            self.assertIn("what already exists", rule(n))
-        r18 = rule(18)
-        for phrase in ("never holding them for later", "finishes the run"):  # job 3114: take_note queues each note
-            self.assertIn(phrase, r18)
-        names = having("little guy")
-        self.assertIn('"Scrum task" means only the full pipeline', names)
-        stop = having("ask nothing")
-        self.assertIn("says stop or that he is thinking, stop talking", stop)
-        self.assertIn("send_me_text", stop)
-        self.assertIn("Record only what he said", having("Record only"))
-        timing = having("three parts")
-        for phrase in ("start, stop and pause only on his words", "one embellishment at a time", "lining up, printing, finishing"):
-            self.assertIn(phrase, timing)
-        self.assertIn("one short sentence", having("unasked feedback"))
-        perm = having("Permissions page")
-        for phrase in ("no Always allow", "2026-12-21", "11:56 pm", "new or renamed tool"):
-            self.assertIn(phrase, perm)
-        self.assertEqual(having("cannot type"), "")
-        sess = rule(43)
-        act = "\n".join(lines).split("## Act or ask", 1)[1].split("\n## ", 1)[0]
-        self.assertIn(sess, act)
-        for phrase in ("sessions_send", "only when he asks for that send aloud", "only as the reply says it",
-                       "never an approval", "cannot answer a permission prompt", "he does that in the window",
-                       "texted when that chat finishes or stops to ask", "sessions_watch for a chat he did not send to"):
-            self.assertIn(phrase, sess)
-
-    def test_phone_rules_2026_12_22_checks(self):
-        """Job 3100: one check per phone chat mistake of 2026-12-22 opens phone-chat-rules.md."""
-        text = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertIn("\n## Before you speak or act\n", text)
-        self.assertLess(text.index("## Before you speak or act"), text.index("## How you talk"))
-        section = text.split("## Before you speak or act", 1)[1].split("\n## ", 1)[0]
-        numbered = [ln for ln in section.splitlines() if re.match(r"\d+\. ", ln)]
-        self.assertTrue(1 <= len(numbered) <= 12, numbered)
-        self.assertTrue(all(int(ln.split(".", 1)[0]) >= 46 for ln in numbered), numbered)
-        for check, phrase in (("a", "line to Scrum"), ("b", "The moment you make a mistake"),
-                              ("c", "which also writes the wording"), ("d", "who must NOT get it"),
-                              ("d", '"text them yourself now"'), ("e", 'never "under way", "pushed" or "flagged"'),
-                              ("f", '"not on the order yet"'), ("g", "Build first, he looks, then the message"),
-                              ("h", "fix or cancel the old job"), ("i", "on the label, in the notes"),
-                              ("j", "Answer what he just asked first"), ("k", "exactly as he said it"),
-                              ("l", '"not yet, Scrum has it"')):
-            self.assertIn(phrase, section, check)
-
     def test_phone_rules_let_the_chat_set_an_order_discount(self):
-        """Job 3243: the no-order-edits rule, its pasted copy and the do-it-now list all allow owa_order_discount."""
-        here = Path(mcp_bridge.__file__).resolve().parent
-        rules = {ln.split(". ", 1)[0]: ln for ln in (here / "phone-chat-rules.md").read_text().splitlines()}
-        for phrase in ("except a discount or credit with owa_order_discount", "save only after his spoken yes"):
-            self.assertIn(phrase, rules["57"])
-        self.assertIn("a discount or credit on a One With Arts order (owa_order_discount, rule 57)", rules["7"])
-        self.assertIn("except a discount or credit with owa_order_discount", (here / "phone-chat-handoff.md").read_text())
+        """Job 3243: the no-order-edits rules allow owa_order_discount, after his yes to the numbers."""
+        bullet = next(ln for ln in PHONE_RULES_FILE.read_text().splitlines() if "owa_order_discount" in ln)
+        self.assertEqual(bullet, "- Exception to rules 1 and 27: a discount or credit with owa_order_discount. Preview it, "
+                                 "read him the numbers, and save only after his spoken yes to them.")
 
     def test_phone_rules_defect_photo(self):
         """Job 3103: a bad shirt's photo is saved with the order, or he hears that it was not."""
-        lines = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text().splitlines()
-        self.assertLess(len(lines), 150)
-        rule = next((ln for ln in lines if ln.startswith("61. ")), "")
+        rule = next((ln for ln in PHONE_RULES_FILE.read_text().splitlines() if ln.startswith("- When he sends a photo")), "")
         for phrase in ("photo of a bad shirt, deal with the photo before anything else",
                        "cannot save a photo to the Mac", "say so right then", "text it to himself",
                        "save_defect_photo with order, color, size and defect", "saved only after it returns a path",
@@ -3082,41 +3114,22 @@ class SessionsTest(unittest.TestCase):
                        "he attaches the saved path himself"):
             self.assertIn(phrase, rule)
 
-    def test_phone_rules_numbers_are_unique_and_merged(self):
-        """Job 3100: no rule number twice, and the new corrections live in the rule that already covered them."""
-        lines = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text().splitlines()
-        self.assertLess(len(lines), 150)
-        nums = [m[1] for ln in lines if (m := re.match(r"(\d+)\. ", ln))]
-        self.assertEqual(sorted(n for n in set(nums) if nums.count(n) > 1), [])
-
-        def rule(n):
-            return next((ln for ln in lines if ln.startswith(f"{n}. ")), "")
-        self.assertIn("sessions_send", rule(43))
-        self.assertIn("never write the rule's wording", rule(35))
-        self.assertIn("cleanup", rule(38))
-        self.assertIn("never a new tool name", rule(45))
-        self.assertLessEqual(len([ln for ln in lines if re.match(r"\d+\. ", ln) and "Message Helper" in ln]), 3)
-
     def test_phone_chat_handoff_parts(self):
-        """Job 3100: the short text for each place a Claude app chat can see, ready to paste."""
+        """Job 3156: what each place a Claude app chat can see holds; the connector brings the rules, so nothing is pasted."""
         text = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-handoff.md").read_text()
         heads = re.findall(r"^## (.+)$", text, re.M)
-        self.assertEqual(heads, ["Claude app personal preferences", "Claude app memory", "Connector opening text"])
-        prefs, memory, opening = (text.split(f"## {h}\n", 1)[1].split("\n## ", 1)[0] for h in heads)
-        block = re.search(r"```text\n(.*?)\n```", prefs, re.S).group(1)
-        self.assertLessEqual(len(block), 1400)
-        self.assertIn("Message Helper", block[:200])
-        for check, phrase in (("scope", "When the Scrum phone connector is connected"),
-                              ("note", "read scrum_map note phone rules first"), ("a", "line to Scrum"),
-                              ("c", "which also writes the wording"), ("e", "only as the connector's reply says it"),
-                              ("l", '"not yet, Scrum has it"')):
-            self.assertIn(phrase, block, check)
-        self.assertNotRegex(block, r"\w-\w|—|–")  # texted to Trevor whole: no dashes, no hyphenated words
+        self.assertEqual(heads, ["Claude app memory", "Connector opening text"])
+        memory, opening = (text.split(f"## {h}\n", 1)[1].split("\n## ", 1)[0] for h in heads)
+        self.assertIn("sends the rules and the left off note to every new chat on both accounts", text.split("\n## ", 1)[0])
+        self.assertNotRegex(text, r"(?i)paste this|ready to paste|personal preferences|\(rule \d+\)|TOOL_RULES")
         pointer = re.search(r"```text\n(.*?)\n```", memory, re.S).group(1)
+        self.assertEqual(text.count("```"), 2)  # that one line is the only block
         self.assertEqual(len(re.findall(r"[.!?](\s|$)", pointer)), 1, pointer)
         self.assertIn("phone rules", pointer)
         self.assertIn("mcp_bridge.py", opening)
         self.assertIn("needs no paste", opening)
+        at = [opening.index(p) for p in ("27 rules", "left off note", "Know this already", "tool hints", "the open orders, whole")]
+        self.assertEqual(at, sorted(at))
 
 
 class ActionLogTest(unittest.TestCase):
