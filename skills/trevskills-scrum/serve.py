@@ -5941,6 +5941,7 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
     # job 3098: this worker already fills its heavy slots, half its shop limit (one at a limit of 1 or 2)
     full = board.shop_heavy_by_worker()[alias] >= shoplimit.heavy_slots(shoplimit.effective(shop_limits().get(alias), w.max))
     heavy_held, reserved = [], []
+    reads = {}  # job 3355: cmd_ready's file reads, shared by this pass's claim calls
     for job in pool:  # the first that claims; a main job (never sent) or a child held on an overlap tries the next
         if not plain and job not in quick:  # job 3106: the free slot here is a quick job's
             reserved.append(job)
@@ -5953,7 +5954,8 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
             mains += 1
             continue
         child = is_child(job)
-        if not child or job["id"] in tm("board.cmd_ready", board.cmd_ready, root, job["parent"], live_ids(project), shop=job["id"])["ready"]:
+        if not child or job["id"] in tm("board.cmd_ready", board.cmd_ready, root, job["parent"], live_ids(project), shop=job["id"],
+                                  timed=tm, reads=reads)["ready"]:
             break
     else:
         passed_over(root, heavy_held, [f"shop_heavy:{alias}"])  # job 1593: a free worker, its heavy slot taken
