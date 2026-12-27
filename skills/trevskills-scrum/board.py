@@ -12958,7 +12958,8 @@ APPLIED_MARKERS = ("migrated.md", "dev-migrated.md")
 
 def cmd_migration_order(root, job_id, fix=False) -> dict:
     """{"ok": true} when every prisma/migrations folder the branch adds sorts after the newest one on the base branch at
-    origin (fetched first), else {"ok": false, "why", "stale", "newest"} (jobs 703, 1059, 1760). With fix, the stale
+    origin (fetched first), else {"ok": false, "why", "stale", "newest"} (jobs 703, 1059, 1760). Only base folders whose
+    name starts with 14 digits (a timestamp) count for the newest; with none it is "". With fix, the stale
     folders, and any added one a rename would otherwise jump past, take the next free timestamps with git mv, the files
     the branch changed take the new names, and it is committed: {"ok": true, "renamed": {old: new}}. It never renames a
     folder that may be applied: an APPLIED_MARKERS file in the job folder, or dev holding it or being unreadable."""
@@ -12988,7 +12989,7 @@ def cmd_migration_order(root, job_id, fix=False) -> dict:
         added = sorted({p.split("/")[2] for p in names("diff", "--diff-filter=A", "--name-only", "-z", f"{ref}...HEAD",
                                                       "--", "prisma/migrations")
                         if re.fullmatch(r"prisma/migrations/[^/]+/migration\.sql", p)} - on_base)
-        newest = max(on_base, default="")
+        newest = max((f for f in on_base if re.match(r"[0-9]{14}", f)), default="")
         stale = [f for f in added if f <= newest]
         if not stale:
             return {"ok": True}
