@@ -5913,17 +5913,22 @@ def _scorecard(root, e, t, board, questions, acc=None):
     }
 
 
-def _write_json(path, data, indent=2):
-    """Write json.dumps(data, indent=indent) + newline to path atomically: a per-call mkstemp name in path.parent (so
-    concurrent writers never share a tmp file), then os.replace. On any error the tmp file is removed and it re-raises."""
+def _write_text(path, text):
+    """Write text to path atomically: a per-call mkstemp name in path.parent (so concurrent writers never share a tmp
+    file), then os.replace. On any error the tmp file is removed and it re-raises."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as f:
-            f.write(json.dumps(data, indent=indent) + "\n")
+            f.write(text)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _write_json(path, data, indent=2):
+    """Write json.dumps(data, indent=indent) + newline to path atomically (see _write_text)."""
+    _write_text(path, json.dumps(data, indent=indent) + "\n")
 
 
 def cmd_window_report(root, now=None) -> list[dict]:

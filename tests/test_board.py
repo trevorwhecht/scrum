@@ -23690,6 +23690,17 @@ class WriteJsonTest(unittest.TestCase):
         self.assertEqual(self.path.read_text(), "old\n")
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
 
+    def test_write_text_atomic_and_removes_tmp_on_error(self):
+        board._write_text(self.path, "one\n")
+        board._write_text(self.path, "two\n")
+        self.assertEqual(self.path.read_text(), "two\n")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
+        with mock.patch.object(board.os, "replace", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                board._write_text(self.path, "three\n")
+        self.assertEqual(self.path.read_text(), "two\n")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["state.json"])
+
 
 class ReplyMarkerTest(unittest.TestCase):
     """Job 1922: a manual check's trailing {reply: <domain> [<YYYY-MM-DD>]} marker names the vendor whose email it waits on."""
