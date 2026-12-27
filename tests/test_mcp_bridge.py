@@ -464,16 +464,17 @@ class BridgeTest(unittest.TestCase):
         import defect_photo
         tool = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])["save_defect_photo"]
         props = tool["inputSchema"]["properties"]
-        self.assertEqual(sorted(props), ["color", "defect", "order", "size"])  # no file path from a chat
-        self.assertEqual(sorted(tool["inputSchema"]["required"]), ["color", "defect", "order", "size"])
+        self.assertEqual(sorted(props), ["color", "defect", "fine", "garment", "order", "size"])  # no file path from a chat
+        self.assertEqual(sorted(tool["inputSchema"]["required"]), ["color", "garment", "order", "size"])
         self.assertEqual({k: v["type"] for k, v in props.items()},
-                         {"order": "integer", "color": "string", "size": "string", "defect": "string"})
+                         {"order": "integer", "garment": "string", "color": "string", "size": "string", "defect": "string",
+                          "fine": "boolean"})
         self.assertEqual(tool["annotations"], {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False})
         self.assertIn("save_defect_photo saves", mcp_bridge.__doc__)
         line = next(ln for ln in (Path(mcp_bridge.__file__).resolve().parents[2] / "README.md").read_text().splitlines()
                     if "`scrum_waiting`" in ln)
         self.assertIn("`save_defect_photo` (saves", line)
-        params = {"order": "560", "color": "heather grey", "size": "M", "defect": "hole"}
+        params = {"order": "560", "garment": "tee", "color": "heather grey", "size": "M", "defect": "hole", "fine": True}
         cases = [(["/p/a.jpg", "/p/a-2.jpg"], "Saved: /p/a.jpg, /p/a-2.jpg", False),
                  (defect_photo.DefectPhotoError("no photo yet"), "Nothing was saved: no photo yet", True)]
         for answer, text, is_error in cases:
@@ -482,7 +483,7 @@ class BridgeTest(unittest.TestCase):
                 r = self.call("act", {"action": "save_defect_photo", "params": {**params, "file": "/etc/passwd"}})
                 self.assertEqual((r["isError"], r["content"][0]["text"] if is_error else relayed(r["content"][0]["text"])),
                                  (is_error, text))
-                self.assertEqual(save.call_args, unittest.mock.call(560, "heather grey", "M", "hole"))
+                self.assertEqual(save.call_args, unittest.mock.call(560, "tee", "heather grey", "M", "hole", fine=True))
 
     def test_owa_read_actions_listed_read_only(self):
         entries = {e["action"]: e for e in json.loads(self.call("read", {"action": "actions"})["content"][0]["text"])}
@@ -3578,8 +3579,9 @@ class SessionsTest(unittest.TestCase):
         rule = next((ln for ln in PHONE_RULES_FILE.read_text().splitlines() if ln.startswith("- When he sends a photo")), "")
         for phrase in ("photo of a bad shirt, deal with the photo before anything else",
                        "cannot save a photo to the Mac", "say so right then", "text it to himself",
-                       "save_defect_photo with order, color, size and defect", "saved only after it returns a path",
-                       "The supplier is told every time, the same day", "Message Helper draft naming the saved path",
+                       "save_defect_photo with order, garment, color, size and defect", "saved only after it returns a path",
+                       "says the shirt is fine, save it with fine=true", "kept apart and gets no supplier draft",
+                       "the supplier is told every time, the same day", "Message Helper draft naming the saved path",
                        "sent only on his yes", 'says "photo attached" unless that saved file exists',
                        "message_send attaches no file: tell him so before his yes",
                        "a draft it sends says the photo follows, never that it is attached",

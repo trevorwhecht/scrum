@@ -97,8 +97,8 @@ read-only as the claude_read role, which owa_read.py --setup makes and which no 
 owa_order_discount sets a discount or credit on one One With Arts order through the app's POST
 /api/orders/agent/discount with AGENT_API_TOKEN from the checkout's .env.prod: without confirm it only previews; with
 confirm (the previewed totals, after Trevor's spoken yes) it saves, and a 409 previews the changed numbers again.
-save_defect_photo saves the photo of a defective garment that Trevor texted to himself, under its order, color, size
-and defect, through defect_photo.py (imported only when it is called); it takes no file path from a chat.
+save_defect_photo saves the photo of a defective garment that Trevor texted to himself, under its order, garment,
+color, size and defect (one he says is fine is kept apart), through defect_photo.py (imported only when it is called); it takes no file path from a chat.
 scrum_drafts lists the Message Helper drafts that wait for Trevor's OK (drafts.py reads the messageManager board on
 this Mac, not serve.py); while one waits, every other successful reply carries one extra content item naming it.
 botwork_needs lists each botwork Mac's Needs you jobs (project, title, the ask, how long it has waited) through
@@ -1408,7 +1408,8 @@ def t_open_order(a):
 def t_save_defect_photo(a):
     import defect_photo  # beside this file, so on sys.path when the connector runs as a script
     try:
-        saved = defect_photo.save_defect_photo(a.get("order"), a.get("color"), a.get("size"), a.get("defect"))
+        saved = defect_photo.save_defect_photo(a.get("order"), a.get("garment"), a.get("color"),
+                                                a.get("size"), a.get("defect"), fine=a.get("fine"))
     except defect_photo.DefectPhotoError as e:
         raise ToolError(str(e)) from None
     return "Saved: " + ", ".join(saved)
@@ -2307,12 +2308,16 @@ TOOLS = {
                    ["order", "mac"], RW),
     "save_defect_photo": (t_save_defect_photo, "Save the photo of a bad shirt with its order. It takes the image(s) he "
                           "texted to himself in the last 60 minutes, so ask him to text it first. Say saved only when "
-                          "the answer holds a saved path.",
+                          "the answer holds a saved path. Set fine when he says the shirt is fine: it is kept apart from the "
+                          "photos for the vendor.",
                           {"order": {"type": "integer", "description": "One With Arts order number"},
+                           "garment": {"type": "string", "description": "Kind of garment, e.g. tee, hoodie"},
                            "color": {"type": "string", "description": "Garment color"},
                            "size": {"type": "string", "description": "Garment size"},
-                           "defect": {"type": "string", "description": "What is wrong, in a word or two, e.g. hole"}},
-                          ["order", "color", "size", "defect"], RW),
+                           "defect": {"type": "string", "description": "What is wrong, in a word or two, e.g. hole; "
+                                                                       "required unless fine"},
+                           "fine": {"type": "boolean", "description": "He says the shirt is fine"}},
+                          ["order", "garment", "color", "size"], RW),
     "owa_orders": (t_owa_orders, "List One With Arts' open orders under the dashboard's column titles: Needs Review, "
                    "Awaiting Payment, Print Ready, Pick Up Ready, Payment Needed. The answer for live orders by column "
                    "(due date, pieces, garments, prints), so use it over the Open orders block, which can be hours old. "

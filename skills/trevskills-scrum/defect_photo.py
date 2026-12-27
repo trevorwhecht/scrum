@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Saves a photo of a defective garment under a name holding the order, color, size and defect.
+"""Saves a photo of a defective garment under a name holding the order, garment, color, size and defect.
 
-  python3 defect_photo.py --order 560 --color "heather grey" --size M --defect hole [--file PATH]
+  python3 defect_photo.py --order 560 --garment tee --color "heather grey" --size M --defect hole [--file PATH]
+
+A shirt Trevor says is fine (--fine, --defect optional) goes in the order's fine/ folder, apart from the vendor's photos.
 
 Without --file it takes the image(s) of the newest message carrying one in Trevor's text thread with himself
 (mcp_bridge's notify-to), sent within the last 60 minutes, read from the Messages database ($SCRUM_CHAT_DB).
@@ -115,13 +117,13 @@ def _one_save_at_a_time(root: Path):
         yield
 
 
-def _already_saved(source: Path, labelled: str) -> Path | None:
+def _already_saved(source: Path, folder: Path, labelled: str) -> Path | None:
     """The file already holding this photo under these labels, None when the photo is new."""
     size = source.stat().st_size
-    matches = [p for p in sorted(photo_root().glob("order-*/order-*"))
-               if p.stat().st_size == size and filecmp.cmp(source, p, shallow=False)]
+    matches = [p for pile in ("order-*/order-*", "order-*/fine/order-*")
+               for p in sorted(photo_root().glob(pile)) if p.stat().st_size == size and filecmp.cmp(source, p, shallow=False)]
     for match in matches:
-        if match.name.startswith(labelled):
+        if match.parent == folder and match.name.startswith(labelled):
             return match
     if matches:
         raise DefectPhotoError(f"this photo is already saved as {matches[0]}. If this is another shirt, its photo has "
@@ -138,12 +140,17 @@ def _free_name(folder: Path, base: str, extension: str) -> Path:
         number += 1
 
 
-def save_defect_photo(order: int, color: str, size: str, defect: str, file: str | None = None) -> list[str]:
+def save_defect_photo(order: int, garment: str, color: str, size: str, defect: str | None = None,
+                      file: str | None = None, fine: bool = False) -> list[str]:
     """The saved path(s): one per image, the existing file for a photo already saved under these labels."""
     if type(order) is not int or order < 1:  # not isinstance: True is an int
         raise DefectPhotoError("order must be a whole number from 1 up; ask which order the shirt is on")
+    if fine not in (None, True, False):
+        raise DefectPhotoError("fine must be true or false; ask whether the shirt is fine or goes to the vendor")
+    if fine and not defect:
+        defect = "fine"
     labels = []
-    for name, value in (("color", color), ("size", size), ("defect", defect)):
+    for name, value in (("garment", garment), ("color", color), ("size", size), ("defect", defect)):
         label = re.sub(r"[^a-z0-9]+", "-", str("" if value is None else value).lower()).strip("-")
         if not label:
             raise DefectPhotoError(f"{name} is required, in letters or numbers; ask what it is")
@@ -158,15 +165,15 @@ def save_defect_photo(order: int, color: str, size: str, defect: str, file: str 
         if not _is_image(source):
             raise DefectPhotoError(f"{file} is missing or is not an image; give the path of the photo")
         sources, taken_at = [source], source.stat().st_mtime
-    folder = photo_root() / f"order-{order}"
+    folder = photo_root() / f"order-{order}" / ("fine" if fine else "")
     stamp = datetime.fromtimestamp(taken_at, PACIFIC).strftime("%Y-%m-%d-%H%M")
     labelled = "_".join([f"order-{order}", *labels, ""])
     saved, written = [], []
     try:
         with _one_save_at_a_time(photo_root()):
             try:
-                existing = [_already_saved(source, labelled) for source in sources]  # every refusal before any write
-                folder.mkdir(exist_ok=True)
+                existing = [_already_saved(source, folder, labelled) for source in sources]  # every refusal before any write
+                folder.mkdir(parents=True, exist_ok=True)
                 for source, target in zip(sources, existing):
                     if target is None:
                         target = _free_name(folder, labelled + stamp, source.suffix)
@@ -186,12 +193,14 @@ def save_defect_photo(order: int, color: str, size: str, defect: str, file: str 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Save a photo of a defective garment with the order.")
     parser.add_argument("--order", type=int, required=True)
-    for label in ("--color", "--size", "--defect"):
+    for label in ("--garment", "--color", "--size"):
         parser.add_argument(label, required=True)
+    parser.add_argument("--defect", help="required unless --fine")
+    parser.add_argument("--fine", action="store_true", help="he says the shirt is fine: keep it apart from the vendor's")
     parser.add_argument("--file", help="a photo on this Mac; default the newest one texted to yourself")
     args = parser.parse_args(argv)
     try:
-        saved = save_defect_photo(args.order, args.color, args.size, args.defect, args.file)
+        saved = save_defect_photo(args.order, args.garment, args.color, args.size, args.defect, args.file, args.fine)
     except DefectPhotoError as e:
         sys.exit(str(e))
     print("\n".join(saved))
