@@ -23160,6 +23160,49 @@ class UiSweepTickTest(unittest.TestCase):
         backlog.unlink()
         self.assertEqual(open_(), 0)
 
+    def test_board_ui_sweep_open_reuses_unchanged_backlog(self):
+        """Job 3339: an unchanged backlog.md is parsed once per scrum root; a change, a failed read or a removal reads again."""
+        s = self.serve
+        s.UI_SWEEP_OPEN_CACHE.clear()
+        self.addCleanup(s.UI_SWEEP_OPEN_CACHE.clear)
+        (self.root / "board.json").write_text('{"jobs": []}')
+        self.record(at=5, head="abc", since="s", result="fail", findings=2, dir="d")
+        other = Path(tempfile.mkdtemp()) / "scrum"
+        self.addCleanup(shutil.rmtree, other.parent, True)
+        other.mkdir()
+        (other / "board.json").write_text('{"jobs": []}')
+        backlog = self.root / "backlog.md"
+        backlog.write_text("# Backlog\n- [ ] UI sweep: a\n- [ ] UI sweep: b\n")
+        (other / "backlog.md").write_text("# Backlog\n- [ ] UI sweep: only\n")
+        real = s.board.read_backlog
+        build = lambda r: s.board_with_activity(r, "repo")["uiSweep"]["open"]
+        s.SLOW_CALLS.calls, s.SLOW_CALLS.wait = [], 0.0
+        self.addCleanup(setattr, s.SLOW_CALLS, "calls", None)
+        timings = lambda: [n for _, n, *_ in s.SLOW_CALLS.calls].count("read_backlog")
+        with mock.patch.object(s, "ui_sweep_record", return_value={"at": 5, "result": "fail"}), \
+                mock.patch.object(s.board, "read_backlog", side_effect=real) as rb:
+            self.assertEqual(build(self.root), 2)
+            self.assertEqual(build(other), 1)
+            self.assertEqual((rb.call_count, timings()), (2, 2))
+            self.assertEqual((build(self.root), build(other)), (2, 1))
+            self.assertEqual((rb.call_count, timings()), (2, 2))  # unchanged: no read, no timing
+            backlog.write_text("# Backlog\n- [ ] UI sweep: a\n")
+            self.assertEqual(build(self.root), 1)
+            self.assertEqual((rb.call_count, timings()), (3, 3))
+            self.assertEqual(build(other), 1)
+            self.assertEqual(rb.call_count, 3)
+            backlog.write_text("# Backlog\n- [ ] UI sweep: a\n- [ ] UI sweep: b\n- [ ] UI sweep: c\n")
+            rb.side_effect = OSError("boom")
+            with self.assertRaises(OSError):
+                build(self.root)
+            rb.side_effect = real
+            self.assertEqual(build(self.root), 3)  # the failed read stored nothing
+            self.assertEqual(rb.call_count, 5)
+            backlog.unlink()
+            self.assertEqual(build(self.root), 0)
+            self.assertEqual(build(self.root), 0)
+            self.assertEqual(rb.call_count, 6)
+
 
 class PulseTest(unittest.TestCase):
     """Job 755: each watchdog tick appends one pulse.log line; rotation keeps PULSE_KEEP_SECS. No real ps, top,
@@ -29749,8 +29792,37 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
         self.assertEqual(sorted(names), sorted([
             "job_costs", "activity", "activity", "checkout_alert", "mem_alert", "hog_alert",
             "e2e_full_record", "ui_sweep_record", "read_backlog", "claim_hold_text",
-            "cached_board"] + ["routing_log", "stored_runs_on", "resumable", "running", "waiting_on", "cpu_held"] * 2))
+            "cached_board"] + ["routing_log", "stored_runs_on", "resumable", "running", "waiting_on"] * 2))
         self.assertEqual({p for p, *_ in s.SLOW_CALLS.calls}, {"repo"})
+
+    def test_board_with_activity_calls_cpu_held_only_for_queued(self):
+        s, b = self.serve, self.serve.board
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "scrum"
+        (root / "jobs").mkdir(parents=True)
+        jobs = [{"id": f"{n}-d", "stage": "done"} for n in range(5)]
+        jobs.append({"id": "9-q", "stage": "spec", "play_queued": "2026-01-01T00:00:00+00:00"})
+        self._request_state()
+        with mock.patch.object(s, "cached_board", return_value={"jobs": jobs}), \
+                mock.patch.object(s, "job_costs", return_value={}), \
+                mock.patch.object(s, "activity", return_value=None), \
+                mock.patch.object(s, "resumable", return_value=True), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "resume_refusal", return_value=None), \
+                mock.patch.object(s, "checkout_alert", return_value=None), \
+                mock.patch.object(s, "mem_alert", return_value=None), \
+                mock.patch.object(s, "hog_alert", return_value=None), \
+                mock.patch.object(s, "e2e_full_record", return_value=None), \
+                mock.patch.object(s, "ui_sweep_record", return_value=None), \
+                mock.patch.object(s, "claim_hold_text", return_value=None), \
+                mock.patch.object(s, "cpu_held", return_value=True) as held:
+            out = s.board_with_activity(root, "repo")
+        self.assertEqual([c.args[1]["id"] for c in held.call_args_list], ["9-q"])
+        self.assertEqual([n for _, n, *_ in s.SLOW_CALLS.calls].count("cpu_held"), 1)
+        by_id = {j["id"]: j for j in out["jobs"]}
+        self.assertGreater(by_id["9-q"]["cpuHeldSecs"], 0)
+        self.assertNotIn("cpuHeldSecs", by_id["0-d"])
 
     def test_machine_status_times_its_calls(self):
         s, b = self.serve, self.serve.board
