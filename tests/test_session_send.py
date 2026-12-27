@@ -693,8 +693,8 @@ class WatchTest(SendCase):
     def test_sessions_watch_retry_adds_a_watch_a_restart_lost(self):
         self.chat(YELLOW, "Yellow", status="busy", mode="busy")
         with unittest.mock.patch.object(session_send, "add_watch", side_effect=RuntimeError("killed here")):
-            with self.assertRaises(RuntimeError):
-                self.send("yellow")
+            self.assertEqual(self.send("yellow"), (True, "sessions_send failed (RuntimeError)"))
+        self.assertEqual(self.saved(), [])
         self.send("yellow")
         self.assertEqual(len(self.saved()), 1)
 
