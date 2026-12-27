@@ -20,8 +20,8 @@ ROOT = HERE.parent
 # `FAIL: name (module.Class.name)` or `ERROR: ...`; a trailing subtest suffix is ignored.
 # Before Python 3.11 the id stops at the class, see failed_ids.
 FAILED_ID = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([^\s()]+)\)", re.M)
-# what follows a failure block: the next block's `=` rule, or the closing `-` rule above `Ran N tests`
-BLOCK_END = re.compile(r"\n(?:={70}\n|-{70}\nRan )")
+# what follows a failure block: the next block's `=` rule, the durations table, or the `-` rule above `Ran N tests`
+BLOCK_END = re.compile(r"\n(?:={70}\n|Slowest test durations\n|-{70}\nRan )")
 # a `--durations` row: `0.301s     name (module.Class.name)`
 DURATION = re.compile(r"^(\d+\.\d+)s +\S+ \(([^\s()]+)\)", re.M)
 SLOWEST = 10
