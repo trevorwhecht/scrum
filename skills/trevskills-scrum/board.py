@@ -12634,9 +12634,9 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             if not any(t[0] for t in tries) and not serve.preview_files(r, after):
                 raise SystemExit("EDIT_APPROVE needs something to open: " + "; ".join(t[2] for t in tries)
                                  + "; and preview.md lists no valid picture. Write view.md or preview.md first, then ask again")
+        send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too
         # job 2063: unless the question itself says the failure is on main or not from load
-        send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
         loaded = title == "CHECKS_FAILING" and job["stage"] in WATCHED and job["stage"] not in ("merging", "deploying") \
             and not NOT_LOAD_RE.search(question) and checks_load(job)
         if not send_ask and job["stage"] in WATCHED and (_load_ask(question, title) or loaded):  # the machine, not the bug: wait, no unblocker
