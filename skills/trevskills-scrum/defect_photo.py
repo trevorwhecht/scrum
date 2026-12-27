@@ -6,13 +6,15 @@
 Without --file it takes the image(s) of the newest message carrying one in Trevor's text thread with himself
 (mcp_bridge's notify-to), sent within the last 60 minutes, read from the Messages database ($SCRUM_CHAT_DB).
 Photos go under ~/Developer/defect-photos ($SCRUM_DEFECT_PHOTOS)."""
-import contextlib, fcntl, filecmp, os, re, shutil, sqlite3, tempfile, time  # noqa: E401
+import argparse, contextlib, fcntl, filecmp, os, re, shutil, sqlite3, sys, tempfile, time  # noqa: E401
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".tif", ".tiff", ".bmp"}
+IMAGE_SIGNATURES = (b"\xff\xd8\xff", b"\x89PNG", b"GIF8", b"II*\x00", b"MM\x00*", b"BM")  # JPEG, PNG, GIF, TIFF, BMP
+HEIF_BRANDS = {b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1"}
 RECENT_SECONDS = 60 * 60
 APPLE_EPOCH_OFFSET = 978307200  # 2001-01-01; chat.db stores nanoseconds since then
 PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -79,6 +81,19 @@ def _size(source: Path) -> int:
         return 0
 
 
+def _is_image(source: Path) -> bool:
+    """A readable file with an image's name and first bytes."""
+    if source.suffix.lower() not in IMAGE_EXTENSIONS or not _size(source):
+        return False
+    try:
+        with open(source, "rb") as photo:
+            head = photo.read(12)
+    except OSError:
+        return False
+    return (head.startswith(IMAGE_SIGNATURES) or (head[:4] == b"RIFF" and head[8:] == b"WEBP")
+            or (head[4:8] == b"ftyp" and head[8:] in HEIF_BRANDS))
+
+
 def _copy(source: Path, target: Path) -> None:
     """Copies through a temporary file, so `target` only ever appears whole."""
     descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=".")
@@ -133,10 +148,16 @@ def save_defect_photo(order: int, color: str, size: str, defect: str, file: str 
         if not label:
             raise DefectPhotoError(f"{name} is required, in letters or numbers; ask what it is")
         labels.append(label)
-    sources, taken_at = _newest_self_photos()
-    if any(source is None or not _size(source) for source in sources):
-        raise DefectPhotoError("the photo is not on the Mac yet; open Messages on the Mac or wait a minute, "
-                               "then ask again")
+    if file is None:
+        sources, taken_at = _newest_self_photos()
+        if any(source is None or not _size(source) for source in sources):
+            raise DefectPhotoError("the photo is not on the Mac yet; open Messages on the Mac or wait a minute, "
+                                   "then ask again")
+    else:
+        source = Path(file).expanduser()
+        if not _is_image(source):
+            raise DefectPhotoError(f"{file} is missing or is not an image; give the path of the photo")
+        sources, taken_at = [source], source.stat().st_mtime
     folder = photo_root() / f"order-{order}"
     stamp = datetime.fromtimestamp(taken_at, PACIFIC).strftime("%Y-%m-%d-%H%M")
     labelled = "_".join([f"order-{order}", *labels, ""])
@@ -157,3 +178,21 @@ def save_defect_photo(order: int, color: str, size: str, defect: str, file: str 
         raise DefectPhotoError(f"the copy failed ({e}); check the Mac's disk and Full Disk Access, "
                                "then ask again") from None
     return saved
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Save a photo of a defective garment with the order.")
+    parser.add_argument("--order", type=int, required=True)
+    for label in ("--color", "--size", "--defect"):
+        parser.add_argument(label, required=True)
+    parser.add_argument("--file", help="a photo on this Mac; default the newest one texted to yourself")
+    args = parser.parse_args(argv)
+    try:
+        saved = save_defect_photo(args.order, args.color, args.size, args.defect, args.file)
+    except DefectPhotoError as e:
+        sys.exit(str(e))
+    print("\n".join(saved))
+
+
+if __name__ == "__main__":
+    main()

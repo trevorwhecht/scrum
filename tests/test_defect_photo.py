@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """defect_photo.py on a fixture chat database: it saves the photo Trevor texted to himself, or says nothing was saved."""
-import concurrent.futures, os, shutil, sqlite3, sys, tempfile, threading, unittest, unittest.mock  # noqa: E401
+import concurrent.futures, os, shutil, sqlite3, subprocess, sys, tempfile, threading, unittest, unittest.mock  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -213,6 +213,31 @@ class DefectPhotoTest(unittest.TestCase):
         self.assertEqual(self.saved_files(), [])
         paths = self.save(order=1, color="../../Tie_Dye  Blue", size="2XL/", defect="..\\Hole: 1\u201d")
         self.assertEqual(paths, [str(self.photos / "order-1" / "order-1_tie-dye-blue_2xl_hole-1_2026-12-22-1225.jpg")])
+
+    # criterion 5
+    def cli(self, file, size="M"):
+        script = Path(defect_photo.__file__)
+        return subprocess.run([sys.executable, str(script), "--order", "560", "--color", "heather grey", "--size", size,
+                               "--defect", "hole", "--file", str(file)], capture_output=True, text=True, timeout=60)
+
+    def test_cli_saves_a_given_file(self):
+        photo = self.source("found.png", b"\x89PNG\r\n\x1a\nthe tee")
+        os.utime(photo, (NOW - 600, NOW - 600))
+        saved = self.photos / "order-560" / "order-560_heather-grey_m_hole_2026-12-22-1220.png"
+        run = self.cli(photo)
+        self.assertEqual((run.returncode, run.stdout), (0, f"{saved}\n"), run.stderr)
+        self.assertEqual(saved.read_bytes(), b"\x89PNG\r\n\x1a\nthe tee")
+
+        other_labels = self.cli(photo, size="L")
+        self.assertNotEqual(other_labels.returncode, 0)
+        self.assertIn(saved.name, other_labels.stderr)
+
+        for bad in (self.tmp / "missing.jpg", self.source("notes.txt", JPEG), self.source("renamed.jpg", b"just text"),
+                    self.source("blank.jpg", b""), self.tmp):
+            run = self.cli(bad)
+            self.assertNotEqual(run.returncode, 0, bad)
+            self.assertIn("Nothing was saved", run.stderr, bad)
+        self.assertEqual(self.saved_files(), ["order-560/" + saved.name])
 
 
 if __name__ == "__main__":
