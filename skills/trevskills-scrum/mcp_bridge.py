@@ -219,7 +219,8 @@ def has_mac(job):
 
 
 def is_running(job):
-    if job.get("stage") not in RUNNING_STAGES or job.get("paused") or job.get("stalled") or job.get("queued_launch"):
+    if (job.get("stage") not in RUNNING_STAGES or job.get("paused") or job.get("stalled") or job.get("queued_launch")
+            or job.get("play_queued")):  # job 3158: a queued or held start is not running
         return False
     reset = job.get("limitResetAt")
     return not (isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > time.time())

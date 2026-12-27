@@ -4033,5 +4033,17 @@ class SayLineTest(PhoneStateBase):
         self.assertEqual(out["say"], "Queued, not started.")
 
 
+class QueuedNotRunningTest(unittest.TestCase):
+    def test_play_queued_or_queued_launch_job_is_not_running_in_board_and_job(self):
+        jobs = [{"id": "201", "title": "Q", "stage": "build", "play_queued": "2026-12-22T01:00:00Z"},
+                {"id": "202", "title": "L", "stage": "build", "queued_launch": {"action": "start"}},
+                {"id": "203", "title": "R", "stage": "build"}]
+        with unittest.mock.patch.object(mcp_bridge, "jobs_of", return_value=jobs):
+            rows = {r["id"]: r for r in mcp_bridge.t_board({"project": "p"})}
+            self.assertEqual({i: r.get("mac") for i, r in rows.items()}, {"201": None, "202": None, "203": "main"})
+            self.assertNotIn("mac", mcp_bridge.t_job({"project": "p", "job_id": "201"}))
+        self.assertFalse(mcp_bridge.is_running(jobs[0]))
+
+
 if __name__ == "__main__":
     unittest.main()
