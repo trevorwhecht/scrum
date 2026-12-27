@@ -12708,23 +12708,43 @@ def save_attachment(root, data, mime):
     return {"path": str(path)}
 
 
-MACHINE_TTL = 5  # seconds /api/machine reuses its last reading; about two 2 s dashboard polls
+MACHINE_TTL = 5  # seconds before a reading gets a background refresh, about two 2 s polls (0: every call reads inline)
 MACHINE_CACHE = {}  # {"at": time.monotonic(), "value": machine_status()}; set_credit clears it
 MACHINE_LOCK = threading.Lock()
+MACHINE_REFRESHING = threading.Lock()  # held while a refresh_machine_status runs, so only one does; a clear leaves it held
+
+
+def refresh_machine_status(old):
+    """cached_machine_status's background read: stores machine_status() unless the cache no longer holds `old` (cleared
+    while it ran). A failed read keeps `old` until the next refresh, MACHINE_TTL later."""
+    value = old
+    try:
+        value = machine_status()
+    except Exception:  # noqa: BLE001 - a failed read keeps the last value, and says so
+        print(f"machine_status refresh failed: {traceback.format_exc()}", file=sys.stderr, flush=True)
+    finally:
+        with MACHINE_LOCK:
+            if MACHINE_CACHE.get("value") is old:
+                MACHINE_CACHE.update(at=time.monotonic(), value=value)
+        MACHINE_REFRESHING.release()
 
 
 def cached_machine_status():
-    """GET /api/machine: machine_status(), reused while younger than MACHINE_TTL, since memory_pressure and sysctl fork
-    on every read. The claim and resume gates call board.machine_ok directly, uncached. Every return overlays
-    "cooldown" for this Mac and each shop entry from the flag files (one stat each, job 1994) and "eta_at" from
-    COOLDOWN_ETA, on a copy, so a Cool down click and its ETA show on the next poll even from a reading taken before it.
-    The seconds spent waiting on MACHINE_LOCK go to note_lock_wait (job 2477)."""
+    """GET /api/machine: the last machine_status(), since memory_pressure and sysctl fork on every read. One older than
+    MACHINE_TTL is still returned at once and starts one refresh_machine_status; only an empty cache (first call, or
+    after a clear) or MACHINE_TTL 0 reads inline. The claim and resume gates call board.machine_ok directly, uncached.
+    Every return overlays "cooldown" for this Mac and each shop entry from the flag files (one stat each, job 1994) and
+    "eta_at" from COOLDOWN_ETA, on a copy, so a Cool down click and its ETA show on the next poll even from a reading
+    taken before it. The seconds spent waiting on MACHINE_LOCK go to note_lock_wait (job 2477)."""
     t0 = time.monotonic()
-    with MACHINE_LOCK:  # held while reading, so concurrent tabs share one set of forks
+    with MACHINE_LOCK:  # held while reading inline, so concurrent tabs share one set of forks
         note_lock_wait(time.monotonic() - t0)
-        if not MACHINE_CACHE or time.monotonic() - MACHINE_CACHE["at"] >= MACHINE_TTL:
+        if not MACHINE_CACHE or MACHINE_TTL <= 0:
             MACHINE_CACHE.update(at=time.monotonic(), value=machine_status())
         value = MACHINE_CACHE["value"]
+        if time.monotonic() - MACHINE_CACHE["at"] >= MACHINE_TTL > 0 and MACHINE_REFRESHING.acquire(blocking=False):
+            threading.Thread(target=refresh_machine_status, args=(value,), name="refresh_machine_status",
+                             daemon=True).start()
     return restart_when_safe_overlay(
         {**value, "cooldown": board.cooling_down(), "eta_at": COOLDOWN_ETA.get(None),
          "shop": [{**e, "cooldown": board.cooling_down(e["name"]), "eta_at": COOLDOWN_ETA.get(e["name"])}
