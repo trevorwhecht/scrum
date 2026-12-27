@@ -473,6 +473,7 @@ HELD_BY_CACHE: dict[str, dict] = {}  # str(root) -> {job id: (read at, job state
 HELD_BY_LOCK = threading.Lock()  # board requests run on threads
 ROUTED_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}  # (str(root), job id) -> (time.monotonic() of the check, routing.log existed)
 ROUTED_RECHECK_SECS = 60  # a false routed flag is re-checked at most this often; a true one is kept
+ROUTED_BUDGET_SECS = 1  # one board.json build's time in routed_flag; past it, a saved answer is reused at any age, so only a job with none is checked (job 3363)
 
 
 def held_by_cached(root, job, stage, memo=None, stale_ok=False):
@@ -13648,7 +13649,7 @@ def last_commit(wt, branch):
 
 RUNS_ON_CACHE = {}  # (root, job id) -> (file_key of feature.md, its `Runs on:` header or None, checked_at); no lock, a race only reads twice
 ACTIVITY_REUSE_SECS = 30
-RUNS_ON_BUDGET_SECS = 1  # one board.json build's time in cached_runs_on; past it, a job with a hit reuses it of any age, no file_key stat (job 3066: 3 to 4 s of a 633-job build)
+RUNS_ON_BUDGET_SECS = 1  # one board.json build's time in cached_runs_on; past it, no feature.md is stat-ed or read: a hit of any age is reused (job 3066: 3 to 4 s of a 633-job build), and a job with none shows its board `runs_on` (job 3363: the cache is empty after a reload)
 
 
 def cached_runs_on(root, job, stale_ok=False):
@@ -13656,18 +13657,18 @@ def cached_runs_on(root, job, stale_ok=False):
     board.json build). A hit younger than ACTIVITY_REUSE_SECS is reused without the file_key stat too (job 2995: the
     stats alone were 3 to 6 s of a 636-job build). The board `runs_on` fallback is applied after the cache, so a board
     edit shows at once. `stale_ok` (board_with_activity's build has spent RUNS_ON_BUDGET_SECS) reuses a hit of any age
-    without the stat; a job with no hit still reads its header."""
+    without the stat; a job with no hit gets the board `runs_on` or None, nothing read or stored."""
     ck = (str(root), job.get("id"))
     hit = RUNS_ON_CACHE.get(ck)
     now = time.time()
-    if hit is None or (not stale_ok and now - hit[2] >= ACTIVITY_REUSE_SECS):
+    if not stale_ok and (hit is None or now - hit[2] >= ACTIVITY_REUSE_SECS):
         key = file_key(Path(root) / "jobs" / str(job.get("id")) / "feature.md")
         if hit is None or hit[0] != key:
             hit = (key, board.stored_runs_on(root, {"id": job.get("id")}), now)  # no `runs_on`: the header alone
         else:
             hit = (key, hit[1], now)
         RUNS_ON_CACHE[ck] = hit
-    return hit[1] or (job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None)
+    return (hit and hit[1]) or (job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None)
 
 
 ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
@@ -14595,13 +14596,14 @@ def machine_alerts(timed) -> tuple:
         return MACHINE_ALERTS["mem"], MACHINE_ALERTS["hog"]
 
 
-def routed_flag(root, job_id) -> bool:
+def routed_flag(root, job_id, stale_ok=False) -> bool:
     """Whether jobs/<id>/routing.log exists, for an unfinished job (job 3270). True is kept once seen; False is re-checked
-    after ROUTED_RECHECK_SECS, so a poll stats no file in between."""
+    after ROUTED_RECHECK_SECS, so a poll stats no file in between. `stale_ok` (board_with_activity's build has spent
+    ROUTED_BUDGET_SECS) reuses a saved answer of any age; a job with none is still checked."""
     key, now = (str(root), str(job_id)), time.monotonic()
     with HELD_BY_LOCK:
         hit = ROUTED_CACHE.get(key)
-    if hit and (hit[1] or now - hit[0] < ROUTED_RECHECK_SECS):
+    if hit and (stale_ok or hit[1] or now - hit[0] < ROUTED_RECHECK_SECS):
         return hit[1]
     found = (Path(root) / "jobs" / str(job_id) / "routing.log").is_file()
     with HELD_BY_LOCK:
@@ -14611,12 +14613,13 @@ def routed_flag(root, job_id) -> bool:
 
 def board_with_activity(root, project):
     """board.json plus a computed `activity` on every job that isn't done or aborted, and `routed` on every job
-    (its jobs/<id>/routing.log exists, so the dashboard knows to fetch it). A job whose Play/Resume could show (the
+    (its jobs/<id>/routing.log exists, so the dashboard knows to fetch it; routed_flag, cached_runs_on and
+    held_by_cached each have a per-build time budget and read the oldest saved answer first). A job whose Play/Resume could show (the
     Resume POST's gate) also gets `resumeRefusal` (what a click would be refused with, or null) and `waitingOn`; so does a
     waiting job with a dependency not yet done or aborted ("not merged yet"), else one cmd_ready held on an overlap
     (its `overlap_hold`, live holders only). A job not done or aborted whose
     board.orchestrator_model names a Fable model gets `fable: True` (the card's Fable chip). Every job gets `runsOn`
-    (board.stored_runs_on; a done or aborted job its board `runs_on`), and one not done or aborted tagged shop that is
+    (cached_runs_on; a done or aborted job its board `runs_on`), and one not done or aborted tagged shop that is
     waiting or has a queued `start` launch gets `shopWait: True` (job 1155). An urgent queued job only this Mac can run
     gets `mainOnly` (board.main_only_reason, job 3106). A stalled or limit-held job gets
     `nextRetryAt` (epoch seconds, or None). A cpu_held job without ram_hold gets `cpuHeldSecs` (seconds since play_queued).
@@ -14640,6 +14643,7 @@ def board_with_activity(root, project):
     activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
     runs_on_secs = 0.0  # this build's time in cached_runs_on, against RUNS_ON_BUDGET_SECS
     held_by_secs = 0.0  # this build's time in held_by_cached, against HELD_BY_BUDGET_SECS
+    routed_secs = 0.0  # this build's time in routed_flag, against ROUTED_BUDGET_SECS
     stale_queued = False  # past the budget, one stale job is queued per build so later builds reach the next
     try:  # read once per build: orchestrator_model reads it again per job, so skip that when no model line names fable
         model_lines = "\n".join(re.findall(r"^- (?:Orchestrator|Big ticket) model:.*$", (root / "project.md").read_text(), re.M))
@@ -14654,11 +14658,22 @@ def board_with_activity(root, project):
             began = time.monotonic()
             held[job.get("id")] = timed("held_by", held_by_cached, root, job, stage, gate_memo, held_by_secs >= HELD_BY_BUDGET_SECS)
             held_by_secs += time.monotonic() - began
+        unfinished = [j for j in data["jobs"] if j.get("stage") not in ("done", "aborted")]
+        routed = {}  # {job id: routed_flag}, read in held's order, by ROUTED_CACHE's check time
+        for job in sorted(unfinished, key=lambda j: ROUTED_CACHE.get((str(root), str(j.get("id"))), (0,))[0]):
+            began = time.monotonic()
+            routed[job.get("id")] = timed("routing_log", routed_flag, root, job.get("id"), routed_secs >= ROUTED_BUDGET_SECS)
+            routed_secs += time.monotonic() - began
+        runs_on = {}  # {job id: cached_runs_on}, the same order by RUNS_ON_CACHE's check time
+        for job in sorted(unfinished, key=lambda j: RUNS_ON_CACHE.get((str(root), j.get("id")), (None, None, 0))[2]):
+            began = time.monotonic()
+            runs_on[job.get("id")] = timed("stored_runs_on", cached_runs_on, root, job, runs_on_secs >= RUNS_ON_BUDGET_SECS)
+            runs_on_secs += time.monotonic() - began
         for job in data["jobs"]:
             if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
                 job["costTokens"], job["costUsd"] = cost
             if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
-                job["routed"] = timed("routing_log", routed_flag, root, job.get("id"))
+                job["routed"] = routed[job.get("id")]
                 began = time.monotonic()
                 over = activity_secs >= ACTIVITY_BUDGET_SECS
                 if over and not stale_queued and not activity_fresh(root, job):  # one refresh per build, the first stale job in list order
@@ -14671,9 +14686,7 @@ def board_with_activity(root, project):
                     act["at"] = max(act["at"], JOB_COST_CACHE.get("last", {}).get((project, job.get("id")), 0))
                 if any_fable and "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
                     job["fable"] = True  # the card's Fable chip
-                began = time.monotonic()
-                job["runsOn"] = timed("stored_runs_on", cached_runs_on, root, job, runs_on_secs >= RUNS_ON_BUDGET_SECS)  # the card's Runs on chip
-                runs_on_secs += time.monotonic() - began
+                job["runsOn"] = runs_on[job.get("id")]  # the card's Runs on chip
                 if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                                 or (job.get("queued_launch") or {}).get("action") == "start"):
                     job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line

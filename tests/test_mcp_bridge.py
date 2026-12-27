@@ -2181,6 +2181,21 @@ class BridgeTest(unittest.TestCase):
                                             + start + "Left off:\nTimers: Panda hoodies"), init[:300])
             self.assertIn("\n\nThis connector has three tools", init)
 
+    def test_opening_text_shows_only_the_newest_sent_lines(self):
+        """Job 3367: many Already sent lines never push the Open items out of the opening text."""
+        import notes
+        sent = tuple(f"Person {n}'s email, quote {n}, 1-2 ok" for n in range(30))
+        note = self.left_off_note((("sent", sent), ("open", ("Zebra deposit is not paid yet",))))
+        init = self.init_text()
+        shown = re.search(r"\nNever send again: (.*)\n", init)[1].split("; ")
+        kept = len(shown) - 1
+        self.assertEqual(shown, [*sent[:kept], f"{30 - kept} older in the whole note"])
+        self.assertLessEqual(len("; ".join(sent[:kept])), notes.SENT_SHOWN_CHARS)
+        self.assertGreater(len("; ".join(sent[:kept + 1])), notes.SENT_SHOWN_CHARS)
+        self.assertIn("\nOpen: Zebra deposit is not paid yet\nWhole note", init)
+        for line in sent:
+            self.assertIn(f"- {line}\n", note.read_text())
+
     def test_scrum_add_replaces(self):
         """Job 3134: `replaces` goes to the dashboard as the job's full id (a leading number resolved when one job has it),
         the duplicate check skips that job, and the reply names both ids and says the old one is paused or held."""
