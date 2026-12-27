@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """defect_photo.py on a fixture chat database: it saves the photo Trevor texted to himself, or says nothing was saved."""
-import concurrent.futures, os, shutil, sqlite3, subprocess, sys, tempfile, threading, unittest, unittest.mock  # noqa: E401
+import concurrent.futures, fcntl, os, shutil, sqlite3, subprocess, sys, tempfile, threading, unittest, unittest.mock  # noqa: E401
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -134,6 +134,37 @@ class DefectPhotoTest(unittest.TestCase):
                                         lambda source, target: Path(target).write_bytes(b"no")):
             self.refused("copy failed")
         self.assertEqual(self.saved_files(), [])
+
+    def test_a_failed_save_is_undone_before_a_waiting_call_can_see_it(self):
+        self.text([self.source("a.jpg", JPEG + b"a"), self.source("b.jpg", JPEG + b"b")])
+        real_copy, real_unlink = shutil.copyfile, Path.unlink
+        lock_held = []
+
+        def second_copy_fails(source, target):
+            if Path(source).name == "b.jpg":
+                raise OSError(28, "No space left on device")
+            return real_copy(source, target)
+
+        def unlink(path, missing_ok=False):
+            if path.name.startswith("order-"):  # a saved photo, not a temporary file
+                with open(self.photos / ".lock") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lock_held.append(False)
+                    except BlockingIOError:
+                        lock_held.append(True)
+            return real_unlink(path, missing_ok=missing_ok)
+
+        with unittest.mock.patch.object(defect_photo.shutil, "copyfile", second_copy_fails), \
+                unittest.mock.patch.object(Path, "unlink", unlink):
+            self.refused("No space left")
+        self.assertEqual(lock_held, [True])
+        self.assertEqual(self.saved_files(), [])
+
+    def test_a_photo_folder_that_cannot_be_made_saves_nothing(self):
+        self.text([self.source("a.jpg", JPEG + b"a")])
+        self.photos.write_bytes(b"a file is in the way")
+        self.refused("copy failed")
 
     def test_unreadable_chat_db_says_full_disk_access(self):
         self.db.write_bytes(b"not a database, " * 100)

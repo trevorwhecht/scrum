@@ -3022,7 +3022,10 @@ class SessionsTest(unittest.TestCase):
                        "cannot save a photo to the Mac", "say so right then", "text it to himself",
                        "save_defect_photo with order, color, size and defect", "saved only after it returns a path",
                        "The supplier is told every time, the same day", "Message Helper draft naming the saved path",
-                       "sent only on his yes", 'says "photo attached" unless that saved file exists'):
+                       "sent only on his yes", 'says "photo attached" unless that saved file exists',
+                       "message_send attaches no file: tell him so before his yes",
+                       "a draft it sends says the photo follows, never that it is attached",
+                       "he attaches the saved path himself"):
             self.assertIn(phrase, rule)
 
     def test_phone_rules_numbers_are_unique_and_merged(self):

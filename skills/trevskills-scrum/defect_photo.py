@@ -164,17 +164,20 @@ def save_defect_photo(order: int, color: str, size: str, defect: str, file: str 
     saved, written = [], []
     try:
         with _one_save_at_a_time(photo_root()):
-            existing = [_already_saved(source, labelled) for source in sources]  # every refusal before any write
-            folder.mkdir(exist_ok=True)
-            for source, target in zip(sources, existing):
-                if target is None:
-                    target = _free_name(folder, labelled + stamp, source.suffix)
-                    _copy(source, target)
-                    written.append(target)
-                saved.append(str(target))
+            try:
+                existing = [_already_saved(source, labelled) for source in sources]  # every refusal before any write
+                folder.mkdir(exist_ok=True)
+                for source, target in zip(sources, existing):
+                    if target is None:
+                        target = _free_name(folder, labelled + stamp, source.suffix)
+                        _copy(source, target)
+                        written.append(target)
+                    saved.append(str(target))
+            except OSError:
+                for target in written:  # while the lock is held, so a waiting retry never finds a file about to go
+                    target.unlink(missing_ok=True)
+                raise
     except OSError as e:
-        for target in written:
-            target.unlink(missing_ok=True)
         raise DefectPhotoError(f"the copy failed ({e}); check the Mac's disk and Full Disk Access, "
                                "then ask again") from None
     return saved
