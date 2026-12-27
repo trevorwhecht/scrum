@@ -204,7 +204,8 @@
   board.py e2e-specs <id> | --worktree <dir> --base <ref> --project <file>  print {"mode","command","specs",
                                    "uncovered","trigger"}: the E2E specs the diff's UI files map to (full, scoped or none;
                                    lanes/newjob.md Check gate step 2); the <id> form adds a 10 min
-                                   --global-timeout and leaves out the diff's changed spec files
+                                   --global-timeout, leaves out the diff's changed spec files and keeps its mode and
+                                   specs as round-<N>/e2e-specs.json for the next round
   board.py related-tests <id>      print the test files a fast-lane Check gate runs for a Test that is not jest, one per
                                    line: each test_*.py or *_test.py file the diff changes, plus tests/**/test_<stem>*.py
                                    for each other changed .py file; nothing printed: run the full Test (lanes/newjob.md)
