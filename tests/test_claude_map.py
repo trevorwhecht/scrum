@@ -528,10 +528,10 @@ class ClaudeMapTest(unittest.TestCase):
         self.assertEqual({d.name for _s, d in replaced} & {"index.md", "a.md"}, {"index.md", "a.md"})
         for src, dst in replaced:
             self.assertEqual(src.parent, dst.parent)
-            self.assertTrue(src.name.startswith(".tmp-"), src)
+            self.assertTrue(src.name.startswith(dst.name + ".") and src.name.endswith(".tmp"), src)
         self.assertEqual([f for f, mode in opened if f.endswith(".md") and set(mode) & set("wax+")], [])
         self.assertEqual((self.out / "a.md").read_text(), "# a, changed\n")
-        self.assertEqual([p.name for p in self.out.iterdir() if p.name.startswith(".tmp-")], [])
+        self.assertEqual([p.name for p in self.out.iterdir() if p.name.endswith(".tmp")], [])
 
     def test_interrupted_write_is_not_refused_later(self):
         notes = {"index": "# index\n", "a": "# a\n", "b": "# b\n"}

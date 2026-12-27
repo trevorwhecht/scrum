@@ -16,7 +16,7 @@ run wrote (its manifest) that are gone now; a file it did not write (and .obsidi
 name such a file holds is refused. A folder inside a git work tree is refused before anything is written. The phone
 connector's scrum_map tool returns one note by name (start at index), built fresh, writing nothing.
 """
-import argparse, contextlib, fcntl, json, os, re, sys, tempfile  # noqa: E401
+import argparse, fcntl, json, os, re, sys  # noqa: E401
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1036,17 +1036,7 @@ def git_tree(path):
     return next((d for d in (p, *p.parents) if os.path.lexists(d / ".git")), None)
 
 
-def replace(path, text):
-    """Write `text` to a temp file beside `path`, then rename it over `path` in one step."""
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+replace = board._write_text  # tests patch this name
 
 
 def write(notes, out_dir):
