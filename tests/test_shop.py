@@ -1525,7 +1525,8 @@ class EnvCopyTest(SetupCase):
         return got
 
     def test_prod_env_only_for_onewitharts_task(self):
-        """Job 3167: .env.prod goes on stdin alone, mode 600, for the onewitharts clone and no other, and comes off again."""
+        """Job 3167: .env.prod goes only by its own call (serve.py makes it for a One With Arts task alone:
+        ShopTickTest.test_task_dispatch_sends_env_prod), on stdin alone, mode 600, and comes off again."""
         (self.repo / ".env.prod").write_bytes(b"PROD_3167=xyz789\n")
         dest = Path(self.home) / "scrum-work" / "onewitharts"
         self.shop(("scrum-work", LOCAL, ""), *DONE)
@@ -1547,9 +1548,9 @@ class EnvCopyTest(SetupCase):
             self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), True)
             self.assertEqual(os.listdir(dest), [".env.local"])
             self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), True)  # nothing left to remove is no failure
-        with self.subTest("another project"):
+        with self.subTest("a bad project name"):
             self.argv.clear()
-            for name in ("billmeez", "onewitharts-2", "../onewitharts", "onewitharts\n"):
+            for name in ("../onewitharts", "onewitharts\n", "x;rm -rf ~", ""):
                 self.assertEqual(self.prod(shop.prod_env_copy, name, str(self.repo)), "failed")
                 self.assertIs(self.prod(shop.prod_env_remove, name), False)
             self.assertEqual(self.argv, [])

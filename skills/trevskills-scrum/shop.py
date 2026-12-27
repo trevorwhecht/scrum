@@ -215,7 +215,6 @@ AUTO_CEILING = 8  # job 3098: shopmac's max with no workers.txt (no number set b
 Worker = namedtuple("Worker", "alias max accounts")  # a workers.txt line; accounts: SHOP_ACCOUNTS names, dispatch order
 ENV_COPY = ("umask 077 && mkdir -p ~/scrum-work/{p} && cat > ~/scrum-work/{p}/.env.local.tmp"
             " && mv -f ~/scrum-work/{p}/.env.local.tmp ~/scrum-work/{p}/.env.local")
-SHOP_TASK_REPO = "onewitharts"  # job 3167: the one repo folder whose now tasks (board.shop_task) a worker runs, with its .env.prod
 PROD_ENV_COPY = ENV_COPY.replace(".env.local", ".env.prod")
 PROD_ENV_REMOVE = "rm -f ~/scrum-work/{p}/.env.prod ~/scrum-work/{p}/.env.prod.tmp"
 # profile_copy() writes HOME_TOKEN for this Mac's home; the shop's sed puts its own $HOME there.
@@ -621,17 +620,17 @@ def env_copy(project: str, repo: str, alias: str = ALIAS) -> str:
 
 
 def prod_env_copy(project: str, repo: str, alias: str = ALIAS) -> str:
-    """env_copy for `<repo>/.env.prod`, for a board.shop_task's dispatch only (job 3167): "failed" with no ssh for any
-    project but SHOP_TASK_REPO. Prints and logs nothing."""
-    if project != SHOP_TASK_REPO:
+    """env_copy for `<repo>/.env.prod` (job 3167). serve.shop_pass calls it for a board.shop_task only. Prints and logs
+    nothing."""
+    if not PROJECT_RE.fullmatch(project):
         return "failed"
     return _env_send(PROD_ENV_COPY.format(p=project), Path(repo) / ".env.prod", alias)
 
 
 def prod_env_remove(project: str, alias: str = ALIAS) -> bool:
-    """Delete the SHOP_TASK_REPO clone's .env.prod (and a half-sent copy) on worker `alias`: True when neither is left,
-    False on a failed call, a down shop Mac or any other project (no ssh then)."""
-    return project == SHOP_TASK_REPO \
+    """Delete the shop clone's .env.prod (and a half-sent copy) on worker `alias`: True when neither is left, False on a
+    failed call, a down shop Mac or a bad project name (no ssh then)."""
+    return bool(PROJECT_RE.fullmatch(project)) \
         and run(PROD_ENV_REMOVE.format(p=project), STEP_TIMEOUT, alias=alias).returncode == 0
 
 

@@ -6026,7 +6026,7 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         if board.shop_task(root, job):
             got = timed("env_copy", shop.prod_env_copy, repo.name, str(repo), alias=alias)
             return {"copied": "", "none": "no .env.prod in the main checkout"}.get(got, ".env.prod not copied")
-        if repo.name != shop.SHOP_TASK_REPO:
+        if repo.name != board.SHOP_TASK_REPO:
             return ""
         try:
             tasks = any(j.get("stage") == "cloud" and j.get("shop") and (j.get("worker") or shop.ALIAS) == alias
