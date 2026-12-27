@@ -1,0 +1,86 @@
+"""drafts.py: which Message Helper drafts wait for Trevor's OK, and the texts that carry them."""
+import json, os, sys, tempfile, unittest, unittest.mock  # noqa: E401
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"))
+import drafts  # noqa: E402
+
+DRAFT = "To: Dana <dana@example.com>\nChannel: email\n\nHi Dana,\nit's \"ready\" \u2014 caf\u00e9.\n"
+
+
+def task_job(n, **more):
+    return {"id": str(n), "lane": "task", "stage": "needs-human", **more}
+
+
+def make_root(base, jobs, files=None, project="messageManager"):
+    """A scrum folder of `project` under base, holding board.json and files ({"<job>/<name>": str or bytes})."""
+    root = Path(base) / project / "scrum"
+    (root / "jobs").mkdir(parents=True, exist_ok=True)
+    (root / "board.json").write_text(json.dumps({"jobs": jobs}))
+    for rel, body in (files or {}).items():
+        path = root / "jobs" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body if isinstance(body, bytes) else body.encode())
+    return root
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+
+class WaitingTest(Base):
+    def test_waiting_lists_only_task_needs_human_drafts(self):
+        jobs = [task_job(1), task_job(2, stage="done"), task_job(3, stage="aborted"), task_job(4, stage="build"),
+                task_job(5, stage="waiting"), task_job(6, lane="standard"), {"id": "7", "stage": "needs-human"}]
+        files = {f"{n}/draft-1.md": DRAFT for n in range(1, 8)}
+        files["1/draft-email.md"] = "To: +1 (555) 555-0100\n\nYo\n"
+        files["1/report.md"] = "not a draft"
+        root = make_root(self.tmp, jobs, files)
+        self.assertEqual([(d["job_id"], d["file"], d["to"], d["channel"], d["text"]) for d in drafts.waiting(root)],
+                         [("1", "draft-1.md", "Dana <dana@example.com>", "email", DRAFT),
+                          ("1", "draft-email.md", "+1 (555) 555-0100", "text", "To: +1 (555) 555-0100\n\nYo\n")])
+        other = make_root(self.tmp, [task_job(1)], {"1/draft-1.md": DRAFT}, project="billmeez")
+        self.assertEqual(drafts.waiting(other), [])
+
+    def test_waiting_skips_answered_blank_and_unreadable(self):
+        jobs = [task_job(1, queued_launch={"action": "resume"}), task_job(2), task_job(3), task_job(4), task_job(5)]
+        root = make_root(self.tmp, jobs, {"1/draft-1.md": DRAFT, "2/draft-1.md": " \n\t\n", "3/draft-1.md": b"\xff\xfe\x00",
+                                          "4/draft-1.md/inner": "a folder", "5/draft-1.md": "Hi\r\nthere\r\n"})
+        self.assertEqual([(d["job_id"], d["to"], d["channel"], d["text"]) for d in drafts.waiting(root)],
+                         [("5", "not stated", "not stated", "Hi\r\nthere\r\n")])
+
+
+class PartsTest(Base):
+    def item(self, text):
+        return {"job_id": "481-lane-task", "file": "draft-1.md", "to": "Dana <dana@example.com>", "channel": "email",
+                "text": text}
+
+    def test_message_parts_hold_recipient_channel_and_verbatim_draft(self):
+        self.assertEqual(drafts.message_parts(self.item(DRAFT)), [
+            "\U0001F916 Draft waiting for your OK (job 481)\nTo: Dana <dana@example.com>\nChannel: email\n\n"
+            + DRAFT + "\n\nTo approve: say yes in the voice chat, or use the dashboard."])
+
+    def test_long_draft_splits_without_losing_words(self):
+        text = "To: a@b.co\n\n" + "".join(f"word{i} \U0001F600\U0001F389\n" for i in range(400)) + "x" * 3100 + " end"
+        parts = drafts.message_parts(self.item(text))
+        self.assertGreater(len(parts), 3)
+        self.assertTrue(all(len(p) <= 1500 for p in parts), [len(p) for p in parts])
+        body = []
+        for i, part in enumerate(parts, 1):
+            head = f"\U0001F916 Draft waiting for your OK (job 481, part {i} of {len(parts)})\n"
+            self.assertTrue(part.startswith(head), part[:80])
+            body.append(part[len(head):])
+        top = "To: Dana <dana@example.com>\nChannel: email\n\n"
+        end = "\n\nTo approve: say yes in the voice chat, or use the dashboard."
+        self.assertTrue(body[0].startswith(top))
+        self.assertTrue(body[-1].endswith(end))
+        body[0] = body[0][len(top):]
+        body[-1] = body[-1][:-len(end)]
+        self.assertEqual("".join(body), text)
+
+
+if __name__ == "__main__":
+    unittest.main()
