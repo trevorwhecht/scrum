@@ -11846,7 +11846,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     SHOP_FIRST_MAX_S; a claim keeps the stamp (job 1612: a shop claim put back to waiting never restarts the 300 s). Job 1314: a call without `shop` and not `manual`, while heavy_cap_reason(root)
     holds, leaves each heavy_job child waiting for the shop Mac (like a `shop` tag), so only light children claim here.
     `timed` (serve.py's step_timer, default untimed; job 2945) times the slow parts as cmd_ready.shop_first, .lock,
-    .machine_ok, .finish_first and, per child, .heavy_job and .slot_conflict, so a slow-step line names the slow part.
+    .machine_ok, .finish_first, .child_files, .holder_files (the outside holders' reads), .spec_funcs and, per child,
+    .heavy_job and .slot_conflict, so a slow-step line names the slow part.
     The backlog is read once per call and goes to heavy_job as `items` (billmeez's 1882-item backlog.md was parsed once per lane-less child).
     `reads` (one dict per serve.py shop_pass, job 3355; default: this call's own) keeps each job's child_files, spec_funcs
     and holder_files and the big_shared paths across calls, so a claim loop reads them once; the board is still read
@@ -11938,11 +11939,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             slots = [k for k in slots if has_session(k)]
             outside = [j for j in outside if has_session(j)]
         specced = {j["id"] for j in outside if (jobs_dir / j["id"] / "spec.md").is_file()}
-        if outside:
-            files.update(timed("cmd_ready.holder_files", lambda: {
-                j["id"]: once(("child_files", j["id"]), child_files, jobs_dir, j["id"]) if j["id"] in specced
-                else once(("holder_files", j["id"], j.get("worktree"), j.get("base")), holder_files, jobs_dir, j)
-                for j in outside}))
+        files.update(timed("cmd_ready.holder_files", lambda: {
+            j["id"]: once(("child_files", j["id"]), child_files, jobs_dir, j["id"]) if j["id"] in specced
+            else once(("holder_files", j["id"]), holder_files, jobs_dir, j) for j in outside}))
         outside = [j for j in outside if j["id"] in specced or files[j["id"]]]  # a no-spec holder naming no file holds nothing
         outside = [j for j in outside if not outside_repo_files(files[j["id"]], Path(root).parent)]  # another repo's job cannot clash
         funcs = {} if machine else timed("cmd_ready.spec_funcs", lambda: {j["id"]: once(("spec_funcs", j["id"]), spec_funcs, jobs_dir, j["id"]) for j in kids + outside})  # (functions: ...) per Likely file
