@@ -7,8 +7,9 @@ Ids are the ones `python3 -m unittest discover -s tests` uses (test_board.BoardT
 only those files' ids run; a missing file is refused, and one discovery skips is printed as `not in the suite: <path>`
 and runs nothing, as in the full run. On Python 3.12+ the 10 slowest tests of the whole run are printed after the
 shard lines as `slow: <secs>s <test id>`, slowest first. After the shards end, each failing test id (from the `FAIL:` and `ERROR:` lines)
-is re-run once, alone and serially; one that passes then is printed as `flaky under load: <id>`. Exits 0 only when
-every test passed in its shard or on that re-run.
+is re-run once, alone and serially; one that passes then is printed as `flaky under load: <id>`, followed by
+`flaky cause: <id>: <last error line of its shard failure>`. Exits 0 only when every test passed in its shard or on
+that re-run.
 """
 import argparse, os, re, subprocess, sys, tempfile, time, unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +20,8 @@ ROOT = HERE.parent
 # `FAIL: name (module.Class.name)` or `ERROR: ...`; a trailing subtest suffix is ignored.
 # Before Python 3.11 the id stops at the class, see failed_ids.
 FAILED_ID = re.compile(r"^(?:FAIL|ERROR): (\S+) \(([^\s()]+)\)", re.M)
+# what follows a failure block: the next block's `=` rule, or the closing `-` rule above `Ran N tests`
+BLOCK_END = re.compile(r"\n(?:={70}\n|-{70}\nRan )")
 # a `--durations` row: `0.301s     name (module.Class.name)`
 DURATION = re.compile(r"^(\d+\.\d+)s +\S+ \(([^\s()]+)\)", re.M)
 SLOWEST = 10
@@ -60,10 +63,16 @@ def pick(ids, paths, start):
 
 
 def failed_ids(out):
-    """The test ids on the FAIL and ERROR lines of `out`, with the method name added where Python left it off.
-    A setUpClass or setUpModule line keeps its class or module id."""
-    return [f"{tid}.{name}" if name.startswith("test") and tid.rsplit(".", 1)[-1] != name else tid
-            for name, tid in FAILED_ID.findall(out)]
+    """{test id: last line of its first failure block} for the FAIL and ERROR lines of `out`, in order, with the method
+    name added where Python left it off. A setUpClass or setUpModule line keeps its class or module id."""
+    found = {}
+    for m in FAILED_ID.finditer(out):
+        name, tid = m.groups()
+        if name.startswith("test") and tid.rsplit(".", 1)[-1] != name:
+            tid = f"{tid}.{name}"
+        block = BLOCK_END.split(out[m.end():], maxsplit=1)[0]
+        found.setdefault(tid, block.rstrip().rsplit("\n", 1)[-1])
+    return found
 
 
 def slowest(outputs):
@@ -118,14 +127,18 @@ def main(argv=None):
         if code != 0:
             print(f"\n===== shard {n} output =====\n{out}")
     ok = all(code == 0 for code, _, _ in results)
-    failed = list(dict.fromkeys(i for code, _, out in results if code != 0 for i in failed_ids(out)))
+    failed = {}
+    for code, _, out in results:
+        if code != 0:
+            failed.update(failed_ids(out))  # a setUpModule id can fail in several shards: the last one's line
     finished = all(code == 0 or re.search(r"^FAILED \(", out, re.M) for code, _, out in results)  # no crashed shard
     if not ok and failed and finished:  # ponytail: one serial re-run each, no known-flaky list
         ok = True
-        for tid in failed:
+        for tid, cause in failed.items():
             code, _, out = run_shard([tid], env)
             if code == 0:
                 print(f"flaky under load: {tid}")
+                print(f"flaky cause: {tid}: {cause}")
             else:
                 ok = False
                 print(f"\n===== re-run {tid} =====\n{out}")
