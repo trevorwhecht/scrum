@@ -11,6 +11,7 @@ import board  # noqa: E402
 import mcp_bridge  # noqa: E402
 from test_drafts import DRAFT, make_root, task_job  # noqa: E402
 
+PHONE_RULES_FILE = Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md"
 BOARD = {"jobs": [
     {"id": "101", "title": "Vanguard login", "stage": "needs-human", "reason": "Which auth?", "stopTitle": "AUTH",
      "question": "Which auth?", "options": [{"key": "a", "label": "Approve", "command": "approve 101"},
@@ -177,6 +178,11 @@ class BridgeTest(unittest.TestCase):
         os.environ.pop("SCRUM_DASHBOARD_URL", None)
 
     def setUp(self):
+        home = tempfile.TemporaryDirectory()  # job 3156: initialize reads, and may create, the left off note under HOME
+        self.addCleanup(home.cleanup)
+        patch = unittest.mock.patch.dict(os.environ, {"HOME": home.name})
+        patch.start()
+        self.addCleanup(patch.stop)
         FakeDashboard.seen.clear()
         mcp_bridge.WAITING_CACHE.update(at=None, line="")  # job 3134: the opening text's waiting line is cached
         for name in ("projects", "boards", "board_delay"):  # a test that changes one gets the default back
@@ -842,31 +848,79 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("never a password or key", about)
         self.assertIn("already answered in this chat", about)
         self.assertIn("take_note", mcp_bridge.TOOL_HINTS)
-        rule = next(ln for ln in (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text().splitlines()
-                    if ln.startswith("18. "))
-        for phrase in ("call take_note for each one as he says it", "never holding them for later",
-                       "save true when he says save", "A later correction goes to take_note too",
-                       "missing or failing", "never drop a detail"):
-            self.assertIn(phrase, rule)
-        # Job 3114: the note taker's queue replaced job 3083's hold-and-batch rule.
-        for phrase in ("in your head", "about 10 notes", "1,800 characters"):
-            self.assertNotIn(phrase, rule)
+
+    def test_rules_file_has_27_unique_rules_under_150_lines(self):
+        """Job 3156: the 27 rules Trevor approved on 2026-12-22, one a line under their six headings."""
+        lines = PHONE_RULES_FILE.read_text().splitlines()
+        self.assertLess(len(lines), 150)
+        rules = [ln for ln in lines if re.match(r"\d+\. ", ln)]
+        self.assertEqual([ln.split(". ", 1)[0] for ln in rules], [str(n) for n in range(1, 28)])
+        self.assertEqual(len({ln.split(". ", 1)[1] for ln in rules}), 27)
+        found, under = [], None
+        for ln in lines:
+            if ln.startswith("## "):
+                under = ln
+                found.append([ln, 0])
+            elif re.match(r"\d+\. ", ln):
+                found[-1][1] += 1
+        self.assertEqual(found, [["## Your job", 3], ["## Messages", 5], ["## The truth", 3], ["## While he prints", 6],
+                                 ["## Notes, timers, where we left off", 4], ["## Deciding", 6], ["## Newer than the 27", 0]])
+        for n, phrase in enumerate((
+                "no browser, no change to an order, quote, price, rule or code. \"You're my communication to Scrum. And "
+                "Scrum handles things.\"",
+                "If a job or item on it exists, add to that one. Never a second.",
+                '"OWA now", "in OWA asap", "OWA and Billmeez".',
+                "Give his words to Message Helper as he said them. It writes.",
+                "Before reading a draft, check every point he asked for is in it.",
+                "A yes to the idea is not a yes.",
+                "Then tell him what went out. It never carries to the next message.",
+                "Email only when he asks for that one thing by email.",
+                'Never "on it" or "taking care of that".',
+                "Work a customer is waiting on is filed urgent and goes ahead of audits.",
+                "One log, never a new job each time.",
+                "Never say again what you already said, unless he asks.",
+                "Ask only what only he knows, one question at a time.",
+                "Hold them and give them when he asks what is waiting.",
+                "it waits until he is off the press, then one text.",
+                "The second copy is not a new ask.",
+                "Music at 45 or more means he is working: stay quiet until he speaks.",
+                "One job a day per topic files them into the guides, never one job per note.",
+                "split into setup, printing and cleanup, with floods and hits per screen. Save each start time at once.",
+                "what already went out and must never be sent again.",
+                'Asked "where did we leave off", it answers from the note.',
+                "A yes or no about something else is not the answer.",
+                '"High, just not next" is not low.',
+                "Scrum writes them. \"whenever you try to add rules yourself, you still don't add it right\"",
+                "only after rule 2 found no job for it.",
+                "The vendor and the customer are told every time, through Message Helper.",
+                "until a tool for them exists and you have passed its test."), 1):
+            self.assertTrue(rules[n - 1].endswith(phrase), rules[n - 1])
+        self.assertNotRegex("\n".join(rules), r"\b(code|new)$|<|&\w+;")  # no chip or markup left from the page
+
+    def test_rules_file_keeps_newer_corrections(self):
+        """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
+        newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 10)
+        for bullet, phrases in zip(newer, (
+                ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
+                 "save only after his spoken yes to them"),
+                ("When a reply says a draft is waiting, or `scrum_drafts` lists one",),
+                ("When he sends a photo of a bad shirt",),
+                ("remind him to wear a mask only when", "polyester = yellow with the pink filters"),
+                ("that is his overall pace for the run",),
+                ("claude-notes", "index.md", "ask the Mac first", "an hour old", "say you are reading the copy"),
+                ("sessions_send", "only when he asks for that send aloud", "only as the reply says it",
+                 "never an approval", "cannot answer a permission prompt", "sessions_watch for a chat he did not send to"),
+                ("one call per note as he says it", "save true when he says save", "A later correction goes to take_note too",
+                 "missing or failing", "never drop a detail"),
+                ("replaces=<old job id> so the old one is paused",),
+                ("without `OWA now: yes` in its text", "in the words of rule 3")), strict=True):
+            for phrase in phrases:
+                self.assertIn(phrase, bullet)
 
     def test_phone_rules_no_cannot_remove(self):
         text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
         self.assertNotIn("cannot be removed", text)
-
-    def test_phone_rules_notes_copy(self):
-        """Job 3162: rule 58, under Who does what, says when a chat reads the GitHub copy of the notes."""
-        text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
-        lines = text.splitlines()
-        rule = next(l for l in lines if l.startswith("58. "))
-        for phrase in ("claude-notes", "index.md", "ask the Mac first", "an hour old", "say you are reading the copy"):
-            self.assertIn(phrase, rule)
-        at = lines.index(rule)
-        self.assertLess(lines.index("## Who does what"), at)
-        self.assertLess(at, lines.index("## Act or ask"))
-        self.assertLess(len(lines), 150)
 
     def test_add_and_backlog(self):
         self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "csv export", "urgency": "next"})["isError"])
@@ -1008,9 +1062,6 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(mcp_bridge.repo_note_edit("Run it. Then write the rules file entry"))
 
     def test_phone_rules_note_routing(self):
-        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertEqual(rules.count("routes it to a docs-only scrum job"), 1)
-        self.assertEqual(rules.count("sent to the Lilguy lane is routed to a docs-only scrum job"), 1)
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertIn("routed for him to a docs-only scrum job", tools["scrum_add"]["description"])
 
@@ -1066,12 +1117,6 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(json.loads(raw), {"added": True, "started": False})
         self.assertEqual(json.loads(self.add_with_reply({"queued": True, "id": "q9"})),
                          {"added": True, "id": "q9", "started": False, "say": "On the backlog, not started."})
-
-    def test_phone_rules_drop_whole_backlog_gap(self):
-        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertNotIn("scrum_add returns the whole backlog", rules)
-        self.assertNotIn("cannot be removed from here", rules)
-        self.assertIn("scrum_job_action abort removes a parked or paused job", rules)
 
     def test_add_for_later_marks_text(self):
         """Job 2987: for_later=true with lane=lilguy writes the `{for-later}` marker after the Lane prefix."""
@@ -1850,30 +1895,12 @@ class BridgeTest(unittest.TestCase):
 
     def test_phone_rules_read_aloud_and_right_away(self):
         """Job 3130: the chat drafts with message_draft, reads the words aloud, and only then sends."""
-        here = Path(mcp_bridge.__file__).resolve().parent
-        rules = (here / "phone-chat-rules.md").read_text()
-        rule = {l.split(". ")[0]: l for l in rules.splitlines() if re.match(r"\d+\. ", l)}
-        for phrase in ("never write the wording", "message_draft", "with the draft id",
-                       "check it against everything he said about that message", "how he wants the person to feel",
-                       "redraft what is missing", "Read the exact words aloud and get his yes after that",
-                       "a summary or text on a screen does not count", "changed words are read again",
-                       "right away", "then tell him what went out", "is not right away",
-                       "Texts and emails to Trevor himself stay allowed"):
-            self.assertIn(phrase, rule["10"], phrase)
-        self.assertIn("unless he said to send that one right away (rule 10)", rule["25"])
-        self.assertIn("draft he heard and said yes to", rule["27"])
-        self.assertIn("message_send", rule["48"])
-        self.assertIn("a message draft or send (rule 10)", rule["7"])
+        rules = PHONE_RULES_FILE.read_text()
         self.assertNotIn("Message Helper job", rules)
-        self.assertNotIn("(a text to a customer)", rules)
-        self.assertIn("with the words he said yes to", rule["31"])
-        handoff = (here / "phone-chat-handoff.md").read_text()
-        for text in (handoff, mcp_bridge.__doc__):
-            self.assertIn("message_draft", text)
-            self.assertIn("message_send", text)
-            self.assertNotIn("Message Helper job", text)
-            self.assertNotIn("a scrum job that writes it", text)
-        self.assertIn("draft_id, person, channel, message", mcp_bridge.__doc__)
+        self.assertNotIn("Message Helper job", mcp_bridge.__doc__)
+        self.assertNotIn("a scrum job that writes it", mcp_bridge.__doc__)
+        for name in ("message_draft", "message_send", "draft_id, person, channel, message"):
+            self.assertIn(name, mcp_bridge.__doc__)
         self.assertIn("goes through Message Helper", mcp_bridge.tool_list()[1]["description"])
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
         line = next(l for l in readme.splitlines() if "Add custom connector" in l)
@@ -1883,19 +1910,15 @@ class BridgeTest(unittest.TestCase):
 
     def test_phone_rules_note_and_instruction_lines(self):
         import open_order
-        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertLess(len(rules.splitlines()), 150)
+        rules = PHONE_RULES_FILE.read_text()
         for name in ("phone rules", "Phone Rules", "phone-chat-rules"):  # no structure map is needed to serve it
             with unittest.mock.patch.dict(sys.modules, {"claude_map": None}):
-                self.assertEqual(self.call("scrum_map", {"note": name})["content"][0]["text"],
-                                 rules + "\n\n" + open_order.orders_digest_text())
+                note = self.call("scrum_map", {"note": name})["content"][0]["text"]
+            self.assertEqual(note, rules + "\n\n" + open_order.orders_digest_text())
+            self.assertIn("\n## Newer than the 27\n- Exception to rules 1 and 27: a discount", note)
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
-        for phrase in ('scrum_map note "phone rules"', "at most one question", "queued, blocked or done",
-                       "never lane=lilguy", "need his spoken yes", "his corrections go into that file"):
+        for phrase in ('scrum_map note "phone rules"', "never lane=lilguy", "need his spoken yes"):
             self.assertIn(phrase, init)
-        for phrase in ("never loosened", "Sends, buys, merges", "under 100 words", "Message Helper", "UTC",
-                       "A new correction goes in here"):
-            self.assertIn(phrase, rules)
         self.assertIn('scrum_map note "phone rules"', mcp_bridge.__doc__)
 
     def test_map_unknown_note_is_refused(self):
@@ -2991,87 +3014,15 @@ class SessionsTest(unittest.TestCase):
         for m in re.finditer(r"\bopen\(([^)]*)\)", src):
             self.assertRegex(m[1], r'^"rb?"$', m[0])
 
-    def test_phone_rules_check_open_agents_first(self):
-        rules = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertLess(len(rules.splitlines()), 150)
-        rule = next((ln for ln in rules.splitlines() if "sessions_search" in ln), "")
-        self.assertRegex(rule, r"^\d+\. ")
-        self.assertIn("an agent open in his terminal", rule)
-        self.assertIn("instead of filing a second job", rule)
-        act = rules.split("## Act or ask", 1)[1].split("\n## ", 1)[0]
-        self.assertIn(rule, act)
-
-    def test_phone_rules_2026_12_21_corrections(self):
-        """Job 3080: nine voice corrections of 2026-12-21 live in phone-chat-rules.md."""
-        lines = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text().splitlines()
-        self.assertLess(len(lines), 150)
-
-        def rule(n):
-            return next((ln for ln in lines if ln.startswith(f"{n}. ")), "")
-
-        def having(word):
-            return next((ln for ln in lines if word in ln and ln[:1].isdigit()), "")
-        for n in (9, 16):
-            self.assertIn("what he wants and why in his words", rule(n))
-            self.assertIn("never how to build it", rule(n))
-            self.assertIn("what already exists", rule(n))
-        r18 = rule(18)
-        for phrase in ("never holding them for later", "finishes the run"):  # job 3114: take_note queues each note
-            self.assertIn(phrase, r18)
-        names = having("little guy")
-        self.assertIn('"Scrum task" means only the full pipeline', names)
-        stop = having("ask nothing")
-        self.assertIn("says stop or that he is thinking, stop talking", stop)
-        self.assertIn("send_me_text", stop)
-        self.assertIn("Record only what he said", having("Record only"))
-        timing = having("three parts")
-        for phrase in ("start, stop and pause only on his words", "one embellishment at a time", "lining up, printing, finishing"):
-            self.assertIn(phrase, timing)
-        self.assertIn("one short sentence", having("unasked feedback"))
-        perm = having("Permissions page")
-        for phrase in ("no Always allow", "2026-12-21", "11:56 pm", "new or renamed tool"):
-            self.assertIn(phrase, perm)
-        self.assertEqual(having("cannot type"), "")
-        sess = rule(43)
-        act = "\n".join(lines).split("## Act or ask", 1)[1].split("\n## ", 1)[0]
-        self.assertIn(sess, act)
-        for phrase in ("sessions_send", "only when he asks for that send aloud", "only as the reply says it",
-                       "never an approval", "cannot answer a permission prompt", "he does that in the window",
-                       "texted when that chat finishes or stops to ask", "sessions_watch for a chat he did not send to"):
-            self.assertIn(phrase, sess)
-
-    def test_phone_rules_2026_12_22_checks(self):
-        """Job 3100: one check per phone chat mistake of 2026-12-22 opens phone-chat-rules.md."""
-        text = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text()
-        self.assertIn("\n## Before you speak or act\n", text)
-        self.assertLess(text.index("## Before you speak or act"), text.index("## How you talk"))
-        section = text.split("## Before you speak or act", 1)[1].split("\n## ", 1)[0]
-        numbered = [ln for ln in section.splitlines() if re.match(r"\d+\. ", ln)]
-        self.assertTrue(1 <= len(numbered) <= 12, numbered)
-        self.assertTrue(all(int(ln.split(".", 1)[0]) >= 46 for ln in numbered), numbered)
-        for check, phrase in (("a", "line to Scrum"), ("b", "The moment you make a mistake"),
-                              ("c", "which also writes the wording"), ("d", "who must NOT get it"),
-                              ("d", '"text them yourself now"'), ("e", 'never "under way", "pushed" or "flagged"'),
-                              ("f", '"not on the order yet"'), ("g", "Build first, he looks, then the message"),
-                              ("h", "fix or cancel the old job"), ("i", "on the label, in the notes"),
-                              ("j", "Answer what he just asked first"), ("k", "exactly as he said it"),
-                              ("l", '"not yet, Scrum has it"')):
-            self.assertIn(phrase, section, check)
-
     def test_phone_rules_let_the_chat_set_an_order_discount(self):
-        """Job 3243: the no-order-edits rule, its pasted copy and the do-it-now list all allow owa_order_discount."""
-        here = Path(mcp_bridge.__file__).resolve().parent
-        rules = {ln.split(". ", 1)[0]: ln for ln in (here / "phone-chat-rules.md").read_text().splitlines()}
-        for phrase in ("except a discount or credit with owa_order_discount", "save only after his spoken yes"):
-            self.assertIn(phrase, rules["57"])
-        self.assertIn("a discount or credit on a One With Arts order (owa_order_discount, rule 57)", rules["7"])
-        self.assertIn("except a discount or credit with owa_order_discount", (here / "phone-chat-handoff.md").read_text())
+        """Job 3243: the no-order-edits rules allow owa_order_discount, after his yes to the numbers."""
+        bullet = next(ln for ln in PHONE_RULES_FILE.read_text().splitlines() if "owa_order_discount" in ln)
+        self.assertEqual(bullet, "- Exception to rules 1 and 27: a discount or credit with owa_order_discount. Preview it, "
+                                 "read him the numbers, and save only after his spoken yes to them.")
 
     def test_phone_rules_defect_photo(self):
         """Job 3103: a bad shirt's photo is saved with the order, or he hears that it was not."""
-        lines = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text().splitlines()
-        self.assertLess(len(lines), 150)
-        rule = next((ln for ln in lines if ln.startswith("61. ")), "")
+        rule = next((ln for ln in PHONE_RULES_FILE.read_text().splitlines() if ln.startswith("- When he sends a photo")), "")
         for phrase in ("photo of a bad shirt, deal with the photo before anything else",
                        "cannot save a photo to the Mac", "say so right then", "text it to himself",
                        "save_defect_photo with order, color, size and defect", "saved only after it returns a path",
@@ -3081,21 +3032,6 @@ class SessionsTest(unittest.TestCase):
                        "a draft it sends says the photo follows, never that it is attached",
                        "he attaches the saved path himself"):
             self.assertIn(phrase, rule)
-
-    def test_phone_rules_numbers_are_unique_and_merged(self):
-        """Job 3100: no rule number twice, and the new corrections live in the rule that already covered them."""
-        lines = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text().splitlines()
-        self.assertLess(len(lines), 150)
-        nums = [m[1] for ln in lines if (m := re.match(r"(\d+)\. ", ln))]
-        self.assertEqual(sorted(n for n in set(nums) if nums.count(n) > 1), [])
-
-        def rule(n):
-            return next((ln for ln in lines if ln.startswith(f"{n}. ")), "")
-        self.assertIn("sessions_send", rule(43))
-        self.assertIn("never write the rule's wording", rule(35))
-        self.assertIn("cleanup", rule(38))
-        self.assertIn("never a new tool name", rule(45))
-        self.assertLessEqual(len([ln for ln in lines if re.match(r"\d+\. ", ln) and "Message Helper" in ln]), 3)
 
     def test_phone_chat_handoff_parts(self):
         """Job 3100: the short text for each place a Claude app chat can see, ready to paste."""

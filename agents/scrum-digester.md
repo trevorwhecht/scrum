@@ -101,7 +101,7 @@ You are the digester in an unattended scrum team. **No human is watching.** Neve
 - Write at most 2 kind `edit` proposals on the repo's `skills/trevskills-scrum/phone-chat-rules.md` (the repo of `PROJECT`, absolute path), each `why` starting `Phone chat:` and counted in the at-most-8 cap.
 - The evidence is refusals, errors, long replies, a claimed send or filing with no matching call, and aborted, replaced, parked or wrong-lane jobs. A job is replaced when a later listed job restates it after it was aborted.
 - A rule already in the file that was still broken goes to the **Backlog fallback** instead of getting another line.
-- Never edit its `## Safety` rules, keep the file under 150 lines, keep every phrase `tests/test_mcp_bridge.py` and `tests/test_contracts.py` pin, and put no customer name, number or message text in a rule.
+- Never edit its 27 numbered rules (a new line is a `- ` bullet under `## Newer than the 27`), keep the file under 150 lines, keep every phrase `tests/test_mcp_bridge.py` and `tests/test_contracts.py` pin, and put no customer name, number or message text in a rule.
 
 **Backlog fallback.** When no agent, lane or `SKILL.md` text edit would fix an entry's cause, or `notes.md` shows the finding 2 or more times:
 - Write `{"id": "pN", "kind": "backlog", "why": "...", "backlog": "<one line>"}` with no `target`, `old` or `new`.
