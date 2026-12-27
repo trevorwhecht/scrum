@@ -1516,6 +1516,56 @@ class EnvCopyTest(SetupCase):
                 self.assertEqual(self.copy(name), "failed")
         self.assertEqual(self.argv, [])
 
+    def prod(self, fn, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            got = fn(*args)
+        self.assertEqual(out.getvalue(), "")
+        self.assertNotIn("PROD_3167", json.dumps(self.argv))
+        return got
+
+    def test_prod_env_only_for_onewitharts_task(self):
+        """Job 3167: .env.prod goes only by its own call (serve.py makes it for a One With Arts task alone:
+        ShopTickTest.test_task_dispatch_sends_env_prod), on stdin alone, mode 600, and comes off again."""
+        (self.repo / ".env.prod").write_bytes(b"PROD_3167=xyz789\n")
+        dest = Path(self.home) / "scrum-work" / "onewitharts"
+        self.shop(("scrum-work", LOCAL, ""), *DONE)
+        with self.subTest("env_copy never sends it"):
+            self.assertEqual(self.copy(), "copied")
+            self.assertEqual(os.listdir(dest), [".env.local"])
+        with self.subTest("sent"):
+            self.calls.clear()
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", str(self.repo)), "copied")
+            self.assertEqual([c for c in self.calls if c[0] != shop.PROBE_CMD], [(
+                "umask 077 && mkdir -p ~/scrum-work/onewitharts && cat > ~/scrum-work/onewitharts/.env.prod.tmp && "
+                "mv -f ~/scrum-work/onewitharts/.env.prod.tmp ~/scrum-work/onewitharts/.env.prod", 60,
+                b"PROD_3167=xyz789\n")])
+            self.assertEqual(sorted(os.listdir(dest)), [".env.local", ".env.prod"])
+            self.assertEqual((dest / ".env.prod").read_bytes(), b"PROD_3167=xyz789\n")
+            self.assertEqual(stat.S_IMODE((dest / ".env.prod").stat().st_mode), 0o600)
+        with self.subTest("removed, a half copy too"):
+            (dest / ".env.prod.tmp").write_text("PROD_3167=x")
+            self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), True)
+            self.assertEqual(os.listdir(dest), [".env.local"])
+            self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), True)  # nothing left to remove is no failure
+        with self.subTest("a bad project name"):
+            self.argv.clear()
+            for name in ("../onewitharts", "onewitharts\n", "x;rm -rf ~", ""):
+                self.assertEqual(self.prod(shop.prod_env_copy, name, str(self.repo)), "failed")
+                self.assertIs(self.prod(shop.prod_env_remove, name), False)
+            self.assertEqual(self.argv, [])
+        with self.subTest("missing here"):
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", self.home), "none")
+            self.assertEqual(self.argv, [])
+        with self.subTest("a failed call"):
+            self.shop(("scrum-work", 1, ""), *DONE)
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", str(self.repo)), "failed")
+            self.assertIs(self.prod(shop.prod_env_remove, "onewitharts"), False)
+        with self.subTest("the shop is down"):
+            self.shop(("sysctl", 255, ""))
+            shop._cache.clear()
+            self.assertEqual(self.prod(shop.prod_env_copy, "onewitharts", str(self.repo)), "failed")
+
     def test_down_failed(self):
         self.shop(("sysctl", 255, ""))
         self.assertEqual(self.copy(), "failed")
@@ -3111,6 +3161,28 @@ class StructureTest(unittest.TestCase):
                        "`~/md-sync-backup-<YYYY-MM-DD-HHMMSS>`", "`memory_key()`", "`Edit(/{home}/.claude/rules/**)`",
                        "`CLAUDE_CODE_DISABLE_AUTO_MEMORY`", "`~/.claude/skills/<name>`"):
             self.assertIn(phrase, sync, phrase)
+
+    def test_lane_shop_task(self):
+        """Job 3167: shop.md says when a One With Arts task goes to a worker, how .env.prod travels, and how it ends."""
+        text = (SKILL / "lanes" / "shop.md").read_text()
+        copy = text[text.index("## Env copy"):text.index("`profile_copy(project, repo)`")]
+        bullet = lambda name: text[text.index(f"- **{name}**"):].split("\n")[0]
+        for where, phrases in {
+            copy: ("`prod_env_copy()`", "`<repo>/.env.prod` to the clone's `.env.prod`", "`prod_env_remove()`"),
+            bullet("When."): ("**Shop task**", "folder is `onewitharts`", "no `For later: yes`", "no report.md",
+                              "low free RAM, memory pressure, swap, no RAM room or another running now task",
+                              "urgent or not"),
+            bullet("Runs on."): ("`.env.prod`, `prod data`, `/trevskills-datafix`, `Datafix:` and `Kind: ops-data`",
+                                 "never tag a shop task `main`"),
+            bullet("Steps, in order."): ("Right after `env_copy()` a shop task gets `.env.prod`",
+                                         "a missing or failed copy fails the `env copy` step",
+                                         "any other onewitharts job deletes the clone's",
+                                         "unless a shop task is in stage cloud on that worker"),
+            bullet("Results come home through GitHub."): ("A shop task has no PR", "`task-result.json`",
+                                                          "`done` or `needs-human`", "never aborted, requeued or rerun"),
+        }.items():
+            for phrase in phrases:
+                self.assertIn(phrase, where, phrase)
 
     def test_lane_stash_waits_only_on_its_own_clone(self):
         """Job 2252: a dirty clone is stashed unless a shop job of that same project runs on the worker."""

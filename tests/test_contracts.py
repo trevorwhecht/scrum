@@ -1194,6 +1194,23 @@ class Cross:
                       "stays in `cloud`: serve.py `shop_resume_parked` restarts it on its worker with "
                       "`/trevskills-scrum resume <id>` once that worker's cool-down flag is gone.", sync)
 
+    def test_cloud_shop_task_rule(self):
+        """Job 3167: a One With Arts task sent to a shop worker follows lanes/task.md with these deltas and ends with a
+        result file and the Artifacts push, never a PR."""
+        text = (SKILL_DIR / "lanes" / "cloud.md").read_text()
+        start = text.index("   - **Task job:**")
+        rule = text[start:text.index("\n   - **", start + 1)]
+        self.assertLess(text.index("2. **Cloud job**"), start)
+        self.assertLess(start, text.index("3. **Sync**"))
+        for phrase in ("`SCRUM_SHOP` set", "`Lane: task`", "follow `lanes/task.md`",
+                       "no worktree, branch, PR or reviewers", "Install dependencies only when a step needs them",
+                       "on dev first, then the exact same change on prod, in the same session",
+                       "Send no message or email", "Write no env value into any file",
+                       "`jobs/<id>/task-result.json`",
+                       '`{"outcome": "done"|"needs-human", "reason": "<the question word for word, empty for done>"}`',
+                       "run the **Artifacts** block", "no **Needs-human** PR"):
+            self.assertIn(phrase, rule, phrase)
+
     def test_newjob_main_broken_hold(self):
         text = (SKILL_DIR / "lanes" / "newjob.md").read_text()
         self.assertIn("`waiting on main: <command> fails on $BASE`", text)

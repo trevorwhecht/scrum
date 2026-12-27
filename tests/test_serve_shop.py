@@ -28,8 +28,8 @@ SPEC = "# Spec\n## Likely files\n- `src/a.py`\n"
 READY = {"ready": True, "up": True, "gh": True, "node": True, "claude": True, "accounts": {"main": True, "owa": True}}
 SETUP = {"node": "ok", "gh": "ok", "gh login": "ok", "gh git": "ok", "owa links": "ok", "permissions": "ok",
          "account main": "ok", "account owa": "ok", "jev key": "ok"}
-SHOP_FNS = ("probe", "ready", "md_sync", "setup", "clone", "stash_dirty", "env_copy", "profile_copy", "start", "run",
-            "ended", "stop")
+SHOP_FNS = ("probe", "ready", "md_sync", "setup", "clone", "stash_dirty", "env_copy", "prod_env_copy",
+            "prod_env_remove", "profile_copy", "start", "run", "ended", "stop")
 PAR = "041-run-all"
 AUTO = "# Project\n- Test: x\n- Auto continue: 1\n"
 
@@ -73,6 +73,8 @@ class ShopTickTest(unittest.TestCase):
         self.sh.clone.return_value = (True, "")
         self.sh.stash_dirty.return_value = []
         self.sh.env_copy.return_value = "copied"
+        self.sh.prod_env_copy.return_value = "copied"
+        self.sh.prod_env_remove.return_value = True
         self.sh.profile_copy.return_value = "copied"
         self.sh.start.return_value = 4242
         self.sh.run.return_value = subprocess.CompletedProcess(["ssh"], 0, "", "")
@@ -934,6 +936,260 @@ class ShopTickTest(unittest.TestCase):
         with mock.patch.object(self.board, "shop_excluded", return_value=False):
             self.assertEqual(self.tick(), self.started("060-t"))
         self.assertEqual(self.job(root, "060-t")["stage"], "cloud")
+
+    # --- job 3167: a held One With Arts now task goes to the shop ---
+    OWA = "onewitharts"
+
+    def owa_task(self, job_id="060-t", **extra):
+        """A queued now task (Trevor's own `Lane: task` start)."""
+        return self.queued(job_id, **{"started_by": "hand", "lane": "task",
+                                      "feature": "Look up order 1200 in .env.prod's database\nLane: task\n", **extra})
+
+    def room(self, **env):
+        """This Mac with room for a task: no criterion-1 hold unless `env` sets one."""
+        return mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": "80", "SCRUM_SWAP_PCT": "0", "SCRUM_VM_PRESSURE": "1",
+                                            "SCRUM_PS": os.devnull, "SCRUM_FREE_DISK_GB": "500", "SCRUM_CPU_LOAD_PCT": "1",
+                                            "SCRUM_SWAP_LOG": str(self.base / "swap.json"), **env})
+
+    def owa_started(self, job_id="060-t"):
+        return (True, f"shop: onewitharts: {job_id}: started on shopmac (pid 4242, account owa)\n", "")
+
+    def owa_home(self, root, job_id="060-t", err=""):
+        """The tick sends nothing and the job stays queued here."""
+        self.assertEqual(self.tick(self.OWA), (False, "", err))
+        self.assertEqual(self.job(root, job_id)["stage"], "spec")
+        self.assertIn("queued_launch", self.job(root, job_id))
+        self.sh.start.assert_not_called()
+
+    def test_held_onewitharts_now_task_goes_to_shop(self):
+        """Job 3167: each memory hold, and another running now task, sends it on the next pass, urgent or not."""
+        ps = self.base / "ps"
+        ps.write_text("00:10 claude -p /trevskills-scrum start 001-a\n00:20 claude -p /trevskills-scrum start 002-b\n")
+        holds = {"free RAM": {"SCRUM_FREE_RAM": "5", "SCRUM_SWAP_PCT": "15"},  # that swap makes ram_room answer 1
+                 "memory pressure": {"SCRUM_VM_PRESSURE": "4"},
+                 "swap": {"SCRUM_SWAP_PCT": "30", "SCRUM_FREE_RAM": "30"},
+                 "no RAM share": {"SCRUM_FREE_RAM": "22"}, "young sessions": {"SCRUM_PS": str(ps)}}
+        for why, env in holds.items():
+            for urgent in (False, True):
+                with self.subTest(why, urgent=urgent), self.room(**env):
+                    root = self.project(self.OWA, [self.owa_task(**({"urgent": True} if urgent else {}))])
+                    self.assertEqual(self.tick(self.OWA), self.owa_started())
+                    job = self.job(root, "060-t")
+                    self.assertEqual((job["stage"], job["shop"], job["worker"]), ("cloud", "4242", "shopmac"))
+                    self.assertNotIn("queued_launch", job)
+        with self.subTest("another now task runs here"), self.room(), \
+                mock.patch.object(self.board, "session_alive_fn", return_value=lambda job: job["id"] == "010-n"):
+            self.project("mm", [{"id": "010-n", "stage": "building", "lane": "task", "now_task": True}])
+            self.project(self.OWA, [self.owa_task()])
+            self.assertEqual(self.tick(self.OWA), self.owa_started())
+        del self.projects["mm"]
+        with self.subTest("only the reserved quick slot is free"), self.room(SCRUM_FREE_RAM="5"):
+            self.running_builds(1)
+            root = self.project(self.OWA, [self.fast("050-b"), self.owa_task()])  # and it goes before a lower id
+            self.assertEqual(self.tick(self.OWA), self.owa_started())
+            self.assertEqual(self.job(root, "050-b")["stage"], "spec")
+            self.assertEqual(self.board.shop_quick_by_worker(), {"shopmac": 1})
+        del self.projects["aa"]
+        with self.subTest("a clicked BigBoy child with the heavy slots full"), self.room(SCRUM_FREE_RAM="5"):
+            self.workers("shopmac 8 owa,main\n")
+            self.project("aa", [{"id": "011-h", "stage": "cloud", "shop": "11", "lane": "standard", "likely": ["src/h.py"]}])
+            self.project(self.OWA, [{"id": PAR, "stage": "running", "lane": "bigboy", "paused": True, "children": ["060-t"]},
+                                    self.owa_task(parent=PAR, started_by="runall", play_queued_manual=True)])
+            with mock.patch.object(self.serve.shoplimit, "heavy_slots", return_value=1):
+                self.assertEqual(self.tick(self.OWA), self.owa_started())
+            self.assertNotIn("play_queued_manual", self.job(self.projects[self.OWA] / "scrum", "060-t"))
+            self.assertEqual(self.board.shop_quick_by_worker(), {"shopmac": 1})  # sent, it still counts as quick
+
+    def test_onewitharts_task_stays_home(self):
+        """Job 3167: what stays queued on this Mac."""
+        ps = self.base / "ps"
+        ps.write_text("10:10 claude -p /trevskills-scrum start 001-a\n" * self.board.MAX_SESSIONS)
+        cool = self.base / "cooldown"
+        cool.write_text("")
+        free = {"SCRUM_FREE_RAM": "80"}
+        for why, env in {"this Mac has room": free, "only cool-down": {**free, "SCRUM_COOLDOWN": str(cool)},
+                         "only disk": {**free, "SCRUM_FREE_DISK_GB": "1"},
+                         "only the session ceiling": {**free, "SCRUM_PS": str(ps)}}.items():
+            with self.subTest(why), self.room(**env):
+                self.owa_home(self.project(self.OWA, [self.owa_task()]))
+        with self.room(SCRUM_FREE_RAM="5"):
+            for why, job in {"for later": self.owa_task(feature="Look it up\nLane: task\nFor later: yes\n"),
+                             "a Run all child nobody clicked": self.owa_task(started_by="runall", parent=PAR),
+                             "Runs on: main": self.owa_task(feature="Look it up\nLane: task\nRuns on: main\n"),
+                             "a listed term": self.owa_task(feature="Print it on the printer\nLane: task\n"),
+                             "stored main": self.owa_task(runs_on="main")}.items():
+                with self.subTest(why):
+                    self.owa_home(self.project(self.OWA, [job]))
+            with self.subTest("a waiting Run all child is claimed here"):
+                root = self.project(self.OWA, self.runall({"id": "060-t", "lane": "task", "play_queued_manual": True}))
+                self.assertEqual(self.tick(self.OWA), (False, "", ""))
+                self.assertEqual(self.job(root, "060-t")["stage"], "waiting")
+            with self.subTest("a report.md is there"):
+                root = self.project(self.OWA, [self.owa_task()])
+                (root / "jobs" / "060-t" / "report.md").write_text("Sent.\n")
+                self.owa_home(root)
+            with self.subTest("another project"):
+                root = self.project("mm", [self.owa_task()])
+                self.assertEqual(self.tick(), (False, "", ""))
+                self.assertEqual(self.job(root, "060-t")["stage"], "spec")
+            with self.subTest("no worker has room"):
+                self.running_builds(2)
+                self.owa_home(self.project(self.OWA, [self.owa_task()]))
+                del self.projects["aa"]
+            with self.subTest("the shop is down"):
+                self.sh.ready.return_value = {**READY, "ready": False, "up": False}
+                self.owa_home(self.project(self.OWA, [self.owa_task()]))
+
+    def test_task_dispatch_sends_env_prod(self):
+        """Job 3167: only a One With Arts task's dispatch sends .env.prod; a later non-task one takes it off again."""
+        env = {"copy": ["env_copy", "prod_env_copy", "profile_copy"], "none": ["env_copy", "profile_copy"],
+               "remove": ["env_copy", "prod_env_remove", "profile_copy"]}
+
+        def steps():
+            return [c for c in self.calls() if c in ("env_copy", "prod_env_copy", "prod_env_remove", "profile_copy")]
+        with self.room(SCRUM_FREE_RAM="5"):
+            with self.subTest("a task"):
+                self.project(self.OWA, [self.owa_task()])
+                self.assertEqual(self.tick(self.OWA), self.owa_started())
+                self.assertEqual(steps(), env["copy"])
+                self.sh.prod_env_copy.assert_called_once_with("onewitharts", str(self.projects[self.OWA]), alias="shopmac")
+            for got, why in (("none", "no .env.prod in the main checkout"), ("failed", ".env.prod not copied")):
+                with self.subTest("copy " + got):
+                    self.sh.reset_mock()
+                    self.sh.prod_env_copy.return_value = got
+                    self.owa_home(self.project(self.OWA, [self.owa_task()]),
+                                  err=f"shop: onewitharts: 060-t: env copy failed on shopmac: {why}\n")
+                    self.assertEqual(self.serve.SHOP_JOB_HOLD.pop(("shopmac", "060-t"))[1], "env copy")
+                    self.assertNotIn("shopmac", self.serve.SHOP_RETRY_AT)  # the job is held, never the worker
+            self.limit(limit=6)  # room for a build beside the reserved slot
+            task = {"id": "061-t", "stage": "cloud", "shop": "77", "lane": "task", "started_by": "hand", "likely": ["src/t.py"]}
+            for why, other, want in (("no task there", [], "remove"), ("a task runs there", [task], "none"),
+                                     ("a task on another worker", [{**task, "worker": "mac2"}], "remove"),
+                                     ("a finished task", [{**task, "stage": "done"}], "remove"),
+                                     ("a build runs there", [{**task, "lane": "fast"}], "remove")):
+                with self.subTest("a build, " + why):
+                    self.sh.reset_mock()
+                    self.project(self.OWA, [self.fast("050-b"), *other])
+                    self.assertEqual(self.tick(self.OWA), self.owa_started("050-b"))
+                    self.assertEqual(steps(), env[want])
+            with self.subTest("a build, removal failed"):
+                self.sh.reset_mock()
+                self.sh.prod_env_remove.return_value = False
+                self.owa_home(self.project(self.OWA, [self.fast("050-b")]), "050-b",
+                              "shop: onewitharts: 050-b: env copy failed on shopmac: .env.prod not removed\n")
+                self.serve.SHOP_JOB_HOLD.clear()
+            with self.subTest("another project"):
+                self.sh.reset_mock()
+                self.project("mm", [self.fast("050-b")])
+                self.assertEqual(self.tick()[0], True)
+                self.assertEqual(steps(), env["none"])
+
+    def test_task_dispatch_prompt(self):
+        """Job 3167: the shop session reads a `Lane: task` header even when only the home board knows the lane, and the
+        home simple verdict never pins `Lane: simple` on it."""
+        cases = {"board lane only": ("Look up order 1200\nPoints: 1\n", "Look up order 1200\nLane: task\nPoints: 1\n"),
+                 "one line": ("Look up order 1200", "Look up order 1200\nLane: task\n"),
+                 "its own header": ("Look up order 1200\nLane: task\n", "Look up order 1200\nLane: task\n"),
+                 "another lane": ("Look up order 1200\nLane: fast\n", "Look up order 1200\nLane: task\nLane: fast\n")}
+        with self.room(SCRUM_FREE_RAM="5"), \
+                mock.patch.object(self.board, "cmd_simple_fit", return_value={"fit": True, "why": "x"}):
+            for why, (feature, want) in cases.items():
+                with self.subTest(why):
+                    self.sh.reset_mock()
+                    root = self.project(self.OWA, [self.owa_task(feature=feature)])
+                    self.assertEqual(self.tick(self.OWA), self.owa_started())
+                    self.assertEqual(self.sh.start.call_args.args[2], "/trevskills-scrum cloud-job 060-t " + want)
+                    self.assertEqual((root / "jobs" / "060-t" / "feature.md").read_text(), feature)
+            with self.subTest("a build keeps its text"):
+                self.sh.reset_mock()
+                self.limit(limit=6)
+                self.project(self.OWA, [self.fast("050-b", feature="Reword a label\nLane: fast\n")])
+                self.assertEqual(self.tick(self.OWA), self.owa_started("050-b"))
+                got = self.sh.start.call_args.args[2]
+                self.assertTrue(got.startswith("/trevskills-scrum cloud-job 050-b Reword a label\nLane: fast\n"), got)
+
+    def test_ended_shop_task_never_reruns(self):
+        """Job 3167: however a shop task's session ends without a result, it waits for Trevor on this Mac: it may have
+        run some steps, so it is never aborted, requeued, retried or started again."""
+        limit, refusal = "Working\nYou've hit your limit\n", ("Working\nClaude Code can't use your Claude subscription, "
+                                                              "usually because a payment is past due\n")
+        endings = {"died": ("Working on it\n", "artifacts: no branch", None), "usage limit": (limit, "artifacts: no branch", None),
+                   "subscription refusal": (refusal, "artifacts: no branch", None),
+                   "it closed the job itself": ("obsolete: done already\n", "artifacts: no branch", None),
+                   "no artifacts branch": ("Done\n", "artifacts: no branch", None),
+                   "no result file": ("Done\n", "artifacts: home", None),
+                   "malformed result file": ("Done\n", "artifacts: home", "{"),
+                   "failed copy home": ("Done\n", "artifacts: FAILED disk full", '{"outcome": "done", "reason": ""}')}
+        for why, (tail, line, result) in endings.items():
+            with self.subTest(why):
+                self.serve.CLOUD_LAST.clear()
+                self.serve.SHOP_PROBE_LAST.clear()
+                root = self.project(self.OWA, [{"id": "060-t", "stage": "cloud", "shop": "4242", "account": "owa", "worker": "shopmac",
+                                                "lane": "task", "now_task": True, "started_by": "hand", "feature": "Fix it\nLane: task\n"}])
+
+                def home(repo, root, job_id):
+                    if result:
+                        (root / "jobs" / job_id / "task-result.json").write_text(result)
+                    return line
+                self.sh.ended.side_effect = lambda *a, **kw: tail
+                pull = {"number": 7, "title": "[scrum 060-t] x", "state": "closed", "merged_at": None, "closed_at": "2026-01-01T00:00:00Z",
+                        "labels": [], "html_url": "https://github.com/o/r/pull/7", "user": {"login": "t"},
+                        "head": {"ref": "scrum/060-t", "repo": {"full_name": "o/r"}}, "base": {"ref": "main", "repo": {"full_name": "o/r"}}}
+                with mock.patch.object(self.board, "artifacts_home", side_effect=home), \
+                        mock.patch.object(self.board, "gh_api", return_value=[pull]), self.room(SCRUM_FREE_RAM="5"):
+                    # and it starts no cloud-home session
+                    self.assertEqual(self.cloud(self.OWA), f"cloud-sync: 060-t: no task result ({line})\n")
+                    job = self.job(root, "060-t")
+                    self.assertEqual((job["stage"], job.get("runs_on"), job["reason"]), ("needs-human", "main",
+                                     "The task ended on the shop Mac without a result. It may have run some steps: check "
+                                     "what it did before running it again."))
+                    self.assertFalse({"queued_launch", "play_queued", "shopRetry", "recommend"} & set(job))
+                    self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n", "no requeue")
+                    self.assertEqual(self.tick(self.OWA), (False, "", ""))
+                self.sh.start.assert_not_called()
+        self.assertTrue((self.owa / "limit_until").exists(), "the limit end still marks its account")
+        with self.subTest("the sync could not move it"):
+            self.serve.CLOUD_LAST.clear()
+            self.serve.SHOP_PROBE_LAST.clear()
+            root = self.project(self.OWA, [{"id": "060-t", "stage": "cloud", "shop": "4242", "lane": "task", "started_by": "hand"}])
+            with mock.patch.object(self.board, "cmd_cloud_sync", return_value={"moved": [], "arrived": [], "error": None}), \
+                    mock.patch.object(self.board, "gh_api", return_value=[]):
+                self.assertEqual(self.cloud(self.OWA), "")
+            self.assertEqual(self.job(root, "060-t")["stage"], "cloud")
+            self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n")
+
+    def test_parked_shop_task_resume_prompt(self):
+        """Job 3167: a parked shop task restarts knowing the rule that makes it end with its result file; a build parked
+        beside it keeps today's prompt."""
+        s = self.serve
+        s.SHOP_COOL_SYNCED.clear()
+        self.addCleanup(s.SHOP_COOL_SYNCED.clear)
+        s.SHOP_COOL_SYNCED["shopmac"] = False
+        parked = {"stage": "cloud", "shop": "4242", "account": "owa", "worker": "shopmac", "reason": self.PARK}
+        root = self.project(self.OWA, [{"id": "060-t", "lane": "task", "started_by": "hand", **parked},
+                                       {"id": "061-t", "lane": "task", "limitResetAt": time.time() - 60, **parked},
+                                       {"id": "050-b", "lane": "fast", **parked}])
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(self.base / "cooldown")):
+            self.assertEqual(s.shop_resume_parked(self.OWA, self.projects[self.OWA], root), 3)
+        prompts = {c.args[1]: c.args[2] for c in self.sh.start.call_args_list}
+        self.assertEqual(prompts["050-b"], "/trevskills-scrum resume 050-b")
+        self.assertEqual(prompts["060-t"], "/trevskills-scrum resume 060-t\n\nThis is a shop run of a task job: read "
+                         "jobs/060-t/report.md first, when it exists (every step it lists is done), then follow the Task job "
+                         "rule under Cloud job in lanes/cloud.md, which ends by writing jobs/060-t/task-result.json and "
+                         "running the Artifacts block.")
+        self.assertIn("follow the Task job rule under Cloud job in lanes/cloud.md, which ends by writing "
+                      "jobs/061-t/task-result.json", prompts["061-t"], "a hard stop's restart")
+
+    def test_offload_never_takes_a_shop_task(self):
+        """Job 3167: the API runner and cloud claims never take a task job, though shop_excluded now lets one through."""
+        with self.room(SCRUM_FREE_RAM="5"):
+            root = self.project(self.OWA, [self.owa_task(likely=["src/t.py"], feature="Look up order 1200\nLane: task\n")])
+            left = []
+            with mock.patch.object(self.serve, "gate_heads", return_value=["vm_pressure"]):
+                self.assertIsNone(self.serve.offload_held(self.OWA, root, self.board.read_board(root)["jobs"], left))
+            self.assertEqual(left, ["060-t: task job"])
+            (root / "backlog.md").write_text("# Backlog\n- [ ] Lane: task. look up order 1200 {p:5}\n")
+            self.assertEqual(self.board.cmd_cloud_claim(root, 1), {"claimed": []})
 
     def test_each_worker_keeps_its_own_reserve(self):
         self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")

@@ -8101,9 +8101,13 @@ def stored_runs_on(root, job: dict) -> str | None:
         or (job.get("runs_on") if job.get("runs_on") in RUNS_ON else None)
 
 
-def main_only_terms() -> list[str]:
+SHOP_TASK_TERMS = "A One With Arts task may name: "  # job 3167: the `## Cannot run` line (no bullet) of terms a shop_task may name
+
+
+def main_only_terms(task: bool = False) -> list[str]:
     """The terms of every shop.workers() worker's `## Cannot run` section (each `- ` bullet a comma-separated list) in
-    SHOP_NOTES/machine-notes-<alias>.md, in order with no repeats. A worker with no file or no section adds none."""
+    SHOP_NOTES/machine-notes-<alias>.md, in order with no repeats. A worker with no file or no section adds none.
+    `task` (a shop_task, job 3167) leaves out the terms on that file's SHOP_TASK_TERMS line."""
     import shop  # shop.py never imports board.py; only the tag needs it here
     terms = []
     for w in shop.workers():
@@ -8111,10 +8115,17 @@ def main_only_terms() -> list[str]:
             text = (SHOP_NOTES / f"machine-notes-{w.alias}.md").read_text(encoding="utf-8")
         except OSError:
             continue
-        for line in (md_section(text, "Cannot run") or "").splitlines():
+        lines = (md_section(text, "Cannot run") or "").splitlines()
+        may = [t.strip() for ln in lines if task and ln.startswith(SHOP_TASK_TERMS) for t in ln[len(SHOP_TASK_TERMS):].split(",")]
+        for line in lines:
             if line.startswith("- "):
-                terms += [t.strip() for t in line[2:].split(",") if t.strip()]
+                terms += [t.strip() for t in line[2:].split(",") if t.strip() and t.strip() not in may]
     return list(dict.fromkeys(terms))
+
+
+def _job_terms(root, job: dict) -> list[str]:
+    """main_only_terms() for `job`: a shop_task's leaves out the terms it may name (job 3167)."""
+    return main_only_terms(task=True) if shop_task(root, job) else main_only_terms()
 
 
 def names_main_only(text: str, terms: list[str]) -> bool:
@@ -8135,7 +8146,8 @@ def tag_runs_on(root, job_id: str, job: dict | None = None) -> str:
     """The job's Runs on tag. feature.md's header wins and is stored when it differs from the board's `runs_on`; else
     the stored tag; else it is decided once: `main` for an edit kind (feature.md `Kind: edit-*`), `any` for an empty main_only_terms() (no Jev call), else jev_main_only
     over feature.md plus spec.md (`main` / `any`), falling back to names_main_only when Jev is unsure or down. A
-    decided tag is stored under the lock only when the job is still untagged. A tag the fallback decided before
+    decided tag is stored under the lock only when the job is still untagged. A shop_task's terms leave out the ones it
+    may use on the shop Mac (job 3167). A tag the fallback decided before
     spec.md existed is stored with `runs_on_guess: true`; the first later call that finds spec.md asks Jev once more
     over both files, stores its answer (names_main_only when still unsure) and drops the flag. Call it outside the board lock.
     `job` is the caller's board dict for job_id, read in place of re-parsing board.json (cmd_ready asks per waiting child)."""
@@ -8154,7 +8166,7 @@ def tag_runs_on(root, job_id: str, job: dict | None = None) -> str:
         tag = "main"  # an edit job drives apps on this Mac (Edits, Blender, QuickTime): never sent to a shop worker
     if not tag:
         text = job_text(root, job_id)
-        terms = main_only_terms()
+        terms = _job_terms(root, job)
         main = jev_main_only(text, terms, folder / "jev.log") if terms else False
         guess = main is None and bool(terms) and not (folder / "spec.md").is_file()
         tag = "main" if (names_main_only(text, terms) if main is None else main) else "any"
@@ -8468,12 +8480,12 @@ def simple_item_held(now=None) -> bool:
 def shop_never(root, job: dict, feature: str) -> str | None:
     """Why shop_excluded always refuses the job, with no hold that can end: its feature.md text `feature` names a
     digest's proposals.json, it needs_live_chat (job 3290), or it is a task job (job_lane task: the Lilguy lane, job
-    2976). None for none of these."""
+    2976) other than a shop_task (job 3167). None for none of these."""
     if DIGEST_PROPOSALS_RE.search(feature):
         return "it expands a digest's proposals"
     if needs_live_chat(feature):
         return "it asks Trevor questions one at a time"
-    return "task jobs run only here" if job_lane(root, job) == "task" else None
+    return "task jobs run only here" if job_lane(root, job) == "task" and not shop_task(root, job) else None
 
 
 def job_text(root, job_id: str) -> str:
@@ -8482,15 +8494,17 @@ def job_text(root, job_id: str) -> str:
     return "\n\n".join(f.read_text(encoding="utf-8", errors="replace") for f in files if f.is_file())
 
 
-def main_only_term(text: str) -> str | None:
-    """The first main_only_terms() term `text` names (names_main_only), else None."""
-    return next((t for t in main_only_terms() if names_main_only(text, [t])), None)
+def main_only_term(root, job: dict) -> str | None:
+    """The first main-only term (_job_terms) the job's feature.md or spec.md names (names_main_only), else None."""
+    text = job_text(root, job["id"])
+    return next((t for t in _job_terms(root, job) if names_main_only(text, [t])), None)
 
 
 def pin_main_only(root, job_id: str) -> None:
     """Store runs_on main on an untagged job whose text names a main-only term (job 3106), with no Jev call: serve.py's
-    urgency Now add calls it before any shop pass, so the reply's "Main Mac only" is what dispatch then does."""
-    if not main_only_term(job_text(root, job_id)):
+    urgency Now add calls it before any shop pass, so the reply's "Main Mac only" is what dispatch then does. A
+    shop_task is not pinned by a term it may use on the shop Mac (job 3167)."""
+    if not main_only_term(root, find(read_board(root), check_id(job_id))):
         return
     with locked_board(root) as board:
         job = find(board, job_id)
@@ -8517,13 +8531,13 @@ def main_only_reason(root, job_id: str) -> str | None:
         return "edit jobs drive apps on this Mac"
     if tag != "main":
         return None
-    term = main_only_term(job_text(root, job_id))
+    term = main_only_term(root, job)
     return f"it needs {term}, which the shop Mac cannot run" if term else "it is marked Runs on: main"
 
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
     """A job shop dispatch never takes: a feature.md naming a digest proposals.json or one that needs_live_chat, or
-    a task job (job_lane task: the Lilguy lane), always; or, unless it is a
+    a task job (job_lane task: the Lilguy lane) other than a shop_task (job 3167), always; or, unless it is a
     quick job (quick_job, job 3106), simple as the local
     simple route takes it (board lane, `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
@@ -11094,13 +11108,29 @@ def now_task(root, job: dict, manual: bool = False) -> bool:
     return bool(trevors) and job_lane(root, job) == "task"
 
 
+SHOP_TASK_REPO = "onewitharts"  # job 3167: the one repo folder whose now tasks a shop worker may run, with its .env.prod
+
+
+def shop_task(root, job: dict) -> bool:
+    """A Lilguy lane job a shop worker may run (job 3167): a now_task of the SHOP_TASK_REPO repo with no `For later: yes`
+    header and no report.md (its steps may have run already). One already in stage cloud stays one, as only a shop_task
+    is ever sent there. A waiting Run all or BigBoy child is not one: cmd_ready claims it here."""
+    if Path(root).resolve().parent.name != SHOP_TASK_REPO or not job.get("id") or job_lane(root, job) != "task":
+        return False
+    if job.get("stage") == "cloud":
+        return True
+    folder = Path(root) / "jobs" / str(job["id"])
+    return job.get("stage") != "waiting" and now_task(root, job) \
+        and header_value(folder / "feature.md", "For later", ("yes",)) != "yes" and not (folder / "report.md").exists()
+
+
 QUICK_LANES = ("fast", "simple", "task")  # job 3106: the lanes an urgent job may take a shop worker's reserved slot in
 
 
 def quick_job(root, job: dict) -> bool:
-    """A job added with urgency Now (`urgent`) whose job_lane is in QUICK_LANES: it may take a shop worker's
-    reserved quick slot."""
-    return bool(job.get("urgent")) and job_lane(root, job) in QUICK_LANES
+    """A job added with urgency Now (`urgent`) whose job_lane is in QUICK_LANES, or a shop_task (job 3167): it may take
+    a shop worker's reserved quick slot."""
+    return bool(job.get("urgent")) and job_lane(root, job) in QUICK_LANES or shop_task(root, job)
 
 
 def _has_ui_no(text) -> bool:
@@ -11345,7 +11375,7 @@ def ram_room_reason(light=False):
             f"min={MIN_FREE_RAM_PCT}%,young={young}/{MAX_YOUNG_SESSIONS},sessions={len(ages)}/{session_limit()})")
 
 
-def ram_room(floor=1, light=False):
+def ram_room(floor=1, light=False, ceiling=True):
     """How many new sessions one claim batch may start once machine_ok passed: the free RAM above MIN_FREE_RAM_PCT
     split into shares of the measured session_rss_pct (SESSION_RAM_PCT when unknown, never below MIN_SESSION_RAM_PCT),
     minus one share per session younger than SESSION_RAMP_SECS (its RAM is spoken
@@ -11354,7 +11384,8 @@ def ram_room(floor=1, light=False):
     A kernel memory pressure level (vm_pressure_level) of 2 or more also allows 1.
     floor=0 (serve.py's launch gate) returns the raw room, 0 or less when full, and in the swap, pressure or unknown case 1 only
     while no session is younger than SESSION_RAMP_SECS. light (serve.py, light_job): the free RAM left after the young
-    sessions' standard shares, split into ram_share(light=True) shares; the swap, unknown and ceiling cases are the same."""
+    sessions' standard shares, split into ram_share(light=True) shares; the swap, unknown and ceiling cases are the same.
+    ceiling=False (serve.py shop_task_held, job 3167) leaves session_limit() out, so only RAM and young sessions count."""
     ram = free_ram_pct()
     swap = swap_used_pct()
     if ram is None or (vm_pressure_level() or 0) >= 2 or swap_pressing(ram, swap, MAX_SWAP_PCT / 2):
@@ -11367,7 +11398,7 @@ def ram_room(floor=1, light=False):
     else:
         fit = int((ram - MIN_FREE_RAM_PCT) // share) - young
     young_room = MAX_YOUNG_SESSIONS - young if light else (MAX_YOUNG_SESSIONS - young) // 2  # a heavy start counts as 2 young
-    room = min(fit, session_limit() - len(ages), young_room)
+    room = min(fit, session_limit() - len(ages), young_room) if ceiling else min(fit, young_room)
     return max(floor, room) if floor else room
 
 
@@ -14421,6 +14452,61 @@ def _guard_options(root, job_id, reason):
                    stopTitle=title, recommend={"key": "a", "why": "the main copy is fixed by hand, then the merge goes on"})
 
 
+SHOP_TASK_LOST = ("The task ended on the shop Mac without a result. It may have run some steps: check what it did before "
+                  "running it again.")
+
+
+def artifacts_home(repo: Path, root: Path, job_id: str) -> str:
+    """Run artifacts-home.sh for the job; its last line, `artifacts: home` only when the folder was copied."""
+    try:
+        r = subprocess.run(["bash", str(Path(__file__).with_name("artifacts-home.sh")), str(repo), str(root), check_id(job_id)],
+                           capture_output=True, text=True, timeout=600)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return f"artifacts: FAILED {type(e).__name__}"
+    return (r.stdout.strip().splitlines() or ["artifacts: FAILED no output"])[-1]
+
+
+def _shop_task_home(repo: Path, root: Path, job: dict) -> dict | None:
+    """Job 3167: move an ended shop_task by the task-result.json its session pushed (lanes/cloud.md **Task job**): `done`
+    -> done, `needs-human` -> needs-human with that question. No or a malformed result, or a failed copy home, is
+    needs-human with SHOP_TASK_LOST, since the task may have run some steps. Either stop gets runs_on main and no
+    `recommend` (serve.py would answer it unasked). Its follow-ups are filed here, whatever the outcome, since no
+    cloud-home session follows; a failure to file them only prints. Its `moved` entry, or None for a job that moved or was parked
+    meanwhile. The entry has no reason: one starting `Hard stop: schema` would start a cloud-home session."""
+    job_id, result = job["id"], Path(root) / "jobs" / job["id"] / "task-result.json"
+    live(read_board(root), job_id)  # a paused or aborted job keeps its artifacts branch
+    result.unlink(missing_ok=True)  # an older run's
+    line = artifacts_home(repo, root, job_id)
+    if line == "artifacts: home" and any((result.parent / "followups").glob("*.md")):
+        try:
+            cmd_backlog_spec(root, job_id)
+        except (SystemExit, OSError) as e:
+            print(f"cloud-sync: {job_id}: follow-ups not filed: {e}", file=sys.stderr)
+    got = _health_file(result, dict) if line == "artifacts: home" else {}
+    outcome, reason = got.get("outcome"), got.get("reason")
+    reason = clean(reason, 2000) if isinstance(reason, str) else None
+    done = outcome == "done" and reason is not None
+    if not done and not (outcome == "needs-human" and reason):
+        print(f"cloud-sync: {job_id}: no task result ({line})", file=sys.stderr)
+        reason = SHOP_TASK_LOST
+    with locked_board(root) as board:
+        now_job = live(board, job_id)
+        if now_job["stage"] != "cloud" or now_job.get("shop") != job["shop"] or now_job.get("reason") == COOLDOWN_PARK:
+            return None
+        if not done:
+            now_job.update(lane="task", runs_on="main")
+            now_job.pop("shop")
+            park(root, now_job, reason, [{"key": "a", "label": "Carry on on this Mac", "command": f"resume {job_id}"},
+                                         {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}],
+                 "BUILDER_BLOCKED")
+    if done:
+        cmd_set(root, job_id, ["lane=task", "stage=done", "reason="], expect="cloud")
+    else:
+        play(sound("needs-human"))
+    return {"id": job_id, "state": "DONE" if done else "NEEDS-HUMAN", "pr": None, "reason": None, "worktree": None,
+            "artifacts": False}
+
+
 def cmd_cloud_sync(root: Path, ended=()) -> dict:
     """Move every stage-`cloud` job whose PR finished: MERGED -> done, CLOSED -> aborted and requeued, open with the
     scrum:needs-human label -> needs-human with the comment's reason and a local worktree, or, for a requeue:,
@@ -14434,28 +14520,35 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
     cloud meanwhile is skipped, and a worktree added for it removed. A moved job with no artifacts branch yet gets the
     internal artifactsPending mark (a HOME plan's move never does, nor reads that branch); every run re-checks marked
     jobs and lists those whose branch arrived. An API job (runner api, job 1917) pushes branches only: before the plans,
-    _api_prs opens its PR from its api-result.json and labels it, and the plans then move it by the same rules.
+    _api_prs opens its PR from its api-result.json and labels it, and the plans then move it by the same rules. A
+    shop_task (job 3167) has no PR: only its id in ended moves it (_shop_task_home), before and whatever GitHub answers.
     Returns {"moved": [{"id","state","pr","reason","worktree","artifacts"}], "arrived": [ids], "error"}."""
     root = Path(root)
     repo = root.parent
     jobs = [j for j in read_board(root)["jobs"] if j.get("stage") == "cloud"]
-    cloud = [j["id"] for j in jobs]
-    arrived = _cloud_arrivals(root, repo)
+    arrived, ended, moved = _cloud_arrivals(root, repo), set(ended), []
+    tasks = [j for j in jobs if j.get("shop") and shop_task(root, j)]
+    for job in tasks:
+        try:
+            if job["id"] in ended and (home := _shop_task_home(repo, root, job)):
+                moved.append(home)
+        except SystemExit as e:
+            print(f"cloud-sync: {job['id']}: {e}", file=sys.stderr)
+    cloud = [j["id"] for j in jobs if j not in tasks]
     if not cloud:
-        return {"moved": [], "arrived": arrived, "error": None}
-    ended = set(ended)
+        return {"moved": moved, "arrived": arrived, "error": None}
     try:
         prs = _pulls(repo)
         if _api_prs(root, repo, [j for j in jobs if j.get("runner") == "api" and not j.get("shop")], prs):
             prs = _pulls(repo)
         plans = [(job_id, plan) for job_id in cloud if (plan := _cloud_plan(repo, job_id, prs, job_id in ended))]
     except GhError as e:
-        return {"moved": [], "arrived": arrived, "error": str(e) or type(e).__name__}
+        return {"moved": moved, "arrived": arrived, "error": str(e) or type(e).__name__}
     planned = {job_id for job_id, _ in plans}
     plans += [(job_id, _cloud_home_plan(job_id, f"scrum/{job_id}")) for job_id in cloud
               if job_id in ended and job_id not in planned
               and not any(isinstance(p, dict) and _cloud_trusted(p, job_id) for p in prs) and branch_pushed(repo, job_id)]
-    moved, homed = [], set()
+    homed = set()
     for job_id, (state, pairs, reason, wants_worktree, abort, head) in plans:
         worktree, url = None, next((p[3:] for p in pairs if p.startswith("pr=")), None)
         try:
@@ -14519,7 +14612,8 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                 print(f"cloud-sync: {job_id}: PR close failed: {e}", file=sys.stderr)
         moved.append({"id": job_id, "state": state, "pr": url, "reason": reason, "worktree": worktree,
                       "artifacts": job_id not in homed and artifacts_pushed(repo, job_id)})
-    pending = {m["id"] for m in moved if not m["artifacts"] and m["id"] not in homed}  # HOME: rebuilt locally
+    shop_ids = {j["id"] for j in tasks}  # a shop task's folder is home, or its branch was reported
+    pending = {m["id"] for m in moved if not m["artifacts"] and m["id"] not in homed | shop_ids}  # HOME: rebuilt locally
     if pending:  # the session pushes scrum-artifacts/<id> last, so a poll can land between its label and that push
         with locked_board(root) as board:
             for job in board["jobs"]:

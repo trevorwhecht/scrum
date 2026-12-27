@@ -4648,6 +4648,8 @@ def cloud_tick(project, root, jobs, now=None):
     pool once (board._cloud_retry, job 2135), or,
     when its log tail shows it closed the job on purpose (shop_closed: obsolete, looks already fixed, or moved to
     another project's backlog; job 1844), aborted with that reason and no requeue; once either abort took effect, shop_pr_close closes the job's open unlabelled PR, so the rerun opens no duplicate.
+    A board.shop_task (job 3167) is never retried or aborted here: the sync brings it home by its result file, or stops
+    it at needs-human (board._shop_task_home).
     A job shop_parked names (its worker cools down, or shop_park_ended marked it COOLDOWN_PARK) is never probed, so its
     ended session is no HOME move, no abort and no requeue (job 1994): shop_park_ended and shop_resume_parked own it.
     A `moved to <folder> backlog` abort also gets board.cloud_pending_mark (job 1504), so a later tick that finds its
@@ -4729,6 +4731,8 @@ def cloud_tick(project, root, jobs, now=None):
                 if job.get("stage") != "cloud":  # a PR or branch the sync just moved wins
                     if unfinished and SHOP_HOME_LEFT in str(job.get("reason") or ""):  # job 3137: brought home, its session ended unfinished
                         shop_over_limit(job.get("worker") or shop.ALIAS, f"{project} job {job_id} ended unfinished")
+                    continue
+                if board.shop_task(root, job):  # job 3167: it may have run some steps, so only the sync moves it, never a rerun
                     continue
                 closed = shop_closed(tail)  # the session closed its job on purpose: no requeue, no rerun
                 try:  # re-checks stage cloud under the lock
@@ -4822,7 +4826,7 @@ def offload_held(project, root, jobs, left=None):
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES, `shop_full:<alias>` or `shop_heavy:<alias>`, a
     spec.md or feature.md naming files (board.child_files, job 1989) that share none with a busy_files job or a cloudClaim job (one naming no file holds nothing when it is cloudSpec or a shop job, job 2131), not tagged Runs on main
-    (board.stored_runs_on), not kept home by board.shop_excluded (a simple job not yet held long enough), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
+    (board.stored_runs_on), not kept home by board.shop_excluded (a simple job not yet held long enough), never a task job (job 3167), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
     not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies.
     Job 3086: each job held on such a gate but skipped on its files appends `<id>: <first failing condition>` to `left`."""
     jobs_dir = Path(root) / "jobs"
@@ -4839,7 +4843,7 @@ def offload_held(project, root, jobs, left=None):
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
         ftext = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         files = board.child_files(jobs_dir, job["id"])  # job 1989: spec.md, else feature.md, else the paths the text names (as shop_tick)
-        why = "names no file" if not files else "stored Runs on main" if board.stored_runs_on(root, job) == "main" \
+        why = "task job" if board.job_lane(root, job) == "task" else "names no file" if not files else "stored Runs on main" if board.stored_runs_on(root, job) == "main" \
             else "main-only term" if board.names_main_only(ftext + "\n" + text, terms) \
             else "shop_excluded" if board.shop_excluded(root, job, jobs) else None  # a simple job goes only once the shop would take it
         if why:
@@ -5709,14 +5713,25 @@ def live_board_pool_job(root, job) -> bool:
     return board.live_board_job(text)
 
 
+def shop_task_held(project, job) -> bool:
+    """True when this Mac holds the shop_task `job` for low free RAM, memory pressure, swap, no RAM room for one light
+    session, or another running now task (now_task_holder): only then may a worker take it (job 3167). Cool-down, disk
+    and the session ceiling alone never send it."""
+    ram = board.free_ram_pct()
+    return ram is not None and ram < board.MIN_FREE_RAM_PCT or bool(board.vm_pressure_reason(new=1)) \
+        or board.swap_pressing(ram, board.swap_used_pct(), board.MAX_SWAP_PCT) \
+        or board.ram_room(floor=0, light=True, ceiling=False) < 1 or now_task_holder(job["id"], project) is not None
+
+
 def shop_held_pool(project, root, jobs) -> list:
     """The held jobs shop_tick may send or gate: held_work's waiting children and queued `start` launches that are not
     paused, whose setup is not pending and that board.shop_excluded lets through (job 2936: one filter for both branches),
-    and that are not live-board ops jobs (job 3121: live_board_pool_job; they stay on this Mac)."""
+    and that are not live-board ops jobs (job 3121: live_board_pool_job; they stay on this Mac). A board.shop_task is
+    in it only while shop_task_held."""
     return [j for j in held_work(project, jobs)
             if ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start")
             and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)
-            and not live_board_pool_job(root, j)]
+            and not live_board_pool_job(root, j) and (not board.shop_task(root, j) or shop_task_held(project, j))]
 
 
 def quick_order(job):
@@ -5901,7 +5916,7 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         if not plain and job not in quick:  # job 3106: the free slot here is a quick job's
             reserved.append(job)
             continue
-        if full and heavy[job["id"]]:  # job 1314: a second heavy job never goes to one worker
+        if full and heavy[job["id"]] and not board.shop_task(root, job):  # job 1314: a second heavy job never goes to one worker; job 3167: a task runs no builds
             mains += 1
             heavy_held.append(job)
             continue
@@ -5951,7 +5966,7 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         if tm("board.tag_runs_on", board.tag_runs_on, root, job["id"]) == "main":  # Jev says it needs this Mac: held here, no step, no backoff
             hold_start(root, job["id"])
             return False
-    if not new and (not child or by_id.get(job.get("parent"), {}).get("lane") == "runall"):  # job 2366: a Run-all child's home verdict, as new work; job 2695: so is a held queued launch (new work was pinned at its claim)
+    if not new and not board.shop_task(root, job) and (not child or by_id.get(job.get("parent"), {}).get("lane") == "runall"):  # job 2366: a Run-all child's home verdict, as new work; job 2695: so is a held queued launch (new work was pinned at its claim)
         pin_simple(job["id"])
     job_id, claimed = job["id"], "spec" if child else job["stage"]
     SHOP_SENDING["job"] = job_id  # job 1794: shop_tick_bg's thread puts it in SHOP_SENT once this pass ends
@@ -6012,6 +6027,19 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         SHOP_SETUP_AT[alias] = time.monotonic()
         return True
 
+    def prod_env():  # job 3167: why the clone's .env.prod is not as this job needs it, else ""
+        if board.shop_task(root, job):
+            got = timed("env_copy", shop.prod_env_copy, repo.name, str(repo), alias=alias)
+            return {"copied": "", "none": "no .env.prod in the main checkout"}.get(got, ".env.prod not copied")
+        if repo.name != board.SHOP_TASK_REPO:
+            return ""
+        try:
+            tasks = any(j.get("stage") == "cloud" and j.get("shop") and (j.get("worker") or shop.ALIAS) == alias
+                        and board.shop_task(root, j) for j in board.read_board(root)["jobs"])
+        except SystemExit as e:
+            return str(e)
+        return "" if tasks or timed("env_copy", shop.prod_env_remove, repo.name, alias=alias) else ".env.prod not removed"
+
     if not timed("md_sync", shop.md_sync, alias=alias):
         return fail("md-sync")
     if not timed("setup", setup):
@@ -6036,10 +6064,16 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         return fail("clone", why)
     if timed("env_copy", shop.env_copy, repo.name, str(repo), alias=alias) == "failed":
         return fail("env copy")
+    if why := prod_env():
+        return fail("env copy", why)
     if timed("profile_copy", shop.profile_copy, repo.name, str(repo), alias=alias) == "failed":
         return fail("profile copy")
     try:
-        prompt = f"/trevskills-scrum cloud-job {job_id} " + (jobs_dir / job_id / "feature.md").read_text()
+        feature = (jobs_dir / job_id / "feature.md").read_text()
+        if board.shop_task(root, job) and board.header_in(feature, "Lane", board.LANES) != "task":  # job 3167: only this board knows
+            first, _, rest = feature.partition("\n")
+            feature = f"{first}\nLane: task\n{rest}"
+        prompt = f"/trevskills-scrum cloud-job {job_id} {feature}"
         if (jobs_dir / job_id / "spec.md").is_file():
             prompt += "\n\n## Pre-written spec\n\n" + (jobs_dir / job_id / "spec.md").read_text()
     except (OSError, ValueError):
@@ -11899,11 +11933,17 @@ def shop_hard_stop(project, repo, root) -> int:
     return parked
 
 
+SHOP_TASK_RESUME = ("\n\nThis is a shop run of a task job: read jobs/{id}/report.md first, when it exists (every step it "
+                    "lists is done), then follow the Task job rule under Cloud job in lanes/cloud.md, which ends by "
+                    "writing jobs/{id}/task-result.json and running the Artifacts block.")
+
+
 def shop_resume_parked(project, repo, root) -> int:
     """Job 1994: restart each of the project's stage-cloud jobs marked reason=board.COOLDOWN_PARK (shop_park_ended) on
     its own worker once that worker's flag is gone here (board.cooling_down(alias) false) and shop_cool_sync has removed
     the shop Mac's own copy (SHOP_COOL_SYNCED[alias] is False), with shop.start, the prompt `/trevskills-scrum resume
-    <id>`, the job's account (none: the first board.accounts()) and board.orchestrator_model. The new pid is stored as
+    <id>` (a board.shop_task also gets SHOP_TASK_RESUME: job 3167, the resume route alone never writes its result
+    file), the job's account (none: the first board.accounts()) and board.orchestrator_model. The new pid is stored as
     `shop` and the reason cleared under the board lock, which re-checks stage cloud, the old pid and the mark; a job that
     changed meanwhile keeps its board entry and the new session is stopped (`kill <pid>`). A start that returns None
     leaves the mark for the next pass and prints one `resume failed` line. Returns the sessions restarted."""
@@ -11915,9 +11955,11 @@ def shop_resume_parked(project, repo, root) -> int:
                 or time.time() < (job.get("limitResetAt") or 0):  # job 2147: a hard-stopped job waits for its reset
             continue
         job_id = job["id"]
-        pid = shop.start(Path(repo).name, job_id, f"/trevskills-scrum resume {job_id}",
-                         job.get("account") or board.accounts()[0].name, model=board.orchestrator_model(root, job_id),
-                         alias=alias)
+        prompt = f"/trevskills-scrum resume {job_id}"
+        if board.shop_task(root, job):
+            prompt += SHOP_TASK_RESUME.format(id=job_id)
+        pid = shop.start(Path(repo).name, job_id, prompt, job.get("account") or board.accounts()[0].name,
+                         model=board.orchestrator_model(root, job_id), alias=alias)
         if pid is None:
             print(f"shop: {project}: {job_id}: resume failed on {alias}", file=sys.stderr, flush=True)
             continue

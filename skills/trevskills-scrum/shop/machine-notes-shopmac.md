@@ -18,6 +18,8 @@ Shop sessions never write memory notes, rules or CLAUDE.md, even where other ins
 
 Only the main Mac has these, so the main Mac's scrum never sends a job that needs one here (board.py `main_only_terms`). Each bullet is a comma-separated list of terms.
 
+A One With Arts task may name: .env.prod, prod data, /trevskills-datafix, Datafix:, Kind: ops-data
+
 - PhotoCraft, claude-in-chrome, computer use, MCP
 - Chrome profile, logged-in Chrome
 - .env.prod, prod data, /trevskills-migrate, /trevskills-datafix, Datafix:, on the main Mac
