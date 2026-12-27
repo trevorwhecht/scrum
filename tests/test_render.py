@@ -877,6 +877,8 @@ class RenderChromeTest(unittest.TestCase):
         self.assertIn('/busy-click 1920 hold: 1 request held 800 ms after "Next": busy shown', log)
         self.assertEqual(self.srv.hits, ["/hit-save", "/hit-off"] * 2)
 
+    # A 60 ms poll never leaves QUIET s of network silence, so each load waits out SETTLE_CAP (10 s): cut it here.
+    @mock.patch.object(render, "SETTLE_CAP", 1)
     def test_busy_polling_without_click_request_passes(self):
         page, lines, log = self._busy_render("/busy-poll")  # the probe: the click starts no request, only polls are held
         self.assertEqual((page["status"], page["fails"], lines), ("ok", [], []))
@@ -885,6 +887,7 @@ class RenderChromeTest(unittest.TestCase):
         self.assertEqual((page["status"], page["fails"], lines), ("ok", [], []))
         self.assertFalse([l for l in log if " hold: " in l], log)
 
+    @mock.patch.object(render, "SETTLE_CAP", 1)
     def test_busy_polling_page_click_request_still_fails(self):
         page, lines, log = self._busy_render("/busy-poll-click", "--click", "/busy-poll-click=#go")
         miss = 'UB-47 busy: "Save and continue" on /busy-poll-click'
