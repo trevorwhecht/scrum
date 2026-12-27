@@ -11513,7 +11513,7 @@ class CloudSyncTest(unittest.TestCase):
                 self.assertFalse({"recommend", "shop", "artifactsPending"} & set(got))  # a recommend would be auto-answered
                 self.assertTrue((root / "jobs" / asks / "report.md").is_file())
                 self.assertFalse(board.shop_task(root, got))
-            with self.subTest("follow-ups"), mock.patch.object(board, "jev_rank_kind", return_value=None):
+            with self.subTest("follow-ups"), mock.patch.object(board, "dupe_mark", side_effect=lambda root, text: text):
                 for outcome, reason, stage, item in (("done", "", "done", "hat"), ("needs-human", "Which?", "needs-human", "mug"),
                                                      ("unknown", "", "needs-human", "bag")):
                     kept = ended(f"Keep {item}", {**files, "followups/add-1.md": f"Backlog: add\nItem: Fix the {item} label\n",
