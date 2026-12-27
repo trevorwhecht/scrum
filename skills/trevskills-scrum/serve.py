@@ -14631,6 +14631,67 @@ def routed_flag(root, job_id, stale_ok=False) -> bool:
     return found
 
 
+BOARD_MACHINE_TTL = 0 if "unittest" in sys.modules else 15  # seconds a machine reading is shared by every project's board build; 0 = off, each build reads for itself
+BOARD_MACHINE = {}  # board_machine_key(root) -> {"at": time.monotonic() of the reading, "memo": {(manual, own_load): machine_ok why}, "refreshing": bool}; the dashboard builds' only, never a claim's, resume's or POST gate's
+BOARD_MACHINE_LOCK = threading.Lock()  # guards BOARD_MACHINE
+
+
+def board_machine_key(root):
+    """The volume `root` is on (machine_ok reads its free disk), so projects on one volume share a reading (job 3375)."""
+    try:
+        return os.stat(root).st_dev
+    except OSError:
+        return str(root)
+
+
+def board_machine_seed(root):
+    """The memo a board build starts from (job 3375): its volume's shared machine reading, even an older one, so the build
+    never waits on board.machine_ok (a slow ps, memory_pressure or sysctl). When the reading is older than BOARD_MACHINE_TTL
+    one daemon thread (`machine-refresh`) re-reads each key it holds, never the build. {} with TTL 0 or no reading yet."""
+    if BOARD_MACHINE_TTL <= 0:
+        return {}
+    key = board_machine_key(root)
+    with BOARD_MACHINE_LOCK:
+        entry = BOARD_MACHINE.get(key)
+        if not entry:
+            return {}
+        seed = dict(entry["memo"])
+        if time.monotonic() - entry["at"] >= BOARD_MACHINE_TTL and not entry["refreshing"]:
+            entry["refreshing"] = True
+            threading.Thread(target=board_machine_refresh, args=(root, key, list(seed)), daemon=True, name="machine-refresh").start()
+    return seed
+
+
+def board_machine_refresh(root, key, keys):
+    """Re-read board.machine_ok for each (manual, own_load) key and replace that volume's shared memo (job 3375)."""
+    memo = {}
+    try:
+        with board.machine_readings():
+            for manual, own_load in keys:
+                memo[(manual, own_load)] = board.machine_ok(root, manual=manual, **({"own_load": True} if own_load else {}))
+    except Exception:  # keep the older reading; the next build starts another refresh
+        memo = None
+    with BOARD_MACHINE_LOCK:
+        if memo is not None:
+            BOARD_MACHINE[key].update(at=time.monotonic(), memo=memo)
+        BOARD_MACHINE[key]["refreshing"] = False
+
+
+def board_machine_store(root, gate_memo):
+    """After a build: with no shared reading for its volume yet, keep what this build read; with one, add only keys it lacked."""
+    if BOARD_MACHINE_TTL <= 0:
+        return
+    read = {k: v for k, v in gate_memo.items() if isinstance(k, tuple)}
+    key = board_machine_key(root)
+    with BOARD_MACHINE_LOCK:
+        if key not in BOARD_MACHINE:
+            if read:
+                BOARD_MACHINE[key] = {"at": time.monotonic(), "memo": read, "refreshing": False}
+        else:
+            for k, v in read.items():
+                BOARD_MACHINE[key]["memo"].setdefault(k, v)
+
+
 def board_with_activity(root, project):
     """board.json plus a computed `activity` on every job that isn't done or aborted, and `routed` on every job
     (its jobs/<id>/routing.log exists, so the dashboard knows to fetch it; routed_flag, cached_runs_on and
@@ -14659,7 +14720,8 @@ def board_with_activity(root, project):
     title = {j.get("id"): j.get("title") or "" for j in cached.get("jobs", [])}
     data = {**cached, "jobs": [dict(j) for j in cached.get("jobs", [])]}
     costs = timed("job_costs", job_costs, project)
-    gate_memo = {"jobs": cached.get("jobs", [])}  # one machine_ok reading per (manual, own_load), the board's jobs and one ps scan ("alive", set on first use) for this build's resume_refusal calls
+    seeded = board_machine_seed(root)  # job 3375: the shared, background-refreshed machine reading (empty with BOARD_MACHINE_TTL 0)
+    gate_memo = {**seeded, "jobs": cached.get("jobs", [])}  # one machine_ok reading per (manual, own_load), the board's jobs and one ps scan ("alive", set on first use) for this build's resume_refusal calls
     activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
     runs_on_secs = 0.0  # this build's time in cached_runs_on, against RUNS_ON_BUDGET_SECS
     held_by_secs = 0.0  # this build's time in held_by_cached, against HELD_BY_BUDGET_SECS
@@ -14779,6 +14841,7 @@ def board_with_activity(root, project):
             UI_SWEEP_OPEN_CACHE[str(root)] = (key, data["uiSweep"]["open"])
     data["autoOff"] = header.get("autoOff")  # the dashboard's "Auto continue off since" header line
     data["claimHold"] = timed("claim_hold_text", claim_hold_text, root)  # the dashboard's "New work held:" header line
+    board_machine_store(root, gate_memo)
     return data
 
 
