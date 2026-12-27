@@ -8100,9 +8100,13 @@ def stored_runs_on(root, job: dict) -> str | None:
         or (job.get("runs_on") if job.get("runs_on") in RUNS_ON else None)
 
 
-def main_only_terms() -> list[str]:
+SHOP_TASK_TERMS = "A One With Arts task may name: "  # job 3167: the `## Cannot run` line (no bullet) of terms a shop_task may name
+
+
+def main_only_terms(task: bool = False) -> list[str]:
     """The terms of every shop.workers() worker's `## Cannot run` section (each `- ` bullet a comma-separated list) in
-    SHOP_NOTES/machine-notes-<alias>.md, in order with no repeats. A worker with no file or no section adds none."""
+    SHOP_NOTES/machine-notes-<alias>.md, in order with no repeats. A worker with no file or no section adds none.
+    `task` (a shop_task, job 3167) leaves out the terms on that file's SHOP_TASK_TERMS line."""
     import shop  # shop.py never imports board.py; only the tag needs it here
     terms = []
     for w in shop.workers():
@@ -8110,10 +8114,17 @@ def main_only_terms() -> list[str]:
             text = (SHOP_NOTES / f"machine-notes-{w.alias}.md").read_text(encoding="utf-8")
         except OSError:
             continue
-        for line in (md_section(text, "Cannot run") or "").splitlines():
+        lines = (md_section(text, "Cannot run") or "").splitlines()
+        may = [t.strip() for ln in lines if task and ln.startswith(SHOP_TASK_TERMS) for t in ln[len(SHOP_TASK_TERMS):].split(",")]
+        for line in lines:
             if line.startswith("- "):
-                terms += [t.strip() for t in line[2:].split(",") if t.strip()]
+                terms += [t.strip() for t in line[2:].split(",") if t.strip() and t.strip() not in may]
     return list(dict.fromkeys(terms))
+
+
+def _job_terms(root, job: dict) -> list[str]:
+    """main_only_terms() for `job`: a shop_task's leaves out the terms it may name (job 3167)."""
+    return main_only_terms(task=True) if shop_task(root, job) else main_only_terms()
 
 
 def names_main_only(text: str, terms: list[str]) -> bool:
@@ -8134,7 +8145,8 @@ def tag_runs_on(root, job_id: str, job: dict | None = None) -> str:
     """The job's Runs on tag. feature.md's header wins and is stored when it differs from the board's `runs_on`; else
     the stored tag; else it is decided once: `main` for an edit kind (feature.md `Kind: edit-*`), `any` for an empty main_only_terms() (no Jev call), else jev_main_only
     over feature.md plus spec.md (`main` / `any`), falling back to names_main_only when Jev is unsure or down. A
-    decided tag is stored under the lock only when the job is still untagged. A tag the fallback decided before
+    decided tag is stored under the lock only when the job is still untagged. A shop_task's terms leave out the ones it
+    may use on the shop Mac (job 3167). A tag the fallback decided before
     spec.md existed is stored with `runs_on_guess: true`; the first later call that finds spec.md asks Jev once more
     over both files, stores its answer (names_main_only when still unsure) and drops the flag. Call it outside the board lock.
     `job` is the caller's board dict for job_id, read in place of re-parsing board.json (cmd_ready asks per waiting child)."""
@@ -8153,7 +8165,7 @@ def tag_runs_on(root, job_id: str, job: dict | None = None) -> str:
         tag = "main"  # an edit job drives apps on this Mac (Edits, Blender, QuickTime): never sent to a shop worker
     if not tag:
         text = job_text(root, job_id)
-        terms = main_only_terms()
+        terms = _job_terms(root, job)
         main = jev_main_only(text, terms, folder / "jev.log") if terms else False
         guess = main is None and bool(terms) and not (folder / "spec.md").is_file()
         tag = "main" if (names_main_only(text, terms) if main is None else main) else "any"
@@ -8467,12 +8479,12 @@ def simple_item_held(now=None) -> bool:
 def shop_never(root, job: dict, feature: str) -> str | None:
     """Why shop_excluded always refuses the job, with no hold that can end: its feature.md text `feature` names a
     digest's proposals.json, it needs_live_chat (job 3290), or it is a task job (job_lane task: the Lilguy lane, job
-    2976). None for none of these."""
+    2976) other than a shop_task (job 3167). None for none of these."""
     if DIGEST_PROPOSALS_RE.search(feature):
         return "it expands a digest's proposals"
     if needs_live_chat(feature):
         return "it asks Trevor questions one at a time"
-    return "task jobs run only here" if job_lane(root, job) == "task" else None
+    return "task jobs run only here" if job_lane(root, job) == "task" and not shop_task(root, job) else None
 
 
 def job_text(root, job_id: str) -> str:
@@ -8481,15 +8493,17 @@ def job_text(root, job_id: str) -> str:
     return "\n\n".join(f.read_text(encoding="utf-8", errors="replace") for f in files if f.is_file())
 
 
-def main_only_term(text: str) -> str | None:
-    """The first main_only_terms() term `text` names (names_main_only), else None."""
-    return next((t for t in main_only_terms() if names_main_only(text, [t])), None)
+def main_only_term(root, job: dict) -> str | None:
+    """The first main-only term (_job_terms) the job's feature.md or spec.md names (names_main_only), else None."""
+    text = job_text(root, job["id"])
+    return next((t for t in _job_terms(root, job) if names_main_only(text, [t])), None)
 
 
 def pin_main_only(root, job_id: str) -> None:
     """Store runs_on main on an untagged job whose text names a main-only term (job 3106), with no Jev call: serve.py's
-    urgency Now add calls it before any shop pass, so the reply's "Main Mac only" is what dispatch then does."""
-    if not main_only_term(job_text(root, job_id)):
+    urgency Now add calls it before any shop pass, so the reply's "Main Mac only" is what dispatch then does. A
+    shop_task is not pinned by a term it may use on the shop Mac (job 3167)."""
+    if not main_only_term(root, find(read_board(root), check_id(job_id))):
         return
     with locked_board(root) as board:
         job = find(board, job_id)
@@ -8516,13 +8530,13 @@ def main_only_reason(root, job_id: str) -> str | None:
         return "edit jobs drive apps on this Mac"
     if tag != "main":
         return None
-    term = main_only_term(job_text(root, job_id))
+    term = main_only_term(root, job)
     return f"it needs {term}, which the shop Mac cannot run" if term else "it is marked Runs on: main"
 
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
     """A job shop dispatch never takes: a feature.md naming a digest proposals.json or one that needs_live_chat, or
-    a task job (job_lane task: the Lilguy lane), always; or, unless it is a
+    a task job (job_lane task: the Lilguy lane) other than a shop_task (job 3167), always; or, unless it is a
     quick job (quick_job, job 3106), simple as the local
     simple route takes it (board lane, `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
@@ -11093,13 +11107,29 @@ def now_task(root, job: dict, manual: bool = False) -> bool:
     return bool(trevors) and job_lane(root, job) == "task"
 
 
+SHOP_TASK_REPO = "onewitharts"  # job 3167: the one repo folder whose now tasks a shop worker may run
+
+
+def shop_task(root, job: dict) -> bool:
+    """A Lilguy lane job a shop worker may run (job 3167): a now_task of the SHOP_TASK_REPO repo with no `For later: yes`
+    header and no report.md (its steps may have run already). One already in stage cloud stays one, as only a shop_task
+    is ever sent there. A waiting Run all or BigBoy child is not one: cmd_ready claims it here."""
+    if Path(root).resolve().parent.name != SHOP_TASK_REPO or not job.get("id") or job_lane(root, job) != "task":
+        return False
+    if job.get("stage") == "cloud":
+        return True
+    folder = Path(root) / "jobs" / str(job["id"])
+    return job.get("stage") != "waiting" and now_task(root, job) \
+        and header_value(folder / "feature.md", "For later", ("yes",)) != "yes" and not (folder / "report.md").exists()
+
+
 QUICK_LANES = ("fast", "simple", "task")  # job 3106: the lanes an urgent job may take a shop worker's reserved slot in
 
 
 def quick_job(root, job: dict) -> bool:
-    """A job added with urgency Now (`urgent`) whose job_lane is in QUICK_LANES: it may take a shop worker's
-    reserved quick slot."""
-    return bool(job.get("urgent")) and job_lane(root, job) in QUICK_LANES
+    """A job added with urgency Now (`urgent`) whose job_lane is in QUICK_LANES, or a shop_task (job 3167): it may take
+    a shop worker's reserved quick slot."""
+    return bool(job.get("urgent")) and job_lane(root, job) in QUICK_LANES or shop_task(root, job)
 
 
 def _has_ui_no(text) -> bool:

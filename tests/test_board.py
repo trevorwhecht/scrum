@@ -10415,6 +10415,63 @@ class QuickJobTest(unittest.TestCase):
                     self.assertEqual(board.main_only_reason(self.root, f"03{n}-p"),
                                      "the shop Mac does not take this project")
 
+    def test_shop_task_terms(self):
+        """Job 3167: a One With Arts now task may use .env.prod and prod data on the shop Mac; every other listed term,
+        a stored tag and every other job keep the main Mac."""
+        base = self.root.parent.parent
+        self.root = base / "onewitharts" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+        asked = []
+
+        def jev(text, terms, log):  # an unsure Jev: the term fallback decides
+            asked.append(terms)
+            return None
+        gone = "Kind: ops-data"  # asked of tag_runs_on: names the term with no header-only meaning
+        cases = [("lookup", "task", {}, "Look up the order in .env.prod", "any"),
+                 ("prod data", "task", {}, "Read the prod data", "any"),
+                 ("datafix", "task", {}, "Datafix: run /trevskills-datafix on one row", "any"),
+                 ("ops data", "task", {}, f"Fix a row\n{gone}", "any"),
+                 ("printer", "task", {}, "Print it on the printer from .env.prod", "main"),
+                 ("Messages", "task", {}, "Search Messages for Bob", "main"),
+                 ("migrate", "task", {}, "Run /trevskills-migrate", "main"),
+                 ("not a task", "fast", {}, "Read .env.prod", "main"),
+                 ("nobody clicked", "task", {"started_by": "runall", "parent": "001-p"}, "Read .env.prod", "main"),
+                 ("clicked child", "task", {"started_by": "runall", "parent": "001-p", "play_queued_manual": True},
+                  "Read .env.prod", "any"),
+                 ("for later", "task", {}, "For later: yes\nRead .env.prod", "main"),
+                 ("header", "task", {}, "Runs on: main\nLook it up", "main"),
+                 ("stored", "task", {"runs_on": "main"}, "Look it up", "main")]
+        env = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(base / "projects.json"))  # no workers.txt: shopmac, real notes
+        with env, mock.patch.object(board, "jev_main_only", side_effect=jev):
+            for n, (why, lane, extra, text, want) in enumerate(cases):
+                job_id = f"{n:03d}-j"
+                with self.subTest(why):
+                    self.write_board(self.job(job_id, **{"started_by": "hand", "stage": "spec", **extra}),
+                                     f"Lane: {lane}\n{text}")
+                    board.pin_main_only(self.root, job_id)
+                    pinned = board.read_board(self.root)["jobs"][0].get("runs_on")
+                    self.assertEqual(pinned, None if want == "any" or why == "header" else "main")
+                    self.assertEqual(board.tag_runs_on(self.root, job_id), want)
+            with self.subTest("the terms Jev is shown"):
+                self.assertNotIn(".env.prod", asked[0])
+                self.assertIn("printer", asked[0])
+            with self.subTest("the reason shown for a tagged task"):
+                self.write_board(self.job("030-j", started_by="hand", runs_on="main"), "Lane: task\nPrint .env.prod on the printer")
+                self.assertEqual(board.main_only_reason(self.root, "030-j"),
+                                 "it needs printer, which the shop Mac cannot run")
+            with self.subTest("a report already there"):
+                self.write_board(self.job("031-j", started_by="hand"), "Lane: task\nRead .env.prod")
+                (self.root / "jobs" / "031-j" / "report.md").write_text("Sent.\n")
+                self.assertEqual(board.tag_runs_on(self.root, "031-j"), "main")
+            with self.subTest("another project"):
+                self.root = base / "onewitharts-2" / "scrum"
+                (self.root / "jobs").mkdir(parents=True)
+                self.write_board(self.job("032-j", started_by="hand"), "Lane: task\nRead .env.prod")
+                self.assertEqual(board.tag_runs_on(self.root, "032-j"), "main")
+            with self.subTest("the list itself is unchanged"):
+                for term in (".env.prod", "prod data", "/trevskills-datafix", "Datafix:", "Kind: ops-data", "/trevskills-migrate"):
+                    self.assertIn(term, board.main_only_terms())
+
     def write_board(self, job, feature):
         (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
         (self.root / "jobs" / job["id"] / "feature.md").write_text(feature + "\n")
