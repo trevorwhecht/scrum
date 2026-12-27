@@ -7,10 +7,11 @@ sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
 os.environ["SCRUM_MUTE"] = "1"  # no test run makes a sound
 import board  # noqa: E402
 
-FAKE = """import sys, time
+FAKE = """import os, sys, time
 from pathlib import Path
 time.sleep(1)
 print("swept", *sys.argv[1:])
+print("sid", os.getsid(0))
 Path(__file__).with_name("ran").write_text("x")
 sys.exit(1)
 """
@@ -44,6 +45,7 @@ class FreeDiskTriggerTest(unittest.TestCase):
         while not (self.ran.exists() and "swept sweep" in log.read_text()) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertIn("swept sweep", log.read_text())
+        self.assertNotIn(f"sid {os.getsid(0)}\n", log.read_text())  # its own session: it outlives the caller's
         self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["stage"], "done")
 
     def test_other_lane_and_missing_script_do_not_sweep(self):
@@ -52,6 +54,16 @@ class FreeDiskTriggerTest(unittest.TestCase):
             (self.repo / "motion" / "video" / "free_disk.py").unlink()
             self.finish("edit")
         popen.assert_not_called()
+
+    def test_only_the_change_to_done_sweeps(self):
+        with mock.patch.object(board.subprocess, "Popen") as popen:
+            (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "001-a", "stage": "build",
+                                                                        "lane": "edit"}]}))
+            board.cmd_set(self.root, "001-a", ["stage=review"])
+            self.assertEqual(popen.call_count, 0)
+            board.cmd_set(self.root, "001-a", ["stage=done"])
+            board.cmd_set(self.root, "001-a", ["stage=done"])
+            self.assertEqual(popen.call_count, 1)
 
     def test_start_failure_does_not_fail_the_done_write(self):
         with mock.patch.object(board.subprocess, "Popen", side_effect=OSError("no python3")):
