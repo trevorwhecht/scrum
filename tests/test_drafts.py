@@ -9,7 +9,7 @@ DRAFT = "To: Dana <dana@example.com>\nChannel: email\n\nHi Dana,\nit's \"ready\"
 
 
 def task_job(n, **more):
-    return {"id": str(n), "lane": "task", "stage": "needs-human", **more}
+    return {"id": f"10{n}-job", "lane": "task", "stage": "needs-human", **more}
 
 
 def make_root(base, jobs, files=None, project="messageManager"):
@@ -34,23 +34,23 @@ class Base(unittest.TestCase):
 class WaitingTest(Base):
     def test_waiting_lists_only_task_needs_human_drafts(self):
         jobs = [task_job(1), task_job(2, stage="done"), task_job(3, stage="aborted"), task_job(4, stage="build"),
-                task_job(5, stage="waiting"), task_job(6, lane="standard"), {"id": "7", "stage": "needs-human"}]
-        files = {f"{n}/draft-1.md": DRAFT for n in range(1, 8)}
-        files["1/draft-email.md"] = "To: +1 (555) 555-0100\n\nYo\n"
-        files["1/report.md"] = "not a draft"
+                task_job(5, stage="waiting"), task_job(6, lane="standard"), {"id": "107-job", "stage": "needs-human"}]
+        files = {f"10{n}-job/draft-1.md": DRAFT for n in range(1, 8)}
+        files["101-job/draft-email.md"] = "To: +1 (555) 555-0100\n\nYo\n"
+        files["101-job/report.md"] = "not a draft"
         root = make_root(self.tmp, jobs, files)
         self.assertEqual([(d["job_id"], d["file"], d["to"], d["channel"], d["text"]) for d in drafts.waiting(root)],
-                         [("1", "draft-1.md", "Dana <dana@example.com>", "email", DRAFT),
-                          ("1", "draft-email.md", "+1 (555) 555-0100", "text", "To: +1 (555) 555-0100\n\nYo\n")])
-        other = make_root(self.tmp, [task_job(1)], {"1/draft-1.md": DRAFT}, project="billmeez")
+                         [("101-job", "draft-1.md", "Dana <dana@example.com>", "email", DRAFT),
+                          ("101-job", "draft-email.md", "+1 (555) 555-0100", "text", "To: +1 (555) 555-0100\n\nYo\n")])
+        other = make_root(self.tmp, [task_job(1)], {"101-job/draft-1.md": DRAFT}, project="billmeez")
         self.assertEqual(drafts.waiting(other), [])
 
     def test_waiting_skips_answered_blank_and_unreadable(self):
         jobs = [task_job(1, queued_launch={"action": "resume"}), task_job(2), task_job(3), task_job(4), task_job(5)]
-        root = make_root(self.tmp, jobs, {"1/draft-1.md": DRAFT, "2/draft-1.md": " \n\t\n", "3/draft-1.md": b"\xff\xfe\x00",
-                                          "4/draft-1.md/inner": "a folder", "5/draft-1.md": "Hi\r\nthere\r\n"})
+        root = make_root(self.tmp, jobs, {"101-job/draft-1.md": DRAFT, "102-job/draft-1.md": " \n\t\n", "103-job/draft-1.md": b"\xff\xfe\x00",
+                                          "104-job/draft-1.md/inner": "a folder", "105-job/draft-1.md": "Hi\r\nthere\r\n"})
         self.assertEqual([(d["job_id"], d["to"], d["channel"], d["text"]) for d in drafts.waiting(root)],
-                         [("5", "not stated", "not stated", "Hi\r\nthere\r\n")])
+                         [("105-job", "not stated", "not stated", "Hi\r\nthere\r\n")])
 
 
 class PartsTest(Base):
