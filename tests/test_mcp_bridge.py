@@ -478,6 +478,54 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual((r["isError"], r["content"][0]["text"]), (is_error, text))
                 self.assertEqual(save.call_args, unittest.mock.call(560, "heather grey", "M", "hole"))
 
+    def test_owa_read_actions_listed_read_only(self):
+        entries = {e["action"]: e for e in json.loads(self.call("read", {"action": "actions"})["content"][0]["text"])}
+        top, tables, query = (entries[n] for n in ("owa_top_customers", "owa_schema", "owa_query"))
+        self.assertEqual([e["tool"] for e in (top, tables, query)], ["read"] * 3)
+        self.assertEqual({k: v["type"] for k, v in top["params"].items()},
+                         {"group_by": "string", "sort": "string", "from": "string", "to": "string",
+                          "min_order_total": "number", "min_order_pieces": "integer", "max_difficulty": "integer",
+                          "limit": "integer"})
+        self.assertEqual((top["required"], tables["required"], query["required"]), ([], [], ["sql"]))
+        self.assertEqual((list(tables["params"]), list(query["params"])), (["table"], ["sql"]))
+        for words in ("One SELECT", 'such as "User"', "give each output column a distinct name", "rows are customers",
+                      "User.difficultyScore, User.difficultyTrend",
+                      "Lead.difficultyScore, Lead.difficultyTrend, Lead.difficultyEdited"):
+            self.assertIn(words, query["description"])
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        line = next(ln for ln in readme.splitlines() if "Add custom connector" in ln)
+        for name in ("owa_top_customers", "owa_schema", "owa_query"):
+            self.assertIn(name, mcp_bridge.__doc__)
+            self.assertIn(name, init)
+            self.assertIn(f"`{name}` (read-only: ", line)
+            r = self.call("act", {"action": name, "params": {"sql": "SELECT 1"}})
+            self.assertEqual((r["isError"], r["content"][0]["text"]),
+                             (True, f"{name} is an action of the read tool, not act"))
+
+    def test_owa_read_actions_relay_answer_and_errors(self):
+        import owa_read
+        everything = {"group_by": "business", "sort": "orders", "from": "2026-01-01", "to": "2026-02-01",
+                      "min_order_total": 50.5, "min_order_pieces": 12, "max_difficulty": 7, "limit": 10}
+        cases = [("owa_top_customers", "top_customers", {}, ({},)),
+                 ("owa_top_customers", "top_customers", everything, (everything,)),
+                 ("owa_schema", "schema", {}, (None,)), ("owa_schema", "schema", {"table": "User"}, ("User",)),
+                 ("owa_query", "query", {"sql": "SELECT 1"}, ("SELECT 1",))]
+        for action, function, params, given in cases:
+            for answer, is_error in (("the answer", False), (owa_read.OwaReadError("the reason"), True)):
+                with self.subTest(action, params=params, is_error=is_error):
+                    seen = []
+
+                    def fake(*args):
+                        seen.append(args)
+                        if is_error:
+                            raise answer
+                        return answer
+                    with unittest.mock.patch.object(owa_read, function, fake):
+                        r = self.call("read", {"action": action, "params": params})
+                    self.assertEqual((r["isError"], r["content"][0]["text"]), (is_error, str(answer)))
+                    self.assertEqual(seen, [given])
+
     def test_owa_orders_relays_answer_and_errors(self):
         import open_order
         seen = []
@@ -2752,7 +2800,7 @@ class BridgeTest(unittest.TestCase):
                        "scrum_map", "scrum_find", "notes_search", "notes_read", "notes_list", "contacts_search",
                        "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
                        "sessions_read", "sessions_search", "botwork_needs", "owa_orders", "photos_search", "photos_view",
-                       "scrum_drafts"}
+                       "scrum_drafts", "owa_top_customers", "owa_schema", "owa_query"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "take_note", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
