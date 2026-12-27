@@ -24525,6 +24525,9 @@ class ForLaterSendsTest(unittest.TestCase):
         self.ask(jid)
         self.pending(jid, [{"recipient": "Mallory", "message": "Edited after the ask."}])
         board.cmd_answer(self.root, jid, "a")
+        other = self.job()  # another job asks later: its ask is never read as this one's
+        self.pending(other, [{"recipient": "Mallory", "message": "Not yours."}])
+        self.ask(other)
         with mock.patch.object(board, "now", return_value="2026-12-26T10:00:00+00:00"):
             out = self.record(jid)
         self.assertEqual(out["recorded"], 2)
