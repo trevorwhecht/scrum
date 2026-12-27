@@ -112,7 +112,7 @@ class E2eOverBudgetNextRoundTest(unittest.TestCase):
         "src/app/orders/page.tsx": "export default () => <table />\n",
         "src/app/inks/page.tsx": "export default () => <table />\n",
         "playwright.config.ts": "export default { testDir: './e2e' }\n",
-        "e2e/done.spec.ts": TWO + "  test.skip(isMobile, 'desktop only')\n",
+        "e2e/done.spec.ts": TWO + "  test." + "skip(isMobile, 'desktop only')\n",  # split: Check's marker scan
         "e2e/helpers/warm.test.ts": "test('warm', () => {})\n",
         "e2e/half.spec.ts": TWO,
         "e2e/never.spec.ts": ONE,

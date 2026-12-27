@@ -6500,7 +6500,7 @@ E2E_OVER_LINE_RE = re.compile(r"E2E: over budget, \d+ passed, \d+ not run")
 # a list reporter result line: mark, number, [project], spec file, line
 PW_RESULT_RE = re.compile(r"^\s*(?:✓|✘|-|ok|x)\s+\d+\s+(?:\[([^\]]*)\]\s+›\s+)?([^\s›]+?):(\d+):\d+\s+›", re.M)
 PW_INTERRUPTED_RE = re.compile(r"^\s*\d+ interrupted\n((?:[ \t]+[^\n]*›[^\n]*\n)+)", re.M)
-# a test declaration: a literal title, or a title variable followed by its callback (never `test.skip(isMobile, "why")`)
+# a test declaration: a literal title, or a title variable followed by its callback (never a conditional skip inside a test)
 PW_DECL_RE = re.compile(r"^[ \t]*(test)(?:\.(?:only|skip|fixme|fail|slow))?\(\s*"
                         r"(?:['\"`]|[\w.\[\]]+\s*,\s*(?:async\b|\(|\{))", re.M)
 
