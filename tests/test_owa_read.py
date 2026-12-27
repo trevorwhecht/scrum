@@ -61,7 +61,6 @@ ANN = user("u3", "Ann", "Lee")
 ACME = {"id": "c1", "name": "Acme"}
 
 
-@unittest.skipUnless(NODE, "node is not installed")
 class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
