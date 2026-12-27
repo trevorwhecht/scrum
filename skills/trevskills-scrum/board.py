@@ -6608,10 +6608,10 @@ def cmd_related_tests(root, job_id) -> list:
 
 
 def guard_tests(wt) -> list:
-    """Each tracked test file (`git ls-files`, `is_test_path`, still on disk) in wt whose text holds `.baseline.json`
-    or names the E2E folder as a quoted path piece (`'e2e'`), sorted: a guard over a baseline file or over the specs
-    a fast-lane E2E reviewer adds after Check (jobs 1770, 1775), run by the jest fast-lane Test whatever the diff
-    holds. [] when none."""
+    """Each tracked test file (`git ls-files`, `is_test_path`, still on disk) in wt whose text holds `.baseline.json`,
+    names the E2E folder as a quoted path piece (`'e2e'`), or scans the source tree (`readdirSync` or `globSync` plus
+    `'src'`), sorted: a guard over a baseline file, over the specs a fast-lane E2E reviewer adds after Check (jobs 1770,
+    1775) or over all of src (job 1494), run by the jest fast-lane Test whatever the diff holds. [] when none."""
     wt = Path(wt)
     try:
         tracked = _git(wt, "-c", "core.quotePath=false", "ls-files", "--").decode().splitlines()
@@ -6623,7 +6623,8 @@ def guard_tests(wt) -> list:
             continue
         try:
             text = (wt / f).read_text(errors="replace")
-            if ".baseline.json" in text or "'e2e'" in text:
+            scans_src = "'src'" in text and ("readdirSync" in text or "globSync" in text)
+            if ".baseline.json" in text or "'e2e'" in text or scans_src:
                 out.append(f)
         except OSError:
             continue
