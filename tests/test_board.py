@@ -24702,6 +24702,16 @@ class ApprovalAuditTest(unittest.TestCase):
                 shutil.rmtree(self.repo / "scrum" / "jobs" / name)
         self.assertEqual(self.audit("2026-12-25")[0], 75)
 
+    def test_approval_audit_skips_an_approve_sends_file(self):
+        """Job 3143: approve-sends' file has no draft to compare; it is neither a finding nor a counted approval."""
+        folder = self.repo / "scrum" / "jobs" / "108-for-later"
+        folder.mkdir()
+        (folder / "approval.json").write_text(json.dumps({"sends": [{"recipient": "Callie", "message": "Hi."}],
+                                                          "approved_by": "trevor", "at": "2026-12-24T10:00:00+00:00"}))
+        code, said = self.audit()
+        self.assertEqual(code, 75, said)
+        self.assertNotIn("108-for-later", said)
+
     def test_approval_audit_dates_are_local(self):
         """messageManager 487 was filed the evening of 12-22 Pacific, stamped 12-23 UTC: it predates a 12-23 audit.
         A child process takes TZ at start: the shop Mac's Python has no time.tzset (job 3204)."""

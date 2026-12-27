@@ -13278,7 +13278,7 @@ def cmd_approval_check(root, job_id, recipient, message):
 def cmd_approval_audit(since):
     """(exit code, lines) for every registered project's jobs/*/approval.json dated on or after `since` (YYYY-MM-DD):
     1 with a line per job whose approval has no draft_id or differs from its draft file (sent or expired drafts still
-    count), 75 when there are none yet, else 0. Reads only."""
+    count), 75 when there are none yet, else 0. An approve-sends file (a `sends` list) is left out. Reads only."""
     checked, bad = 0, []
     for name, repo in projects().items():
         for path in sorted((repo / "scrum" / "jobs").glob(f"*/{APPROVAL_FILE}")):
@@ -13289,7 +13289,7 @@ def cmd_approval_audit(since):
             except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
                 bad.append(f"{job}: approval.json is unreadable or has no date")
                 continue
-            if at < since:
+            if at < since or "sends" in stored:  # approve-sends' list (job 3143) has no draft to compare
                 continue
             checked += 1
             if not stored.get("draft_id"):
