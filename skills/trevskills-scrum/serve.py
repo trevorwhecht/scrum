@@ -14457,7 +14457,7 @@ def board_with_activity(root, project):
                                                 or (job.get("queued_launch") or {}).get("action") == "start"):
                     job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
                 if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", board.main_only_reason,
-                                                                                  root, job.get("id"))):
+                                                                                  root, job.get("id"), cached.get("jobs", []))):
                     job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
                     if act and act["text"] == PLAY_QUEUED:
                         job["activity"] = None  # no second line promising "starts next"
