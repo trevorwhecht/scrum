@@ -1,6 +1,6 @@
 """Message Helper drafts that wait for Trevor's OK (job 3104): a task lane job on the messageManager board stopped at
 needs-human with a jobs/<id>/draft*.md file. serve.py texts each one to him; the phone connector reads them out."""
-import re, sys  # noqa: E401
+import json, os, re, sys  # noqa: E401
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -11,6 +11,27 @@ LIMIT = 1500
 TOLD_FILE = "draft-told.json"
 SHOWN_MAX = 300  # the To and Channel summary lines; the whole file, with its own header lines, follows uncut
 APPROVE_LINE = "\n\nTo approve: say yes in the voice chat, or use the dashboard."
+
+
+def project_root() -> Path | None:
+    """The registered messageManager scrum folder, or None. Under unittest with SCRUM_REGISTRY unset it is None, so no
+    test reads the real board."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return None
+    repo = board.projects().get(PROJECT_NAME)
+    return repo / "scrum" if repo else None
+
+
+def read_told(path: Path) -> dict:
+    """draft-told.json as a dict; a missing or damaged one is {} (the draft is texted once more)."""
+    try:
+        records = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (ValueError, UnicodeError) as e:
+        print(f"drafts: can't read {path}: {e}", file=sys.stderr, flush=True)
+        return {}
+    return {k: v for k, v in records.items() if isinstance(v, dict)} if isinstance(records, dict) else {}
 
 
 def number(job_id: str) -> str:
