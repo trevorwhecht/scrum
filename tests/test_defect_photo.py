@@ -239,6 +239,22 @@ class DefectPhotoTest(unittest.TestCase):
             self.assertIn("Nothing was saved", run.stderr, bad)
         self.assertEqual(self.saved_files(), ["order-560/" + saved.name])
 
+        run = subprocess.run([sys.executable, str(Path(defect_photo.__file__)), "--order", "560", "--color", "grey",
+                              "--size", "M", "--defect", "hole"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("text it to yourself", run.stderr)
+
+    def test_given_heic_and_webp_files_are_images(self):
+        for order, name, data in ((1, "a.HEIC", b"\x00\x00\x00\x18ftypheic more"), (2, "b.webp", b"RIFF\x04\x00\x00\x00WEBPVP8 ")):
+            self.assertEqual(len(self.save(order=order, file=str(self.source(name, data)))), 1)
+
+    def test_a_handle_with_a_wildcard_matches_only_its_own_thread(self):
+        self.text([self.source("mine.jpg", JPEG + b"mine")], minutes_ago=5, guid="iMessage;-;a_b%c@example.com", mime=None)
+        self.text([self.source("theirs.jpg", JPEG + b"theirs")], minutes_ago=1, guid="iMessage;-;axbyc@example.com")
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_NOTIFY_TO": "a_b%c@example.com"}):
+            [path] = self.save()
+        self.assertEqual(Path(path).read_bytes(), JPEG + b"mine")
+
 
 if __name__ == "__main__":
     unittest.main()
