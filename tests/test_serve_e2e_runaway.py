@@ -415,6 +415,17 @@ class DiskAlertTest(AlertBase):
         self.assertEqual((state["ldsent"], state["ldfree"]), (9100.0, 2.0))
         self.assertNotIn("dsent", state)
 
+    def test_stuck_alert_free_disk_text_holds_disk_alert_off(self):
+        """Job 3353: stuck_alert's free disk text sets ldsent, so disk_alert_tick's low pulses do not text again."""
+        path = Path(os.environ["SCRUM_PULSE"]).parent / "stuck-alert.json"
+        self.pulse(50, 1000.0)
+        path.write_text(json.dumps({**json.loads(path.read_text()), "held": 2, "clear": 0}))  # a live stuck episode
+        serve.stuck_mark(path, 1100.0, "sent", "free disk # GB (< # GB)")
+        self.assertEqual(json.loads(path.read_text())["ldsent"], 1100.0)
+        self.pulse(2, 1200.0)
+        self.assertIsNone(self.pulse(2, 1300.0))
+        self.assertEqual(self.sent, [])
+
     def test_disk_alert_failed_send_retried(self):
         self.ok = False
         self.pulse(2)

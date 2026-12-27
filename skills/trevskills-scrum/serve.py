@@ -10560,7 +10560,8 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
             stuck_write_to(path, {**cur, **extra, **({key: now} if live else {})}, cur)
             return
         if isinstance(cur, dict) and (key == "isent" or own or key == "usent" or board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR):
-            stuck_write_to(path, {**cur, key: now, **({"lsent": now, "lkind": kind} if kind else {}), **({"lusent": now} if key == "usent" else {})}, cur)
+            stuck_write_to(path, {**cur, key: now, **({"lsent": now, "lkind": kind} if kind else {}), **({"lusent": now} if key == "usent" else {}),
+                                  **({"ldsent": now} if key == "sent" and kind and kind.startswith("free disk") else {})}, cur)  # job 3353: stuck_alert's free disk text holds disk_alert_tick off too
 
 
 def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: str = "sent",
