@@ -519,16 +519,21 @@ def save(name, fact, title="", description="", type="", replace="", force=False,
 
 HANDOFF_NAME = "voice-chat-handoff"
 HANDOFF_SECTIONS = {"open": "Open", "timers": "Timers", "drafts": "Drafts waiting on his yes",
-                    "sent": "Already sent, never send again"}  # the handoff action's section: its heading in the note
+                    "sent": "Already sent, never send again",
+                    "parked": "Parked while printing"}  # the handoff action's section: its heading in the note
 HANDOFF_SHOWN = (("timers", "Timers"), ("drafts", "Drafts waiting on his yes"), ("sent", "Never send again"),
                  ("open", "Open"))  # the opening text's order: what goes wrong first when a chat does not know it
 HANDOFF_OPS = ("add", "change", "remove")
 HANDOFF_LINE_MAX = 200
 HANDOFF_ABOUT = ("where the last voice chat left off: open work, timers, drafts waiting on his yes and what was "
                  "already sent")
-# A missing note starts with no items: this repo is public, so no fact about his work is written here.
+# A missing note starts with no items: this repo is public, so no fact about his work is written here. The parked
+# section is left out, as in every note made before job 3158: park() adds its heading with the first item.
 HANDOFF_SEED = (f'---\nname: {HANDOFF_NAME}\ndescription: "{HANDOFF_ABOUT}"\nmetadata:\n  type: project\n---\n\n'
-                + "\n".join(f"## {h}\n" for h in HANDOFF_SECTIONS.values()))
+                + "\n".join(f"## {h}\n" for k, h in HANDOFF_SECTIONS.items() if k != "parked"))
+TIMER_RUNNING = re.compile(r"\brunning\b", re.I)  # job 3158: a Timers line marked running is printing
+TIMER_STOPPED = re.compile(r"\b(?:paused|stopped)\b", re.I)
+PRINTING_FILE = "phone-printing.json"  # beside phone-mistakes.log (mcp_bridge.state_dir()), never in the note
 
 
 def handoff_seeded(note, index):
@@ -546,7 +551,7 @@ def handoff_seeded(note, index):
 
 def handoff_items(lines):
     """{section: (its heading's line number, [(line number, item), ...])} of the note's `lines`. An item is a `- ` line
-    under one of the four headings; any other heading ends the section."""
+    under one of the HANDOFF_SECTIONS headings; any other heading ends the section."""
     out, now = {}, None
     for i, ln in enumerate(lines):
         if re.match(r"##?\s", ln):
@@ -627,3 +632,100 @@ def handoff_open_part(limit):
             break
         kept.append(one)
     return shown_with(kept)
+
+
+def timer_running(item):
+    """Job 3158: True for a Timers item marked running: the whole word `running`, any case, without `paused` or
+    `stopped`."""
+    return bool(TIMER_RUNNING.search(item or "")) and not TIMER_STOPPED.search(item or "")
+
+
+def handoff_timers_running(text):
+    """Job 3158: True when the note `text` has a Timers item marked running (timer_running)."""
+    return any(timer_running(item) for _i, item in handoff_items((text or "").split("\n")).get("timers", (0, []))[1])
+
+
+def printing_flag(value=None):
+    """Job 3158: the printing flag the handoff action sets (`printing`). With no value it reads it; True writes it,
+    False removes it. Returns the flag as it now stands."""
+    path = mcp_bridge.state_dir() / PRINTING_FILE
+    if value is None:
+        try:
+            return json.loads(path.read_text(encoding="utf-8")).get("on") is True
+        except (OSError, ValueError, AttributeError):
+            return False
+    try:
+        if value:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            claude_map.replace(path, json.dumps({"on": True, "at": int(datetime.datetime.now().timestamp())}))
+        else:
+            path.unlink(missing_ok=True)
+    except OSError as e:
+        raise ToolError(f"could not save the printing flag ({e.__class__.__name__}); nothing was saved")
+    return bool(value)
+
+
+def handoff_text():
+    """The left off note's text, "" when there is no memory folder or note; never seeds it. A note that cannot be read is
+    a ToolError, as load() gives."""
+    try:
+        _folder, note, _index = memory_paths(HANDOFF_NAME)
+    except ToolError:
+        return ""
+    return load(note) or ""
+
+
+def printing_on(text=None):
+    """Job 3158: printing mode: a running Timers line in the note (`text`, else the note on disk) or the printing flag.
+    A note that cannot be read leaves the flag alone to decide."""
+    if text is None:
+        try:
+            text = handoff_text()
+        except ToolError:
+            text = ""
+    return handoff_timers_running(text) or printing_flag()
+
+
+def park_line(text):
+    """The parked item for `text`: one line without a leading dash, cut at a word (with an ellipsis) to stay within
+    HANDOFF_LINE_MAX, never refused for length; one holding a password or key is refused as handoff_line does."""
+    item = re.sub(r"^-(?: |$)", "", one_line(text))
+    if len(item) > HANDOFF_LINE_MAX:
+        head = item[:HANDOFF_LINE_MAX]
+        item = (head.rsplit(" ", 1)[0] if " " in head else head[:HANDOFF_LINE_MAX - 1]).rstrip() + "\u2026"
+    return handoff_line("parked", item)
+
+
+def park(text):
+    """Job 3158: add `text` to the "Parked while printing" section (its heading added when the note lacks it); the
+    same item parked twice is stored once. Returns the item as stored."""
+    item = park_line(text)
+    handoff("parked", "add", item)
+    return item
+
+
+def parked_items(text=None):
+    """The parked items of the note `text` (else the note on disk), oldest first."""
+    found = handoff_items((handoff_text() if text is None else text).split("\n")).get("parked", (0, []))[1]
+    return [item for _i, item in reversed(found)]
+
+
+def parked_flush(send):
+    """Job 3158: when printing is off and something is parked, send(items) them (the caller makes one text) and take
+    those items out of the note. The read, the printing check, the send and the clear run under the note's one lock,
+    so two calls at once send once. send returns the items it sent (all of them when it returns nothing); only those
+    are taken out. Returns the items sent ([] when nothing was sent); a send that raises leaves every item parked and
+    the error goes on to the caller."""
+    folder, note, _index = memory_paths(HANDOFF_NAME)
+    with locked(folder):
+        text = load(note)
+        if text is None:
+            return []
+        items = parked_items(text)
+        if not items or printing_on(text):
+            return []
+        sent = send(items) or items
+        lines = text.split("\n")
+        gone = {i for i, item in handoff_items(lines).get("parked", (0, []))[1] if item in sent}
+        write(note, "\n".join(ln for i, ln in enumerate(lines) if i not in gone))
+    return list(sent)
