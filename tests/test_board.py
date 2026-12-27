@@ -11513,6 +11513,31 @@ class CloudSyncTest(unittest.TestCase):
                 self.assertFalse({"recommend", "shop", "artifactsPending"} & set(got))  # a recommend would be auto-answered
                 self.assertTrue((root / "jobs" / asks / "report.md").is_file())
                 self.assertFalse(board.shop_task(root, got))
+            with self.subTest("follow-ups"), mock.patch.object(board, "jev_rank_kind", return_value=None):
+                for outcome, reason, stage, item in (("done", "", "done", "hat"), ("needs-human", "Which?", "needs-human", "mug"),
+                                                     ("unknown", "", "needs-human", "bag")):
+                    kept = ended(f"Keep {item}", {**files, "followups/add-1.md": f"Backlog: add\nItem: Fix the {item} label\n",
+                                                  "task-result.json": result % (outcome, reason)})
+                    board.cmd_cloud_sync(root, ended=[kept])
+                    self.assertEqual(job(kept)["stage"], stage)
+                    self.assertEqual((root / "backlog.md").read_text().count(f"Fix the {item} label"), 1)
+            for why, pushed, kw in (("no follow-ups", files, {}), ("not brought home", files, {"subject": "[scrum {id}] done"})):
+                with self.subTest(why), mock.patch("sys.stderr", io.StringIO()) as err:
+                    plain = ended("Plain", {**pushed, "task-result.json": result % ("done", "")}, **kw)
+                    if kw:
+                        old = root / "jobs" / plain / "followups" / "add-1.md"  # an older run's
+                        old.parent.mkdir()
+                        old.write_text("Backlog: add\nItem: Fix the old label\n")
+                    board.cmd_cloud_sync(root, ended=[plain])
+                    self.assertNotIn("follow-ups not filed", err.getvalue())
+                    self.assertNotIn("Fix the old label", (root / "backlog.md").read_text())
+            for error in (None, OSError("disk")):
+                with self.subTest("a follow-up that cannot be filed", error=error):
+                    broken = ended("Broken", {**files, "followups/add-1.md": "no header\n", "task-result.json": result % ("done", "")})
+                    with mock.patch.object(board, "cmd_backlog_spec", side_effect=error or board.cmd_backlog_spec), \
+                            mock.patch("sys.stderr", io.StringIO()) as err:
+                        self.assertEqual([m["state"] for m in board.cmd_cloud_sync(root, ended=[broken])["moved"]], ["DONE"])
+                    self.assertIn(f"cloud-sync: {broken}: follow-ups not filed: ", err.getvalue())
             lost = ("The task ended on the shop Mac without a result. It may have run some steps: check what it did before "
                     "running it again.")
             endings = {"no result file": (files, {}), "not JSON": ({**files, "task-result.json": "done"}, {}),

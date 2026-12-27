@@ -14470,12 +14470,18 @@ def _shop_task_home(repo: Path, root: Path, job: dict) -> dict | None:
     """Job 3167: move an ended shop_task by the task-result.json its session pushed (lanes/cloud.md **Task job**): `done`
     -> done, `needs-human` -> needs-human with that question. No or a malformed result, or a failed copy home, is
     needs-human with SHOP_TASK_LOST, since the task may have run some steps. Either stop gets runs_on main and no
-    `recommend` (serve.py would answer it unasked). Its `moved` entry, or None for a job that moved or was parked
+    `recommend` (serve.py would answer it unasked). Its follow-ups are filed here, whatever the outcome, since no
+    cloud-home session follows; a failure to file them only prints. Its `moved` entry, or None for a job that moved or was parked
     meanwhile. The entry has no reason: one starting `Hard stop: schema` would start a cloud-home session."""
     job_id, result = job["id"], Path(root) / "jobs" / job["id"] / "task-result.json"
     live(read_board(root), job_id)  # a paused or aborted job keeps its artifacts branch
     result.unlink(missing_ok=True)  # an older run's
     line = artifacts_home(repo, root, job_id)
+    if line == "artifacts: home" and any((result.parent / "followups").glob("*.md")):
+        try:
+            cmd_backlog_spec(root, job_id)
+        except (SystemExit, OSError) as e:
+            print(f"cloud-sync: {job_id}: follow-ups not filed: {e}", file=sys.stderr)
     got = _health_file(result, dict) if line == "artifacts: home" else {}
     outcome, reason = got.get("outcome"), got.get("reason")
     reason = clean(reason, 2000) if isinstance(reason, str) else None
