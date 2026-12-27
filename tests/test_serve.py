@@ -5040,8 +5040,99 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual((ram.call_count, swap.call_count), (0, 0), "Cool down read nothing again")
                 self.serve.MACHINE_CACHE["at"] -= 6  # older than MACHINE_TTL
                 ram.return_value = 12.0
-                self.assertEqual(self.req("GET", "/api/machine")[1]["free_ram_pct"], 12.0)
+                self.assertEqual(self.req("GET", "/api/machine")[1]["free_ram_pct"], 50.0, "job 3366: the last reading")
+                self.assertEqual(self.wait_until(lambda: self.req("GET", "/api/machine")[1]["free_ram_pct"],
+                                                 lambda v: v == 12.0), 12.0, "after the background refresh")
             self.assertEqual(self.raw_post("/api/cooldown", {"on": False}), (200, {"cooldown": False}))
+
+    def aged_machine_cache(self):
+        """An old MACHINE_CACHE reading {"read": 0} under a live MACHINE_TTL, cleared again afterwards."""
+        s = self.serve
+        ttl = mock.patch.object(s, "MACHINE_TTL", 5)
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        self.addCleanup(s.MACHINE_CACHE.clear)
+        s.MACHINE_CACHE.clear()
+        s.MACHINE_CACHE.update(at=time.monotonic() - 6, value={"read": 0})
+
+    def blocked_read(self, target, name, result):
+        """Patches target.name to block until the returned release is set; calls holds one entry per call."""
+        release, calls = threading.Event(), []
+
+        def read(*args, **kw):
+            calls.append(1)
+            release.wait(60)
+            return result
+
+        patch = mock.patch.object(target, name, side_effect=read)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(self.wait_machine_refresh)  # runs before the unpatch
+        self.addCleanup(release.set)  # runs first
+        return release, calls
+
+    def wait_machine_refresh(self):
+        self.wait_until(lambda: [t for t in threading.enumerate() if "refresh_machine_status" in t.name], lambda v: not v)
+
+    def read_machine_in_time(self):
+        got = []
+        reader = threading.Thread(target=lambda: got.append(self.serve.cached_machine_status()), daemon=True)
+        reader.start()
+        reader.join(30)
+        self.assertEqual(len(got), 1, "the request waited on the blocked read")
+        return got[0]
+
+    def test_api_machine_old_reading_never_waits(self):
+        """Job 3366: an old reading is returned at once while one background refresh waits on board.machine_ok."""
+        s = self.serve
+        self.aged_machine_cache()
+        s.MACHINE_CACHE["value"] = {"verdict": "old"}
+        release, calls = self.blocked_read(s.board, "machine_ok", "new")
+        self.assertEqual(self.read_machine_in_time()["verdict"], "old")
+        self.assertEqual(self.wait_until(lambda: len(calls), bool), 1)
+        self.assertEqual(self.read_machine_in_time()["verdict"], "old")
+        self.assertEqual(len(calls), 1, "only one refresh runs at a time")
+        release.set()
+        self.assertEqual(self.wait_until(lambda: s.cached_machine_status()["verdict"], lambda v: v == "new"), "new")
+
+    def test_api_machine_refresh_of_a_cleared_cache_is_dropped(self):
+        s = self.serve
+        self.aged_machine_cache()
+        release, calls = self.blocked_read(s, "machine_status", {"read": "late"})
+        self.assertEqual(self.read_machine_in_time()["read"], 0)
+        self.assertEqual(self.wait_until(lambda: len(calls), bool), 1)
+        with s.MACHINE_LOCK:
+            s.MACHINE_CACHE.clear()
+        release.set()
+        self.wait_machine_refresh()
+        self.assertEqual(s.MACHINE_CACHE, {}, "the next read is inline and shows the new value")
+
+    def test_api_machine_ttl_zero_reads_inline(self):
+        s = self.serve
+        self.addCleanup(s.MACHINE_CACHE.clear)
+        s.MACHINE_CACHE.clear()
+        with mock.patch.object(s, "machine_status", side_effect=[{"read": 1}, {"read": 2}, {"read": 3}]) as read:
+            self.assertEqual(s.cached_machine_status()["read"], 1)
+            self.assertEqual(s.cached_machine_status()["read"], 2)
+            self.wait_machine_refresh()
+        self.assertEqual(read.call_count, 2, "no background refresh")
+
+    def test_api_machine_failed_refresh_keeps_the_last_reading(self):
+        s = self.serve
+        self.aged_machine_cache()
+        with mock.patch.object(s, "machine_status", side_effect=OSError("no sysctl")) as read, \
+                mock.patch.object(s.sys, "stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(s.cached_machine_status()["read"], 0)
+            self.wait_machine_refresh()
+            self.assertEqual(s.cached_machine_status()["read"], 0)
+            self.wait_machine_refresh()
+        self.assertEqual(read.call_count, 1, "no retry until MACHINE_TTL has passed again")
+        self.assertIn("machine_status refresh failed", err.getvalue())
+        self.assertIn("no sysctl", err.getvalue())
+        s.MACHINE_CACHE["at"] -= 6
+        with mock.patch.object(s, "machine_status", return_value={"read": 1}):
+            self.assertEqual(self.wait_until(lambda: s.cached_machine_status()["read"], lambda v: v == 1), 1,
+                             "a failed refresh never stops the next one")
 
     def test_set_cooldown_answers_while_machine_read_is_slow(self):
         """Job 1994 bug 1a: a slow machine_status() holds MACHINE_LOCK; set_cooldown still answers within 1 s, writes
