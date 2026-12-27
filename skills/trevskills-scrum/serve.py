@@ -4821,7 +4821,7 @@ def offload_held(project, root, jobs, left=None):
     item (digest 158: 7 launches held on RAM or CPU or a full shop Mac never went): held_work, not paused, setup not
     pending, still queued in stage spec, with a fresh gate (gate_heads) in OFFLOAD_GATES, `shop_full:<alias>` or `shop_heavy:<alias>`, a
     spec.md or feature.md naming files (board.child_files, job 1989) that share none with a busy_files job or a cloudClaim job (one naming no file holds nothing when it is cloudSpec or a shop job, job 2131), not tagged Runs on main
-    (board.stored_runs_on), not kept home by board.shop_excluded (a simple job not yet held long enough), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
+    (board.stored_runs_on), not kept home by board.shop_excluded (a simple job not yet held long enough), never a task job (job 3167), naming no board.main_only_terms() term in feature.md or spec.md (as shop_tick's fits), and
     not one a shop pass may be sending (shop_may_send, as idle_claim). None when none qualifies.
     Job 3086: each job held on such a gate but skipped on its files appends `<id>: <first failing condition>` to `left`."""
     jobs_dir = Path(root) / "jobs"
@@ -4838,7 +4838,7 @@ def offload_held(project, root, jobs, left=None):
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
         ftext = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         files = board.child_files(jobs_dir, job["id"])  # job 1989: spec.md, else feature.md, else the paths the text names (as shop_tick)
-        why = "names no file" if not files else "stored Runs on main" if board.stored_runs_on(root, job) == "main" \
+        why = "task job" if board.job_lane(root, job) == "task" else "names no file" if not files else "stored Runs on main" if board.stored_runs_on(root, job) == "main" \
             else "main-only term" if board.names_main_only(ftext + "\n" + text, terms) \
             else "shop_excluded" if board.shop_excluded(root, job, jobs) else None  # a simple job goes only once the shop would take it
         if why:
@@ -5708,14 +5708,25 @@ def live_board_pool_job(root, job) -> bool:
     return board.live_board_job(text)
 
 
+def shop_task_held(project, job) -> bool:
+    """True when this Mac holds the shop_task `job` for low free RAM, memory pressure, swap, no RAM room for one light
+    session, or another running now task (now_task_holder): only then may a worker take it (job 3167). Cool-down, disk
+    and the session ceiling alone never send it."""
+    ram = board.free_ram_pct()
+    return ram is not None and ram < board.MIN_FREE_RAM_PCT or bool(board.vm_pressure_reason(new=1)) \
+        or board.swap_pressing(ram, board.swap_used_pct(), board.MAX_SWAP_PCT) \
+        or board.ram_room(floor=0, light=True, ceiling=False) < 1 or now_task_holder(job["id"], project) is not None
+
+
 def shop_held_pool(project, root, jobs) -> list:
     """The held jobs shop_tick may send or gate: held_work's waiting children and queued `start` launches that are not
     paused, whose setup is not pending and that board.shop_excluded lets through (job 2936: one filter for both branches),
-    and that are not live-board ops jobs (job 3121: live_board_pool_job; they stay on this Mac)."""
+    and that are not live-board ops jobs (job 3121: live_board_pool_job; they stay on this Mac). A board.shop_task is
+    in it only while shop_task_held."""
     return [j for j in held_work(project, jobs)
             if ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start")
             and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)
-            and not live_board_pool_job(root, j)]
+            and not live_board_pool_job(root, j) and (not board.shop_task(root, j) or shop_task_held(project, j))]
 
 
 def quick_order(job):
@@ -5900,7 +5911,7 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         if not plain and job not in quick:  # job 3106: the free slot here is a quick job's
             reserved.append(job)
             continue
-        if full and heavy[job["id"]]:  # job 1314: a second heavy job never goes to one worker
+        if full and heavy[job["id"]] and not board.shop_task(root, job):  # job 1314: a second heavy job never goes to one worker; job 3167: a task runs no builds
             mains += 1
             heavy_held.append(job)
             continue

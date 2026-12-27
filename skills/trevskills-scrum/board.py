@@ -11374,7 +11374,7 @@ def ram_room_reason(light=False):
             f"min={MIN_FREE_RAM_PCT}%,young={young}/{MAX_YOUNG_SESSIONS},sessions={len(ages)}/{session_limit()})")
 
 
-def ram_room(floor=1, light=False):
+def ram_room(floor=1, light=False, ceiling=True):
     """How many new sessions one claim batch may start once machine_ok passed: the free RAM above MIN_FREE_RAM_PCT
     split into shares of the measured session_rss_pct (SESSION_RAM_PCT when unknown, never below MIN_SESSION_RAM_PCT),
     minus one share per session younger than SESSION_RAMP_SECS (its RAM is spoken
@@ -11383,7 +11383,8 @@ def ram_room(floor=1, light=False):
     A kernel memory pressure level (vm_pressure_level) of 2 or more also allows 1.
     floor=0 (serve.py's launch gate) returns the raw room, 0 or less when full, and in the swap, pressure or unknown case 1 only
     while no session is younger than SESSION_RAMP_SECS. light (serve.py, light_job): the free RAM left after the young
-    sessions' standard shares, split into ram_share(light=True) shares; the swap, unknown and ceiling cases are the same."""
+    sessions' standard shares, split into ram_share(light=True) shares; the swap, unknown and ceiling cases are the same.
+    ceiling=False (serve.py shop_task_held, job 3167) leaves session_limit() out, so only RAM and young sessions count."""
     ram = free_ram_pct()
     swap = swap_used_pct()
     if ram is None or (vm_pressure_level() or 0) >= 2 or swap_pressing(ram, swap, MAX_SWAP_PCT / 2):
@@ -11396,7 +11397,7 @@ def ram_room(floor=1, light=False):
     else:
         fit = int((ram - MIN_FREE_RAM_PCT) // share) - young
     young_room = MAX_YOUNG_SESSIONS - young if light else (MAX_YOUNG_SESSIONS - young) // 2  # a heavy start counts as 2 young
-    room = min(fit, session_limit() - len(ages), young_room)
+    room = min(fit, session_limit() - len(ages), young_room) if ceiling else min(fit, young_room)
     return max(floor, room) if floor else room
 
 

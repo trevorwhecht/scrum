@@ -934,6 +934,120 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.tick(), self.started("060-t"))
         self.assertEqual(self.job(root, "060-t")["stage"], "cloud")
 
+    # --- job 3167: a held One With Arts now task goes to the shop ---
+    OWA = "onewitharts"
+
+    def owa_task(self, job_id="060-t", **extra):
+        """A queued now task (Trevor's own `Lane: task` start)."""
+        return self.queued(job_id, **{"started_by": "hand", "lane": "task",
+                                      "feature": "Look up order 1200 in .env.prod's database\nLane: task\n", **extra})
+
+    def room(self, **env):
+        """This Mac with room for a task: no criterion-1 hold unless `env` sets one."""
+        return mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": "80", "SCRUM_SWAP_PCT": "0", "SCRUM_VM_PRESSURE": "1",
+                                            "SCRUM_PS": os.devnull, "SCRUM_FREE_DISK_GB": "500", "SCRUM_CPU_LOAD_PCT": "1",
+                                            "SCRUM_SWAP_LOG": str(self.base / "swap.json"), **env})
+
+    def owa_started(self, job_id="060-t"):
+        return (True, f"shop: onewitharts: {job_id}: started on shopmac (pid 4242, account owa)\n", "")
+
+    def owa_home(self, root, job_id="060-t", err=""):
+        """The tick sends nothing and the job stays queued here."""
+        self.assertEqual(self.tick(self.OWA), (False, "", err))
+        self.assertEqual(self.job(root, job_id)["stage"], "spec")
+        self.assertIn("queued_launch", self.job(root, job_id))
+        self.sh.start.assert_not_called()
+
+    def test_held_onewitharts_now_task_goes_to_shop(self):
+        """Job 3167: each memory hold, and another running now task, sends it on the next pass, urgent or not."""
+        ps = self.base / "ps"
+        ps.write_text("00:10 claude -p /trevskills-scrum start 001-a\n00:20 claude -p /trevskills-scrum start 002-b\n")
+        holds = {"free RAM": {"SCRUM_FREE_RAM": "5", "SCRUM_SWAP_PCT": "15"},  # that swap makes ram_room answer 1
+                 "memory pressure": {"SCRUM_VM_PRESSURE": "4"},
+                 "swap": {"SCRUM_SWAP_PCT": "30", "SCRUM_FREE_RAM": "30"},
+                 "no RAM share": {"SCRUM_FREE_RAM": "22"}, "young sessions": {"SCRUM_PS": str(ps)}}
+        for why, env in holds.items():
+            for urgent in (False, True):
+                with self.subTest(why, urgent=urgent), self.room(**env):
+                    root = self.project(self.OWA, [self.owa_task(**({"urgent": True} if urgent else {}))])
+                    self.assertEqual(self.tick(self.OWA), self.owa_started())
+                    job = self.job(root, "060-t")
+                    self.assertEqual((job["stage"], job["shop"], job["worker"]), ("cloud", "4242", "shopmac"))
+                    self.assertNotIn("queued_launch", job)
+        with self.subTest("another now task runs here"), self.room(), \
+                mock.patch.object(self.board, "session_alive_fn", return_value=lambda job: job["id"] == "010-n"):
+            self.project("mm", [{"id": "010-n", "stage": "building", "lane": "task", "now_task": True}])
+            self.project(self.OWA, [self.owa_task()])
+            self.assertEqual(self.tick(self.OWA), self.owa_started())
+        del self.projects["mm"]
+        with self.subTest("only the reserved quick slot is free"), self.room(SCRUM_FREE_RAM="5"):
+            self.running_builds(1)
+            root = self.project(self.OWA, [self.fast("050-b"), self.owa_task()])  # and it goes before a lower id
+            self.assertEqual(self.tick(self.OWA), self.owa_started())
+            self.assertEqual(self.job(root, "050-b")["stage"], "spec")
+            self.assertEqual(self.board.shop_quick_by_worker(), {"shopmac": 1})
+        del self.projects["aa"]
+        with self.subTest("a clicked BigBoy child with the heavy slots full"), self.room(SCRUM_FREE_RAM="5"):
+            self.workers("shopmac 8 owa,main\n")
+            self.project("aa", [{"id": "011-h", "stage": "cloud", "shop": "11", "lane": "standard", "likely": ["src/h.py"]}])
+            self.project(self.OWA, [{"id": PAR, "stage": "running", "lane": "bigboy", "paused": True, "children": ["060-t"]},
+                                    self.owa_task(parent=PAR, started_by="runall", play_queued_manual=True)])
+            with mock.patch.object(self.serve.shoplimit, "heavy_slots", return_value=1):
+                self.assertEqual(self.tick(self.OWA), self.owa_started())
+            self.assertNotIn("play_queued_manual", self.job(self.projects[self.OWA] / "scrum", "060-t"))
+            self.assertEqual(self.board.shop_quick_by_worker(), {"shopmac": 1})  # sent, it still counts as quick
+
+    def test_onewitharts_task_stays_home(self):
+        """Job 3167: what stays queued on this Mac."""
+        ps = self.base / "ps"
+        ps.write_text("10:10 claude -p /trevskills-scrum start 001-a\n" * self.board.MAX_SESSIONS)
+        cool = self.base / "cooldown"
+        cool.write_text("")
+        free = {"SCRUM_FREE_RAM": "80"}
+        for why, env in {"this Mac has room": free, "only cool-down": {**free, "SCRUM_COOLDOWN": str(cool)},
+                         "only disk": {**free, "SCRUM_FREE_DISK_GB": "1"},
+                         "only the session ceiling": {**free, "SCRUM_PS": str(ps)}}.items():
+            with self.subTest(why), self.room(**env):
+                self.owa_home(self.project(self.OWA, [self.owa_task()]))
+        with self.room(SCRUM_FREE_RAM="5"):
+            for why, job in {"for later": self.owa_task(feature="Look it up\nLane: task\nFor later: yes\n"),
+                             "a Run all child nobody clicked": self.owa_task(started_by="runall", parent=PAR),
+                             "Runs on: main": self.owa_task(feature="Look it up\nLane: task\nRuns on: main\n"),
+                             "a listed term": self.owa_task(feature="Print it on the printer\nLane: task\n"),
+                             "stored main": self.owa_task(runs_on="main")}.items():
+                with self.subTest(why):
+                    self.owa_home(self.project(self.OWA, [job]))
+            with self.subTest("a waiting Run all child is claimed here"):
+                root = self.project(self.OWA, self.runall({"id": "060-t", "lane": "task", "play_queued_manual": True}))
+                self.assertEqual(self.tick(self.OWA), (False, "", ""))
+                self.assertEqual(self.job(root, "060-t")["stage"], "waiting")
+            with self.subTest("a report.md is there"):
+                root = self.project(self.OWA, [self.owa_task()])
+                (root / "jobs" / "060-t" / "report.md").write_text("Sent.\n")
+                self.owa_home(root)
+            with self.subTest("another project"):
+                root = self.project("mm", [self.owa_task()])
+                self.assertEqual(self.tick(), (False, "", ""))
+                self.assertEqual(self.job(root, "060-t")["stage"], "spec")
+            with self.subTest("no worker has room"):
+                self.running_builds(2)
+                self.owa_home(self.project(self.OWA, [self.owa_task()]))
+                del self.projects["aa"]
+            with self.subTest("the shop is down"):
+                self.sh.ready.return_value = {**READY, "ready": False, "up": False}
+                self.owa_home(self.project(self.OWA, [self.owa_task()]))
+
+    def test_offload_never_takes_a_shop_task(self):
+        """Job 3167: the API runner and cloud claims never take a task job, though shop_excluded now lets one through."""
+        with self.room(SCRUM_FREE_RAM="5"):
+            root = self.project(self.OWA, [self.owa_task(likely=["src/t.py"], feature="Look up order 1200\nLane: task\n")])
+            left = []
+            with mock.patch.object(self.serve, "gate_heads", return_value=["vm_pressure"]):
+                self.assertIsNone(self.serve.offload_held(self.OWA, root, self.board.read_board(root)["jobs"], left))
+            self.assertEqual(left, ["060-t: task job"])
+            (root / "backlog.md").write_text("# Backlog\n- [ ] Lane: task. look up order 1200 {p:5}\n")
+            self.assertEqual(self.board.cmd_cloud_claim(root, 1), {"claimed": []})
+
     def test_each_worker_keeps_its_own_reserve(self):
         self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
         self.running_builds(1)
