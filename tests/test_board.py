@@ -25530,3 +25530,86 @@ class ConfirmTagTest(unittest.TestCase):
         board.cmd_confirm_answer(self.root, card, "two")
         self.assertEqual((self.root / "jobs" / "080-live" / "feature.md").read_text(), "Live two and `{confirm: Which cups?}`.\n")
         self.assertEqual((self.root / "jobs" / old / "feature.md").read_text(), "We own {confirm: Which cups?}.\n")
+
+
+class PrintTaskTest(unittest.TestCase):
+    """Job 3247: board.print_text and board.print_task recognise Trevor's print jobs; the cool-down chat start lets one by."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "repo" / "scrum"
+        self.root.mkdir(parents=True)
+
+    def job(self, text, lane="task", started_by="hand", **fields):
+        job_id = board.cmd_new(self.root, "Print job", started_by=started_by)
+        (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / job_id / "feature.md").write_text(text)
+        with board.locked_board(self.root) as b:
+            board.find(b, job_id).update(lane=lane, **fields)
+        return job_id
+
+    def test_print_text_matches_film_and_label_requests(self):
+        for text in ("print the Sourpuss #592 BLACK film as it is", "I need the black film printed",
+                     "print the Holly Electric #594 box labels", "reprint the 2 Holly Electric #594 box labels",
+                     "print two ink labels", "reprint both labels on the POLONO", "PRINT the order label!",
+                     "Labels on the Knaon: printing them now", "Hello.\nprint the films"):
+            self.assertTrue(board.print_text(text), text)
+        for text in ("save the print notes for the film job", "check the print ready list and the film stock",
+                     "text Sam the print time for the films", "", "set the print timer for the films",
+                     "print the report. The film is black.", "print it", "the film is black"):
+            self.assertFalse(board.print_text(text), text)
+
+    def test_print_task_needs_trevors_task_job(self):
+        text = "Lane: task\nprint the Holly Electric #594 box labels"
+        mine = self.job(text)
+        find = lambda i: board.find(board.read_board(self.root), i)
+        self.assertTrue(board.print_task(self.root, find(mine)))
+        self.assertFalse(board.print_task(self.root, find(self.job(text, started_by="runall"))), "nobody clicked it")
+        self.assertTrue(board.print_task(self.root, find(self.job(text, started_by="runall")), True), "his click")
+        self.assertFalse(board.print_task(self.root, find(self.job(text, lane="standard"))), "not a task job")
+        self.assertFalse(board.print_task(self.root, find(self.job("send Sam a text about the notes"))), "prints nothing")
+        gone = self.job(text)
+        (self.root / "jobs" / gone / "feature.md").unlink()
+        self.assertFalse(board.print_task(self.root, find(gone)), "missing feature.md")
+
+    def test_print_disk_hold_only_under_one_gb(self):
+        with mock.patch.dict(os.environ, SCRUM_FREE_DISK_GB="7.2"):
+            self.assertIsNone(board.print_disk_hold(self.root))
+        with mock.patch.dict(os.environ, SCRUM_FREE_DISK_GB="0.4"):
+            self.assertEqual(board.print_disk_hold(self.root), "disk full: 0.4 GB free (< 1 GB), nothing printed")
+        with mock.patch.object(board, "free_disk_gb", return_value=None):
+            self.assertIsNone(board.print_disk_hold(self.root))
+
+    def test_cooldown_spawn_refusal_skips_print_task(self):
+        flag = Path(self.tmp.name) / "cooldown"
+        flag.write_text("")
+        printing = self.job("Lane: task\nprint the black film")
+        other = self.job("Lane: task\nsend Sam a text")
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)):
+            self.assertIsNone(board.cooldown_spawn_refusal(self.root, "start", job_id=printing))
+            self.assertEqual(board.cooldown_spawn_refusal(self.root, "start", job_id=other), board.COOLDOWN_CHAT)
+            self.assertEqual(board.cooldown_spawn_refusal(self.root, "start"), board.COOLDOWN_CHAT)
+            self.assertEqual(board.cooldown_spawn_refusal(self.root, "start", job_id="999-none"), board.COOLDOWN_CHAT)
+            self.assertEqual(board.cooldown_spawn_refusal(self.root, "resume", job_id=printing), board.COOLDOWN_CHAT)
+
+    def test_print_add_pins_task_lane(self):
+        self.assertTrue(board.print_add("Lane: task. print the black film"))
+        self.assertFalse(board.print_add("print the black film"), "no Lane: task pin")
+        self.assertFalse(board.print_add("Lane: task. text Sam"))
+
+    def test_board_spawn_never_holds_a_print_task(self):
+        """A hot Mac holds a spec start through hand_hold; a print task starts at nice 0 anyway."""
+        printing = self.job("Lane: task\nprint the black film", stage="spec")
+        other = self.job("Lane: task\nsend Sam a text", stage="spec")
+        proc = mock.Mock(pid=4242)
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="2", SCRUM_SWAP_PCT="80", SCRUM_FREE_DISK_GB="3"), \
+                mock.patch.object(board, "subprocess") as sub, mock.patch.object(board.os, "setpriority") as prio, \
+                mock.patch.object(board, "hard_stop", return_value=None), \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda j: False):
+            sub.Popen.return_value = proc
+            board.spawn(self.root, printing, "start", now_task=True)
+            self.assertEqual(prio.call_args.args, (board.os.PRIO_PROCESS, 4242, 0))
+            with self.assertRaises(board.HeldStart):
+                board.spawn(self.root, other, "start", now_task=True)
+            self.assertEqual(sub.Popen.call_count, 1)

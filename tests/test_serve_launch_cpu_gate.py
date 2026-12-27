@@ -530,6 +530,161 @@ class LaunchCpuGate(ServeBase):
         self.assertNotIn("cpuHeldSecs", jobs[ram])
         self.assertNotIn("cpuHeldSecs", jobs[plain])
 
+    # --- job 3247: a print task starts past the machine gates ---
+    PRINT = "Lane: task\nprint the Sourpuss #592 BLACK film as it is"
+    HOT = dict(SCRUM_FREE_RAM="2", SCRUM_SWAP_PCT="80", SCRUM_VM_PRESSURE="4", SCRUM_FREE_DISK_GB="7.2", SCRUM_CPU_LOAD_PCT="600")
+
+    def print_job(self, text=None, **fields):
+        job_id = self.task_job("Print job", **fields)
+        (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / job_id / "feature.md").write_text(text or self.PRINT)
+        return job_id
+
+    def hot(self):
+        """Every gate a print task passes would hold another job: RAM, swap, pressure 4, disk 7.2 GB, CPU 600%, ceiling."""
+        self.hermetic()
+        for p in (mock.patch.dict(os.environ, self.HOT), mock.patch.object(self.serve.board, "ram_room", return_value=0)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_print_task_starts_past_machine_gates(self):
+        self.hot()
+        printing, other = self.print_job(started_by="hand"), self.print_job("Lane: task\nsend Sam a text", started_by="hand")
+        with mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
+            self.assertIsNotNone(self.start_job(printing, manual=True))
+            self.assertIsNone(self.start_job(other, manual=True), "a task that prints nothing stays queued")
+        self.assertEqual([(c.args[1], c.kwargs.get("now_task")) for c in spawn.call_args_list], [(printing, True)])
+        self.assertTrue(self.stage_of(other).get("queued_launch"))
+
+    def test_other_now_task_still_waits_on_ram(self):
+        self.hot()
+        other = self.print_job("Lane: task\nsend Sam a text", started_by="hand")
+        with mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
+            self.assertIsNone(self.start_job(other, manual=True))
+        spawn.assert_not_called()
+        self.assertIn("ram_room", (self.root / "jobs" / other / "queue-gates.txt").read_text())
+
+    def test_print_task_starts_beside_running_now_task(self):
+        self.hot()
+        printing, other = self.print_job(started_by="hand"), self.print_job("Lane: task\nsend Sam a text", started_by="hand")
+        with mock.patch.object(self.serve, "now_task_holder", return_value="repo/000-busy"), \
+                mock.patch.object(self.serve.board, "ram_room", return_value=5), \
+                mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
+            self.assertIsNotNone(self.start_job(printing, manual=True))
+            self.assertIsNone(self.start_job(other, manual=True))
+        self.assertEqual([c.args[1] for c in spawn.call_args_list], [printing])
+        self.assertIn("now_task", (self.root / "jobs" / other / "queue-gates.txt").read_text())
+
+    def test_queued_print_task_goes_first_past_machine_refusal(self):
+        self.hot()
+        s, b = self.serve, self.serve.board
+        at = lambda m: (datetime.now(timezone.utc) - timedelta(minutes=m)).isoformat(timespec="seconds")
+        queued = dict(stage="spec", started_by="hand", play_queued_manual=True,
+                      queued_launch={"action": "start", "prompt": "p", "stage": "spec"})
+        old = self.print_job("Lane: task\nsend Sam a text", play_queued=at(30), **queued)
+        printing = self.print_job(play_queued=at(5), **queued)
+        launched = []
+        with mock.patch.object(b, "projects", return_value={"repo": self.root.parent}), \
+                mock.patch.object(b, "machine_ok", return_value="free RAM 2% (< 20%)") as ok, \
+                mock.patch.object(s, "launch_queued", side_effect=lambda proj, root, job, *a, **k: launched.append(job["id"]) or "started"), \
+                mock.patch.object(s, "RESUME_ROOM", 3), mock.patch.object(s, "MACHINE_WHY", None):
+            self.assertEqual(s.hand_queue_tick(), {"repo"})
+        self.assertEqual(launched, [printing])
+        self.assertEqual(ok.call_count, 1, "only the older now task was checked, and it was refused")
+
+    def test_print_task_click_resumes_past_ram_and_disk(self):
+        self.hot()
+        s = self.serve
+        job_id = self.print_job(stage="needs-human", started_by="hand",
+                                options=[{"key": "a", "label": "Printer is on, print it", "command": f"resume {{id}}"}])
+        self.edit_job(job_id, options=[{"key": "a", "label": "Printer is on, print it", "command": f"resume {job_id}"}])
+        job = self.stage_of(job_id)
+        self.assertIsNone(s.resume_refusal("repo", self.root, job, manual=True))
+        self.assertTrue(s.resume_refusal("repo", self.root, job, manual=False).startswith(s.board.MACHINE_WAIT))
+        with mock.patch.dict(os.environ, SCRUM_FREE_DISK_GB="0.4"):
+            self.assertIn("disk full: 0.4 GB free", s.resume_refusal("repo", self.root, job, manual=True))
+        with mock.patch.object(s.board, "spawn", side_effect=self.fake_session) as spawn:
+            self.assertIsNotNone(s.spawn("repo", self.root, job_id, "resume", "p", manual=True))
+            self.assertIsNone(s.spawn("repo", self.root, job_id, "resume", "p", manual=False), "non-manual: gated as today")
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_print_task_never_launches_twice(self):
+        self.hot()
+        s = self.serve
+        job_id = self.print_job(stage="spec", started_by="hand", play_queued_manual=True,
+                                play_queued="2026-01-01T00:00:00+00:00",
+                                queued_launch={"action": "start", "prompt": "p", "stage": "spec"})
+        with mock.patch.object(s, "running", return_value=True), mock.patch.object(s.board, "spawn") as spawn:
+            self.assertEqual(s.launch_queued("repo", self.root, self.stage_of(job_id), []), "dropped")
+        spawn.assert_not_called()
+        with mock.patch.object(s.board, "spawn", side_effect=s.board.LiveSession("job already has a live session")) as spawn:
+            self.assertIsNone(self.start_job(job_id, manual=True))
+        self.assertEqual(spawn.call_count, 1)
+        self.assertNotIn("queued_launch", self.stage_of(job_id), "refused as live: unqueued, never retried")
+
+    def test_print_task_waits_only_on_a_full_disk(self):
+        self.hot()
+        self.keep_backlog()
+        text = "Lane: task. print the Holly Electric #594 box labels"
+        with mock.patch.dict(os.environ, SCRUM_FREE_DISK_GB="0.4"), \
+                mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
+            code, out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": text, "urgency": "now"})
+            self.addCleanup(self.edit_job, out["id"], now_task=False, stage="aborted")
+            self.assertEqual(code, 202)
+            self.assertEqual(out["held"], "disk full: 0.4 GB free (< 1 GB), nothing printed")
+            self.assertEqual(out["heads"], ["disk"])
+            self.assertNotIn("note", out)
+            self.assertIn("disk", (self.root / "jobs" / out["id"] / "queue-gates.txt").read_text())
+            spawn.assert_not_called()
+            self.assertTrue(self.stage_of(out["id"]).get("queued_launch"))
+        with mock.patch.dict(os.environ, SCRUM_FREE_DISK_GB="1.0"), \
+                mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
+            self.assertIsNotNone(self.serve.spawn("repo", self.root, out["id"], "start", "p", manual=True))
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_print_task_hard_stop_is_named_in_the_reply(self):
+        self.hot()
+        self.keep_backlog()
+        board = self.serve.board
+        with mock.patch.object(board, "spawn", side_effect=board.HardStop("job x not started: owa at 98% of its 7-day limit")):
+            code, out = self.req("POST", "/api/p/repo/backlog",
+                                 {"op": "add", "text": "Lane: task. print the black film", "urgency": "now"})
+        self.addCleanup(self.edit_job, out["id"], now_task=False, stage="aborted")
+        self.assertEqual(code, 202)
+        self.assertEqual(out["held"], "job x not started: owa at 98% of its 7-day limit")
+        self.assertEqual(out["heads"], ["hard_stop"])
+
+    def test_cool_down_lets_a_print_add_through(self):
+        self.hot()
+        self.keep_backlog()
+        add = lambda text, **kw: self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": text, "urgency": "now", **kw})
+        with self.cooling(), mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
+            code, out = add("Lane: task. print the Holly Electric #594 box labels")
+            self.addCleanup(self.edit_job, out["id"], now_task=False, stage="aborted")
+            self.assertEqual((code, set(out)), (202, {"id", "feature"}))
+            self.assertEqual(spawn.call_count, 1)
+            for text in ("Lane: task. text Sam the pickup", "print the black film", "Lane: task. save the print notes"):
+                self.assertEqual(self.raw_post("/api/p/repo/backlog", {"op": "add", "text": text, "urgency": "now"}),
+                                 (409, {"error": self.serve.board.COOLDOWN_CHAT}), text)
+        self.assertEqual(spawn.call_count, 1)
+
+    def test_cooldown_spawn_refusal_skips_print_task(self):
+        """`B spawn <id> start` of a print job passes cool down; any other chat start is refused (board.py main)."""
+        board_py = Path(self.serve.board.__file__)
+        printing, other = self.print_job(started_by="hand"), self.print_job("Lane: task\nsend Sam a text", started_by="hand")
+        flag = Path(self.tmp.name) / "cool-flag"
+        flag.write_text("")
+        import subprocess, sys
+        env = dict(os.environ, SCRUM_COOLDOWN=str(flag), SCRUM_CLAUDE="/usr/bin/true")  # never a real claude session
+        run = lambda job_id: subprocess.run([sys.executable, str(board_py), "--dir", str(self.root), "spawn", job_id, "start"],
+                                            env=env, capture_output=True, text=True, timeout=60)
+        refused = run(other)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(self.serve.board.COOLDOWN_CHAT, refused.stderr)
+        started = run(printing)
+        self.assertEqual((started.returncode, started.stderr), (0, ""), "a print job gets past the cool-down check")
+        self.assertIn('"log"', started.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
