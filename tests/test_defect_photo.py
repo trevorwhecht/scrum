@@ -206,6 +206,18 @@ class DefectPhotoTest(unittest.TestCase):
         self.refused("fine must be true or false", fine="no")
         self.assertEqual(self.saved_files(), sorted(str(Path(p).relative_to(self.photos)) for p in (bad, fine)))
 
+    def test_same_defect_words_never_cross_between_fine_and_vendor(self):
+        self.text([self.source("bad.jpg", JPEG + b"bad shirt")], minutes_ago=10)
+        [bad] = self.save()
+        with self.subTest("the vendor's photo is not returned as a fine one"):
+            self.refused(bad, fine=True)
+        self.text([self.source("ok.jpg", JPEG + b"fine shirt")])
+        [fine] = self.save(fine=True)
+        with self.subTest("a fine photo is not returned as the vendor's"):
+            self.refused(fine)
+        self.assertEqual(self.saved_files(), ["order-560/fine/order-560_tee_heather-grey_m_hole_2026-12-22-1225.jpg",
+                                              "order-560/order-560_tee_heather-grey_m_hole_2026-12-22-1220.jpg"])
+
     def test_never_overwrites(self):
         folder = self.photos / "order-560"
         base = "order-560_tee_heather-grey_m_hole_2026-12-22-1225"
