@@ -7374,13 +7374,15 @@ def denied_stop(root, job):
 
 def auto_answer_blocked(root, job):
     """True when the auto answer must leave `job` to Trevor (a For later job's send approval, board.awaits_send_approval,
-    job 3143; job 2525, billmeez job 1008: 25 picks on one DATABASE_CHANGE stop,
+    job 3143; a message job's, board.message_send_ask, job 3109; job 2525, billmeez job 1008: 25 picks on one DATABASE_CHANGE stop,
     the last one Remove this job): its recommended option is an abort and decision.md starts APPROVE, or its last 2
     `by: auto-answer` picks in questions.log followed the job's current `stopTitle` (billmeez job 806: 5 picks on a
     reworded DATABASE_CHANGE ask), or this same question text when the stop has no `stopTitle`. Also True (job 2994, messageManager job 421) when the
     recommended option is `resume` or (job 3042) `rework` and `denied_stop` matches the job's stop.md or question
     (AUTO_ANSWER_DENIED_PHRASES, any letter case): no retry passes it, so the unblocker gets it."""
     if board.awaits_send_approval(root, job, job.get("options") or []):
+        return True
+    if board.message_send_ask(root, job, job.get("stopTitle"), job.get("options")):
         return True
     parsed = option_command((auto_answer_option(job) or {}).get("command"))
     if parsed and parsed[0] in ("resume", "rework"):

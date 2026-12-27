@@ -1,5 +1,5 @@
 """Job 3109: messageManager task jobs ("message jobs") run past the usage holds, lean, and text Trevor when they can't."""
-import json, os, signal, subprocess, tempfile, time, unittest
+import contextlib, io, json, os, signal, subprocess, tempfile, time, unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -232,15 +232,109 @@ class MessageJobLaneTest(unittest.TestCase):
         lane = (test_serve.ROOT / "skills" / "trevskills-scrum" / "lanes" / "task.md").read_text()
         step = next(l for l in lane.splitlines() if "**Message job.**" in l)
         for phrase in ('uv run python -m message_manager.core.message_helper draft <who> --channel <text, instagram or gmail> '
-                       '--about "<the facts>"',
-                       "uv run python -m message_manager.core.message_helper send <id> --person=<person> "
-                       "--channel=<channel> --text=<the draft's text> --yes",
+                       "--about '<the facts>'",
+                       "uv run python -m message_manager.core.message_helper send <id> --person='<person>' "
+                       "--channel='<channel>' --text='<the draft's text>' --yes",
+                       "Single-quote every value in these commands", r"write each `'` inside a value as `'\''`",
+                       "never shortened", "'Send to <person> by <channel>: <the draft's full text>'",
+                       "--title BUILDER_BLOCKED --recommend a '<why>'",
                        "stops at once", "the recipient, the channel and the draft's FULL text",
                        "never only that it is in stop.md", '--a "Send these words=resume $ID"',
                        '--b "Remove this job=abort $ID --cascade"', "sends exactly the draft the question showed, once",
                        "a draft report.md already lists as `SENT ` is not sent again",
                        "by path", "`$REPO/CLAUDE.md` first when the task is not a single text, email or DM"):
             self.assertIn(phrase, step, phrase)
+
+
+class MessageJobAskTest(MessageJobBase):
+    """The send approval goes through the real `B ask` command with the whole draft in its question."""
+    DRAFT = ('Hi Sam, your "Summer Crew" shirts are ready, so it\'s all set for pickup! We are open Monday to Friday from '
+             "9 to 5, and the shop is at the back of the building past the blue door. Your invoice and the photos are at "
+             "https://example.com/orders/summer-crew.html if you want a look first.\n\nWe can swap any size that does not "
+             "fit, `just ask`, and the $(5) rush fee is gone. Thanks so much, Trevor")
+
+    def ask(self, root, job_id, draft=None, label="Send these words", title="BUILDER_BLOCKED"):
+        return subprocess.run(
+            ["python3", str(Path(board.__file__)), "--dir", str(root), "ask", job_id,
+             f"Send to Sam by text: {self.DRAFT if draft is None else draft}", "--a", f"{label}=resume {job_id}",
+             "--b", f"Remove this job=abort {job_id} --cascade", "--title", title, "--recommend", "a", "he asked for it"],
+            capture_output=True, text=True, timeout=120)
+
+    def building(self, *a, **k):
+        root, job_id = self.job(*a, **k)
+        self.edit(root, job_id, stage="build")
+        return root, job_id
+
+    def test_whole_draft_is_stored(self):
+        self.assertGreater(len(self.DRAFT.split()), 40)
+        root, job_id = self.building()
+        out = self.ask(root, job_id)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        job = self.stored(root, job_id)
+        self.assertEqual((job["stage"], job["question"]), ("needs-human", "Send to Sam by text: " + self.DRAFT))
+        line = json.loads((root / "questions.log").read_text().splitlines()[-1])
+        self.assertEqual(line["question"], "Send to Sam by text: " + self.DRAFT)
+
+    def test_lane_quoting_keeps_every_word(self):
+        r"""The quoting lanes/task.md gives (each ' written as '\'') hands the draft over unchanged."""
+        quoted = "'" + self.DRAFT.replace("'", r"'\''") + "'"
+        out = subprocess.run(["bash", "-c", "printf %s " + quoted], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout, self.DRAFT)
+
+    def test_other_asks_keep_the_limits(self):
+        for name, job, kw in (("other project", {"repo": "onewitharts"}, {}), ("other lane", {"lane": "fast"}, {}),
+                              ("other label", {}, {"label": "Carry on"}), ("other title", {}, {"title": "MERGE_CONFLICT"})):
+            for draft, why in ((None, "keep the question to 40 words"), ("Ready.", "add a followup")):
+                with self.subTest(name=name, why=why):
+                    root, job_id = self.building(**job)
+                    out = self.ask(root, job_id, draft, **kw)
+                    self.assertNotEqual(out.returncode, 0)
+                    self.assertIn(why, out.stderr)
+                    self.assertNotIn("question", self.stored(root, job_id))
+
+    def test_send_these_words_must_resume_this_job(self):
+        root, job_id = self.building()
+        job = self.stored(root, job_id)
+        for command, want in (("resume 999-other", False), (f"resume {job_id}", True)):
+            opts = [{"label": "Send these words", "command": command}]
+            self.assertIs(board.message_send_ask(root, job, "BUILDER_BLOCKED", opts), want)
+
+    def test_draft_words_are_not_read_as_a_failure(self):
+        for draft in ("We can swap the shirts.", "Your spending limit is fine.", "The agent types are not loaded yet."):
+            with self.subTest(draft=draft):
+                root, job_id = self.building()
+                out = self.ask(root, job_id, draft)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                job = self.stored(root, job_id)
+                self.assertEqual((job["stage"], job.get("question")), ("needs-human", "Send to Sam by text: " + draft))
+
+    def test_only_trevor_may_pick_send(self):
+        for repo, blocked in (("messageManager", True), ("onewitharts", False)):
+            with self.subTest(repo=repo):
+                root, job_id = self.job(repo)
+                board.cmd_ask(root, job_id, "Send to Sam by text: Ready.",
+                              [f"Send these words=resume {job_id}", f"Remove this job=abort {job_id} --cascade"],
+                              recommend=("a", "he asked for it"), title="BUILDER_BLOCKED")
+                self.assertIs(serve.auto_answer_blocked(root, self.stored(root, job_id)), blocked)
+
+    def test_process_health_does_not_count_it(self):
+        for repo, want in (("messageManager", 0), ("onewitharts", 1)):
+            with self.subTest(repo=repo), mock.patch.dict(os.environ, SCRUM_PULSE=str(self.tmp / "pulse.log"),
+                                                          SCRUM_WINDOWS_FLAGGED=str(self.tmp / "flagged.json")):
+                root, job_id = self.job(repo)
+                (root / "digests" / "001").mkdir(parents=True)
+                (root / "digests" / "001" / "jobs.txt").write_text(job_id + "\n")
+                (root / "questions.log").write_text(json.dumps(
+                    {"job": job_id, "kind": "ask", "stopTitle": "BUILDER_BLOCKED",
+                     "question": "Send to Sam by text: waiting on 120 shirts. " + self.DRAFT,
+                     "options": [{"key": "a", "label": "Send these words", "command": f"resume {job_id}"},
+                                 {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]}) + "\n")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    board.main(["--dir", str(root), "process-health", "001"])
+                metrics = json.loads(out.getvalue())["metrics"]
+                self.assertEqual([metrics[k]["value"] for k in ("unreadable_asks", "resume_abort_stops", "waiting_on_job_stops")],
+                                 [want] * 3)
 
 
 class MessageJobTextTest(MessageJobBase):

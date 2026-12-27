@@ -4542,6 +4542,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
     "stop at needs-human" (not right after "never" or "not"): no stops_per_job hit.
     An ask repeating the job's previous stopTitle and question with no pick between adds no second stops_per_job hit.
     A macOS permission ask (MAC_PERMISSION), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
+    A message job's send approval (message_send_ask) is no waiting_on_job_stops, resume_abort_stops or unreadable_asks hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
     root = Path(root)
@@ -4631,6 +4632,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
         if not planned and i not in repeats and not (kind == "stall" == last.get(job)):
             hits["stops_per_job"].append(job)
         last[job] = kind
+        if message_send_ask(root, {**board.get(job, {}), "id": job}, q.get("stopTitle"), q.get("options")):
+            continue  # job 3109: Trevor's send approval holds the draft's own words and offers only resume and abort
         if HEALTH_WAITING_RE.search(str(q.get("reason") or q.get("question") or "")):
             hits["waiting_on_job_stops"].append(job)
         if kind not in (None, "ask"):
@@ -11150,6 +11153,16 @@ def message_job(root, job: dict) -> bool:
     return Path(root).resolve().parent.name.lower() == MESSAGE_REPO and job_lane(root, job) == "task"
 
 
+def message_send_ask(root, job: dict, title, options) -> bool:
+    """True when an ask is a message job's send approval (job 3109): titled BUILDER_BLOCKED, with an option labelled
+    "Send these words" that runs `resume <its id>`. Its question quotes the whole draft, so no word limit, path check or
+    failure-text match applies to it, and only Trevor may pick it."""
+    if title != "BUILDER_BLOCKED" or not isinstance(job, dict) or not job.get("id"):
+        return False
+    return any(isinstance(o, dict) and o.get("label") == "Send these words" and o.get("command") == f"resume {job['id']}"
+               for o in options or []) and message_job(root, job)
+
+
 def now_task(root, job: dict, manual: bool = False) -> bool:
     """A `start` of a Lilguy lane job (job_lane task) that is Trevor's: `manual`, his queued click (play_queued_manual)
     or a parentless hand start (started_by "hand"). A Run all or BigBoy child nobody clicked is not one. It skips the CPU
@@ -12623,9 +12636,10 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
                                  + "; and preview.md lists no valid picture. Write view.md or preview.md first, then ask again")
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too
         # job 2063: unless the question itself says the failure is on main or not from load
+        send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
         loaded = title == "CHECKS_FAILING" and job["stage"] in WATCHED and job["stage"] not in ("merging", "deploying") \
             and not NOT_LOAD_RE.search(question) and checks_load(job)
-        if job["stage"] in WATCHED and (_load_ask(question, title) or loaded):  # the machine, not the bug: wait, no unblocker
+        if not send_ask and job["stage"] in WATCHED and (_load_ask(question, title) or loaded):  # the machine, not the bug: wait, no unblocker
             if job.get("loadParked"):  # Trevor picked Carry on after a park: start the counts over, stall until load drops
                 for k in ("loadWaits", "loadSolo", "loadParked"):
                     job.pop(k, None)
@@ -12677,8 +12691,9 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
         # a session that did not load the scrum agent types is a session fault: stalled in its stage, so
         # auto_resume retries it; not a human stop, so no question and no sound. A GitHub billing CI refusal stalls
         # the same way: its answer is always Try again, which auto_resume gives
-        billing = was in WATCHED and CI_BILLING_RE.search(question)
-        if billing or (was in WATCHED and AGENT_TYPES_RE.search(question)):
+        failure = was in WATCHED and not send_ask
+        billing = failure and CI_BILLING_RE.search(question)
+        if billing or (failure and AGENT_TYPES_RE.search(question)):
             reason = f"{STALL}{CI_BILLING_WAIT if billing else question}"
             hit = [job]
             if billing:  # one refusal parks every job waiting on CI, and alerts Trevor once (the first time only)
@@ -16749,15 +16764,19 @@ def main(argv=None):
     elif a.cmd == "raise-red":
         cmd_raise_red(a.dir, a.id)
     elif a.cmd == "ask":
-        if unreadable_question(a.question):
+        options = [{"label": label.strip(), "command": command.strip()} for label, _, command in
+                   (o.partition("=") for o in (a.a, a.b, a.c) if o is not None)]
+        asker = next((j for j in read_board(a.dir)["jobs"] if j["id"] == a.id), None)
+        send_ask = message_send_ask(a.dir, asker, a.title, options)
+        if unreadable_question(a.question) and not send_ask:
             raise SystemExit("ask refused: keep the question to 40 words or fewer, with no file path or "
                              "\"rule N\"; move the detail into stop.md and ask again.")
-        commands = [o.partition("=")[2].strip() for o in (a.a, a.b, a.c) if o is not None]
+        commands = [o["command"] for o in options]
         q = a.question.strip()  # cmd_ask stores it stripped
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
             or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) or q.startswith(MAC_PERMISSION) \
-            or a.title in RESUME_ANSWER_TITLES
+            or a.title in RESUME_ANSWER_TITLES or send_ask
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')
