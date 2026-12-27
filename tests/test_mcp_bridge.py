@@ -1046,7 +1046,7 @@ class BridgeTest(unittest.TestCase):
                 pick.assert_not_called()
 
     def test_merged_words_carry_one_tag(self):
-        self.assertEqual(mcp_bridge.tagged(f"old (via phone chat) Also: new"), "old Also: new" + TAG)
+        self.assertEqual(mcp_bridge.tagged("old (via phone chat) Also: new"), "old Also: new" + TAG)
         self.assertEqual(mcp_bridge.tagged(f"old{TAG} Also: new"), "old Also: new" + TAG)
 
     def test_rules_file_keeps_newer_corrections(self):
