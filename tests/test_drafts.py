@@ -46,9 +46,12 @@ class WaitingTest(Base):
         self.assertEqual(drafts.waiting(other), [])
 
     def test_waiting_skips_answered_blank_and_unreadable(self):
-        jobs = [task_job(1, queued_launch={"action": "resume"}), task_job(2), task_job(3), task_job(4), task_job(5)]
+        jobs = [task_job(1, queued_launch={"action": "resume"}), task_job(2), task_job(3), task_job(4), task_job(5),
+                {"id": "../outside", "lane": "task", "stage": "needs-human"}]
         root = make_root(self.tmp, jobs, {"101-job/draft-1.md": DRAFT, "102-job/draft-1.md": " \n\t\n", "103-job/draft-1.md": b"\xff\xfe\x00",
-                                          "104-job/draft-1.md/inner": "a folder", "105-job/draft-1.md": "Hi\r\nthere\r\n"})
+                                          "104-job/draft-1.md/inner": "a folder", "105-job/draft-1.md": "Hi\r\nthere\r\n",
+                                          "../outside/draft-1.md": DRAFT})
+        self.assertTrue((root / "outside" / "draft-1.md").is_file())
         self.assertEqual([(d["job_id"], d["to"], d["channel"], d["text"]) for d in drafts.waiting(root)],
                          [("105-job", "not stated", "not stated", "Hi\r\nthere\r\n")])
 
@@ -103,6 +106,9 @@ class CheckTest(Base):
         self.assertFalse(told.exists(), "check only reads")
         told.write_text(json.dumps({"draft-1.md": {"told": None, "partial": DRAFT, "sent": 1}}))
         self.assertEqual(self.run_check(root), 75, "part way")
+        (root / "board.json").write_text(json.dumps({"jobs": [task_job(1, stage="done")]}))
+        self.assertEqual(self.run_check(root), 75, "a part-texted draft of a finished job is not texted")
+        (root / "board.json").write_text(json.dumps({"jobs": [task_job(1)]}))
         told.write_text(json.dumps({"draft-1.md": {"told": DRAFT}}))
         self.assertEqual(self.run_check(root), 0)
         (root / "board.json").write_text(json.dumps({"jobs": [task_job(1, stage="done")]}))
