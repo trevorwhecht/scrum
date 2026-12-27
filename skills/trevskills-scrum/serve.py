@@ -44,6 +44,7 @@ sys.path.insert(0, str(HERE.parent.parent / "local"))  # HERE is resolved, so th
 import board  # noqa: E402
 import buildlock  # noqa: E402
 import cloud_runner  # noqa: E402
+import drafts  # noqa: E402
 import jev  # noqa: E402
 import limit_reset as limit_reset_driver  # noqa: E402  (serve.py has its own limit_reset function)
 import note_queue  # noqa: E402
@@ -9101,7 +9102,8 @@ TIMED_STEPS = ("claude_migrate", "respawn_exited", "record_outcomes", "board_bus
                "main_ff_tick", "port_sweep_tick", "terminal_batch_tick", "e2e_full_tick", "ui_sweep_tick", "idle_claim", "sweep_parents",
                "cloud_tick", "project_notes_tick", "prune_worktrees", "prod_errors_tick", "auto_answer_tick", "digest_retry_tick",
                "actions_alert", "idle_cleanup", "stop_leftovers", "report_hogs", "auto_continue_tick", "window_tick",
-               "weekly_tick", "e2e_lock_reap", "render_reap_tick", "hot_stop_tick", "e2e_runaway_tick")  # watchdog_tick steps timed_step names when slow
+               "weekly_tick", "e2e_lock_reap", "render_reap_tick", "hot_stop_tick", "e2e_runaway_tick",
+               "draft_text_tick")  # watchdog_tick steps timed_step names when slow
 
 
 def time_steps(names=TIMED_STEPS, scope=None):
@@ -9685,6 +9687,11 @@ def watchdog_tick():
         note_tick_bg()  # job 3037: on its own thread; none while the last still runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: note taker: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        if drafts_root := drafts.project_root():
+            draft_text_bg(drafts_root)  # job 3104: on its own thread; none while the last still runs
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: draft text: {e}", file=sys.stderr, flush=True)
     try:
         weekly_tick()
     except (Exception, SystemExit) as e:
@@ -9743,6 +9750,82 @@ def note_tick_bg() -> bool:
         finally:
             NOTE_TICK_LOCK.release()
     return start_bg(NOTE_TICK_LOCK, NOTE_TICK_THREADS, "note-tick", run)
+
+
+DRAFT_TEXT_LOCK = threading.Lock()  # job 3104: held while draft_text_bg's thread runs draft_text_tick; one at a time
+DRAFT_TEXT_THREADS: list[threading.Thread] = []  # draft_text_bg's threads still alive at the last start (tests join them)
+DRAFT_RETRY_SECS = 600  # a draft whose send failed waits this long before the unsent parts are tried again
+
+
+def send_draft_text(message: str) -> None:
+    """One text to Trevor through the connector's send_me_text path (notify-to); raises when it is refused."""
+    import mcp_bridge  # here, not at the top: only a send needs it
+    mcp_bridge.t_text({"message": message})
+
+
+def write_told(path: Path, records: dict) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def draft_text_tick(root: Path, now: float, send=None) -> int:
+    """Job 3104: text Trevor each waiting Message Helper draft of the messageManager scrum folder `root` (drafts.waiting)
+    once per wording, part by part; returns how many texts went. jobs/<id>/draft-told.json keeps {file: {told}} or, part
+    way, {file: {told, partial, sent, failedAt}}. A failure prints `watchdog: draft text:` and the next draft still
+    goes; a failed send is retried from the first unsent part, DRAFT_RETRY_SECS on. The board and the file are read
+    again right before each send. Under unittest nothing is sent without `send`."""
+    if send is None and "unittest" in sys.modules:
+        return 0
+    send = send or send_draft_text
+    count = 0
+    for item in drafts.waiting(root):
+        where = f"job {drafts.number(item['job_id'])} {item['file']}"
+        try:
+            path = root / "jobs" / item["job_id"] / drafts.TOLD_FILE
+            records = drafts.read_told(path)
+            entry = records.get(item["file"]) or {}
+            if entry.get("told") == item["text"]:
+                continue
+            same = entry.get("partial") == item["text"]
+            if same and now - entry.get("failedAt", 0) < DRAFT_RETRY_SECS:
+                continue
+            start = entry.get("sent", 0) if same else 0
+            parts = drafts.message_parts(item)
+            write_told(path, records)  # an unwritable record would text him again every tick, so send nothing
+            for i in range(start, len(parts)):
+                if item not in drafts.waiting(root):  # answered or reworded since: not sent stale
+                    break
+                progress = {"told": entry.get("told"), "partial": item["text"], "sent": i}
+                try:
+                    send(parts[i])
+                except Exception as e:
+                    write_told(path, {**records, item["file"]: {**progress, "failedAt": now}})
+                    print(f"watchdog: draft text: {where}: {e}", file=sys.stderr, flush=True)
+                    break
+                count += 1
+                done = i + 1 == len(parts)
+                write_told(path, {**records, item["file"]: {"told": item["text"]} if done else {**progress, "sent": i + 1}})
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: draft text: {where}: {e}", file=sys.stderr, flush=True)
+    return count
+
+
+def draft_text_bg(root: Path) -> bool:
+    """Job 3104: run draft_text_tick on one daemon thread, as note_tick_bg does, so a slow osascript never holds the
+    watchdog. True when it started the thread; False at once while the last one runs."""
+    if not DRAFT_TEXT_LOCK.acquire(blocking=False):
+        return False
+    tick = draft_text_tick
+
+    def run():
+        try:
+            tick(root, time.time())
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: draft text: {e}", file=sys.stderr, flush=True)
+        finally:
+            DRAFT_TEXT_LOCK.release()
+    return start_bg(DRAFT_TEXT_LOCK, DRAFT_TEXT_THREADS, "draft-text", run)
 
 
 def pid_started(pid: int) -> str | None:

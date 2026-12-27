@@ -3028,6 +3028,7 @@ PROCESSES = (
     ("Held items", (), ("held.md",)),
     ("Vendor replies", ("reply_tick", "reply_tick_bg"), ("reply-hits.json",)),
     ("Note taker", ("note_tick", "note_tick_bg"), ()),
+    ("Draft texts", ("draft_text_tick", "draft_text_bg"), ("jobs/*/draft-told.json",)),
     ("Manual checks", ("cmd_manual_add",), ("manual-checks.md",)),
 )
 
