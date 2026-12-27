@@ -4144,6 +4144,14 @@ class CustomerWaitingTest(PhoneStateBase):
         self.assertEqual(body["urgency"], "later")
         self.assertNotIn("customer_waiting", body)
 
+    def test_customer_waiting_is_a_scrum_add_input_only(self):
+        self.assertEqual(mcp_bridge.TOOLS["scrum_add"][2]["customer_waiting"]["type"], "boolean")
+        self.assertNotIn("customer_waiting", json.dumps(mcp_bridge.FIXED_TOOLS))
+        fake = FakeBoard()
+        self.reply(self.add(fake, customer_waiting="true"))  # the open params carry no types: "true" is true
+        (_path, body), = self.posts(fake, "add")
+        self.assertIs(body["customer_waiting"], True)
+
     def test_start_now_carries_the_flag_and_says_mac_full(self):
         fake = FakeBoard()
         out = self.reply(self.add(fake, urgency="now", customer_waiting=True))

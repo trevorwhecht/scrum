@@ -58,6 +58,11 @@ message_helper (messageManager, uv run) write the draft and returns its exact wo
 far and retiring the old draft; message_send runs message_helper send with that text, only for words this connector
 showed, or with his "right away" or "just send". The facts and the words shown are kept in message-drafts.json beside
 projects.json. scrum_add's approved_by_trevor is {draft_id, person, channel, message}, a draft he said yes to.
+Job 3158: every act reply carries `say` (act_say), the one true sentence a voice chat may say, ending with the Pacific
+time. Printing mode (a running Timers line in the left off note, or handoff's printing flag in phone-printing.json
+beside projects.json) parks a send_me_text to do and a gmail draft or send to Trevor himself in the note's "Parked
+while printing" section; the handoff call that stops the last running timer, or clears the flag, texts them once
+(flush_parked). scrum_add's customer_waiting files the work urgent and raises the item or job already open.
 contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
 ~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
 photos_search and photos_view let a chat look at Trevor's iPhone photos, read-only, through phone_photos.py (uv run,
