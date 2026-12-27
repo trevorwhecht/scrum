@@ -11812,7 +11812,7 @@ def untimed(_name, fn, *args, **kw):
 
 
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,
-              specs_done=False, timed=None, pace_light=False):
+              specs_done=False, timed=None, pace_light=False, reads: dict | None = None):
     """Claim (stage -> spec) every waiting child that may start now, under the lock, so no child starts twice.
     While child_specs_pending(parent) (BigBoy step 2 writing the child specs, job 1275) it claims nothing and leaves
     the parent, as for a paused one; `specs_done` (step 3's `ready --specs-done`, never serve.py) first drops the mark.
@@ -11846,9 +11846,19 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     SHOP_FIRST_MAX_S; a claim keeps the stamp (job 1612: a shop claim put back to waiting never restarts the 300 s). Job 1314: a call without `shop` and not `manual`, while heavy_cap_reason(root)
     holds, leaves each heavy_job child waiting for the shop Mac (like a `shop` tag), so only light children claim here.
     `timed` (serve.py's step_timer, default untimed; job 2945) times the slow parts as cmd_ready.shop_first, .lock,
-    .machine_ok, .finish_first and, per child, .heavy_job and .slot_conflict, so a slow-step line names the slow part.
-    The backlog is read once per call and goes to heavy_job as `items` (billmeez's 1882-item backlog.md was parsed once per lane-less child)."""
+    .machine_ok, .finish_first, .child_files, .holder_files (the outside holders' reads), .spec_funcs and, per child,
+    .heavy_job and .slot_conflict, so a slow-step line names the slow part.
+    The backlog is read once per call and goes to heavy_job as `items` (billmeez's 1882-item backlog.md was parsed once per lane-less child).
+    `reads` (one dict per serve.py shop_pass, job 3355; default: this call's own) keeps each job's child_files, spec_funcs
+    and holder_files and the big_shared paths across calls, so a claim loop reads them once; the board is still read
+    fresh under the lock on every call."""
     timed = timed or untimed
+    reads = {} if reads is None else reads
+
+    def once(key, fn, *args):
+        if key not in reads:
+            reads[key] = fn(*args)
+        return reads[key]
     jobs_dir = Path(root) / "jobs"
     shop_first = not shop and shop_room(root)  # a worker has room: an `any` child goes there first
 
@@ -11907,7 +11917,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 if not cap:  # no slot under the budget: held like a machine wait, never needs-human
                     machine = allow.reason
         # a machine hold claims nothing (the claim loop is the only reader of files and funcs), so it reads no spec
-        files = {} if machine else timed("cmd_ready.child_files", lambda: {k["id"]: child_files(jobs_dir, k["id"]) for k in kids})
+        files = {} if machine else timed("cmd_ready.child_files", lambda: {k["id"]: once(("child_files", k["id"]), child_files, jobs_dir, k["id"]) for k in kids})
         busy = [k for k in kids if not idle(k) or k["id"] in live]
         # held kids run no session: when the taper leaves fewer slots than there are held kids, they yield their
         # overlap slot; busy itself is kept so the parent stays running and in_progress counts them
@@ -11929,12 +11939,13 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             slots = [k for k in slots if has_session(k)]
             outside = [j for j in outside if has_session(j)]
         specced = {j["id"] for j in outside if (jobs_dir / j["id"] / "spec.md").is_file()}
-        files.update({j["id"]: child_files(jobs_dir, j["id"]) if j["id"] in specced else holder_files(jobs_dir, j)
-                      for j in outside})
+        files.update(timed("cmd_ready.holder_files", lambda: {
+            j["id"]: once(("child_files", j["id"]), child_files, jobs_dir, j["id"]) if j["id"] in specced
+            else once(("holder_files", j["id"]), holder_files, jobs_dir, j) for j in outside}))
         outside = [j for j in outside if j["id"] in specced or files[j["id"]]]  # a no-spec holder naming no file holds nothing
         outside = [j for j in outside if not outside_repo_files(files[j["id"]], Path(root).parent)]  # another repo's job cannot clash
-        funcs = {} if machine else timed("cmd_ready.spec_funcs", lambda: {j["id"]: spec_funcs(jobs_dir, j["id"]) for j in kids + outside})  # (functions: ...) per Likely file
-        big = big_shared(root)
+        funcs = {} if machine else timed("cmd_ready.spec_funcs", lambda: {j["id"]: once(("spec_funcs", j["id"]), spec_funcs, jobs_dir, j["id"]) for j in kids + outside})  # (functions: ...) per Likely file
+        big = once("big_shared", big_shared, root)
         overlap = []  # outside holder ids that alone hold a waiting child
         room = (1 if only or shop else max(0, ram_room(floor=0))) if go and not machine else 0  # one claim = one new session
         ram_full = not room and go and not machine  # no RAM room: claim nothing, leave the parent; start_ready retries

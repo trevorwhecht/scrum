@@ -171,6 +171,67 @@ class ShopTickTest(unittest.TestCase):
         sp.assert_not_called()  # nothing moved, so no cloud-home session
         return err.getvalue()
 
+    # --- job 3355: a pass reads each job's files once, not once per refused child ---
+    def refused_pool(self):
+        """Run-all PAR with 20 children (101 to 120) on src/a.py, held by the outside job 200 (spec.md) and, on
+        src/b.py, the spec-less outside job 201: shop_tick's claim loop asks cmd_ready for every one."""
+        kids = [{"id": f"{n}-kid", "parallel": True, "likely": ["src/a.py"]} for n in range(101, 121)]
+        return self.project("mm", self.runall(*kids) + [
+            {"id": "200-specced", "stage": "cloud", "likely": ["src/a.py"]},
+            {"id": "201-bare", "stage": "cloud", "feature": "Edit `src/b.py`\n"}])
+
+    def spy_reads(self, seen):
+        """Count in `seen`, per (reader, job id), every real call of the overlap rule's file readers."""
+        def spy(name, key):
+            real = getattr(self.board, name)
+
+            def counted(*args):
+                seen[name, key(args)] += 1
+                return real(*args)
+            p = mock.patch.object(self.board, name, counted)
+            p.start()
+            self.addCleanup(p.stop)
+        spy("child_files", lambda a: a[1])
+        spy("spec_funcs", lambda a: a[1])
+        spy("holder_files", lambda a: a[1]["id"])
+        spy("big_shared", lambda a: "root")
+
+    def test_refused_pool_reads_each_jobs_files_once_per_pass(self):
+        root = self.refused_pool()
+        seen = collections.Counter()
+        self.spy_reads(seen)
+        kids = [f"{n}-kid" for n in range(101, 121)]
+        once = {("child_files", i): 1 for i in kids + ["200-specced"]}
+        once.update({("spec_funcs", i): 1 for i in kids + ["200-specced", "201-bare"]})
+        once.update({("holder_files", "201-bare"): 1, ("big_shared", "root"): 1})
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(dict(seen), once)
+        for i in kids:  # each one was still asked, and refused on the overlap
+            self.assertEqual(self.job(root, i)["overlap_hold"]["ids"], ["200-specced"])
+        (root / "jobs" / "200-specced" / "spec.md").write_text("# Spec\n## Likely files\n- `src/z.py`\n")
+        got, _, _ = self.tick()  # the next pass reads again: the holder's new files free the first child
+        self.assertEqual(got, True)
+        self.assertEqual(self.job(root, "101-kid")["stage"], "cloud")
+        self.assertEqual(seen["child_files", "200-specced"], 2)
+
+    def test_slow_claim_names_the_slow_part_of_cmd_ready(self):
+        self.refused_pool()
+
+        def slow(real, job_id):
+            def read(*args):
+                if job_id(args) in ("101-kid", "201-bare"):
+                    time.sleep(0.7)  # over slowest_call's half second for a wrapped part
+                return real(*args)
+            return read
+        for name, job_id, want in (("child_files", lambda a: a[1], "cmd_ready.child_files"),
+                                   ("holder_files", lambda a: a[1]["id"], "cmd_ready.holder_files")):
+            with mock.patch.object(self.board, name, slow(getattr(self.board, name), job_id)), \
+                    mock.patch.object(self.serve, "SLOW_STEP_S", 0.5), mock.patch.object(self.board, "log_process") as log:
+                self.tick()
+            steps = [c.kwargs["call"] for c in log.call_args_list
+                     if c.args[:2] == ("Watchdog", "slow step") and c.kwargs.get("step") == "shop_tick"]
+            self.assertEqual(steps, [want])
+
     # --- criterion 1: gates and the cap ---
     def test_dispatch_when_guard_passes(self):
         root = self.project("mm", self.runall({"id": "043-a"}))
