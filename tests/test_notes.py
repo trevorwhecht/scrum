@@ -300,10 +300,14 @@ class NotesTest(unittest.TestCase):
                      "drafts waiting on his yes and what was already sent\n")
 
     def handoff(self, **params):
-        """(is an error, text) of the connector's act action handoff."""
+        """(is an error, text) of the connector's act action handoff: the whole note for a read, else its say without
+        the time (job 3158)."""
         r = mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                             "params": {"name": "act", "arguments": {"action": "handoff", "params": params}}})["result"]
-        return r["isError"], r["content"][0]["text"]
+        if r["isError"]:
+            return True, r["content"][0]["text"]
+        out = json.loads(r["content"][0]["text"])
+        return False, out["note"] if "note" in out else re.sub(r" At [^.]* P[SD]T\.$", "", out["say"])
 
     def test_handoff_action_adds_changes_removes_and_reads(self):
         note, saved = self.mem / "voice-chat-handoff.md", (False, "Saved to the left off note.")
@@ -899,6 +903,109 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(notes.search("heron"), [])  # not searched: jobs are scrum_find's
         self.assertEqual(notes.read("~/Developer/vid/scrum/plan.txt"), "heron in a scrum folder\n")  # still read
         self.assertEqual(notes.list_dir("~/Developer/vid/scrum")["entries"], [{"name": "plan.txt", "kind": "file"}])
+
+
+OLD_SEED = ('---\nname: voice-chat-handoff\ndescription: "where the last voice chat left off: open work, timers, drafts '
+            'waiting on his yes and what was already sent"\nmetadata:\n  type: project\n---\n\n## Open\n\n## Timers\n\n'
+            '## Drafts waiting on his yes\n\n## Already sent, never send again\n')  # a note made before job 3158
+
+
+class HandoffStateBase(unittest.TestCase):
+    """A made-up home with an empty memory folder and a temp SCRUM_REGISTRY (the printing flag sits beside it)."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        h = self.root / "home"
+        self.mem = h / ".claude" / "projects" / enc(h / "Developer" / "home") / "memory"
+        (h / "Developer" / "home").mkdir(parents=True)
+        put(self.mem / "MEMORY.md", "")
+        env = mock.patch.dict(os.environ, {"HOME": str(h), "SCRUM_REGISTRY": str(self.root / "projects.json")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.note = self.mem / "voice-chat-handoff.md"
+
+    def timers(self, *lines):
+        self.note.write_text(OLD_SEED.replace("## Timers\n", "## Timers\n" + "".join(f"- {ln}\n" for ln in lines)))
+
+
+class PrintingModeTest(HandoffStateBase):
+    def test_running_timer_line_turns_printing_on(self):
+        for line in ("Person A (order 1): running since 6:08 PM 12-22", "Person A (order 1): RUNNING"):
+            self.timers(line)
+            self.assertIs(notes.printing_on(), True, line)
+
+    def test_paused_stopped_or_part_word_line_is_off(self):
+        for line in ("Person A (order 1): paused 6:08 PM 12-22", "Person A (order 1): running, paused 6:08 PM",
+                     "Person A (order 1): stopped, was running", "Person A (order 1): overrunning the dryer"):
+            self.timers(line)
+            self.assertIs(notes.printing_on(), False, line)
+
+    def test_running_line_outside_timers_is_off(self):
+        self.note.write_text(OLD_SEED.replace("## Open\n", "## Open\n- dryer running\n"))
+        self.assertIs(notes.printing_on(), False)
+
+    def test_flag_on_and_cleared(self):
+        self.timers()
+        self.assertIs(notes.printing_on(), False)
+        notes.printing_flag(True)
+        self.assertIs(notes.printing_flag(), True)
+        self.assertIs(notes.printing_on(), True)
+        notes.printing_flag(False)
+        self.assertIs(notes.printing_flag(), False)
+        self.assertIs(notes.printing_on(), False)
+
+    def test_empty_or_missing_note_is_off_and_not_made(self):
+        self.assertIs(notes.printing_on(), False)
+        self.assertFalse(self.note.exists())  # reading the mode never seeds the note
+        self.note.write_text("")
+        self.assertIs(notes.printing_on(), False)
+
+
+class ParkedSectionTest(HandoffStateBase):
+    def test_parked_section_heading(self):
+        self.assertEqual(notes.HANDOFF_SECTIONS["parked"], "Parked while printing")
+
+    def test_old_note_gets_heading_on_first_park_and_keeps_the_others(self):
+        self.note.write_text(OLD_SEED)
+        self.assertNotIn("## Parked while printing", self.note.read_text())
+        notes.park("Email Person A (order 1) the proof")
+        self.assertEqual(self.note.read_text(),
+                         OLD_SEED + "\n## Parked while printing\n- Email Person A (order 1) the proof\n")
+        self.assertEqual(notes.parked_items(), ["Email Person A (order 1) the proof"])
+
+    def test_same_item_parked_twice_is_stored_once(self):
+        self.note.write_text(OLD_SEED)
+        for _ in range(2):
+            notes.park("Call Person B (order 2) back")
+        self.assertEqual(self.note.read_text().count("Call Person B (order 2) back"), 1)
+
+    def test_long_parked_line_is_cut_at_a_word(self):
+        self.note.write_text(OLD_SEED)
+        words = "Ask Person A (order 1) about the " + "blue " * 60 + "proof"
+        item = notes.park(words)
+        self.assertLessEqual(len(item), notes.HANDOFF_LINE_MAX)
+        self.assertTrue(item.endswith("blue\u2026"), item)
+        self.assertEqual(notes.parked_items(), [item])
+
+    def test_password_like_parked_item_is_refused(self):
+        self.note.write_text(OLD_SEED)
+        with self.assertRaisesRegex(mcp_bridge.ToolError, "password or key"):
+            notes.park("log in with door password: tiger22")
+        self.assertEqual(self.note.read_text(), OLD_SEED)
+
+    def test_opening_text_unchanged_by_parked_items(self):
+        self.note.write_text(OLD_SEED.replace("## Open\n", "## Open\n- Person A (order 1) proof\n"))
+        with mock.patch.object(mcp_bridge, "waiting_line", return_value=""), \
+                mock.patch.object(mcp_bridge, "orders_block", return_value="Open orders: none"):
+            before = mcp_bridge.opening_text()
+            for n in range(5):
+                notes.park(f"Parked item {n} for Person C (order 3) " + "x" * 120)
+            after = mcp_bridge.opening_text()
+        self.assertEqual(after, before)
+        head = after[:mcp_bridge.OPENING_KEEP].split("\n\nKnow this already.")[0]
+        self.assertTrue(head.endswith("Open: Person A (order 1) proof\nWhole note: act action handoff."), head[-300:])
+        self.assertNotIn("Parked item", after)
 
 
 if __name__ == "__main__":

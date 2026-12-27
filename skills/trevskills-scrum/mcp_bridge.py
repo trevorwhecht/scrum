@@ -58,6 +58,11 @@ message_helper (messageManager, uv run) write the draft and returns its exact wo
 far and retiring the old draft; message_send runs message_helper send with that text, only for words this connector
 showed, or with his "right away" or "just send". The facts and the words shown are kept in message-drafts.json beside
 projects.json. scrum_add's approved_by_trevor is {draft_id, person, channel, message}, a draft he said yes to.
+Job 3158: every act reply carries `say` (act_say), the one true sentence a voice chat may say, ending with the Pacific
+time. Printing mode (a running Timers line in the left off note, or handoff's printing flag in phone-printing.json
+beside projects.json) parks a send_me_text to do and a gmail draft or send to Trevor himself in the note's "Parked
+while printing" section; the handoff call that stops the last running timer, or clears the flag, texts them once
+(flush_parked). scrum_add's customer_waiting files the work urgent and raises the item or job already open.
 contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
 ~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
 photos_search and photos_view let a chat look at Trevor's iPhone photos, read-only, through phone_photos.py (uv run,
@@ -219,7 +224,8 @@ def has_mac(job):
 
 
 def is_running(job):
-    if job.get("stage") not in RUNNING_STAGES or job.get("paused") or job.get("stalled") or job.get("queued_launch"):
+    if (job.get("stage") not in RUNNING_STAGES or job.get("paused") or job.get("stalled") or job.get("queued_launch")
+            or job.get("play_queued")):  # job 3158: a queued or held start is not running
         return False
     reset = job.get("limitResetAt")
     return not (isinstance(reset, (int, float)) and not isinstance(reset, bool) and reset > time.time())
@@ -407,6 +413,8 @@ def t_backlog_edit(a):
 
 
 NOT_STARTED = "queued, not started"  # serve.py's held text for a queued start with no gate noted
+LOAD_HEADS = ("cpu", "ram", "vm_pressure", "swap", "heavy_cap")  # job 3158: serve.py gate heads of a full Mac
+MAC_FULL = "Waiting, the Mac is full."
 ON_BACKLOG = "On the backlog, not started."
 
 
@@ -427,7 +435,11 @@ def added_summary(reply, urgency):
         item = {"id": reply.get("id"), "text": reply.get("feature")}
         if "held" in reply:
             out["held"] = held = str(reply["held"])
-            out["say"] = "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
+            heads = reply.get("heads") if isinstance(reply.get("heads"), list) else []
+            if any(isinstance(h, str) and h.startswith(LOAD_HEADS) for h in heads):  # job 3158: a load gate holds it
+                out["say"] = MAC_FULL
+            else:
+                out["say"] = "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
         else:
             out["started"], out["say"] = True, "Started."
         if "note" in reply:  # job 3106: only this Mac can run it
@@ -576,7 +588,7 @@ def backlog_position(project, item_id):
     return mine, first
 
 
-def merge_note(a, urgency, approval, kind):
+def merge_note(a, urgency, approval, kind, customer=False):
     """Job 3084/3126: add a note edit to the project's open note item, or None when there is none. Urgency still counts:
     later only edits it, next also moves it to the top, now starts a job from the merged text and removes the old line
     (the add runs first, so a refused start (cooldown) leaves the old item and its text as they were)."""
@@ -587,6 +599,7 @@ def merge_note(a, urgency, approval, kind):
     out = {"added": True, "id": open_note["id"], "merged": MERGED, "routed": "docs-only scrum job"}
     if urgency == "now":
         reply = ok_or_raise(*call_dashboard("POST", path, {"op": "add", "text": merged, "urgency": "now",
+                                                          **({"customer_waiting": True} if customer else {}),
                                                           **({"approved_by_trevor": approval} if approval is not None else {})}))
         out = {**added_summary(reply, "now"), "routed": "docs-only scrum job"}
         out["merged"] = ("into the open note job, started now" if out.get("started")
@@ -599,6 +612,11 @@ def merge_note(a, urgency, approval, kind):
             out["note"] = "the older queued note line is still on the backlog; delete it"
         return out
     ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": open_note["id"], "text": merged}))
+    if customer:  # job 3158: the note item is raised to critical at the top (raise_item moves it too)
+        out["say"] = raise_item(a.get("project"), open_note["id"])
+        if out["say"] == RAISED:
+            out["merged"] = "into the open note job, first on the backlog as critical, not started yet"
+        return out
     if urgency == "next":
         idx, first = backlog_position(a.get("project"), open_note["id"])
         if idx is not None and idx != first:
@@ -702,10 +720,62 @@ def refuse_add(dupes, job_id, extra=None):
             "reason": "tell Trevor, and pass force=true only if he says it is different", "matches": dupes}
 
 
+RAISED = "It is first on the backlog, marked critical."  # job 3158
+
+
+def raise_job(project, job):
+    """Job 3158: flag an open job a customer waits on (serve.py's customer-waiting action, which held_order ranks
+    first); the sentence for the reply."""
+    reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(project)}/jobs/{quote(str(job['id']), safe='')}/customer-waiting", {}))
+    if isinstance(reply, dict) and reply.get("gone"):
+        return "That work is gone, so nothing was raised."
+    return f"Job {job['id']} is already running." if is_running(job) else f"Job {job['id']} goes first when the Mac has room."
+
+
+def raise_item(project, item_id):
+    """Job 3158: raise an unstarted backlog item to critical ({p:5}, op priority) and move it to the top; an item that
+    has since started raises its job, one deleted says so. Never raises a ToolError: the reply still answers."""
+    path = f"/api/p/{p(project)}/backlog"
+    try:
+        try:
+            ok_or_raise(*call_dashboard("POST", path, {"op": "priority", "id": item_id, "priority": 5}))
+            idx, first = backlog_position(project, item_id)
+            if idx is None:
+                raise ToolError("it left the open list")
+            if idx != first:
+                ok_or_raise(*call_dashboard("POST", path, {"op": "move", "index": idx, "to": first}))
+            return RAISED
+        except ToolError:
+            job = job_after(project, item_id)  # started meanwhile, or gone
+            return raise_job(project, job) if job else "That work is gone, so nothing was raised."
+    except ToolError as e:
+        return f"It could not be raised ({e})."
+
+
+def customer_raise(project, ref):
+    """Job 3158: raise the open work a recorded id stands for: an unstarted backlog item, else its job or the job."""
+    try:
+        if unstarted_item(project, ref):
+            return raise_item(project, ref)
+        job = job_after(project, ref)
+        return raise_job(project, job) if job else "That work is gone, so nothing was raised."
+    except ToolError as e:
+        return f"It could not be raised ({e})."
+
+
+def with_raise(out, said):
+    """The reply `out` with the raise's sentence after its own say."""
+    return {**out, "say": f"{out.get('say', '')} {said}".strip()}
+
+
 def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks it
     if not (a.get("text") or "").strip():
         raise ToolError("text is required")
     project, replaces = a.get("project"), a.get("replaces")
+    customer = a.get("customer_waiting")
+    if customer is not None and not isinstance(customer, bool):
+        raise ToolError("customer_waiting must be true or false; nothing was filed")
+    customer = customer is True
     if replaces is not None and (isinstance(replaces, bool) or not isinstance(replaces, (str, int)) or not str(replaces).strip()):
         raise ToolError("replaces must be a job id")
     send = False  # job 3134: a send-only text is a Message Helper task, not a scrum job with nothing to build
@@ -722,6 +792,8 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
     urgency = a.get("urgency") or ("now" if lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
     if urgency not in ("now", "next", "later"):
         raise ToolError("urgency must be now, next or later")
+    if customer and urgency == "later":  # job 3158: a waiting customer files it urgent, at the top
+        urgency = "next"
     approval = a.get("approved_by_trevor")  # job 2983: serve.py keeps it in jobs/<id>/approval.json for the send step
     if approval is not None:
         import board  # beside this file
@@ -742,15 +814,20 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
         file = note_file(a["text"]) if routed else None
         words_now, day = frozenset(words(a["text"])), pacific_day(_now())
         if not a.get("force") and replaces is None:
+            repeat = None
             with recent_adds() as recent:
                 for e in sorted(recent.get(project, []), key=lambda e: -e["t"]):
                     if sorted(words_now) == e.get("words") and _now() - e["t"] <= RECENT_WINDOW:
                         when = pacific(datetime.fromtimestamp(e["t"], ZoneInfo("UTC")).isoformat())
-                        return {"added": False, "say": f"That was already filed at {when}{' as ' + str(e['id']) if e.get('id') else ''}; nothing new was added."}
+                        repeat = e, {"added": False, "say": f"That was already filed at {when}{' as ' + str(e['id']) if e.get('id') else ''}; nothing new was added."}
+                        break
                 same = next((e for e in sorted(recent.get(project, []), key=lambda e: -e["t"])
                              if file and e.get("file") == file and e.get("day") == day), None)
+            if repeat:  # job 3158: nothing new, but the work already filed is raised for the waiting customer
+                return with_raise(repeat[1], customer_raise(project, repeat[0]["id"])) if customer and repeat[0].get("id") else repeat[1]
             if same and not unstarted_item(project, same["id"]) and (job := job_after(project, same["id"])):
-                return refuse_add([{"project": project, "kind": "job", **brief(job)}], job["id"])  # one file, one day, one job
+                out = refuse_add([{"project": project, "kind": "job", **brief(job)}], job["id"])  # one file, one day, one job
+                return with_raise(out, raise_job(project, job)) if customer else out
         if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
             job = next((d for d in dupes if d["kind"] == "job"), None) or next((d for d in dupes if d.get("job")), None)
             item = next((d for d in dupes if d["kind"] == "backlog" and d.get("id") and not d.get("job")), None)
@@ -765,13 +842,15 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                 out = {"added": True, "id": item["id"], "merged": "into the open backlog item, not started yet",
                        "say": f"Added to backlog item {item['id']}, which has not started."}
                 self_record(project, words_now, out["id"], file, day)
-                return out
-            return refuse_add(dupes, (job["id"] if job["kind"] == "job" else job["job"]) if job else (item or {}).get("id"))
+                return with_raise(out, raise_item(project, item["id"])) if customer else out
+            ref = (job["id"] if job["kind"] == "job" else job["job"]) if job else (item or {}).get("id")
+            out = refuse_add(dupes, ref)
+            return with_raise(out, customer_raise(project, ref)) if customer and ref else out
         if routed:
             text = f"{kind}{KNOWLEDGE_SAVE} {a['text']}{PHONE_TAG}"
         else:
             text = f"Lane: task. {marker}{a['text']}{PHONE_TAG}" if lane == "lilguy" else f"{kind}{a['text']}{' OWA now.' if owa_now else ''}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
-        if routed and replaces is None and (merged := merge_note(a, urgency, approval, kind)):  # job 3084: one note job per project until it starts; a replace is its own item
+        if routed and replaces is None and (merged := merge_note(a, urgency, approval, kind, customer)):  # job 3084: one note job per project until it starts; a replace is its own item
             if merged.get("id"):
                 self_record(project, words_now, merged["id"], file, day)
             return merged
@@ -782,12 +861,15 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             into = target[0]
         reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(path_project)}/backlog",
                                             {"op": "add", "text": text, "urgency": urgency,
+                                             **({"customer_waiting": True} if customer else {}),
                                              **({"approved_by_trevor": approval} if approval is not None else {}),
                                              **({"replaces": old or str(replaces).strip()} if replaces is not None else {})}))
         out = added_summary(reply, urgency)
         if isinstance(out, dict):
             if into:
                 out["say"] = f"{ON_BACKLOG.rstrip('.')} on the {into} list. " + OWA_BOUNCE.format(name=into)
+            elif customer and out.get("say") == ON_BACKLOG:
+                out["say"] = f"{ON_BACKLOG} {RAISED}"
             self_record(project, words_now, out.get("id"), file, day)
     if routed and isinstance(out, dict):
         return {**out, "routed": "docs-only scrum job"}
@@ -1029,7 +1111,62 @@ def t_memory_save(a):
 
 
 def t_handoff(a):
-    return notes_mod().handoff(a.get("section"), a.get("op"), a.get("line"), a.get("new"))
+    """The left off note (notes.handoff), plus job 3158's printing flag and parked items: every input is checked before
+    anything is saved. When this call stops the last running timer (a change or remove of a running Timers line) or
+    says printing: false (even when the flag was already off), flush_parked sends what was parked, once printing is
+    off."""
+    n = notes_mod()
+    printing, parked = a.get("printing"), a.get("parked")
+    if printing is not None and not isinstance(printing, bool):
+        raise ToolError("printing is true or false; nothing was saved")
+    if parked is not None and not isinstance(parked, str):
+        raise ToolError("parked is the thing to hold until he stops printing; nothing was saved")
+    item = n.park_line(parked) if parked is not None else None
+    edit = any(a.get(k) not in (None, "") for k in ("section", "op", "line", "new"))
+    if not edit and printing is None and parked is None:
+        return {"note": n.handoff(), "say": "Here is the whole left off note."}
+    said, stopped = [], False
+    if edit:
+        said.append(n.handoff(a.get("section"), a.get("op"), a.get("line"), a.get("new")))
+        stopped = a.get("section") == "timers" and a.get("op") in ("change", "remove") and n.timer_running(a.get("line"))
+    if printing is not None:
+        stopped |= printing is False  # also a repeat after a failed send; parked_flush rechecks timers under the lock
+        n.printing_flag(printing)
+        said.append("Printing mode is on." if printing else "The printing flag is off.")
+    if item is not None:
+        n.handoff("parked", "add", item)
+        said.append(f"Parked until you stop printing: {item.rstrip('.')}.")
+    if stopped:
+        said.append(flush_parked())
+    return " ".join(x for x in said if x)
+
+
+PARKED_HEAD = "Parked while you printed:"
+
+
+def flush_parked():
+    """Job 3158: send every parked item to Trevor as one text through t_text and clear them, once printing is off
+    (notes.parked_flush holds the note's lock over the read, the send and the clear, so two calls send once). Items
+    past TEXT_MAX wait for the next flush. Returns the sentence for the reply, "" when nothing was sent."""
+    left = []
+
+    def send(items):
+        kept = []
+        for item in items:
+            if len("\n- ".join([PARKED_HEAD, *kept, item])) > TEXT_MAX - 2 and kept:  # t_text adds its 2-character mark
+                break
+            kept.append(item)
+        left.append(len(items) - len(kept))
+        t_text({"message": "\n- ".join([PARKED_HEAD, *kept])})
+        return kept
+    try:
+        sent = notes_mod().parked_flush(send)
+    except ToolError as e:
+        return f"The parked items were not sent ({e}); they stay parked."
+    if not sent:
+        return ""
+    more = f" {left[0]} more stay parked for the next stop." if left and left[0] else ""
+    return f"Sent you the {len(sent)} parked item{'' if len(sent) == 1 else 's'} in one text.{more}"
 
 
 def t_take_note(a):
@@ -1127,6 +1264,52 @@ def draft_notice() -> str:
     except (Exception, SystemExit) as e:
         print(f"drafts: can't read the waiting drafts: {e}", file=sys.stderr, flush=True)
         return ""
+
+
+SELF_NAMES = {"me", "myself", "self", "trevor", "trevor hecht"}  # job 3158: who a message to Trevor himself names
+# Job 3158: a text that asks him to do, buy, call, check or print something (that verb first, not followed by a word
+# that makes it a report: "Print done", "Call from"), or a "remind me"; a status report or a result is no to do, and
+# a doubt is sent.
+TODO_START = re.compile(r"^(?:please\s+)?(?:do|buy|call|check|print|reorder|pick up|pay|book|schedule|follow up|remember to)"
+                        r"\b(?!\s+(?:done|finished|is|was|are|were|ready|from|failed|complete|completed|went|came|job)\b)", re.I)
+TODO_ANY = re.compile(r"\bremind me\b|\bdon'?t forget\b", re.I)
+
+
+def printing_mode():
+    """Job 3158: True while Trevor prints: a running Timers line in the left off note, or the printing flag."""
+    return notes_mod().printing_on()
+
+
+def right_away(words):
+    """True when his words ask for the send now, as message_send reads send_right_away (SEND_AT_ONCE)."""
+    return any(p in str(words or "").lower() for p in SEND_AT_ONCE)
+
+
+def is_todo(msg):
+    bare = msg.lstrip("".join(BOT_MARKERS) + " ")
+    return bool(TODO_START.match(bare) or TODO_ANY.search(bare))
+
+
+def to_self(*names):
+    """True when any of the names or addresses is Trevor himself: one of SELF_NAMES, or his notify_to number or Apple ID."""
+    own = notify_to().strip().lower()
+    return any(isinstance(n, str) and n.strip() and (n.strip().lower() in SELF_NAMES or n.strip().lower() == own)
+               for n in names)
+
+
+def park_reply(point, what, **extra):
+    """Job 3158: park `point` in the left off note while he prints, and the reply saying so."""
+    item = notes_mod().park(point)
+    return {**extra, "parked": True, "item": item, "say": f"{what}, parked until you stop printing: {item.rstrip('.')}."}
+
+
+def t_send_me_text(a):
+    """The send_me_text action: t_text, except that while he prints a to do is parked (job 3158), unless his
+    send_right_away words ask for it now. serve.py's and session_send's own texts go through t_text and are never parked."""
+    msg = (a.get("message") or "").strip()
+    if msg and is_todo(msg) and not right_away(a.get("send_right_away")) and printing_mode():
+        return park_reply(msg, "Not sent", sent=False)
+    return t_text(a)
 
 
 def t_text(a):
@@ -1672,11 +1855,15 @@ def t_message_draft(a):
         if subject or to or body:
             if channel != "gmail" or not subject or not (about or body):
                 raise ToolError("a new email needs query, channel gmail, subject, and body (his own words) or about")
+            if to_self(_message_query(a), to) and printing_mode():  # job 3158: an email to himself waits
+                return park_reply(f"Email to you: {subject}: {body or about}", "Not drafted", drafted=False)
             out, entry = _new_draft(_message_query(a), channel, [about] if about else [],
                                     {"subject": subject, "to": to, "body": body})
             return _shown(out["id"], out, **entry)
         if channel not in MESSAGE_CHANNELS or not about:
             raise ToolError("a new draft needs query, channel (text, instagram or gmail) and about")
+        if channel == "gmail" and to_self(_message_query(a)) and printing_mode():  # job 3158
+            return park_reply(f"Email to you: {about}", "Not drafted", drafted=False)
         out, entry = _new_draft(_message_query(a), channel, [about])
         return _shown(out["id"], out, **entry)
     if a.get("query") or channel or subject or to or body:
@@ -1697,6 +1884,8 @@ def t_message_draft(a):
     if not was.get("about"):
         raise ToolError("the connector does not know the facts behind that draft; draft it again with all the facts "
                         "(message_draft with query, channel and about)")
+    if was.get("channel") == "gmail" and to_self(record.get("person"), record.get("to")) and printing_mode():  # job 3158
+        return park_reply(f"Email to you: {about}", "Not drafted", drafted=False)
     new_email = was.get("new_email")
     if new_email and new_email.get("body"):
         raise ToolError("that email holds his own words, so it is not redrafted from facts; draft it again with the new body")
@@ -1711,6 +1900,9 @@ def t_message_send(a):
     record, why = board.draft_check(draft_id, person, channel, message)
     if record is None:
         raise ToolError(f"not sent: {why}. message_draft with that draft_id shows its words")
+    if record.get("channel") == "gmail" and to_self(record.get("person"), record.get("to")) and printing_mode():  # job 3158
+        point = f"{record['subject']}: {record['text']}" if record.get("subject") else record["text"]
+        return park_reply(f"Email to you: {point}", "Not sent", sent=False, draft_id=draft_id)
     words = str(a.get("send_right_away") or "")
     if any(p in words.lower() for p in SEND_AT_ONCE):
         print(f"message_send {draft_id} with no read back, he said: {words!r}", file=sys.stderr, flush=True)
@@ -1896,6 +2088,9 @@ TOOLS = {
                                "description": "Leave out: the picked lane sets it (now for a task, later otherwise)"},
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"], "description": "Never pass it: ignored"},
                    "force": {"type": "boolean"},
+                   "customer_waiting": {"type": "boolean", "description": "true when he says a customer is waiting on "
+                                        "it: filed urgent (first on the backlog as critical; a job started now goes "
+                                        "first once the Mac has room), and work already open is raised the same way"},
                    "for_later": {"type": "boolean", "description": "A task that preps now (drafts, "
                                  "research), sends nothing, and waits for Trevor's approval on the dashboard"},
                    "replaces": {"type": "string", "description": "A job id on this project (or its leading number) "
@@ -2031,21 +2226,31 @@ TOOLS = {
                   {"text": {"type": "string", "description": "The note, in Trevor's words"},
                    "save": {"type": "boolean", "description": "true files everything queued now"}}, [], RW),
     "handoff": (t_handoff, "The left off note every new chat opens with. With no inputs it returns the whole note. Keep it "
-                "current after every change: section, op and line edit one line (add puts it first; change also takes new).",
-                {"section": {"type": "string", "enum": ["open", "timers", "drafts", "sent"],
-                             "description": "sent is what already went out and must never be sent again"},
+                "current after every change: section, op and line edit one line (add puts it first; change also takes new). "
+                "printing true when he says he is printing (false when he stops) holds to dos and emails to him in the "
+                "parked section; stopping the last running timer, or printing false, texts him what was parked.",
+                {"section": {"type": "string", "enum": ["open", "timers", "drafts", "sent", "parked"],
+                             "description": "sent is what already went out and must never be sent again; parked is "
+                                            "what waits until he stops printing"},
                  "op": {"type": "string", "enum": ["add", "change", "remove"]},
                  "line": {"type": "string", "description": "The line, at most 200 characters; for change and remove, "
                                                           "exactly as the note has it"},
-                 "new": {"type": "string", "description": "change: the line it becomes"}}, [], RW),
+                 "new": {"type": "string", "description": "change: the line it becomes"},
+                 "printing": {"type": "boolean", "description": "true when he says he is printing, false when he "
+                                                                "stops; while printing, to dos and emails to him wait"},
+                 "parked": {"type": "string", "description": "One thing to hold until he stops printing"}}, [], RW),
     "mistake": (t_mistake, "Log one thing you got wrong, right after you say so. It adds one line to a log Scrum reads and "
                 "files no job, so never call scrum_add for it.",
                 {"words": {"type": "string", "description": "What Trevor said about it, in his words, at most 500 characters"},
                  "happened": {"type": "string", "description": "What went wrong, at most 500 characters"}},
                 ["words", "happened"], RW),
-    "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
-                     "to be texted something, such as a handoff to open on his Mac.",
-                     {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"}}, ["message"], RW),
+    "send_me_text": (t_send_me_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
+                     "to be texted something, such as a handoff to open on his Mac. While he prints, a to do waits in "
+                     "the left off note (the reply says so) unless send_right_away holds his words asking for it now.",
+                     {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"},
+                      "send_right_away": {"type": "string", "description": "His words, only when he said to send a to "
+                                                                          "do now while he prints, e.g. just send it"}},
+                     ["message"], RW),
     "sonos_rooms": (t_sonos_rooms, "List Trevor's Sonos rooms with play state, volume and group.", {}, [], RO),
     "sonos_play": (t_sonos_play, "Play a Sonos favorite, Sonos playlist or radio station by name in a room. Names "
                    "match case-insensitively; a wrong or ambiguous name returns the choices. Shuffle applies only to "
@@ -2278,6 +2483,42 @@ def inflight_count() -> int:
         return _INFLIGHT
 
 
+# Job 3158: the word an act reply's say starts with when the action's reply has no sentence of its own; any other act
+# action is Done.
+ACT_VERBS = {"scrum_add": "Queued", "scrum_run_next": "Queued", "take_note": "Queued", "send_me_text": "Sent",
+             "message_send": "Sent", "sessions_send": "Sent"}
+
+
+def say_time():
+    """The call's time as pacific() gives it."""
+    return pacific(datetime.fromtimestamp(_now(), ZoneInfo("UTC")).isoformat())
+
+
+def act_say(action, reply):
+    """Job 3158: an act action's reply with `say`, the one true sentence a voice chat may say, ending with the Pacific
+    time. A dict (or a JSON object as text) keeps its own say, else gets ACT_VERBS' word; a plain text reply becomes
+    {"say": its first line as a sentence} (and "reply": the whole text as it was, unless the say is it word for word);
+    anything else is {"say", "result"}."""
+    at = f" At {say_time()}."
+
+    def sentence(text):
+        text = " ".join(str(text).split())
+        return text if text.endswith((".", "!", "?")) else text + "."
+    if isinstance(reply, str):
+        try:
+            parsed = json.loads(reply)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            first = next((ln for ln in reply.splitlines() if ln.strip()), "") or f"{ACT_VERBS.get(action, 'Done')}."
+            return {"say": sentence(first) + at, **({"reply": reply} if reply != sentence(first) else {})}
+        reply = parsed
+    if isinstance(reply, dict):
+        own = reply.get("say") if isinstance(reply.get("say"), str) and reply["say"].strip() else None
+        return {**reply, "say": sentence(own or ACT_VERBS.get(action, "Done")) + at}
+    return {"say": f"{ACT_VERBS.get(action, 'Done')}.{at}", "result": reply}
+
+
 def _call_tool(name, args):
     global _INFLIGHT
     if name in TOOL_GROUPS:
@@ -2317,6 +2558,8 @@ def _call_tool(name, args):
     finally:
         with _INFLIGHT_LOCK:
             _INFLIGHT -= 1
+    if group_of(name) == "act" and not isinstance(result, Blocks):
+        result = act_say(name, result)
     if isinstance(result, Blocks):
         content = list(result)
     else:

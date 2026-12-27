@@ -177,7 +177,10 @@ class SendCase(unittest.TestCase):
     def call(self, name, **args):
         r = mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                             "params": {"name": "act", "arguments": {"action": name, "params": args}}})["result"]
-        return r["isError"], r["content"][0]["text"]
+        if r["isError"]:
+            return True, r["content"][0]["text"]
+        out = json.loads(r["content"][0]["text"])  # job 3158: an act reply is {say, reply}; this is the handler's text
+        return False, out["reply"] if "reply" in out else out["say"].rsplit(" At ", 1)[0]
 
     def send(self, session, message="make it brighter"):
         return self.call("sessions_send", session=session, message=message)

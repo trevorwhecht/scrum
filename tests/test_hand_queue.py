@@ -104,6 +104,15 @@ class HandQueueTickTest(Base):
         self.assertEqual(self.spawned(spawn), [("b", "001-early", "start"), ("a", "001-late", "start")])
         self.assertFalse(spawn.call_args.kwargs["manual"], "a chat's start is gated as before")
 
+    def test_customer_waiting_hand_start_first(self):
+        """Job 3158: a hand start a customer waits on goes before an older hand start in another project."""
+        self.put(self.a, start("001-early", "2026-11-24T22:45:00+00:00", started_by="hand"))
+        self.put(self.b, start("001-cust", "2026-11-24T22:50:00+00:00", play_queued_manual=True, customer_waiting=True))
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn:
+            serve.RESUME_ROOM = 1
+            serve.hand_queue_tick()
+        self.assertEqual(self.spawned(spawn), [("b", "001-cust", "start")])
+
     def test_held_hand_start_keeps_claims_off(self):
         now = datetime.now(timezone.utc)  # job 1938: a wait under serve.WAIT_CLAIM_SECS keeps claims off
         self.put(self.a, start("001-held", (now - timedelta(minutes=10)).isoformat(timespec="seconds"), started_by="hand"))
