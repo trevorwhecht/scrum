@@ -8512,13 +8512,15 @@ def pin_main_only(root, job_id: str) -> None:
             job["runs_on"] = "main"
 
 
-def main_only_reason(root, job_id: str) -> str | None:
+def main_only_reason(root, job_id: str, jobs: list | None = None) -> str | None:
     """Why only this Mac can run the job (job 3106), by the checks shop dispatch applies, else None: a project the shop
     does not take (shop_project_excluded), a job shop_excluded refuses for good (shop_never), a `Runs on: main` tag, an
     edit kind. A job tagged main whose text names a main_only_terms() term gives that term as the why. Never asks Jev
     and never writes, so it is safe on a board build; an untagged job reads None even when it names a term, as dispatch
-    asks Jev, which may send it to the shop (pin_main_only tags an urgent add first)."""
-    jobs = read_board(root)["jobs"]
+    asks Jev, which may send it to the shop (pin_main_only tags an urgent add first). `jobs` is the board's job list a
+    caller already read (board_with_activity, job 3350: one board read per build, not one per urgent queued job)."""
+    if jobs is None:
+        jobs = read_board(root)["jobs"]
     job = find({"jobs": jobs}, check_id(job_id))
     path = Path(root) / "jobs" / job_id / "feature.md"
     feature = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""

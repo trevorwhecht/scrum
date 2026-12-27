@@ -130,6 +130,9 @@ class ServeTest(unittest.TestCase):
         ttl = mock.patch.object(self.serve, "MACHINE_TTL", 0)  # each /api/machine here reads its own env
         ttl.start()
         self.addCleanup(ttl.stop)
+        ttl = mock.patch.object(self.serve, "MACHINE_USAGE_TTL", 0)  # job 3350: each /api/machine here reads its own usage.json
+        ttl.start()
+        self.addCleanup(ttl.stop)
         ttl = mock.patch.object(self.serve, "BOARD_ACTIVITY_TTL", 0)  # each board.json GET here computes live fields
         ttl.start()
         self.addCleanup(ttl.stop)
@@ -3589,6 +3592,53 @@ class ServeTest(unittest.TestCase):
         pace, hours = account.pop("pace_pct"), account.pop("hours_left")
         self.assertAlmostEqual(pace, 57.14, delta=0.1)
         self.assertAlmostEqual(hours, 72.0, delta=0.1)
+
+    def test_cached_machine_usage_reads_in_background(self):
+        """Job 3350: the first call reads inline, a stale one returns the last value at once and starts one refresh,
+        and a free reset change clears it so the next read is fresh."""
+        s = self.serve
+        s.MACHINE_USAGE.update(at=None, busy=False, value=None)
+        self.addCleanup(s.MACHINE_USAGE.update, at=None, busy=False, value=None)
+        ttl = mock.patch.object(s, "MACHINE_USAGE_TTL", 15)
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        release, started = threading.Event(), threading.Event()
+        reads = []
+
+        def usage(now, timed=None):
+            reads.append(len(reads))
+            if len(reads) > 1:
+                started.set()
+                release.wait(60)
+            return {"read": len(reads)}
+
+        with mock.patch.object(s, "machine_usage", side_effect=usage):
+            self.assertEqual(s.cached_machine_usage(1.0), {"read": 1}, "first call reads inline")
+            self.assertEqual(s.cached_machine_usage(1.0), {"read": 1}, "within the limit: no read")
+            self.assertEqual(len(reads), 1)
+            s.MACHINE_USAGE["at"] -= 16
+            t0 = time.monotonic()
+            self.assertEqual(s.cached_machine_usage(1.0), {"read": 1}, "stale: the last value, no wait")
+            self.assertTrue(started.wait(30))
+            self.assertEqual(s.cached_machine_usage(1.0), {"read": 1}, "a second request is not delayed")
+            self.assertLess(time.monotonic() - t0, 20)
+            self.assertEqual(len(reads), 2, "only one refresh runs at a time")
+            release.set()
+            self.assertEqual(self.wait_until(lambda: s.cached_machine_usage(1.0), lambda v: v == {"read": 2}), {"read": 2})
+
+    def test_free_reset_change_clears_cached_machine_usage(self):
+        s = self.serve
+        s.MACHINE_USAGE.update(at=time.monotonic(), busy=False, value={"old": 1})
+        self.addCleanup(s.MACHINE_USAGE.update, at=None, busy=False, value=None)
+        ttl = mock.patch.object(s, "MACHINE_USAGE_TTL", 15)
+        ttl.start()
+        self.addCleanup(ttl.stop)
+        name = s.board.accounts()[0].name
+        with mock.patch.object(s.board, "free_resets_path", return_value=Path(self.tmp.name) / "free-resets.json"), \
+                mock.patch.object(s, "machine_usage", return_value={"new": 2}):
+            self.assertEqual(s.cached_machine_usage(1.0), {"old": 1})
+            self.assertEqual(s.set_free_reset(name, None)[0], 200)
+            self.assertEqual(s.cached_machine_usage(1.0), {"new": 2}, "read again at once after the change")
 
     def test_api_machine_usage(self):
         usage = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "usage.json"

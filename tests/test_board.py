@@ -10373,6 +10373,15 @@ class QuickJobTest(unittest.TestCase):
         (folder / "feature.md").write_text("Do it\n" + (f"Lane: {lane}\n" if lane else ""))
         return {"id": job_id, **extra}
 
+    def test_main_only_reason_given_jobs_never_reads_board(self):
+        """Job 3350: a caller that already read the board passes its jobs list; no second read_board."""
+        self.write_board(self.job("040-j", urgent=True), "Fix it\nRuns on: main")
+        jobs = board.read_board(self.root)["jobs"]
+        with mock.patch.object(board, "read_board", side_effect=AssertionError("reread the board")) as rb:
+            self.assertEqual(board.main_only_reason(self.root, "040-j", jobs), "it is marked Runs on: main")
+        self.assertEqual(rb.call_count, 0)
+        self.assertEqual(board.main_only_reason(self.root, "040-j"), "it is marked Runs on: main", "no list: reads it as before")
+
     def test_main_only_reason(self):
         """Job 3106: why only this Mac can run a job, by shop dispatch's own checks and with no model call."""
         base = self.root.parent.parent
