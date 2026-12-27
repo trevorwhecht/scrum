@@ -12303,6 +12303,23 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             pass
     if job["stage"] != was and job["stage"] in ("done", "needs-human"):
         play(sound(job["stage"]))
+    if job["stage"] != was and job["stage"] == "done" and job.get("lane") == "edit":
+        sweep_video_disk(root, d)
+
+
+def sweep_video_disk(root, job_dir):
+    """Start the project's motion/video/free_disk.py sweep, if it has one, after an edit job is done. Detached, with
+    output in <job dir>/free-disk.log, so a slow ssh or a failure never holds or fails the done write."""
+    script = Path(root).resolve().parent / "motion" / "video" / "free_disk.py"
+    if not script.is_file():
+        return
+    try:
+        job_dir.mkdir(parents=True, exist_ok=True)
+        with open(job_dir / "free-disk.log", "a") as log:
+            subprocess.Popen(["python3", str(script), "sweep"], stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError:
+        pass
 
 
 def questions_log(root, entry):
