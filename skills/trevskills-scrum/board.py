@@ -14451,6 +14451,55 @@ def _guard_options(root, job_id, reason):
                    stopTitle=title, recommend={"key": "a", "why": "the main copy is fixed by hand, then the merge goes on"})
 
 
+SHOP_TASK_LOST = ("The task ended on the shop Mac without a result. It may have run some steps: check what it did before "
+                  "running it again.")
+
+
+def artifacts_home(repo: Path, root: Path, job_id: str) -> str:
+    """Run artifacts-home.sh for the job; its last line, `artifacts: home` only when the folder was copied."""
+    try:
+        r = subprocess.run(["bash", str(Path(__file__).with_name("artifacts-home.sh")), str(repo), str(root), check_id(job_id)],
+                           capture_output=True, text=True, timeout=600)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return f"artifacts: FAILED {type(e).__name__}"
+    return (r.stdout.strip().splitlines() or ["artifacts: FAILED no output"])[-1]
+
+
+def _shop_task_home(repo: Path, root: Path, job: dict) -> dict | None:
+    """Job 3167: move an ended shop_task by the task-result.json its session pushed (lanes/cloud.md **Task job**): `done`
+    -> done, `needs-human` -> needs-human with that question. No or a malformed result, or a failed copy home, is
+    needs-human with SHOP_TASK_LOST, since the task may have run some steps. Either stop gets runs_on main and no
+    `recommend` (serve.py would answer it unasked). Its `moved` entry, or None for a job that moved or was parked
+    meanwhile. The entry has no reason: one starting `Hard stop: schema` would start a cloud-home session."""
+    job_id, result = job["id"], Path(root) / "jobs" / job["id"] / "task-result.json"
+    live(read_board(root), job_id)  # a paused or aborted job keeps its artifacts branch
+    result.unlink(missing_ok=True)  # an older run's
+    line = artifacts_home(repo, root, job_id)
+    got = _health_file(result, dict) if line == "artifacts: home" else {}
+    outcome, reason = got.get("outcome"), got.get("reason")
+    reason = clean(reason, 2000) if isinstance(reason, str) else None
+    done = outcome == "done" and reason is not None
+    if not done and not (outcome == "needs-human" and reason):
+        print(f"cloud-sync: {job_id}: no task result ({line})", file=sys.stderr)
+        reason = SHOP_TASK_LOST
+    with locked_board(root) as board:
+        now_job = live(board, job_id)
+        if now_job["stage"] != "cloud" or now_job.get("shop") != job["shop"] or now_job.get("reason") == COOLDOWN_PARK:
+            return None
+        if not done:
+            now_job.update(lane="task", runs_on="main")
+            now_job.pop("shop")
+            park(root, now_job, reason, [{"key": "a", "label": "Carry on on this Mac", "command": f"resume {job_id}"},
+                                         {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}],
+                 "BUILDER_BLOCKED")
+    if done:
+        cmd_set(root, job_id, ["lane=task", "stage=done", "reason="], expect="cloud")
+    else:
+        play(sound("needs-human"))
+    return {"id": job_id, "state": "DONE" if done else "NEEDS-HUMAN", "pr": None, "reason": None, "worktree": None,
+            "artifacts": False}
+
+
 def cmd_cloud_sync(root: Path, ended=()) -> dict:
     """Move every stage-`cloud` job whose PR finished: MERGED -> done, CLOSED -> aborted and requeued, open with the
     scrum:needs-human label -> needs-human with the comment's reason and a local worktree, or, for a requeue:,
@@ -14464,28 +14513,35 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
     cloud meanwhile is skipped, and a worktree added for it removed. A moved job with no artifacts branch yet gets the
     internal artifactsPending mark (a HOME plan's move never does, nor reads that branch); every run re-checks marked
     jobs and lists those whose branch arrived. An API job (runner api, job 1917) pushes branches only: before the plans,
-    _api_prs opens its PR from its api-result.json and labels it, and the plans then move it by the same rules.
+    _api_prs opens its PR from its api-result.json and labels it, and the plans then move it by the same rules. A
+    shop_task (job 3167) has no PR: only its id in ended moves it (_shop_task_home), before and whatever GitHub answers.
     Returns {"moved": [{"id","state","pr","reason","worktree","artifacts"}], "arrived": [ids], "error"}."""
     root = Path(root)
     repo = root.parent
     jobs = [j for j in read_board(root)["jobs"] if j.get("stage") == "cloud"]
-    cloud = [j["id"] for j in jobs]
-    arrived = _cloud_arrivals(root, repo)
+    arrived, ended, moved = _cloud_arrivals(root, repo), set(ended), []
+    tasks = [j for j in jobs if j.get("shop") and shop_task(root, j)]
+    for job in tasks:
+        try:
+            if job["id"] in ended and (home := _shop_task_home(repo, root, job)):
+                moved.append(home)
+        except SystemExit as e:
+            print(f"cloud-sync: {job['id']}: {e}", file=sys.stderr)
+    cloud = [j["id"] for j in jobs if j not in tasks]
     if not cloud:
-        return {"moved": [], "arrived": arrived, "error": None}
-    ended = set(ended)
+        return {"moved": moved, "arrived": arrived, "error": None}
     try:
         prs = _pulls(repo)
         if _api_prs(root, repo, [j for j in jobs if j.get("runner") == "api" and not j.get("shop")], prs):
             prs = _pulls(repo)
         plans = [(job_id, plan) for job_id in cloud if (plan := _cloud_plan(repo, job_id, prs, job_id in ended))]
     except GhError as e:
-        return {"moved": [], "arrived": arrived, "error": str(e) or type(e).__name__}
+        return {"moved": moved, "arrived": arrived, "error": str(e) or type(e).__name__}
     planned = {job_id for job_id, _ in plans}
     plans += [(job_id, _cloud_home_plan(job_id, f"scrum/{job_id}")) for job_id in cloud
               if job_id in ended and job_id not in planned
               and not any(isinstance(p, dict) and _cloud_trusted(p, job_id) for p in prs) and branch_pushed(repo, job_id)]
-    moved, homed = [], set()
+    homed = set()
     for job_id, (state, pairs, reason, wants_worktree, abort, head) in plans:
         worktree, url = None, next((p[3:] for p in pairs if p.startswith("pr=")), None)
         try:
@@ -14549,7 +14605,8 @@ def cmd_cloud_sync(root: Path, ended=()) -> dict:
                 print(f"cloud-sync: {job_id}: PR close failed: {e}", file=sys.stderr)
         moved.append({"id": job_id, "state": state, "pr": url, "reason": reason, "worktree": worktree,
                       "artifacts": job_id not in homed and artifacts_pushed(repo, job_id)})
-    pending = {m["id"] for m in moved if not m["artifacts"] and m["id"] not in homed}  # HOME: rebuilt locally
+    shop_ids = {j["id"] for j in tasks}  # a shop task's folder is home, or its branch was reported
+    pending = {m["id"] for m in moved if not m["artifacts"] and m["id"] not in homed | shop_ids}  # HOME: rebuilt locally
     if pending:  # the session pushes scrum-artifacts/<id> last, so a poll can land between its label and that push
         with locked_board(root) as board:
             for job in board["jobs"]:

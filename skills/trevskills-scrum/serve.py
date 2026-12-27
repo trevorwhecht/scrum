@@ -4647,6 +4647,8 @@ def cloud_tick(project, root, jobs, now=None):
     pool once (board._cloud_retry, job 2135), or,
     when its log tail shows it closed the job on purpose (shop_closed: obsolete, looks already fixed, or moved to
     another project's backlog; job 1844), aborted with that reason and no requeue; once either abort took effect, shop_pr_close closes the job's open unlabelled PR, so the rerun opens no duplicate.
+    A board.shop_task (job 3167) is never retried or aborted here: the sync brings it home by its result file, or stops
+    it at needs-human (board._shop_task_home).
     A job shop_parked names (its worker cools down, or shop_park_ended marked it COOLDOWN_PARK) is never probed, so its
     ended session is no HOME move, no abort and no requeue (job 1994): shop_park_ended and shop_resume_parked own it.
     A `moved to <folder> backlog` abort also gets board.cloud_pending_mark (job 1504), so a later tick that finds its
@@ -4728,6 +4730,8 @@ def cloud_tick(project, root, jobs, now=None):
                 if job.get("stage") != "cloud":  # a PR or branch the sync just moved wins
                     if unfinished and SHOP_HOME_LEFT in str(job.get("reason") or ""):  # job 3137: brought home, its session ended unfinished
                         shop_over_limit(job.get("worker") or shop.ALIAS, f"{project} job {job_id} ended unfinished")
+                    continue
+                if board.shop_task(root, job):  # job 3167: it may have run some steps, so only the sync moves it, never a rerun
                     continue
                 closed = shop_closed(tail)  # the session closed its job on purpose: no requeue, no rerun
                 try:  # re-checks stage cloud under the lock

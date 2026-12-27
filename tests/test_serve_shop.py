@@ -1107,6 +1107,56 @@ class ShopTickTest(unittest.TestCase):
                 got = self.sh.start.call_args.args[2]
                 self.assertTrue(got.startswith("/trevskills-scrum cloud-job 050-b Reword a label\nLane: fast\n"), got)
 
+    def test_ended_shop_task_never_reruns(self):
+        """Job 3167: however a shop task's session ends without a result, it waits for Trevor on this Mac: it may have
+        run some steps, so it is never aborted, requeued, retried or started again."""
+        limit, refusal = "Working\nYou've hit your limit\n", ("Working\nClaude Code can't use your Claude subscription, "
+                                                              "usually because a payment is past due\n")
+        endings = {"died": ("Working on it\n", "artifacts: no branch", None), "usage limit": (limit, "artifacts: no branch", None),
+                   "subscription refusal": (refusal, "artifacts: no branch", None),
+                   "it closed the job itself": ("obsolete: done already\n", "artifacts: no branch", None),
+                   "no artifacts branch": ("Done\n", "artifacts: no branch", None),
+                   "no result file": ("Done\n", "artifacts: home", None),
+                   "malformed result file": ("Done\n", "artifacts: home", "{"),
+                   "failed copy home": ("Done\n", "artifacts: FAILED disk full", '{"outcome": "done", "reason": ""}')}
+        for why, (tail, line, result) in endings.items():
+            with self.subTest(why):
+                self.serve.CLOUD_LAST.clear()
+                self.serve.SHOP_PROBE_LAST.clear()
+                root = self.project(self.OWA, [{"id": "060-t", "stage": "cloud", "shop": "4242", "account": "owa", "worker": "shopmac",
+                                                "lane": "task", "now_task": True, "started_by": "hand", "feature": "Fix it\nLane: task\n"}])
+
+                def home(repo, root, job_id):
+                    if result:
+                        (root / "jobs" / job_id / "task-result.json").write_text(result)
+                    return line
+                self.sh.ended.side_effect = lambda *a, **kw: tail
+                pull = {"number": 7, "title": "[scrum 060-t] x", "state": "closed", "merged_at": None, "closed_at": "2026-01-01T00:00:00Z",
+                        "labels": [], "html_url": "https://github.com/o/r/pull/7", "user": {"login": "t"},
+                        "head": {"ref": "scrum/060-t", "repo": {"full_name": "o/r"}}, "base": {"ref": "main", "repo": {"full_name": "o/r"}}}
+                with mock.patch.object(self.board, "artifacts_home", side_effect=home), \
+                        mock.patch.object(self.board, "gh_api", return_value=[pull]), self.room(SCRUM_FREE_RAM="5"):
+                    # and it starts no cloud-home session
+                    self.assertEqual(self.cloud(self.OWA), f"cloud-sync: 060-t: no task result ({line})\n")
+                    job = self.job(root, "060-t")
+                    self.assertEqual((job["stage"], job.get("runs_on"), job["reason"]), ("needs-human", "main",
+                                     "The task ended on the shop Mac without a result. It may have run some steps: check "
+                                     "what it did before running it again."))
+                    self.assertFalse({"queued_launch", "play_queued", "shopRetry", "recommend"} & set(job))
+                    self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n", "no requeue")
+                    self.assertEqual(self.tick(self.OWA), (False, "", ""))
+                self.sh.start.assert_not_called()
+        self.assertTrue((self.owa / "limit_until").exists(), "the limit end still marks its account")
+        with self.subTest("the sync could not move it"):
+            self.serve.CLOUD_LAST.clear()
+            self.serve.SHOP_PROBE_LAST.clear()
+            root = self.project(self.OWA, [{"id": "060-t", "stage": "cloud", "shop": "4242", "lane": "task", "started_by": "hand"}])
+            with mock.patch.object(self.board, "cmd_cloud_sync", return_value={"moved": [], "arrived": [], "error": None}), \
+                    mock.patch.object(self.board, "gh_api", return_value=[]):
+                self.assertEqual(self.cloud(self.OWA), "")
+            self.assertEqual(self.job(root, "060-t")["stage"], "cloud")
+            self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n")
+
     def test_offload_never_takes_a_shop_task(self):
         """Job 3167: the API runner and cloud claims never take a task job, though shop_excluded now lets one through."""
         with self.room(SCRUM_FREE_RAM="5"):

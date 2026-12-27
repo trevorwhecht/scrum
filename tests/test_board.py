@@ -11446,6 +11446,126 @@ class CloudSyncTest(unittest.TestCase):
     def assert_untouched(self, before):
         self.assertEqual(self.get(), before)
 
+    REFUSAL = staticmethod(board.merge_refusal)  # the real one: setUp patches it out
+
+    def test_shop_task_result_home(self):
+        """Job 3167: a shop task whose session ended comes home by its task-result.json, with no PR and no cloud-home."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, SCRUM_ARTIFACTS_PAUSE="0", SCRUM_MUTE="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        base = Path(self.tmp.name)
+        repo, origin, shop = base / "onewitharts", base / "origin.git", base / "shop"
+        root = repo / "scrum"
+
+        def git(cwd, *args):
+            return subprocess.run(["git", "-C", str(cwd), *args], env=env, check=True, capture_output=True, text=True).stdout
+
+        def ended(name, files, subject="[scrum {id}] artifacts", **fields):
+            """A shop task in stage cloud whose session pushed `files`; its id."""
+            job_id = board.cmd_new(root, name)
+            (root / "jobs" / job_id / "feature.md").write_text("Mine\nLane: task\n")
+            board.cmd_set(root, job_id, ["stage=cloud", "shop=4242", "worker=shopmac", "account=owa"])
+            with board.locked_board(root) as b:
+                board.find(b, job_id).update(lane="task", started_by="hand", now_task=True, recommend={"key": "a", "why": "old"}, **fields)
+            git(shop, "checkout", "-q", "--orphan", f"scrum-artifacts/{job_id}")
+            git(shop, "rm", "-rfq", "--ignore-unmatch", ".")
+            for path, text in files.items():
+                p = shop / "scrum" / "jobs" / job_id / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+            git(shop, "add", "-A")
+            git(shop, "commit", "-q", "--allow-empty", "-m", subject.format(id=job_id))
+            git(shop, "push", "-q", "origin", f"scrum-artifacts/{job_id}")
+            return job_id
+
+        def job(job_id):
+            return next(j for j in board.read_board(root)["jobs"] if j["id"] == job_id)
+        git(base, "init", "-q", "--bare", str(origin))
+        for d in (repo, shop):
+            git(base, "init", "-q", "-b", "main", str(d))
+            git(d, "remote", "add", "origin", str(origin))
+        result = '{"outcome": "%s", "reason": "%s"}'
+        files = {"feature.md": "Theirs\n", "report.md": "Looked it up\nDone: 3 orders\n"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(board, "merge_refusal", self.REFUSAL), \
+                mock.patch.object(board, "gh_api", side_effect=board.GhError("offline")) as gh:
+            with self.subTest("done"):
+                done = ended("Look up orders", {**files, "task-result.json": result % ("done", "")})
+                self.assertEqual(board.cmd_cloud_sync(root), {"moved": [], "arrived": [], "error": None})
+                self.assertEqual(job(done)["stage"], "cloud", "still running until its session ended")
+                self.assertEqual(board.cmd_cloud_sync(root, ended=[done]), {"moved": [
+                    {"id": done, "state": "DONE", "pr": None, "reason": None, "worktree": None, "artifacts": False}],
+                    "arrived": [], "error": None})
+                got = job(done)
+                self.assertEqual((got["stage"], got["lane"], got["reason"], got.get("artifactsPending")), ("done", "task", None, None))
+                self.assertEqual((root / "jobs" / done / "report.md").read_text(), "Looked it up\nDone: 3 orders\n")
+                self.assertEqual((root / "jobs" / done / "feature.md").read_text(), "Mine\nLane: task\n")
+                self.assertEqual(git(origin, "branch", "--list", f"scrum-artifacts/{done}"), "")
+            with self.subTest("needs-human"):
+                ask = "Hard stop: schema aside, may I text Dana 'your hats are ready'?"
+                asks = ended("Fix a price", {**files, "task-result.json": result % ("needs-human", ask)})
+                out = board.cmd_cloud_sync(root, ended=[asks])
+                self.assertEqual(out["moved"], [{"id": asks, "state": "NEEDS-HUMAN", "pr": None, "reason": None,
+                                                 "worktree": None, "artifacts": False}])
+                got = job(asks)
+                self.assertEqual((got["stage"], got["lane"], got["reason"], got["question"], got["runs_on"]),
+                                 ("needs-human", "task", ask, ask, "main"))
+                self.assertEqual([o["command"] for o in got["options"]], [f"resume {asks}", f"abort {asks} --cascade"])
+                self.assertFalse({"recommend", "shop", "artifactsPending"} & set(got))  # a recommend would be auto-answered
+                self.assertTrue((root / "jobs" / asks / "report.md").is_file())
+                self.assertFalse(board.shop_task(root, got))
+            lost = ("The task ended on the shop Mac without a result. It may have run some steps: check what it did before "
+                    "running it again.")
+            endings = {"no result file": (files, {}), "not JSON": ({**files, "task-result.json": "done"}, {}),
+                       "a list": ({**files, "task-result.json": "[]"}, {}),
+                       "unknown outcome": ({**files, "task-result.json": result % ("ready", "")}, {}),
+                       "a list outcome": ({**files, "task-result.json": '{"outcome": ["done"], "reason": ""}'}, {}),
+                       "no reason key": ({**files, "task-result.json": '{"outcome": "done"}'}, {}),
+                       "no question": ({**files, "task-result.json": result % ("needs-human", " ")}, {}),
+                       "another subject": ({**files, "task-result.json": result % ("done", "")}, {"subject": "[scrum {id}] done"})}
+            for why, (pushed, kw) in endings.items():
+                with self.subTest(why):
+                    bad = ended("Bad end", pushed, **kw)
+                    (root / "jobs" / bad / "task-result.json").write_text(result % ("done", ""))  # an older run's file
+                    self.assertEqual([m["state"] for m in board.cmd_cloud_sync(root, ended=[bad])["moved"]], ["NEEDS-HUMAN"])
+                    self.assertEqual([job(bad).get(k) for k in ("stage", "reason", "runs_on")], ["needs-human", lost, "main"])
+            with self.subTest("parked while it was read"):
+                parked = ended("Parked", {**files, "task-result.json": result % ("done", "")}, reason=board.COOLDOWN_PARK)
+                self.assertEqual(board.cmd_cloud_sync(root, ended=[parked])["moved"], [])
+                self.assertEqual((job(parked)["stage"], job(parked)["reason"]), ("cloud", board.COOLDOWN_PARK))
+            with self.subTest("paused, then played"):
+                held = ended("Held", {**files, "task-result.json": result % ("done", "")}, paused=True)
+                self.assertEqual(board.cmd_cloud_sync(root, ended=[held])["moved"], [])
+                with board.locked_board(root) as b:
+                    board.find(b, held).pop("paused")
+                board.cmd_cloud_sync(root, ended=[held])
+                self.assertEqual(job(held)["stage"], "done", "its result was not used up while it was paused")
+            with self.subTest("restarted while it was read"):
+                again = ended("Again", {**files, "task-result.json": result % ("done", "")})
+
+                def restarted(*a):
+                    with board.locked_board(root) as b:
+                        board.find(b, again)["shop"] = "5353"
+                    return "artifacts: home"
+                with mock.patch.object(board, "artifacts_home", side_effect=restarted):
+                    self.assertEqual(board.cmd_cloud_sync(root, ended=[again])["moved"], [])
+                self.assertEqual((job(again)["stage"], job(again)["shop"]), ("cloud", "5353"))
+            gh.assert_not_called()  # a board with only shop tasks in cloud asks GitHub nothing
+            with self.subTest("a build beside it, GitHub down"):
+                board.cmd_set(root, board.cmd_new(root, "A build"), ["stage=cloud"])
+                last = ended("Look up more", {**files, "task-result.json": result % ("done", "")})
+                out = board.cmd_cloud_sync(root, ended=[last])
+                self.assertEqual(([m["id"] for m in out["moved"]], out["error"]), ([last], "offline"))
+                self.assertEqual(job(last)["stage"], "done")
+            with self.subTest("GitHub up, a running task with a closed PR"):
+                runs = ended("Still running", files)
+                last = ended("Look up again", {**files, "task-result.json": result % ("done", "")})
+                closed = self.pr(job=runs, state="closed", closed_at="2026-01-01T00:00:00Z")
+                with mock.patch.object(board, "gh_api", return_value=[closed]):
+                    out = board.cmd_cloud_sync(root, ended=[last])
+                self.assertEqual(([m["id"] for m in out["moved"]], out["error"]), ([last], None))
+                self.assertEqual(job(runs)["stage"], "cloud")
+                self.assertNotIn("artifactsPending", job(last))  # a later poll would start a cloud-home session for it
+
     def test_no_cloud_job_calls_no_gh(self):
         board.cmd_set(self.root, self.job, ["stage=needs-human"], internal=True)
         with self.gh([self.pr()]):
