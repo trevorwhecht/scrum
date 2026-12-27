@@ -33,9 +33,9 @@ scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of pro
 knows which repo or folder Trevor means before it hands work off. With a note name it instead returns that note of the
 linked map of his whole Claude setup (claude_map.py), built fresh from the files and writing nothing; a chat starts at
 note "index" and follows its [[links]] by name. A name holding a path is refused before anything is read.
-scrum_find searches every project's jobs and backlog for a phrase, and scrum_add refuses an item that looks like open work already queued or running unless
-force is true, so the same work is not done twice. scrum_add lane=lilguy queues a one-off task (`Lane: task. <text>`,
-urgency now unless one is passed) for the Lilguy lane (lanes/task.md); lane=scrum or no lane is the normal pipeline.
+scrum_find searches every project's jobs and backlog for a phrase, and scrum_add looks at open work first (job titles, job feature.md text, backlog) and files nothing
+when it matches, unless force is true, so the same work is not done twice. The chat never passes a lane: scrum_add picks
+the Lilguy lane (`Lane: task. <text>`, urgency now, lanes/task.md) for a one-off task, else the normal pipeline.
 notes_search and notes_read find and read the local notes (notes.py: the home memory folder, the home repo's Claude
 files, the scrum map, each linked skill, the repos' .claude folders and each project's CLAUDE.md, AGENTS.md, README.md,
 .claude, docs, skills and agents) and, read-only, any text file under ~/Developer, which notes_list lists by folder:
@@ -561,23 +561,118 @@ def merge_note(a, urgency, approval):
     return out
 
 
-def t_add(a):
-    lane = a.get("lane")
-    if lane is not None and lane not in ("lilguy", "scrum"):
-        raise ToolError("lane must be lilguy or scrum")
-    if a.get("for_later") and lane != "lilguy":  # job 2987: only a Lilguy task has a prep-now, finish-on-approval flow
-        raise ToolError("for_later needs lane=lilguy")
+RECENT_WINDOW = 600  # job 3157: the same words for the same project inside 10 minutes are one ask
+RECENT_KEEP = 86400  # recent-adds.json drops an entry after a day
+RECENT_FILE = re.compile(r"(?<![\w.])[\w~/-]*[\w-]\.(?:md|py|json|js|jsx|ts|tsx|html|css|sh|ya?ml|toml|txt|swift|csv|plist)\b", re.I)
+TASK_START = re.compile(r"^(?:please\s+)?(?:run\b.*\bskill\b|check\b|look up\b|remind\b)", re.I)
+OWA_STAY = ("owa now", "in owa asap", "owa and billmeez")
+OWA_BOUNCE = ("It went on the {name} list, not to One With Arts, because One With Arts takes only bugs, data fixes "
+              "and what he names for it.")
+
+
+def _now():
+    return time.time()
+
+
+def pacific_day(t):
+    return datetime.fromtimestamp(t, ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+
+
+@contextlib.contextmanager
+def recent_adds():
+    """Job 3157: recent-adds.json in state_dir() as {project: [{words, t, id, file, day}]} under an flock, entries older
+    than RECENT_KEEP dropped. The caller changes the dict; it is written back (atomic replace) when the block ends well."""
+    folder = state_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "recent-adds.json"
+    with open(folder / "recent-adds.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            data = {}
+        cutoff = _now() - RECENT_KEEP
+        data = {proj: [e for e in es if isinstance(e, dict) and isinstance(e.get("t"), (int, float)) and e["t"] >= cutoff]
+                for proj, es in (data.items() if isinstance(data, dict) else []) if isinstance(es, list)}
+        yield data
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, path)
+
+
+def note_file(text):
+    """The file name (lower case, no folders) of the first token of `text` with a file extension, or None."""
+    m = RECENT_FILE.search(text or "")
+    return m[0].rsplit("/", 1)[-1].lower() if m else None
+
+
+def task_like(text):
+    """Job 3157: true when the text reads as a one-off task (send a text or email, run a skill, check something)."""
+    bare = SEND_LEAD.sub("", SEND_QUOTED.sub(" ", text or "")).strip()
+    return bool(SEND_START.match(bare) or TASK_START.match(bare)) and not SEND_CHANGE.search(bare) and not SEND_PATH.search(bare)
+
+
+def owa_route(project, text, replaces):
+    """Job 3157: (target, owa_now) for an add to `project`. target is (Features-to project name, needs id or None) when
+    the project has a Features-to line, `text` has none of the OWA words and jev-gate ranks it a feature, else None.
+    owa_now is True when the project has that line, `text` says "in OWA asap" or "OWA and Billmeez" and the literal
+    "OWA now" is missing. A network call: never under ADD_LOCK."""
+    import board  # beside this file
+    if replaces is not None:
+        return None, False
+    try:
+        repos = board.projects()
+        repo = repos.get(project)
+        found = board.features_to(repo / "scrum") if repo else None
+        name = next((n for n, r in repos.items() if found and r.name == Path(found[0]).name), None)
+    except Exception:  # noqa: BLE001 - no registry or project.md: the add stays where it is
+        return None, False
+    if not name:
+        return None, False
+    if any(w in text.lower() for w in OWA_STAY):
+        return None, "OWA now" not in text
+    return ((name, found[1]) if board.jev_rank_kind(repo / "scrum", text) == "feature" else None), False
+
+
+def job_after(project, item_id):
+    """The open job a recorded id stands for on `project` (a job id, or the job a started backlog item became), else None."""
+    items = ok_or_raise(*call_dashboard("GET", f"/api/p/{p(project)}/backlog"))
+    item = next((i for i in items if isinstance(i, dict) and i.get("id") == item_id), None) if isinstance(items, list) else None
+    job_id = item.get("job") if item else item_id
+    return next((j for j in jobs_of(project) if j.get("id") == job_id and j.get("stage") not in ("done", "aborted")), None)
+
+
+def unstarted_item(project, item_id):
+    items = call_dashboard("GET", f"/api/p/{p(project)}/backlog")[1]
+    return next((i for i in items if isinstance(i, dict) and i.get("id") == item_id and not i.get("done") and not i.get("job")), None) \
+        if isinstance(items, list) else None
+
+
+def refuse_add(dupes, job_id, extra=None):
+    """The reply for work already open: the job to add to, and the words to say."""
+    return {"added": False, **({"add_to": job_id} if job_id else {}),
+            "say": (f"This is already open: add to job {job_id}, never a new one." if job_id else
+                    "This looks like work already queued or running."), **(extra or {}),
+            "reason": "tell Trevor, and pass force=true only if he says it is different", "matches": dupes}
+
+
+def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks it
     if not (a.get("text") or "").strip():
         raise ToolError("text is required")
     project, replaces = a.get("project"), a.get("replaces")
     if replaces is not None and (isinstance(replaces, bool) or not isinstance(replaces, (str, int)) or not str(replaces).strip()):
         raise ToolError("replaces must be a job id")
-    send = False  # job 3134: a send-only text with no lane is a Message Helper task, not a scrum job with nothing to build
-    if lane is None and not a.get("for_later") and send_only(a["text"]) and (replaces is None or project == MESSAGE_HELPER_PROJECT):
+    send = False  # job 3134: a send-only text is a Message Helper task, not a scrum job with nothing to build
+    if not a.get("for_later") and send_only(a["text"]) and (replaces is None or project == MESSAGE_HELPER_PROJECT):
         import board  # beside this file
         send = board.chat_only_reason(f"Lane: task. {a['text']}") is None and MESSAGE_HELPER_PROJECT in project_names()
     if send:
-        project, lane = MESSAGE_HELPER_PROJECT, "lilguy"
+        project = MESSAGE_HELPER_PROJECT
+    routed = False  # job 3064: a repo note edit is a docs-only scrum job (the task lane refuses repo edits); a read stays `Lane: task`, which serve.py refuses (job 3014)
+    if not send and not a.get("for_later") and repo_note_edit(a["text"]):
+        import board  # beside this file
+        routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
+    lane = "lilguy" if send or routed or a.get("for_later") or task_like(a["text"]) else "scrum"  # job 3157: unsure is scrum
     urgency = a.get("urgency") or ("now" if lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
     if urgency not in ("now", "next", "later"):
         raise ToolError("urgency must be now, next or later")
@@ -592,29 +687,63 @@ def t_add(a):
         if urgency != "now":
             raise ToolError("approved_by_trevor needs urgency now: only a job started now keeps the approval")
     old = replaced_id(project, replaces) if replaces is not None else None  # left out of the duplicate check
+    target, owa_now = owa_route(project, a["text"], replaces) if lane == "scrum" and not send else (None, False)
     with ADD_LOCK:  # jobs 3126, 3302: check, merge and add are one step, so two phone adds cannot both pass the check or edit the same old note
-        if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
-            return {"added": False, "reason": "this looks like work already queued or running; tell Trevor, and pass "
-                                              "force=true only if he says it is different", "matches": dupes}
         marker = "{for-later} " if a.get("for_later") else ""
-        routed = lane == "lilguy" and not send and not a.get("for_later") and repo_note_edit(a["text"])  # job 3064: the task lane refuses repo edits
-        if routed:
-            import board  # beside this file; a Messages or Gmail read stays `Lane: task`, which serve.py refuses (job 3014)
-            routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
+        file = note_file(a["text"]) if routed else None
+        words_now, day = frozenset(words(a["text"])), pacific_day(_now())
+        if not a.get("force") and replaces is None:
+            with recent_adds() as recent:
+                for e in sorted(recent.get(project, []), key=lambda e: -e["t"]):
+                    if sorted(words_now) == e.get("words") and _now() - e["t"] <= RECENT_WINDOW:
+                        when = pacific(datetime.fromtimestamp(e["t"], ZoneInfo("UTC")).isoformat())
+                        return {"added": False, "say": f"That was already filed at {when}{' as ' + str(e['id']) if e.get('id') else ''}; nothing new was added."}
+                same = next((e for e in sorted(recent.get(project, []), key=lambda e: -e["t"])
+                             if file and e.get("file") == file and e.get("day") == day), None)
+            if same and not unstarted_item(project, same["id"]) and (job := job_after(project, same["id"])):
+                return refuse_add([{"project": project, "kind": "job", **brief(job)}], job["id"])  # one file, one day, one job
+        if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
+            job = next((d for d in dupes if d["kind"] == "job"), None) or next((d for d in dupes if d.get("job")), None)
+            item = next((d for d in dupes if d["kind"] == "backlog" and d.get("id") and not d.get("job")), None)
+            if job is None and item and approval is None:  # open and not started: his words join it
+                path = f"/api/p/{p(project)}/backlog"
+                ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": item["id"], "text": f"{item['text']} Also: {a['text']}"}))
+                out = {"added": True, "id": item["id"], "merged": "into the open backlog item, not started yet",
+                       "say": f"Added to backlog item {item['id']}, which has not started."}
+                self_record(project, words_now, out["id"], file, day)
+                return out
+            return refuse_add(dupes, (job["id"] if job["kind"] == "job" else job["job"]) if job else (item or {}).get("id"))
         if routed:
             text = f"{KNOWLEDGE_SAVE} {a['text']}"
         else:
-            text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else f"{a['text']}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
+            text = f"Lane: task. {marker}{a['text']}" if lane == "lilguy" else f"{a['text']}{' OWA now.' if owa_now else ''}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
         if routed and replaces is None and (merged := merge_note(a, urgency, approval)):  # job 3084: one note job per project until it starts; a replace is its own item
+            if merged.get("id"):
+                self_record(project, words_now, merged["id"], file, day)
             return merged
-        reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(project)}/backlog",
+        into, path_project = None, project
+        if target:  # job 3157: a feature for a project that sends them on goes to that project's backlog
+            path_project, urgency = target[0], ("next" if urgency == "next" else "later")
+            text = f"{a['text']}{PHONE_TAG}" + (f" {{needs #{target[1]}}}" if target[1] else "")
+            into = target[0]
+        reply = ok_or_raise(*call_dashboard("POST", f"/api/p/{p(path_project)}/backlog",
                                             {"op": "add", "text": text, "urgency": urgency,
                                              **({"approved_by_trevor": approval} if approval is not None else {}),
                                              **({"replaces": old or str(replaces).strip()} if replaces is not None else {})}))
-    out = added_summary(reply, urgency)
+        out = added_summary(reply, urgency)
+        if isinstance(out, dict):
+            if into:
+                out["say"] = f"{ON_BACKLOG.rstrip('.')} on the {into} list. " + OWA_BOUNCE.format(name=into)
+            self_record(project, words_now, out.get("id"), file, day)
     if routed and isinstance(out, dict):
         return {**out, "routed": "docs-only scrum job"}
     return {**out, "routed": MESSAGE_HELPER_TASK} if send and isinstance(out, dict) else out
+
+
+def self_record(project, words_now, item_id, file, day):
+    """Job 3157: remember a filed add (after the dashboard took it) for the same-words and one-file-one-day checks."""
+    with recent_adds() as recent:
+        recent.setdefault(project, []).append({"words": sorted(words_now), "t": _now(), "id": item_id, "file": file, "day": day})
 
 
 PHONE_RULES = Path(__file__).resolve().parent / "phone-chat-rules.md"  # served as scrum_map note "phone rules"
@@ -645,7 +774,7 @@ TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum
               "scrum_add, sonos_play, send_me_text ...) and decide (action scrum_answer or scrum_job_action); every name "
               "in these instructions is an action of one of them, passed as action. Wait until he stops talking, then "
               "file once. Work out names and windows yourself. Sends, buys and merges need his spoken yes. A repo note "
-              "edit is a docs-only scrum job, never lane=lilguy. Trevor's scrum pipeline. scrum_waiting shows what "
+              "edit is a docs-only scrum job. Never pass a lane to scrum_add: it picks one. Trevor's scrum pipeline. scrum_waiting shows what "
               "needs him. scrum_status shows why work is held and which Mac runs what. Read scrum_map to find the right "
               "project or folder, and scrum_find before adding work, so nothing runs twice. Before starting a job or "
               "explaining a problem, check sessions_search for an agent already on it in his terminals (sessions_list "
@@ -755,16 +884,27 @@ def open_work(project, query, skip=None):
     leads = ("", "Lane: task. ", "Lane: task. {for-later} ", f"{KNOWLEDGE_SAVE} ")  # job 3302: every head t_add writes
     cut = {board.short_title(f"{lead}{stored}").lower() for lead in leads}
     out = []
+    try:  # job 3157: an open job's feature.md names more than its title; unreadable means the title only
+        repo = board.projects().get(project)
+    except Exception:  # noqa: BLE001
+        repo = None
     for j in jobs_of(project):
         title = j.get("title", "")
-        if j.get("stage") not in ("done", "aborted") and j.get("id") != skip and (
-                matches(query, title) or str(title).lower() in cut):
+        if j.get("stage") in ("done", "aborted") or j.get("id") == skip:
+            continue
+        feature = ""
+        if repo and j.get("id") and not matches(query, title):
+            try:
+                feature = (repo / "scrum" / "jobs" / str(j["id"]) / "feature.md").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+        if matches(query, title) or str(title).lower() in cut or (feature and matches(query, feature)):
             out.append({"project": project, "kind": "job", **brief(j)})
     status, items = call_dashboard("GET", f"/api/p/{p(project)}/backlog")
     for i in items if status < 400 and isinstance(items, list) else []:
         if isinstance(i, dict) and not i.get("done") and matches(query, i.get("text", "")):
             out.append({"project": project, "kind": "backlog", "text": i.get("text"), "points": i.get("points"),
-                        "id": i.get("id")})
+                        "id": i.get("id"), **({"job": i["job"]} if i.get("job") else {})})
     return out
 
 
@@ -1648,24 +1788,28 @@ TOOLS = {
     "scrum_find": (t_find, "Search every project's open jobs and backlog for a phrase, to see whether the work is "
                    "already queued or running. Omit project for all projects.",
                    {"query": {"type": "string"}, "project": PROJECT}, ["query"], RO),
-    "scrum_add": (t_add, "Add a backlog item. urgency later (default) puts it at the bottom, next at the top, now "
-                  "starts a job for it at once. It refuses work that looks already queued or running and returns the "
-                  "matches; force=true adds it anyway, only once Trevor says it is different. lane=lilguy queues a "
-                  "one-off task that is not a code change (send a text or email, run a skill, check something) for "
-                  "one session to do now, with no spec, PR or review: pass it when Trevor says \"task\". A lilguy note edit to a "
-                  "repo doc or skill file is routed for him to a docs-only scrum job (the reply has routed). Reading his Messages "
-                  "or Gmail goes to a Claude chat, never lane=lilguy (it is refused). Leave lane "
-                  "out (or pass scrum) when he says \"Scrum\": that is the normal build pipeline. A message to someone "
+    "scrum_add": (t_add, "Add a backlog item. urgency later puts it at the bottom, next at the top, now starts a job "
+                  "for it at once; leave urgency out and the connector picks it. Never pass lane: the connector picks it "
+                  "(a one-off task such as sending a text or email, running a skill or checking something is a little guy "
+                  "task; anything else is a scrum job, and a doubt is scrum). It looks at open work first: when the words "
+                  "match an open job it files nothing and returns add_to with that job id, so say \"add to job N\"; when they "
+                  "match an open backlog item that has not started, his words are added to that item (the reply has "
+                  "merged); the same words twice in 10 minutes, or a note about a file already filed today, files nothing. "
+                  "force=true files anyway, only once Trevor says it is different. A feature for One With Arts goes to "
+                  "the Billmeez list unless he said \"OWA now\"; the reply says so. A note edit to a repo doc or skill "
+                  "file is routed for him to a docs-only scrum job (the reply has routed). Reading his Messages "
+                  "or Gmail goes to a Claude chat, never a task (it is refused). A message to someone "
                   "else is message_draft then message_send, not a job. Fill approved_by_trevor with "
                   "only the id of a Message Helper draft (message_draft) Trevor heard and said yes to, with its person, "
                   "channel and exact words, and urgency now; the job's send step sends only that, else it asks him. "
-                  "A text that only says to send one message (text Nick ..., email Dana ...) with no lane is filed as a "
+                  "A text that only says to send one message (text Nick ..., email Dana ...) is filed as a "
                   "Message Helper task in messageManager.",
                   {"project": PROJECT, "text": {"type": "string"},
                    "urgency": {"type": "string", "enum": ["later", "next", "now"],
-                               "description": "Default later; now with lane=lilguy"},
-                   "lane": {"type": "string", "enum": ["lilguy", "scrum"]}, "force": {"type": "boolean"},
-                   "for_later": {"type": "boolean", "description": "Only with lane=lilguy: the task preps now (drafts, "
+                               "description": "Leave out: the picked lane sets it (now for a task, later otherwise)"},
+                   "lane": {"type": "string", "enum": ["lilguy", "scrum"], "description": "Never pass it: ignored"},
+                   "force": {"type": "boolean"},
+                   "for_later": {"type": "boolean", "description": "A task that preps now (drafts, "
                                  "research), sends nothing, and waits for Trevor's approval on the dashboard"},
                    "replaces": {"type": "string", "description": "A job id on this project (or its leading number) "
                                 "this item replaces: the old job is paused (a needs-human one is put on hold) before "

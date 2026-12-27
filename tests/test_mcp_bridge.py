@@ -930,34 +930,49 @@ class BridgeTest(unittest.TestCase):
         items = json.loads(self.call("scrum_backlog", {"project": "vanguard"})["content"][0]["text"])
         self.assertEqual([i["text"] for i in items], ["a", "Vanguard dark mode toggle"])
 
-    def test_add_lilguy_refuses_read(self):
-        """Job 3014: a Gmail-reading lilguy task comes back as a tool error naming a Claude chat; a send-only one is sent."""
-        r = self.call("scrum_add", {"project": "vanguard", "text": "read my unread Gmail and summarize it", "lane": "lilguy"})
+    def test_add_task_refuses_read(self):
+        """Job 3014/3157: a Gmail-reading task (for_later makes it one) comes back as a tool error naming a Claude chat; a send-only one is sent."""
+        r = self.call("scrum_add", {"project": "vanguard", "text": "read my unread Gmail and summarize it", "for_later": True})
         self.assertTrue(r["isError"])
         self.assertIn("Claude chat", r["content"][0]["text"])
-        r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick the order is ready", "lane": "lilguy"})
+        r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick the order is ready"})
         self.assertFalse(r["isError"])
 
-    def test_add_lilguy_lane(self):
-        """Job 2976: lane=lilguy queues a Lilguy lane task (`Lane: task. `), started now unless an urgency is passed."""
-        text = "text Nick that the order is ready"
-        self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy"})["isError"])
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: task. {text}", "urgency": "now"})
-        self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy", "urgency": "later"})
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: task. {text}", "urgency": "later"})
-        for args in ({"lane": "scrum"}, {}):
-            self.call("scrum_add", {"project": "vanguard", "text": text, **args})
-            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"{text} (via phone chat)", "urgency": "later"})
-        posts = len([s for s in FakeDashboard.seen if s[0] == "POST"])
-        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "lane": "lilguy"})
-                         ["content"][0]["text"])
-        self.assertEqual((out["added"], out["matches"][0]["id"]), (False, "x1"))
-        self.assertEqual(len([s for s in FakeDashboard.seen if s[0] == "POST"]), posts)
-        self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "lane": "lilguy", "force": True})
-        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. add a dark mode toggle", "urgency": "now"})
+    def test_add_lane_ignored_and_picked(self):
+        """Job 3157: lane is accepted and ignored with any value; the connector picks `Lane: task.` for a one-off task
+        (now) and the normal pipeline for anything else or any doubt (later)."""
+        task = {"op": "add", "text": "Lane: task. check the printer ink levels", "urgency": "now"}
+        for lane in ("lilguy", "scrum", "bogus", "", 3, None):
+            with self.subTest(lane=lane):
+                self.forget_adds()
+                r = self.call("scrum_add", {"project": "vanguard", "text": "check the printer ink levels", "lane": lane})
+                self.assertFalse(r["isError"], r)
+                self.assertEqual(FakeDashboard.seen[-1][3], task)
+        self.forget_adds()
+        self.call("scrum_add", {"project": "vanguard", "text": "check the printer ink levels", "urgency": "later"})
+        self.assertEqual(FakeDashboard.seen[-1][3], {**task, "urgency": "later"})
+        for lane in ("lilguy", "task", None):
+            self.forget_adds()
+            self.call("scrum_add", {"project": "vanguard", "text": "csv export of the order list", "lane": lane})
+            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "csv export of the order list (via phone chat)", "urgency": "later"})
+        self.forget_adds()  # unsure is scrum: a task word with a change request, and a run with no skill
+        for text in ("check that the quote total is right and fix it", "run the quote page again"):
+            self.call("scrum_add", {"project": "vanguard", "text": text})
+            self.assertEqual(FakeDashboard.seen[-1][3]["text"], f"{text} (via phone chat)")
+        self.forget_adds()
+        self.call("scrum_add", {"project": "vanguard", "text": "run the Spotify skill and save this playlist"})
+        self.assertEqual(FakeDashboard.seen[-1][3]["text"], "Lane: task. run the Spotify skill and save this playlist")
+        self.forget_adds()
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertEqual(tools["scrum_add"]["inputSchema"]["properties"]["lane"]["enum"], ["lilguy", "scrum"])
-        self.assertIn('Trevor says "task"', tools["scrum_add"]["description"])
+        self.assertNotIn("lane", tools["scrum_add"]["inputSchema"].get("required", []))
+
+    def test_add_description_says_no_lane(self):
+        """Job 3157: the scrum_add description and the opening text tell the chat never to pass a lane. The fixed `act`
+        tool text is pinned byte for byte (test_tools_list_never_changes), so it is left alone."""
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
+        self.assertIn("Never pass lane", tools["scrum_add"]["description"])
+        self.assertIn("Never pass a lane to scrum_add", self.init_text())
 
     def test_glossary_names_every_lane_and_notes_merge(self):
         """Job 3084: initialize instructions carry a lane glossary naming every `## <name> lane` of SKILL.md; a note edit
@@ -999,6 +1014,7 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(posts()[start:], [{"op": "add", "text": merged, "urgency": "now"}, {"op": "delete", "index": 2}])
             self.assertEqual((out["started"], out["id"], out["merged"]), (True, "9", "into the open note job, started now"))
             FakeDashboard.add_reply = {"id": "10", "feature": merged, "held": "hard_stop: owa at 98%"}
+            self.forget_adds()
             try:
                 out = json.loads(self.call("scrum_add", {**args, "urgency": "now"})["content"][0]["text"])
             finally:
@@ -1007,6 +1023,7 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(out["merged"], "into the open note job, queued, not started yet")
             self.assertIn("Queued, not started", out["say"])
             start = len(posts())
+            self.forget_adds()
             out = json.loads(self.call("scrum_add", {**args, "urgency": "next"})["content"][0]["text"])
             self.assertEqual(posts()[start:], [{"op": "edit", "id": "n7", "text": merged}, {"op": "move", "index": 2, "to": 1}])
             self.assertIn("top of the backlog", out["merged"])
@@ -1036,18 +1053,18 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("docs/c.md", state["text"])
 
     def test_add_lilguy_repo_note_routes_to_docs_job(self):
-        """Job 3064: a lilguy repo note edit is queued as a docs-only scrum job, keeping urgency, dupe check and the read refusal."""
+        """Job 3064/3157: a repo note edit is queued as a docs-only scrum job with no lane passed, keeping urgency and the read
+        refusal; an open unstarted backlog item that matches takes his words (an edit) instead of a second item."""
         text = "add a line to skills/trevskills-scrum/phone-chat-rules.md saying X"
-        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy"})["content"][0]["text"])
+        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text})["content"][0]["text"])
         self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": f"Lane: simple \u2014 knowledge save. {text}", "urgency": "now"})
         self.assertEqual(out["routed"], "docs-only scrum job")
-        posts = len([s for s in FakeDashboard.seen if s[0] == "POST"])
-        dupe = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle to the README", "lane": "lilguy"})
+        dupe = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle to the README"})
                           ["content"][0]["text"])
-        self.assertFalse(dupe["added"])
-        self.assertEqual(len([s for s in FakeDashboard.seen if s[0] == "POST"]), posts)
-        r = self.call("scrum_add", {"project": "vanguard", "text": "read my unread Gmail and save a summary to notes.md", "lane": "lilguy"})
-        self.assertTrue(r["isError"])
+        self.assertEqual((dupe["added"], dupe["id"]), (True, "x1"))
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "edit", "id": "x1", "text": "Vanguard dark mode toggle Also: add a dark mode toggle to the README"})
+        r = self.call("scrum_add", {"project": "vanguard", "text": "read my unread Gmail and save a summary to notes.md"})
+        self.assertFalse(json.loads(r["content"][0]["text"]).get("routed"))
 
     def test_add_lilguy_home_note_not_routed(self):
         for text, extra in (("add a line to ~/Developer/home/CLAUDE.md saying X", {}),
@@ -1056,9 +1073,12 @@ class BridgeTest(unittest.TestCase):
                             ("update me when it is done", {}),
                             ("run the Spotify skill and save this playlist", {}),
                             ("add a line to notes.md saying X", {"for_later": True})):
-            out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text, "lane": "lilguy", **extra})["content"][0]["text"])
+            self.forget_adds()
+            out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": text, **extra})["content"][0]["text"])
             self.assertNotIn("routed", out, text)
-            self.assertTrue(FakeDashboard.seen[-1][3]["text"].startswith("Lane: task. "), text)
+            self.assertFalse(FakeDashboard.seen[-1][3]["text"].startswith("Lane: simple"), text)
+            lilguy = "Spotify" in text or extra
+            self.assertEqual(FakeDashboard.seen[-1][3]["text"].startswith("Lane: task. "), bool(lilguy), text)
         self.assertFalse(mcp_bridge.repo_note_edit("text Nick the docs are ready"))
         self.assertTrue(mcp_bridge.repo_note_edit("Run it. Then write the rules file entry"))
 
@@ -1066,7 +1086,12 @@ class BridgeTest(unittest.TestCase):
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertIn("routed for him to a docs-only scrum job", tools["scrum_add"]["description"])
 
+    def forget_adds(self):
+        """Job 3157: drop the recent-adds record, so a test may file the same words again."""
+        (mcp_bridge.state_dir() / "recent-adds.json").unlink(missing_ok=True)
+
     def add_with_reply(self, reply, **args):
+        self.forget_adds()
         FakeDashboard.add_reply = reply
         try:
             r = self.call("scrum_add", {"project": "vanguard", "text": "brand new zebra task", **args})
@@ -1130,17 +1155,17 @@ class BridgeTest(unittest.TestCase):
 
     def test_add_without_for_later_has_no_marker(self):
         for extra in ({}, {"for_later": False}):
-            self.call("scrum_add", {"project": "vanguard", "text": "draft a New Year note to Nick", "lane": "lilguy", **extra})
-            self.assertEqual(FakeDashboard.seen[-1][3]["text"], "Lane: task. draft a New Year note to Nick")
+            self.forget_adds()
+            self.call("scrum_add", {"project": "vanguard", "text": "check the New Year hours sign", "lane": "lilguy", **extra})
+            self.assertEqual(FakeDashboard.seen[-1][3]["text"], "Lane: task. check the New Year hours sign")
 
-    def test_add_for_later_needs_lilguy_lane(self):
-        posts = lambda: len([s for s in FakeDashboard.seen if s[0] == "POST"])
-        before = posts()
+    def test_add_for_later_implies_lilguy(self):
+        """Job 3157: for_later no longer needs a lane: it files a task with the marker, with any lane passed."""
         for args in ({}, {"lane": "scrum"}):
+            self.forget_adds()
             r = self.call("scrum_add", {"project": "vanguard", "text": "draft a note", "for_later": True, **args})
-            self.assertTrue(r["isError"])
-            self.assertIn("for_later needs lane=lilguy", r["content"][0]["text"])
-        self.assertEqual(posts(), before)
+            self.assertFalse(r["isError"], r)
+            self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. {for-later} draft a note", "urgency": "now"})
 
     def test_scrum_add_schema_has_approval(self):
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
@@ -1169,7 +1194,7 @@ class BridgeTest(unittest.TestCase):
         posts = lambda: len([s for s in FakeDashboard.seen if s[0] == "POST"])
         before = posts()
         write_draft(self)
-        for args in ({"urgency": "later"}, {"urgency": "next"}, {"lane": "scrum"}, {"lane": "lilguy", "urgency": "later"}):
+        for args in ({"urgency": "later"}, {"urgency": "next"}, {"lane": "lilguy", "urgency": "later"}):
             with self.subTest(args=args):
                 r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick", "approved_by_trevor": APPROVAL, **args})
                 self.assertTrue(r["isError"])
@@ -1235,11 +1260,12 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("approval.json", line)
 
     def test_add_bad_lane(self):
-        posts = len([s for s in FakeDashboard.seen if s[0] == "POST"])
+        """Job 3157: a lane value that was an error is ignored now."""
         for lane in ("fast", "task", "", 3):
             with self.subTest(lane=lane):
-                self.assertTrue(self.call("scrum_add", {"project": "vanguard", "text": "x y", "lane": lane})["isError"])
-        self.assertEqual(len([s for s in FakeDashboard.seen if s[0] == "POST"]), posts)
+                self.forget_adds()
+                self.assertFalse(self.call("scrum_add", {"project": "vanguard", "text": "x y", "lane": lane})["isError"])
+                self.assertEqual(FakeDashboard.seen[-1][3]["text"], "x y (via phone chat)")
 
     def test_add_refuses_a_long_request_whose_job_is_open(self):
         """Job 3277: a job's title is cut to 60 characters, so a long request is compared with the whole cut title."""
@@ -1254,6 +1280,7 @@ class BridgeTest(unittest.TestCase):
 
         def add(text, **args):
             FakeDashboard.seen.clear()
+            self.forget_adds()
             r = self.call("scrum_add", {"project": "vanguard", "text": text, **args})
             self.assertFalse(r["isError"], r)
             return json.loads(r["content"][0]["text"]), sum(s[0] == "POST" for s in FakeDashboard.seen)
@@ -1306,15 +1333,192 @@ class BridgeTest(unittest.TestCase):
                 t.join()
         self.assertEqual(len(items), 1)
 
+    T_A = 1800050400  # 2027-01-15 2:00 pm Pacific
+
+    def add_json(self, text, **args):
+        r = self.call("scrum_add", {"project": "vanguard", "text": text, **args})
+        return json.loads(r["content"][0]["text"]) if not r["isError"] else r
+
+    def posts(self):
+        return [s for s in FakeDashboard.seen if s[0] == "POST"]
+
+    def test_add_matches_feature_text_says_add_to_job(self):
+        """Job 3157: an open job whose title lacks the words but whose feature.md names them: nothing is filed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "repo" / "scrum" / "jobs" / "301-phone-edits"
+            folder.mkdir(parents=True)
+            (folder / "feature.md").write_text("Edit phone-chat-rules.md so the chat looks first.\n")
+            FakeDashboard.boards = {"vanguard": {"jobs": [{"id": "301-phone-edits", "title": "Phone edits", "stage": "build"}]}}
+            with unittest.mock.patch.object(board, "projects", return_value={"vanguard": Path(tmp) / "repo"}):
+                out = self.add_json("Fix the chat rules")
+                self.assertEqual((out["added"], out["add_to"]), (False, "301-phone-edits"))
+                self.assertIn("add to job 301-phone-edits", out["say"])
+                self.assertEqual(self.posts(), [])
+                FakeDashboard.boards = {"vanguard": {"jobs": [{"id": "301-phone-edits", "title": "Phone edits", "stage": "done"}]}}
+                self.assertTrue(self.add_json("Fix the chat rules")["added"])  # a done job holds nothing open
+            with unittest.mock.patch.object(board, "projects", side_effect=OSError("no registry")):  # unreadable: title only
+                FakeDashboard.boards = {"vanguard": {"jobs": [{"id": "301-phone-edits", "title": "Phone edits", "stage": "build"}]}}
+                self.forget_adds()
+                self.assertTrue(self.add_json("Fix the chat rules")["added"])
+
+    def test_add_same_words_twice(self):
+        """Job 3157: the same words for the same project inside 10 minutes file once; the second says when the first was filed."""
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=self.T_A):
+            self.assertTrue(self.add_json("brand new zebra task")["added"])
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=self.T_A + 300):
+            out = self.add_json("Brand new  zebra task!")
+        self.assertIs(out["added"], False)
+        self.assertIn("2027-01-15 2:00 pm PST", out["say"])
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_add_same_words_after_window(self):
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=self.T_A):
+            self.add_json("brand new zebra task")
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=self.T_A + 601):
+            self.assertTrue(self.add_json("brand new zebra task")["added"])
+        self.assertEqual(len(self.posts()), 2)
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=self.T_A + 2 * 86400):  # old entries are dropped
+            self.add_json("another quite different thing")
+        record = json.loads((mcp_bridge.state_dir() / "recent-adds.json").read_text())
+        self.assertEqual([e["words"] for e in record["vanguard"]], [["another", "different", "quite", "thing"]])
+
+    def test_add_failed_post_not_recorded(self):
+        args = {"project": "vanguard", "text": "read my unread Gmail and summarize it", "for_later": True}
+        for _ in range(2):  # the dashboard refuses it both times: the second is a refused POST, never a repeat
+            self.assertTrue(self.call("scrum_add", args)["isError"])
+        self.assertEqual(len(self.posts()), 2)
+        self.assertFalse((mcp_bridge.state_dir() / "recent-adds.json").exists() and
+                         json.loads((mcp_bridge.state_dir() / "recent-adds.json").read_text()).get("vanguard"))
+
+    def file_state(self):
+        """A stateful dashboard for the one-file-one-day test: a backlog and a board that the POSTs change."""
+        state = {"items": [], "jobs": []}
+        real = mcp_bridge.call_dashboard
+
+        def fake(method, path, body=None):
+            if method == "GET" and path.endswith("/backlog"):
+                return 200, [dict(i) for i in state["items"]]
+            if method == "GET" and path.endswith("/board.json"):
+                return 200, {"jobs": state["jobs"]}
+            if method == "POST" and body["op"] == "add":
+                state["items"].append({"id": "n7", "text": body["text"], "done": False})
+                return 200, [dict(i) for i in state["items"]]
+            if method == "POST" and body["op"] == "edit":
+                next(i for i in state["items"] if i["id"] == body["id"])["text"] = body["text"]
+                return 200, [dict(i) for i in state["items"]]
+            return real(method, path, body)
+        return state, unittest.mock.patch.object(mcp_bridge, "call_dashboard", fake)
+
+    NOTES = ("add a section to guide.md about screen washout", "write the mesh count table into guide.md",
+             "put the squeegee angle rule in Guide.md", "append the flash time chart to guide.md")
+
+    def test_add_same_file_same_day_one_job(self):
+        """Job 3157: notes naming one file the same Pacific day are one item, then one job."""
+        state, patch = self.file_state()
+        with patch, unittest.mock.patch.object(mcp_bridge, "_now", return_value=self.T_A):
+            first = self.add_json(self.NOTES[0], urgency="later")
+            second = self.add_json(self.NOTES[1], urgency="later")  # still unstarted: merged
+            self.assertEqual((first["id"], second["id"], len(state["items"])), ("n7", "n7", 1))
+            self.assertIn("also: write the mesh count table", state["items"][0]["text"].lower())
+            state["items"][0].update(job="301-guide", done=True)  # it started
+            state["jobs"].append({"id": "301-guide", "title": "knowledge save", "stage": "build"})
+            third = self.add_json(self.NOTES[2], urgency="later")
+            self.assertEqual((third["added"], third["add_to"]), (False, "301-guide"))
+            self.assertEqual(len(state["items"]), 1)
+            state["jobs"][0]["stage"] = "done"  # a done job: a new item
+            state["items"][0]["done"] = True
+            fourth = self.add_json(self.NOTES[3], urgency="later")
+            self.assertEqual(fourth["added"], True)
+            self.assertEqual(len(state["items"]), 2)
+
+    def test_add_same_file_next_day_new_job(self):
+        state, patch = self.file_state()
+        with patch:
+            with unittest.mock.patch.object(mcp_bridge, "_now", return_value=self.T_A):
+                self.add_json(self.NOTES[0], urgency="later")
+            state["items"][0].update(job="301-guide", done=True)
+            state["jobs"].append({"id": "301-guide", "title": "knowledge save", "stage": "build"})
+            with unittest.mock.patch.object(mcp_bridge, "_now", return_value=self.T_A + 12 * 3600):  # 2:00 am Pacific, the next day
+                out = self.add_json(self.NOTES[1], urgency="later")
+            self.assertIs(out["added"], True)
+            self.assertNotIn("add_to", out)
+            self.assertEqual(len(state["items"]), 2)
+
+    def owa_world(self, kind):
+        """Two registered repos: vanguard sends features to billmeez with a {needs #s37g} marker. jev_rank_kind is stubbed."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repos = {"vanguard": Path(tmp.name) / "owa-repo", "billmeez": Path(tmp.name) / "billmeez"}
+        for r in repos.values():
+            (r / "scrum").mkdir(parents=True)
+        (repos["vanguard"] / "scrum" / "project.md").write_text("- Stack: x\n- Features to: billmeez {needs #s37g}\n")
+        FakeDashboard.projects = [{"name": "vanguard"}, {"name": "billmeez"}]
+        rank = unittest.mock.Mock(return_value=kind)
+        for patch in (unittest.mock.patch.object(board, "projects", return_value=repos),
+                      unittest.mock.patch.object(board, "jev_rank_kind", rank)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return rank
+
+    def test_add_owa_feature_goes_to_billmeez(self):
+        rank = self.owa_world("feature")
+        out = self.add_json("add a csv export of the order list")
+        self.assertEqual(rank.call_count, 1)
+        self.assertEqual([(s[1], s[3]) for s in self.posts()],
+                         [("/api/p/billmeez/backlog", {"op": "add", "text": "add a csv export of the order list (via phone chat) {needs #s37g}",
+                                                      "urgency": "later"})])
+        self.assertIs(out["added"], True)
+        self.assertIn("takes only bugs, data fixes and what he names for it", out["say"])
+        self.assertIn("billmeez", out["say"])
+        self.forget_adds()
+        self.add_json("add a csv export of the shirt list", urgency="next")
+        self.assertEqual(FakeDashboard.seen[-1][3]["urgency"], "next")
+
+    def test_add_owa_bug_stays(self):
+        self.owa_world("bug")
+        self.add_json("the quote total is wrong")
+        self.assertEqual([(s[1], s[3]["text"]) for s in self.posts()], [("/api/p/vanguard/backlog", "the quote total is wrong (via phone chat)")])
+
+    def test_add_owa_unknown_kind_stays(self):
+        for kind in (None, "data"):
+            self.forget_adds()
+            FakeDashboard.seen.clear()
+            self.owa_world(kind)
+            self.add_json("the quote total is wrong")
+            self.assertEqual(self.posts()[0][1], "/api/p/vanguard/backlog")
+
+    def test_add_owa_words_keep_and_carry_owa_now(self):
+        rank = self.owa_world("feature")
+        for text, filed in (("add a csv export in OWA asap", "add a csv export in OWA asap OWA now. (via phone chat)"),
+                            ("add a csv export of tags, OWA and Billmeez", "add a csv export of tags, OWA and Billmeez OWA now. (via phone chat)"),
+                            ("add a csv export of sizes, OWA now", "add a csv export of sizes, OWA now (via phone chat)"),
+                            ("add a csv export of dates, owa now please", "add a csv export of dates, owa now please OWA now. (via phone chat)")):
+            self.forget_adds()
+            self.add_json(text)
+            self.assertEqual((self.posts()[-1][1], self.posts()[-1][3]["text"]), ("/api/p/vanguard/backlog", filed))
+        rank.assert_not_called()
+
     def test_add_refuses_duplicates_unless_forced(self):
-        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"])
-        self.assertFalse(out["added"])
-        self.assertEqual(out["matches"][0]["id"], "x1")
-        self.assertFalse(any(s[0] == "POST" for s in FakeDashboard.seen))
+        """Job 3157: an open job that matches files nothing and says add to it; an unstarted backlog item that matches gets
+        his words (an edit); force files a new item."""
         out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "Fix the vanguard LOGIN"})["content"][0]["text"])
-        self.assertEqual(out["matches"][0]["id"], "101")  # an open job, not only the backlog
+        self.assertEqual((out["added"], out["add_to"], out["matches"][0]["id"]), (False, "101", "101"))  # an open job
+        self.assertIn("add to job 101", out["say"])
+        self.assertFalse(any(s[0] == "POST" for s in FakeDashboard.seen))
+
+    def test_add_merges_into_open_backlog_item(self):
+        out = json.loads(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"])
+        self.assertEqual((out["added"], out["id"]), (True, "x1"))
+        self.assertIn("merged", out)
+        posts = [s[3] for s in FakeDashboard.seen if s[0] == "POST"]
+        self.assertEqual(posts, [{"op": "edit", "id": "x1", "text": "Vanguard dark mode toggle Also: add a dark mode toggle"}])
+
+    def test_add_force_still_files(self):
         self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "force": True})
-        self.assertEqual(FakeDashboard.seen[-1][0], "POST")
+        self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "add a dark mode toggle (via phone chat)", "urgency": "later"})
+        self.forget_adds()
+        self.call("scrum_add", {"project": "vanguard", "text": "Fix the vanguard LOGIN", "force": True})
+        self.assertEqual(FakeDashboard.seen[-1][3]["op"], "add")
 
     def test_find_skips_done_work_and_searches_all_projects(self):
         out = json.loads(self.call("scrum_find", {"query": "dark mode"})["content"][0]["text"])
@@ -1880,11 +2084,10 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "Lane: task. text Nick Poma hi", "urgency": "now", "replaces": "9"})
 
     def test_add_send_only_not_routed(self):
-        """Job 3134: an explicit lane, a repo path, a change or behaviour request, a missing messageManager, a replace on
+        """Job 3134: a repo path, a change or behaviour request, a missing messageManager, a replace on
         another project and "Email signature is wrong on quotes" file as they did."""
         FakeDashboard.projects = [{"name": "vanguard"}, {"name": "messageManager"}]
-        cases = [("lane scrum", {"lane": "scrum"}, "text Nick hi"), ("lane lilguy", {"lane": "lilguy"}, "text Nick hi"),
-                 ("path", {}, "text Nick about skills/trevskills-scrum/board.py"), ("file", {}, "text Nick the notes.md file"),
+        cases = [("path", {}, "text Nick about skills/trevskills-scrum/board.py"), ("file", {}, "text Nick the notes.md file"),
                  ("fix", {}, "text Nick and fix the quote email"), ("add", {}, "text Nick then add a button"),
                  ("when an", {}, "text Nick when an order ships"), ("whenever", {}, "text Dana whenever it is late"),
                  ("every time", {}, "email Dana every time a quote goes out"), ("automatically", {}, "text Nick automatically"),
@@ -1896,17 +2099,17 @@ class BridgeTest(unittest.TestCase):
                 FakeDashboard.seen.clear()
                 r = self.call("scrum_add", {"project": "vanguard", "text": text, "force": True, **extra})
                 posts = [x for x in FakeDashboard.seen if x[0] == "POST"]
-                if r["isError"]:
-                    self.assertEqual(posts, [])
+                if r["isError"]:  # a task the dashboard itself refuses (a Gmail read): the refused POST is the only one
+                    self.assertEqual(len(posts), 1 if name == "chat only" else 0)
                     continue
                 self.assertEqual(posts[-1][1], "/api/p/vanguard/backlog")
                 self.assertNotIn("routed", json.loads(r["content"][0]["text"]))
-                self.assertEqual(posts[-1][3]["text"], f"Lane: task. {text}" if extra.get("lane") == "lilguy" else f"{text} (via phone chat)")
+                self.assertEqual(posts[-1][3]["text"], f"Lane: task. {text}" if extra.get("replaces") else f"{text} (via phone chat)")
         FakeDashboard.projects = [{"name": "vanguard"}]  # messageManager is not a project here
         FakeDashboard.seen.clear()
         self.add_with_reply({"id": "7", "feature": "x"}, text="text Nick Poma hi")
         self.assertEqual(FakeDashboard.seen[-1][1:2] + (FakeDashboard.seen[-1][3]["text"],),
-                         ("/api/p/vanguard/backlog", "text Nick Poma hi (via phone chat)"))
+                         ("/api/p/vanguard/backlog", "Lane: task. text Nick Poma hi"))
 
     def test_opening_text_survives_a_broken_digest(self):
         """Job 3100: when the digest code itself fails, the chat still starts, saying so where the orders go."""
@@ -1998,7 +2201,7 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(note, rules + "\n\n" + open_order.orders_digest_text())
             self.assertIn("\n## Newer than the 27\n- Exception to rules 1 and 27: a discount", note)
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
-        for phrase in ('scrum_map note "phone rules"', "never lane=lilguy", "need his spoken yes"):
+        for phrase in ('scrum_map note "phone rules"', "Never pass a lane to scrum_add", "need his spoken yes"):
             self.assertIn(phrase, init)
         self.assertIn('scrum_map note "phone rules"', mcp_bridge.__doc__)
 
