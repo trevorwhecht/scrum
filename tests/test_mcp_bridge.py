@@ -1127,6 +1127,14 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(board.short_title("csv export" + TAG), "csv export")
         self.assertEqual(board.short_title("csv export" + TAG + " {needs #s37g}"), "csv export {needs #s37g}")
 
+    def test_a_lane_clause_still_pins_before_the_phone_tag(self):
+        for ask in ("fix the header, Lane: simple", "fix the header Lane: simple"):
+            self.assertEqual(board.feature_text(ask + mcp_bridge.PHONE_TAG).splitlines()[1:], ["Lane: simple"], ask)
+
+    def test_a_lane_qualifier_leaves_the_phone_tag_out_of_the_header_line(self):
+        for ask in ("fix the header. Lane: simple \u2014 mechanical", "fix the header, Lane: simple \u2014 mechanical"):
+            self.assertEqual(board.feature_text(ask + mcp_bridge.PHONE_TAG).splitlines()[1:], ["Lane: simple \u2014 mechanical"], ask)
+
     def test_merged_words_carry_one_tag(self):
         self.assertEqual(mcp_bridge.tagged("old (via phone chat) Also: new"), "old Also: new" + TAG)
         self.assertEqual(mcp_bridge.tagged(f"old{TAG} Also: new"), "old Also: new" + TAG)
