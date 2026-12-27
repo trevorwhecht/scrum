@@ -1122,8 +1122,7 @@ def t_handoff(a):
     said, stopped = [], False
     if edit:
         said.append(n.handoff(a.get("section"), a.get("op"), a.get("line"), a.get("new")))
-        stopped = (a.get("section") == "timers" and a.get("op") in ("change", "remove") and n.timer_running(a.get("line"))
-                   and not (a.get("op") == "change" and n.timer_running(a.get("new"))))
+        stopped = a.get("section") == "timers" and a.get("op") in ("change", "remove") and n.timer_running(a.get("line"))
     if printing is not None:
         stopped |= n.printing_flag() and not printing
         n.printing_flag(printing)

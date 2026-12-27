@@ -3962,6 +3962,12 @@ class ParkedFlushTest(PhoneStateBase):
         self.stop(new="Person A (order 1): running since 6:15 PM")
         self.assertEqual(self.sent, [])
 
+    def test_change_of_a_paused_timer_sends_nothing(self):
+        self.timers("Person A (order 1): paused 6:08 PM")
+        self.park("Buy more plastisol white")
+        self.stop(line="Person A (order 1): paused 6:08 PM", new="Person A (order 1): paused 6:20 PM")
+        self.assertEqual(self.sent, [])
+
     def test_failed_send_keeps_items(self):
         self.timers(self.RUN)
         self.park("Buy more plastisol white")
