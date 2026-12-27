@@ -30640,8 +30640,13 @@ class DraftTextTickTest(unittest.TestCase):
         self.assertEqual(self.tick(1000.0, first_fails), 1)
         self.assertIn("watchdog: draft text:", self.err.getvalue())
 
+    def test_damaged_record_texts_the_draft_again(self):
+        for bad in ("{not json", "[1]", '{"draft-1.md": "x"}'):
+            (self.job / "draft-told.json").write_text(bad)
+            self.assertEqual(self.tick(1000.0), 1, bad)
+
     def test_unwritable_record_sends_nothing(self):
-        (self.job / "draft-told.json").mkdir()
+        (self.job / "draft-told.json.tmp").mkdir()  # the record cannot be written
         self.assertEqual(self.tick(1000.0), 0)
         self.assertEqual(self.sent, [])
         self.assertIn("watchdog: draft text:", self.err.getvalue())

@@ -80,6 +80,12 @@ class PartsTest(Base):
         body[0] = body[0][len(top):]
         body[-1] = body[-1][:-len(end)]
         self.assertEqual("".join(body), text)
+        self.assertTrue(body[0].endswith("\n"), "cut after a line, not inside a word")
+
+    def test_a_very_long_to_line_still_fits(self):
+        item = {**self.item("To: " + "a" * 2000 + "\n\nHi\n"), "to": "a" * 2000}
+        parts = drafts.message_parts(item)
+        self.assertTrue(all(len(p) <= 1500 for p in parts), [len(p) for p in parts])
 
 
 class CheckTest(Base):
