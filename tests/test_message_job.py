@@ -212,6 +212,23 @@ class MessageJobLeanTest(MessageJobBase):
         self.assertNotIn("SKILL.md by path", argv[argv.index("-p") + 1])
 
 
+class MessageJobLaneTest(unittest.TestCase):
+    def test_task_lane_message_step(self):
+        """AC6: lanes/task.md tells a message job the two commands and puts the whole draft in its question."""
+        lane = (test_serve.ROOT / "skills" / "trevskills-scrum" / "lanes" / "task.md").read_text()
+        step = next(l for l in lane.splitlines() if "**Message job.**" in l)
+        for phrase in ('uv run python -m message_manager.core.message_helper draft <who> --channel <text, instagram or gmail> '
+                       '--about "<the facts>"',
+                       "uv run python -m message_manager.core.message_helper send <id> --person=<person> "
+                       "--channel=<channel> --text=<the draft's text> --yes",
+                       "stops at once", "the recipient, the channel and the draft's FULL text",
+                       "never only that it is in stop.md", '--a "Send these words=resume $ID"',
+                       '--b "Remove this job=abort $ID --cascade"', "sends exactly the draft the question showed, once",
+                       "a draft report.md already lists as `SENT ` is not sent again",
+                       "by path", "`$REPO/CLAUDE.md` first when the task is not a single text, email or DM"):
+            self.assertIn(phrase, step, phrase)
+
+
 class MessageJobTextTest(MessageJobBase):
     def setUp(self):
         super().setUp()
