@@ -87,6 +87,8 @@ owa_order_discount sets a discount or credit on one One With Arts order through 
 confirm (the previewed totals, after Trevor's spoken yes) it saves, and a 409 previews the changed numbers again.
 save_defect_photo saves the photo of a defective garment that Trevor texted to himself, under its order, color, size
 and defect, through defect_photo.py (imported only when it is called); it takes no file path from a chat.
+scrum_drafts lists the Message Helper drafts that wait for Trevor's OK (drafts.py reads the messageManager board on
+this Mac, not serve.py); while one waits, every other successful reply carries one extra content item naming it.
 botwork_needs lists each botwork Mac's Needs you jobs (project, title, the ask, how long it has waited) through
 botwork_needs.py (imported only when it is called): one read-only ssh call per Mac over its jobs folder; a Mac
 that is asleep is said so and never hides the others. It answers nothing and changes nothing there.
