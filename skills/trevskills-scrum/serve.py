@@ -473,6 +473,7 @@ HELD_BY_CACHE: dict[str, dict] = {}  # str(root) -> {job id: (read at, job state
 HELD_BY_LOCK = threading.Lock()  # board requests run on threads
 ROUTED_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}  # (str(root), job id) -> (time.monotonic() of the check, routing.log existed)
 ROUTED_RECHECK_SECS = 60  # a false routed flag is re-checked at most this often; a true one is kept
+ROUTED_BUDGET_SECS = 1  # one board.json build's time in routed_flag; past it, a saved answer is reused at any age, so only a job with none is checked (job 3363)
 
 
 def held_by_cached(root, job, stage, memo=None, stale_ok=False):
@@ -14592,13 +14593,14 @@ def machine_alerts(timed) -> tuple:
         return MACHINE_ALERTS["mem"], MACHINE_ALERTS["hog"]
 
 
-def routed_flag(root, job_id) -> bool:
+def routed_flag(root, job_id, stale_ok=False) -> bool:
     """Whether jobs/<id>/routing.log exists, for an unfinished job (job 3270). True is kept once seen; False is re-checked
-    after ROUTED_RECHECK_SECS, so a poll stats no file in between."""
+    after ROUTED_RECHECK_SECS, so a poll stats no file in between. `stale_ok` (board_with_activity's build has spent
+    ROUTED_BUDGET_SECS) reuses a saved answer of any age; a job with none is still checked."""
     key, now = (str(root), str(job_id)), time.monotonic()
     with HELD_BY_LOCK:
         hit = ROUTED_CACHE.get(key)
-    if hit and (hit[1] or now - hit[0] < ROUTED_RECHECK_SECS):
+    if hit and (stale_ok or hit[1] or now - hit[0] < ROUTED_RECHECK_SECS):
         return hit[1]
     found = (Path(root) / "jobs" / str(job_id) / "routing.log").is_file()
     with HELD_BY_LOCK:
@@ -14637,6 +14639,7 @@ def board_with_activity(root, project):
     activity_secs = 0.0  # this build's time in activity, against ACTIVITY_BUDGET_SECS
     runs_on_secs = 0.0  # this build's time in cached_runs_on, against RUNS_ON_BUDGET_SECS
     held_by_secs = 0.0  # this build's time in held_by_cached, against HELD_BY_BUDGET_SECS
+    routed_secs = 0.0  # this build's time in routed_flag, against ROUTED_BUDGET_SECS
     stale_queued = False  # past the budget, one stale job is queued per build so later builds reach the next
     try:  # read once per build: orchestrator_model reads it again per job, so skip that when no model line names fable
         model_lines = "\n".join(re.findall(r"^- (?:Orchestrator|Big ticket) model:.*$", (root / "project.md").read_text(), re.M))
@@ -14655,7 +14658,9 @@ def board_with_activity(root, project):
             if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
                 job["costTokens"], job["costUsd"] = cost
             if job.get("stage") not in ("done", "aborted"):  # a final job's routed flag is cached by cached_board
-                job["routed"] = timed("routing_log", routed_flag, root, job.get("id"))
+                began = time.monotonic()
+                job["routed"] = timed("routing_log", routed_flag, root, job.get("id"), routed_secs >= ROUTED_BUDGET_SECS)
+                routed_secs += time.monotonic() - began
                 began = time.monotonic()
                 over = activity_secs >= ACTIVITY_BUDGET_SECS
                 if over and not stale_queued and not activity_fresh(root, job):  # one refresh per build, the first stale job in list order

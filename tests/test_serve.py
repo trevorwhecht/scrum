@@ -6044,6 +6044,39 @@ class ServeTest(unittest.TestCase):
             with mock.patch.object(s.Path, "is_file", side_effect=AssertionError("a true flag is kept")):
                 self.assertTrue(s.routed_flag(self.root, job_id))
 
+    def test_board_over_routed_budget_keeps_saved_answers(self):
+        """A build past the routed budget re-checks no saved answer; a job with none is still checked (job 3363)."""
+        s = self.serve
+        saved, new = (s.board.cmd_new(self.root, name) for name in ("routed saved", "routed unsaved"))
+        for job_id in (saved, new):
+            self.addCleanup(self.edit_job, job_id, stage="aborted")
+            self.edit_job(job_id, stage="build")
+        s.ROUTED_CACHE.clear()
+        self.addCleanup(s.ROUTED_CACHE.clear)
+        now = [5000.0]
+        checked, is_file = [], s.Path.is_file
+
+        def spy(path):
+            if path.name == "routing.log":
+                checked.append(path.parent.name)
+            return is_file(path)
+
+        def routed():
+            checked.clear()
+            return {j["id"]: j["routed"] for j in s.board_with_activity(self.root, "repo")["jobs"]}
+        with mock.patch.object(s.time, "monotonic", side_effect=lambda: now[0]), mock.patch.object(s.Path, "is_file", spy):
+            self.assertFalse(routed()[saved])
+            for job_id in (saved, new):
+                (self.root / "jobs" / job_id / "routing.log").write_text("{}\n")
+            del s.ROUTED_CACHE[(str(self.root), new)]
+            now[0] += s.ROUTED_RECHECK_SECS + 1
+            with mock.patch.object(s, "ROUTED_BUDGET_SECS", -1):
+                over = routed()
+            self.assertEqual((over[saved], saved in checked), (False, False))
+            self.assertTrue(over[new], "a job with no saved answer is checked past the budget")
+            under = routed()
+            self.assertEqual((under[saved], saved in checked), (True, True), "under budget, the old answer is re-checked")
+
     def test_terminal_sessions_silence_notifier(self):
         argvs = []
         with mock.patch.object(self.serve, "run_terminal", lambda tries: argvs.append(tries[0][0]) or (200, {"message": "ok"})):
