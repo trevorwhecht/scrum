@@ -234,9 +234,9 @@ class MessageJobLaneTest(unittest.TestCase):
         for phrase in ('uv run python -m message_manager.core.message_helper draft <who> --channel <text, instagram or gmail> '
                        "--about '<the facts>'",
                        "uv run python -m message_manager.core.message_helper send <id> --person='<person>' "
-                       "--channel='<channel>' --text='<the draft's text>' --yes",
+                       "--channel='<channel>' --text='<the whole draft>' --yes",
                        "Single-quote every value in these commands", r"write each `'` inside a value as `'\''`",
-                       "never shortened", "'Send to <person> by <channel>: <the draft's full text>'",
+                       "never shortened", "'Send to <person> by <channel>: <the whole draft>'",
                        "--title BUILDER_BLOCKED --recommend a '<why>'",
                        "stops at once", "the recipient, the channel and the draft's FULL text",
                        "never only that it is in stop.md", '--a "Send these words=resume $ID"',
@@ -276,8 +276,10 @@ class MessageJobAskTest(MessageJobBase):
         self.assertEqual(line["question"], "Send to Sam by text: " + self.DRAFT)
 
     def test_lane_quoting_keeps_every_word(self):
-        r"""The quoting lanes/task.md gives (each ' written as '\'') hands the draft over unchanged."""
-        quoted = "'" + self.DRAFT.replace("'", r"'\''") + "'"
+        """A real shell, given the draft quoted as lanes/task.md says, hands it over unchanged."""
+        lane = (test_serve.ROOT / "skills" / "trevskills-scrum" / "lanes" / "task.md").read_text()
+        escape = lane.partition("write each `'` inside a value as `")[2].partition("`")[0]
+        quoted = "'" + self.DRAFT.replace("'", escape) + "'"
         out = subprocess.run(["bash", "-c", "printf %s " + quoted], capture_output=True, text=True, timeout=60)
         self.assertEqual(out.stdout, self.DRAFT)
 

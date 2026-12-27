@@ -4109,7 +4109,8 @@ class Cross:
         """`board.py ask` refuses an ask offering only resume/abort unless it is an automatic (exempt) ask."""
         import shlex
         exempt = ("Unpushed commits in ", " main checkout is on ", "waiting on the E2E queue", "failed account payments", "waiting on a quiet machine",
-                  "Before the spec: ", "PICK: ", "blocked: macOS permission: ")  # job 2494: Answer carries the answer as its note
+                  "Before the spec: ", "PICK: ", "blocked: macOS permission: ",  # job 2494: Answer carries the answer as its note
+                  "Send to <person> by <channel>: ")  # job 3109: board.message_send_ask
         spans = self.ask_spans()
         self.assertGreaterEqual(len(spans), 30)  # spans split over lines are read too ([^`]+ crosses newlines)
         seen_exempt = set()
