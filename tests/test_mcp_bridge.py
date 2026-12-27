@@ -404,6 +404,29 @@ class BridgeTest(unittest.TestCase):
         line = next(l for l in readme.splitlines() if "Add custom connector" in l)
         self.assertIn("`owa_orders` (read-only: One With Arts' live orders", line)
 
+    def test_save_defect_photo_listed_and_relays_result(self):
+        import defect_photo
+        tool = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])["save_defect_photo"]
+        props = tool["inputSchema"]["properties"]
+        self.assertEqual(sorted(props), ["color", "defect", "order", "size"])  # no file path from a chat
+        self.assertEqual(sorted(tool["inputSchema"]["required"]), ["color", "defect", "order", "size"])
+        self.assertEqual({k: v["type"] for k, v in props.items()},
+                         {"order": "integer", "color": "string", "size": "string", "defect": "string"})
+        self.assertEqual(tool["annotations"], {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False})
+        self.assertIn("save_defect_photo saves", mcp_bridge.__doc__)
+        line = next(ln for ln in (Path(mcp_bridge.__file__).resolve().parents[2] / "README.md").read_text().splitlines()
+                    if "`scrum_waiting`" in ln)
+        self.assertIn("`save_defect_photo` (saves", line)
+        params = {"order": "560", "color": "heather grey", "size": "M", "defect": "hole"}
+        cases = [(["/p/a.jpg", "/p/a-2.jpg"], "Saved: /p/a.jpg, /p/a-2.jpg", False),
+                 (defect_photo.DefectPhotoError("no photo yet"), "Nothing was saved: no photo yet", True)]
+        for answer, text, is_error in cases:
+            with self.subTest(text), unittest.mock.patch.object(defect_photo, "save_defect_photo",
+                                                                side_effect=[answer]) as save:
+                r = self.call("act", {"action": "save_defect_photo", "params": {**params, "file": "/etc/passwd"}})
+                self.assertEqual((r["isError"], r["content"][0]["text"]), (is_error, text))
+                self.assertEqual(save.call_args, unittest.mock.call(560, "heather grey", "M", "hole"))
+
     def test_owa_orders_relays_answer_and_errors(self):
         import open_order
         seen = []
@@ -2359,7 +2382,7 @@ class BridgeTest(unittest.TestCase):
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send",
-                   "sessions_send", "sessions_watch", "owa_order_discount"}
+                   "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
@@ -2989,6 +3012,18 @@ class SessionsTest(unittest.TestCase):
             self.assertIn(phrase, rules["57"])
         self.assertIn("a discount or credit on a One With Arts order (owa_order_discount, rule 57)", rules["7"])
         self.assertIn("except a discount or credit with owa_order_discount", (here / "phone-chat-handoff.md").read_text())
+
+    def test_phone_rules_defect_photo(self):
+        """Job 3103: a bad shirt's photo is saved with the order, or he hears that it was not."""
+        lines = (Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md").read_text().splitlines()
+        self.assertLess(len(lines), 150)
+        rule = next((ln for ln in lines if ln.startswith("61. ")), "")
+        for phrase in ("photo of a bad shirt, deal with the photo before anything else",
+                       "cannot save a photo to the Mac", "say so right then", "text it to himself",
+                       "save_defect_photo with order, color, size and defect", "saved only after it returns a path",
+                       "The supplier is told every time, the same day", "Message Helper draft naming the saved path",
+                       "sent only on his yes", 'says "photo attached" unless that saved file exists'):
+            self.assertIn(phrase, rule)
 
     def test_phone_rules_numbers_are_unique_and_merged(self):
         """Job 3100: no rule number twice, and the new corrections live in the rule that already covered them."""
