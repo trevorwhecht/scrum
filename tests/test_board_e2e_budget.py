@@ -158,10 +158,12 @@ Timed out waiting 600s for the test suite to run
         p.write_text(p.read_text() + "// changed\n")
         git(self.repo, "commit", "-q", "-am", "edit")
 
-    def round_one(self, log=None, specs=None, extra="", budget=True):
+    def round_one(self, log=None, specs=None, extra="", budget=True, note="", plan=True):
         self.change("src/app/orders/page.tsx")
         rd = self.root / "jobs" / self.job / "round-1"
         rd.mkdir(parents=True)
+        if plan:
+            board.cmd_e2e_specs(self.root, self.job)
         out = Path(self.tmp.name) / "out.log"
         out.write_text(log or self.LOG)
         if budget:
@@ -169,9 +171,23 @@ Timed out waiting 600s for the test suite to run
         head = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True, capture_output=True,
                               text=True).stdout
         (rd / "head.txt").write_text(head)
-        (rd / "check.md").write_text(f"CHECK: PASS\nE2E: over budget, 2 passed, 2 not run\n{extra}"
+        (rd / "check.md").write_text(f"CHECK: PASS\nE2E: over budget, 2 passed, 2 not run{note}\n{extra}"
                                      f"E2E specs: {specs or ' '.join(self.WHOLE)}\n")
         board.cmd_set(self.root, self.job, ["round=2"])
+
+    def full_round_one(self, log=None):
+        """Round 1 ran the whole suite, for a full-glob hit the project profile has since dropped."""
+        pfile = self.root / "project.md"
+        text = pfile.read_text()
+        pfile.write_text(text + "- E2E full globs: src/app/orders/\n")
+        self.round_one(log, specs="all")
+        pfile.write_text(text)
+
+    def commit_on_main(self, rel, text):
+        (self.repo / rel).write_text(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "spec")
+        git(self.repo, "branch", "-f", "main", "HEAD")
 
     def round_two(self):
         self.change("src/app/inks/page.tsx")
@@ -203,7 +219,7 @@ Timed out waiting 600s for the test suite to run
         self.assertEqual(self.round_two()["specs"], self.whole())
 
     def test_full_run_leaves_out_only_finished_specs(self):
-        self.round_one(specs="all")
+        self.full_round_one()
         self.assertEqual(self.round_two()["specs"], self.NEXT)
 
     def test_job_changed_spec_is_not_listed_as_unfinished(self):
@@ -212,12 +228,90 @@ Timed out waiting 600s for the test suite to run
         self.assertEqual(self.round_two()["specs"], ["e2e/half.spec.ts", "e2e/inks.spec.ts"])
 
     def test_variable_title_counts_as_a_declared_test(self):
-        p = self.repo / "e2e/done.spec.ts"
-        p.write_text(self.TWO + "test(name, async ({ page }) => {})\n")
-        git(self.repo, "commit", "-q", "-am", "loop")
-        git(self.repo, "branch", "-f", "main", "HEAD")
+        self.commit_on_main("e2e/done.spec.ts", self.TWO + "test(name, async ({ page }) => {})\n")
         self.round_one()
         self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_spec_list_never_comes_from_the_check_line(self):
+        for specs in ("scoped list from B e2e-specs", "done, half, never", "scoped (3 spec files)",
+                      "2 scoped specs plus e2e/half.spec.ts", "e2e/done.spec.ts, e2e/half.spec.ts"):
+            with self.subTest(specs):
+                self.setUp()
+                self.round_one(specs=specs)
+                self.assertEqual(self.round_two()["specs"], self.NEXT)
+
+    def test_note_after_the_counts_still_leaves_out_finished_specs(self):
+        for note in (" (0 failed)", " (scoped run, 0 failed, hit the 600 s global timeout)."):
+            with self.subTest(note):
+                self.setUp()
+                self.round_one(note=note)
+                self.assertEqual(self.round_two()["specs"], self.NEXT)
+
+    def test_failure_noted_in_check_maps_whole_diff(self):
+        self.round_one(note=" (10 failed)")
+        self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_generated_tests_are_never_finished(self):
+        """The log shows both lines ran, but not whether every case of a loop did."""
+        body = ", async ({ page }) => { await page.goto('/orders') })"
+        for name, second in {
+            "template": "for (const w of [390, 1440]) test(`two ${w}`" + body,
+            "own line": "for (const w of [390, 1440]) {\n  test(`two ${w}`" + body + "\n}",
+            "concat": "for (const w of ['a', 'b']) test('two ' + w" + body,
+            "variable": "for (const w of ['a', 'b']) test(w" + body,
+            "slow": "for (const w of ['a', 'b']) test.slow(`two ${w}`" + body,
+            "describe": "for (const w of ['a', 'b']) test.describe(`at ${w}`, () => { test('two'" + body + " })",
+        }.items():
+            with self.subTest(name):
+                self.setUp()
+                self.commit_on_main("e2e/done.spec.ts", self.ONE + second + "\n")
+                line = 3 if name == "own line" else 2
+                self.round_one(self.LOG.replace("done.spec.ts:2:1", f"done.spec.ts:{line}:1"))
+                self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_literal_titles_can_finish(self):
+        self.commit_on_main("e2e/done.spec.ts",
+                            "test.describe('a (b)', () => {\n  test(`it's one`, async ({ page }) => "
+                            "{ await page.goto('/orders') })\n})\n// test(`old ${w}`, async () => {})\n")
+        self.round_one(self.LOG.replace("done.spec.ts:1:1", "done.spec.ts:2:3"))
+        self.assertEqual(self.round_two()["specs"], self.NEXT)
+
+    def test_test_after_other_code_on_its_line_is_declared(self):
+        self.commit_on_main("e2e/done.spec.ts",
+                            self.TWO + "if (process.env.CI) test('three', async ({ page }) => {})\n")
+        self.round_one()
+        self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_log_without_a_timeout_maps_whole_diff(self):
+        self.round_one()
+        log = self.root / "jobs" / self.job / "round-1" / "e2e-run.log"
+        log.write_text(log.read_text().replace("Timed out waiting 600s for the test suite to run\n", ""))
+        self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_missing_spec_list_maps_whole_diff(self):
+        self.round_one(plan=False)
+        self.assertEqual(self.round_two()["specs"], self.whole())
+
+    def test_unreadable_job_diff_runs_the_full_suite(self):
+        self.round_one()
+        board.cmd_set(self.root, self.job, ["base=gone"])
+        self.assertEqual(self.round_two()["mode"], "full")
+
+    def test_full_glob_change_stays_full_with_unfinished_specs(self):
+        self.round_one()
+        self.change("playwright.config.ts")
+        out = board.cmd_e2e_specs(self.root, self.job)
+        self.assertEqual((out["mode"], out["specs"], out["trigger"]), ("full", [], "playwright.config.ts"))
+
+    def test_unrun_unit_file_stays_when_the_run_collects_them(self):
+        self.commit_on_main("e2e/cold.test.ts", "test('cold', () => {})\n")
+        self.full_round_one(self.LOG.replace("Timed", "  ✓  4 [chromium] › e2e/cold.test.ts:1:1 › cold (1.0s)\nTimed"))
+        self.assertEqual(self.round_two()["specs"], ["e2e/half.spec.ts", "e2e/helpers/warm.test.ts",
+                                                     "e2e/inks.spec.ts", "e2e/never.spec.ts"])
+
+    def test_unit_files_stay_when_no_test_ran(self):
+        self.full_round_one("Timed out waiting 600s for the test suite to run\n\n  6 did not run\n")
+        self.assertIn("e2e/helpers/warm.test.ts", self.round_two()["specs"])
 
     def test_missing_log_maps_whole_diff(self):
         self.round_one(specs="e2e/half.spec.ts", budget=False)
