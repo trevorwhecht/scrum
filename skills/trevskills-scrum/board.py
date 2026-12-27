@@ -6499,65 +6499,49 @@ def worktree_job(root, job_id) -> dict:
 E2E_RUN_LOG = "e2e-run.log"  # round-<N>/: the output of an over-budget run with no failed test (cmd_e2e_budget)
 E2E_SPECS_FILE = "e2e-specs.json"  # round-<N>/: the {"mode", "specs"} cmd_e2e_specs gave that round
 E2E_OVER_LINE_RE = re.compile(r"E2E: over budget, \d+ passed, \d+ not run")
-# a list reporter result line: mark, number, [project], spec file, line
-PW_RESULT_RE = re.compile(r"^\s*(?:✓|✘|-|ok|x)\s+\d+\s+(?:\[([^\]]*)\]\s+›\s+)?([^\s›]+?):(\d+):\d+\s+›", re.M)
+# a list reporter result line: mark, number, then the same parts as PW_LISTED_RE
+PW_RESULT_RE = re.compile(r"^\s*(?:✓|✘|-|ok|x)\s+\d+\s+(?:\[([^\]]*)\]\s+›\s+)?([^\s›]+?):\d+:\d+\s+›\s+(.+)$", re.M)
+# a `playwright test --list` line: [project], spec file, title
+PW_LISTED_RE = re.compile(r"^\s+(?:\[([^\]]*)\]\s+›\s+)?([^\s›]+?):\d+:\d+\s+›\s+(.+)$", re.M)
 PW_INTERRUPTED_RE = re.compile(r"^\s*\d+ interrupted\n((?:[ \t]+[^\n]*›[^\n]*\n)+)", re.M)
-# a test declaration; with a modifier only when a title or a callback shows it is no conditional skip inside a test
-PW_DECL_RE = re.compile(r"(?<![\w.$])(?:\w*[tT]est|it)(?:\(|\.(?:only|skip|fixme|fail|slow)\((?=\s*['\"`]|"
-                        r"[^,\n]+,\s*(?:async\b|function\b|\(|\{)))")
-PW_DESCRIBE_RE = re.compile(r"(?<![\w$])describe(?:\.(?:only|skip|fixme|serial|parallel))*\((?!\s*(?:async\b|function\b|\())")
-# a title that is one literal; any other can be a loop's, and Playwright refuses two tests with the same full title
-PW_LITERAL_TITLE_RE = re.compile(r"""\s*(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|\$(?!\{)|[^`\\$])*`)\s*[,)]""")
+# what a result line adds after the listed title: tags, the retry number, the time
+PW_TITLE_END_RE = re.compile(r"(?:\s+@\S+)*(?:\s+\(retry #\d+\))?(?:\s+\([\d.]+(?:ms|s|m|h)\))?\s*$")
 
 
-def _e2e_declared(text: str):
-    """The line numbers of a spec file's test declarations; None when a test or describe title is not one literal, so a
-    run's output cannot show that every case of it ran."""
-    lines = set()
-    for rx in (PW_DECL_RE, PW_DESCRIBE_RE):
-        for m in rx.finditer(text):
-            if text[text.rfind("\n", 0, m.start()) + 1:m.start()].lstrip().startswith(("//", "*", "/*")):
-                continue
-            if not PW_LITERAL_TITLE_RE.match(text, m.end()):
-                return None
-            if rx is PW_DECL_RE:
-                lines.add(text.count("\n", 0, m.start()) + 1)
-    return lines
-
-
-def _e2e_unfinished(wt, log: str, listed) -> set[str]:
-    """The listed spec files (all of them for None) that the run's output does not show as finished. Finished: no test of
-    it interrupted, every title in it a literal, and every project that ran it has a result line for each test in it. A `.test.` file in a
-    run whose results are all `.spec.` files is a unit test Playwright never collects."""
+def _e2e_unfinished(wt, log: str, planned) -> set[str]:
+    """The planned spec files (all of them for None) with a test that the run's output does not show, or shows as
+    interrupted. The repo's own `playwright test --list` says which tests there are, in every project and with every
+    generated case; a file it does not list (a jest test in the E2E folder) has none. Raises OSError, ValueError or
+    subprocess.SubprocessError when there is no list."""
     wt = Path(wt)
-    files = {p.relative_to(wt).as_posix(): p for p in _e2e_spec_files(wt)}
+    files = [p.relative_to(wt).as_posix() for p in _e2e_spec_files(wt)]
+    listing = subprocess.run([str(wt / "node_modules/.bin/playwright"), "test", "--list"], cwd=wt, check=True,
+                             stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                             timeout=180).stdout
 
-    def owner(logged):
-        hits = [s for s in files if s == logged or s.endswith("/" + logged)]
-        return hits[0] if len(hits) == 1 else None
+    def owner(logged):  # logged is relative to the repo or to testDir, so the shortest match is the file itself
+        return min((s for s in files if s == logged or s.endswith("/" + logged)), key=len, default=None)
 
-    ran = {}
-    for project, logged, line in PW_RESULT_RE.findall(log):
-        ran.setdefault(owner(logged), {}).setdefault(project, set()).add(int(line))
+    def tests(rx, text):
+        out = {}
+        for project, logged, title in rx.findall(text):
+            out.setdefault(owner(logged), set()).add((project, PW_TITLE_END_RE.sub("", title)))
+        return out
+
+    want, ran = tests(PW_LISTED_RE, listing), tests(PW_RESULT_RE, log)
+    if not want:
+        raise ValueError("playwright test --list named no test")
     cut = {owner(f) for block in PW_INTERRUPTED_RE.findall(log) for f in re.findall(r"([^\s›]+?):\d+:\d+", block)}
-    results = [s for s in ran if s]
-    units_only = any(".spec." in s for s in results) and not any(".test." in s for s in results)
-    out = set()
-    for s in files if listed is None else set(listed) & set(files):
-        if units_only and ".test." in s:
-            continue
-        declared = _e2e_declared(files[s].read_text(encoding="utf-8", errors="replace"))
-        if s in cut or not declared or s not in ran or not all(declared <= lines for lines in ran[s].values()):
-            out.add(s)
-    return out
+    return {s for s in (files if planned is None else planned)
+            if s in cut or want.get(s, set()) - ran.get(s, set())}
 
 
 def _e2e_passed_head(root, job_id, job):
     """(head, unfinished) when round N >= 2, the latest earlier round-<k>/check.md is `CHECK: PASS` and that round's
     head.txt commit is an ancestor of the worktree's HEAD. Its `E2E:` lines either have no `not run` or `skipped`
-    (unfinished is empty), or are over budget with that round's e2e-run.log and e2e-specs.json readable and no failed test
-    (unfinished: the spec files that run did not finish, without those the job diff changes, which the Check gate runs on
-    their own). Else None."""
+    (unfinished is empty), or are over budget with no failed test, with that round's e2e-run.log and e2e-specs.json and
+    the repo's test list readable (unfinished: the spec files that run did not finish, without those the job diff
+    changes, which the Check gate runs on their own). Else None."""
     try:
         n = int(job.get("round") or 0)
     except (TypeError, ValueError):
@@ -6602,9 +6586,9 @@ def cmd_e2e_specs(root, job_id) -> dict:
     """e2e_specs for the job's worktree and base with root/project.md, with the job E2E time budget. A later round whose
     latest earlier check passed its E2E maps only the files changed since that round's head (full globs still give
     full), plus, after an over-budget run with no failed test, the spec files it did not finish. A failed, stopped,
-    skipped or not-run E2E, an unreadable log, or a head that is not an ancestor of HEAD, maps the whole diff. With the
-    delta base, `uncovered` still lists the whole job diff's uncovered UI files. The mode and specs are kept in the
-    round folder, since check.md's `E2E specs:` line is free text."""
+    skipped or not-run E2E, an unreadable log or test list, or a head that is not an ancestor of HEAD, maps the whole
+    diff. With the delta base, `uncovered` still lists the whole job diff's uncovered UI files. The mode and specs are
+    kept in the round folder, since check.md's `E2E specs:` line is free text."""
     job = worktree_job(root, job_id)
     project = Path(root) / "project.md"
     base, unfinished = _e2e_passed_head(root, job_id, job) or (job["base"], set())
