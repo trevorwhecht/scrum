@@ -4724,10 +4724,12 @@ class ServeTest(unittest.TestCase):
                 mock.patch.object(s, "file_key", wraps=s.file_key) as fk, \
                 mock.patch.object(s.board, "stored_runs_on", wraps=s.board.stored_runs_on) as sro:
             over = runs_on()
-        stats = [c for c in fk.call_args_list if str(c.args[0]).endswith("feature.md")]
-        self.assertEqual((stats, sro.call_args_list), ([], []), "a build over the budget reads no feature.md for Runs on")
+        # other tests' leftover jobs can reach stored_runs_on through the Resume gate, so only this test's two count
+        stats = [c for c in fk.call_args_list if Path(c.args[0]).parent.name in (tagged, plain) and Path(c.args[0]).name == "feature.md"]
+        reads = [c for c in sro.call_args_list if c.args[1]["id"] in (tagged, plain)]
+        self.assertEqual((stats, reads), ([], []), "a build over the budget reads no feature.md for Runs on")
         self.assertEqual((over[tagged], over[plain]), ("main", None))
-        self.assertEqual(s.RUNS_ON_CACHE, {})
+        self.assertEqual([k for k in s.RUNS_ON_CACHE if k[1] in (tagged, plain)], [])
         under = runs_on()
         self.assertEqual((under[tagged], under[plain]), ("shop", "shop"))
 
