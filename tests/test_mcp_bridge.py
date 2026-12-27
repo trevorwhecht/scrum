@@ -3894,6 +3894,13 @@ class PrintingModeTest(PhoneStateBase):
         self.assertEqual([c[0] for c in fake.calls], ["draft", "send"])
         self.assertEqual(self.notes.parked_items(), [])
 
+    def test_own_texts_through_t_text_never_parked(self):
+        """serve.py's draft texts and session_send's notices call t_text, not the action: they always go out."""
+        sent = self.texts()
+        self.notes.printing_flag(True)
+        self.assertEqual(mcp_bridge.t_text({"message": "Check the draft for Person A (order 1)"}), "Sent.")
+        self.assertEqual(sent, ["\U0001f916 Check the draft for Person A (order 1)"])
+
     def test_printing_off_sends(self):
         sent, fake = self.texts(), None
         self.timers("Person A (order 1): paused 6:08 PM")

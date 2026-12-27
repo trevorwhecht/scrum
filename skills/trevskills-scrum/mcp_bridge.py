@@ -1302,12 +1302,19 @@ def park_reply(point, what, **extra):
     return {**extra, "parked": True, "item": item, "say": f"{what}, parked until you stop printing: {item.rstrip('.')}."}
 
 
+def t_send_me_text(a):
+    """The send_me_text action: t_text, except that while he prints a to do is parked (job 3158), unless his
+    send_right_away words ask for it now. serve.py's and session_send's own texts go through t_text and are never parked."""
+    msg = (a.get("message") or "").strip()
+    if msg and is_todo(msg) and not right_away(a.get("send_right_away")) and printing_mode():
+        return park_reply(msg, "Not sent", sent=False)
+    return t_text(a)
+
+
 def t_text(a):
     msg = (a.get("message") or "").strip()
     if not msg:
         raise ToolError("message is required")
-    if is_todo(msg) and not right_away(a.get("send_right_away")) and printing_mode():  # job 3158
-        return park_reply(msg, "Not sent", sent=False)
     if not msg.startswith(BOT_MARKERS):
         msg = "🤖 " + msg
     if len(msg) > TEXT_MAX:
@@ -2235,7 +2242,7 @@ TOOLS = {
                 {"words": {"type": "string", "description": "What Trevor said about it, in his words, at most 500 characters"},
                  "happened": {"type": "string", "description": "What went wrong, at most 500 characters"}},
                 ["words", "happened"], RW),
-    "send_me_text": (t_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
+    "send_me_text": (t_send_me_text, "Text Trevor an iMessage from his Mac (only ever to his own number). Use it when he asks "
                      "to be texted something, such as a handoff to open on his Mac. While he prints, a to do waits in "
                      "the left off note (the reply says so) unless send_right_away holds his words asking for it now.",
                      {"message": {"type": "string", "description": f"At most {TEXT_MAX} characters"},
