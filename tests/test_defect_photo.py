@@ -55,8 +55,8 @@ class DefectPhotoTest(unittest.TestCase):
                 con.execute("INSERT INTO message_attachment_join VALUES (?, ?)", (message, attachment))
         con.close()
 
-    def save(self, order=560, color="Heather Grey", size="M", defect="hole", **more):
-        return defect_photo.save_defect_photo(order, color, size, defect, **more)
+    def save(self, order=560, color="Heather Grey", size="M", defect="hole", garment="Tee", **more):
+        return defect_photo.save_defect_photo(order, garment, color, size, defect, **more)
 
     def saved_files(self):
         return sorted(str(p.relative_to(self.photos)) for p in self.photos.rglob("*") if p.is_file() and p.name != ".lock")
@@ -70,7 +70,7 @@ class DefectPhotoTest(unittest.TestCase):
         self.text([self.source("tapback.jpg", JPEG + b"tapback")], minutes_ago=1, reaction=2000)
         self.text([self.source("notes.pdf", b"%PDF")], minutes_ago=2, mime="application/pdf")
         paths = self.save()
-        expected = self.photos / "order-560" / "order-560_heather-grey_m_hole_2026-12-22-1220.HEIC"
+        expected = self.photos / "order-560" / "order-560_tee_heather-grey_m_hole_2026-12-22-1220.HEIC"
         self.assertEqual(paths, [str(expected)])
         self.assertEqual(expected.read_bytes(), b"newest photo")
 
@@ -78,8 +78,8 @@ class DefectPhotoTest(unittest.TestCase):
         self.text([self.source("a.jpg", JPEG + b"front"), self.source("b.png", b"back")])
         paths = self.save()
         folder = self.photos / "order-560"
-        self.assertEqual(paths, [str(folder / "order-560_heather-grey_m_hole_2026-12-22-1225.jpg"),
-                                 str(folder / "order-560_heather-grey_m_hole_2026-12-22-1225-2.png")])
+        self.assertEqual(paths, [str(folder / "order-560_tee_heather-grey_m_hole_2026-12-22-1225.jpg"),
+                                 str(folder / "order-560_tee_heather-grey_m_hole_2026-12-22-1225-2.png")])
         self.assertEqual([Path(p).read_bytes() for p in paths], [JPEG + b"front", b"back"])
 
     def test_stamp_is_pacific_on_both_sides_of_daylight_saving(self):
@@ -181,22 +181,34 @@ class DefectPhotoTest(unittest.TestCase):
         self.assertEqual(self.save(), first)
         self.text(photos, minutes_ago=2)  # the same photos texted again
         self.assertEqual(self.save(color="heather grey"), first)
-        self.assertEqual(self.saved_files(), ["order-560/order-560_heather-grey_m_hole_2026-12-22-1210-2.jpg",
-                                              "order-560/order-560_heather-grey_m_hole_2026-12-22-1210.jpg"])
+        self.assertEqual(self.saved_files(), ["order-560/order-560_tee_heather-grey_m_hole_2026-12-22-1210-2.jpg",
+                                              "order-560/order-560_tee_heather-grey_m_hole_2026-12-22-1210.jpg"])
 
     def test_same_photo_under_other_labels_is_refused(self):
         self.text([self.source("previous.jpg", JPEG + b"previous shirt")])
         self.save()
-        name = "order-560_heather-grey_m_hole_2026-12-22-1225.jpg"
+        name = "order-560_tee_heather-grey_m_hole_2026-12-22-1225.jpg"
         self.refused(name, size="L")
         self.refused(name, color="black")
         self.refused(name, defect="stain")
         self.refused(name, order=561)
         self.assertEqual(self.saved_files(), ["order-560/" + name])
 
+    def test_fine_photos_are_kept_apart_from_the_vendors(self):
+        self.text([self.source("bad.jpg", JPEG + b"bad shirt")], minutes_ago=10)
+        [bad] = self.save()
+        self.refused(bad, fine=True, defect=None)  # the vendor's photo is never taken as the next, fine shirt's
+        self.text([self.source("ok.jpg", JPEG + b"fine shirt")])
+        fine = self.photos / "order-560" / "fine" / "order-560_tee_heather-grey_m_fine_2026-12-22-1225.jpg"
+        self.assertEqual(self.save(fine=True, defect=None), [str(fine)])
+        self.assertEqual(self.save(fine=True, defect=None), [str(fine)])
+        self.refused(str(fine))  # nor a fine one as a bad shirt's
+        self.refused("fine must be true or false", fine="no")
+        self.assertEqual(self.saved_files(), sorted(str(Path(p).relative_to(self.photos)) for p in (bad, fine)))
+
     def test_never_overwrites(self):
         folder = self.photos / "order-560"
-        base = "order-560_heather-grey_m_hole_2026-12-22-1225"
+        base = "order-560_tee_heather-grey_m_hole_2026-12-22-1225"
         folder.mkdir(parents=True)
         (folder / f"{base}.png").write_bytes(b"kept")
         self.text([self.source("a.jpg", JPEG + b"second shirt")])
@@ -205,7 +217,7 @@ class DefectPhotoTest(unittest.TestCase):
 
         self.text([self.source("b.jpg", JPEG + b"third shirt")], minutes_ago=4)
         real_copy = shutil.copyfile
-        taken = folder / "order-560_heather-grey_m_hole_2026-12-22-1226.jpg"
+        taken = folder / "order-560_tee_heather-grey_m_hole_2026-12-22-1226.jpg"
 
         def another_writer_takes_the_name(source, target):
             taken.write_bytes(b"theirs")
@@ -231,30 +243,30 @@ class DefectPhotoTest(unittest.TestCase):
                 concurrent.futures.ThreadPoolExecutor(2) as pool:
             first, second = [call.result(timeout=60) for call in [pool.submit(self.save), pool.submit(self.save)]]
         self.assertEqual(first, second)
-        self.assertEqual(self.saved_files(), ["order-560/order-560_heather-grey_m_hole_2026-12-22-1225.jpg"])
+        self.assertEqual(self.saved_files(), ["order-560/order-560_tee_heather-grey_m_hole_2026-12-22-1225.jpg"])
 
     # criterion 4
     def test_rejects_bad_order_and_labels(self):
         self.text([self.source("a.jpg", JPEG + b"shirt")])
         for order in (0, -1, 1.5, True, None, "560"):
             self.refused("order must be a whole number", order=order)
-        for name in ("color", "size", "defect"):
+        for name in ("garment", "color", "size", "defect"):
             for label in ("", "   ", "!/..", None):
                 self.refused(f"{name} is required", **{name: label})
         self.assertEqual(self.saved_files(), [])
         paths = self.save(order=1, color="../../Tie_Dye  Blue", size="2XL/", defect="..\\Hole: 1\u201d")
-        self.assertEqual(paths, [str(self.photos / "order-1" / "order-1_tie-dye-blue_2xl_hole-1_2026-12-22-1225.jpg")])
+        self.assertEqual(paths, [str(self.photos / "order-1" / "order-1_tee_tie-dye-blue_2xl_hole-1_2026-12-22-1225.jpg")])
 
     # criterion 5
     def cli(self, file, size="M"):
         script = Path(defect_photo.__file__)
-        return subprocess.run([sys.executable, str(script), "--order", "560", "--color", "heather grey", "--size", size,
+        return subprocess.run([sys.executable, str(script), "--order", "560", "--garment", "tee", "--color", "heather grey", "--size", size,
                                "--defect", "hole", "--file", str(file)], capture_output=True, text=True, timeout=60)
 
     def test_cli_saves_a_given_file(self):
         photo = self.source("found.png", b"\x89PNG\r\n\x1a\nthe tee")
         os.utime(photo, (NOW - 600, NOW - 600))
-        saved = self.photos / "order-560" / "order-560_heather-grey_m_hole_2026-12-22-1220.png"
+        saved = self.photos / "order-560" / "order-560_tee_heather-grey_m_hole_2026-12-22-1220.png"
         run = self.cli(photo)
         self.assertEqual((run.returncode, run.stdout), (0, f"{saved}\n"), run.stderr)
         self.assertEqual(saved.read_bytes(), b"\x89PNG\r\n\x1a\nthe tee")
@@ -270,7 +282,7 @@ class DefectPhotoTest(unittest.TestCase):
             self.assertIn("Nothing was saved", run.stderr, bad)
         self.assertEqual(self.saved_files(), ["order-560/" + saved.name])
 
-        run = subprocess.run([sys.executable, str(Path(defect_photo.__file__)), "--order", "560", "--color", "grey",
+        run = subprocess.run([sys.executable, str(Path(defect_photo.__file__)), "--order", "560", "--garment", "tee", "--color", "grey",
                               "--size", "M", "--defect", "hole"], capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 1, run.stderr)
         self.assertIn("text it to yourself", run.stderr)
