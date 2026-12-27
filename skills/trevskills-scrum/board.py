@@ -12351,10 +12351,43 @@ def is_guard_ask(reason) -> bool:
     return reason.startswith(GUARD_ASK_PREFIXES) or GUARD_ASK_WRONG_BRANCH in reason[:80]
 
 
-def park(root, job, question, parsed, title, recommend=None, auto=False, runlog=None):
+PENDING_SEND_FILE = "pending-send.json"  # jobs/<id>/: the sends a For later task job asks Trevor to approve
+
+
+def awaits_send_approval(root, job: dict, options: list) -> bool:
+    """True when `job` is a task lane job whose feature.md header says `For later: yes` and `options` offers
+    `approve <its id>`: its Approve is Trevor's send approval, so only Trevor may pick it (job 3143)."""
+    command = f"approve {job.get('id')}"
+    return any(isinstance(o, dict) and o.get("command") == command for o in options) and job_lane(root, job) == "task" \
+        and header_value(Path(root) / "jobs" / str(job.get("id")) / "feature.md", "For later", ("yes",)) == "yes"
+
+
+def valid_sends(sends) -> bool:
+    """True for a non-empty list of objects that each hold a non-blank `recipient` and `message` string."""
+    return isinstance(sends, list) and bool(sends) and all(
+        isinstance(s, dict) and all(isinstance(s.get(k), str) and s[k].strip() for k in ("recipient", "message"))
+        for s in sends)
+
+
+def pending_sends(root, job_id):
+    """jobs/<id>/pending-send.json as its list, None when there is no such file, SystemExit when it is malformed."""
+    try:
+        sends = json.loads((Path(root) / "jobs" / job_id / PENDING_SEND_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        sends = None
+    if not valid_sends(sends):
+        raise SystemExit(f"{PENDING_SEND_FILE} must be a readable JSON list of one or more objects with a non-blank "
+                         '"recipient" and "message" string; fix it and ask again')
+    return sends
+
+
+def park(root, job, question, parsed, title, recommend=None, auto=False, runlog=None, sends=None):
     """The needs-human field update and questions.log line of cmd_ask. Caller holds the board lock and plays the sound.
     auto: the scrum answers it itself (claude_batch's Terminal batch), so the line carries "auto": true.
-    runlog: the run log the stop names (park_spent), so the line carries "runlog" for process_health's sign-out check."""
+    runlog: the run log the stop names (park_spent), so the line carries "runlog" for process_health's sign-out check.
+    sends: a For later job's pending_sends snapshot, kept on the line for approve-sends."""
     if job.get("reason") != question:
         job.pop("outcome", None)  # a new blocker: the last run's outcome no longer applies
     job.update(stage="needs-human", reason=question, question=question, options=parsed, stopTitle=title,
@@ -12370,6 +12403,8 @@ def park(root, job, question, parsed, title, recommend=None, auto=False, runlog=
         entry["auto"] = True  # the scrum resumes or answers it itself: no stop for process_health
     if runlog:
         entry["runlog"] = runlog
+    if sends:
+        entry["sends"] = sends
     if recommend:
         job["recommend"] = entry["recommend"] = recommend
     else:
@@ -12559,7 +12594,8 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             if billing and alert:
                 play(sound("needs-human"))
             return {"stalled": True}
-        park(root, job, question, parsed, title, recommend)
+        sends = pending_sends(root, job_id) if awaits_send_approval(root, job, parsed) else None
+        park(root, job, question, parsed, title, recommend, sends=sends)
     if was != "needs-human":
         play(sound("needs-human"))
     return parsed

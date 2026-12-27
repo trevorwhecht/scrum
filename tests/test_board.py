@@ -24426,6 +24426,66 @@ class ApprovalCheckTest(unittest.TestCase):
         self.assertEqual(board.cmd_approval_check(self.root, "..", *args), {"approved": False, "reason": "bad job id '..'"})
 
 
+class ForLaterSendsTest(unittest.TestCase):
+    """Job 3143: a For later task job's Approve records the words its ask snapshotted from pending-send.json."""
+
+    SENDS = [{"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+             {"recipient": "Callie", "message": "Happy New Year, Callie."}]
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()) / "scrum"
+        self.addCleanup(shutil.rmtree, self.root.parent, True)
+        self.root.mkdir()
+        patch = mock.patch.object(board, "play")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def job(self, lane="task", header="For later: yes\n"):
+        jid = board.cmd_new(self.root, "new year texts")
+        d = self.root / "jobs" / jid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "feature.md").write_text(f"New year texts\n{header}\n## Request\nSend them.\n")
+        data = json.loads((self.root / "board.json").read_text())
+        next(j for j in data["jobs"] if j["id"] == jid)["lane"] = lane
+        (self.root / "board.json").write_text(json.dumps(data))
+        return jid
+
+    def pending(self, jid, sends=SENDS, raw=None):
+        path = self.root / "jobs" / jid / "pending-send.json"
+        path.write_bytes(json.dumps(sends).encode() if raw is None else raw)
+        return path
+
+    def ask(self, jid, first=None):
+        return board.cmd_ask(self.root, jid, "Drafts are ready. Send them?",
+                             [first or f"Approve=approve {jid}", f"Remove this job=abort {jid} --cascade"],
+                             title="BUILDER_BLOCKED")
+
+    def lines(self, jid):
+        log = self.root / "questions.log"
+        text = log.read_text() if log.exists() else ""
+        return [q for q in map(json.loads, text.splitlines()) if q["job"] == jid]
+
+    def test_ask_snapshots_pending_sends(self):
+        jid = self.job()
+        self.pending(jid)
+        self.ask(jid)
+        self.assertEqual(self.lines(jid)[-1]["sends"], [
+            {"recipient": "Nick Poma", "message": "Happy New Year, Nick."},
+            {"recipient": "Callie", "message": "Happy New Year, Callie."}])
+        for why, kw, option, write in (("other lane", {"lane": "standard"}, None, True),
+                                       ("no For later line", {"header": ""}, None, True),
+                                       ("For later: no", {"header": "For later: no\n"}, None, True),
+                                       ("no approve option", {}, "Carry on=resume {}", True),
+                                       ("approves another job", {}, "Approve=approve 999-other", True),
+                                       ("no file", {}, None, False)):
+            with self.subTest(why):
+                jid = self.job(**kw)
+                if write:
+                    self.pending(jid)
+                self.ask(jid, option and option.format(jid))
+                self.assertNotIn("sends", self.lines(jid)[-1])
+
+
 class ApprovalAuditTest(unittest.TestCase):
     """Job 3130: approval-audit checks every filed send approval against its Message Helper draft."""
 
