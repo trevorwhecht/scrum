@@ -7,7 +7,8 @@
 owa-read.mjs does every database step. A query is checked here first (check_sql), then runs read-only as claude_read,
 a role with no login that may select named columns only: never a password, token, session or key column. The connecting
 user is a superuser and SQL can call a function that undoes the role, so the allowlist in check_sql is part of that
-boundary. A column added later is not readable until --setup runs again.
+boundary, and so is owa-read.mjs asking the database which names in the query are functions (_function_names). A column
+added later is not readable until --setup runs again.
 
 Stdlib only. Env: SCRUM_OWA_DIR (the onewitharts checkout), SCRUM_OWA_READ_LOOKUP (a command run instead of
 `node owa-read.mjs`), SCRUM_OWA_READ_ROWS (fixture rows passed as --rows). A test run with neither reads nothing.
@@ -59,7 +60,7 @@ def _lookup_command(owa):
     return [node, str(LOOKUP)]
 
 
-def _lookup(*args, sql="", timeout=None):
+def _lookup(*args, text="", timeout=None):
     """owa-read.mjs's answer: one node process, stopped with all it started after `timeout` seconds."""
     timeout = timeout or LOOKUP_TIMEOUT
     owa = owa_dir()
@@ -72,7 +73,7 @@ def _lookup(*args, sql="", timeout=None):
     except OSError as e:
         raise OwaReadError(f"The database read could not start: {_redact(str(e))}") from None
     try:
-        out, err = proc.communicate(sql, timeout=timeout)
+        out, err = proc.communicate(text, timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.communicate()
@@ -330,7 +331,8 @@ FUNCTIONS = set("""count sum avg min max stddev stddev_pop stddev_samp variance 
     json_extract_path jsonb_extract_path json_extract_path_text jsonb_extract_path_text json_typeof jsonb_typeof
     json_build_object jsonb_build_object json_build_array jsonb_build_array to_json to_jsonb row_to_json
     jsonb_path_query jsonb_path_exists jsonb_strip_nulls""".split())
-# Names refused wherever they stand, since Postgres also calls a one-argument function as value.name.
+# Names refused wherever they stand, system tables included. The functions Postgres also calls as value.name are not
+# listed here: the database itself is asked for those (_function_names).
 NEVER_NAMED = re.compile(r"(?!pg_catalog$)pg_.*|lo_.*|dblink.*|.*_to_xml.*|set_config|current_setting", re.I | re.S)
 
 
@@ -408,6 +410,25 @@ def check_sql(sql):
     return sql
 
 
+def _function_names(sql):
+    """The names in a checked query that may reach a function, for owa-read.mjs to look up before the query runs.
+
+    `dotted`: names after a dot that are not on the allowlist. Postgres reads x.f as f(x) when x has no column f, so one
+    that is a function there is refused. `called`: names before a parenthesis, and allowed ones after a dot. They are
+    checked against Postgres' own functions only, so one of that name outside pg_catalog is refused.
+    """
+    tokens = [("", ""), *_tokens(sql), ("", "")]
+    dotted, called = set(), set()
+    for before, (kind, text), after in zip(tokens, tokens[1:], tokens[2:]):
+        if kind not in ("name", "quoted"):
+            continue
+        if after == ("other", "(") or (before == ("other", ".") and text in FUNCTIONS):
+            called.add(text)
+        elif before == ("other", "."):
+            dotted.add(text)
+    return {"dotted": sorted(dotted), "called": sorted(called)}
+
+
 # --- owa_query and owa_schema ---
 
 def _pairs(pairs):
@@ -428,7 +449,13 @@ def _whole(digits):
 
 def query(sql):
     """The rows of one checked SELECT, run read-only as claude_read."""
-    texts = _lookup("--query", sql=check_sql(sql))["rows"]
+    sql = check_sql(sql)
+    answer = _lookup("--query", text=json.dumps({"sql": sql, **_function_names(sql)}))
+    if answer.get("functions"):
+        names = ", ".join(_value(name) for name in answer["functions"])
+        raise OwaReadError(f"sql may not use {names}: the database has a function of that name that is not on the list of "
+                           "allowed read-only functions. If it is a name the query gives with AS, choose another.")
+    texts = answer["rows"]
     if not texts:
         return "No rows."
     try:

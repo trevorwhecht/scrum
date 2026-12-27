@@ -13,13 +13,20 @@ NODE = shutil.which("node", path=os.pathsep.join([os.environ.get("PATH", ""), *m
 DB_URL = "postgresql://owa:hunter2@db.example.com:5432/owa?sslmode=require"
 
 # A stand-in for onewitharts' @prisma/client: it logs every statement to <plan>.log and answers from the plan file, a
-# list of {match, rows | error}: the first entry whose match is in the statement answers it.
+# list of {match, rows | error}: the first entry whose match is in the statement answers it. The function name lookup is
+# answered from {functions, own}: which of the names it was handed (after a dot, before a parenthesis) are on those lists.
 FAKE_PRISMA = r'''
 const fs = require("fs");
 const file = process.env.FAKE_DB;
 const plan = JSON.parse(fs.readFileSync(file, "utf8"));
 const log = (line) => fs.appendFileSync(file + ".log", JSON.stringify(line) + "\n");
-const run = async (sql) => {
+const run = async (sql, ...names) => {
+  if (sql.includes("pg_proc")) {
+    log(["functions", ...names]);
+    fs.writeFileSync(file + ".lookup", sql);
+    const { functions = [], own = [] } = plan.find((p) => p.functions || p.own) || {};
+    return [...names[0].filter((n) => functions.includes(n)), ...names[1].filter((n) => own.includes(n))].map((name) => ({ name }));
+  }
   log(sql);
   const hit = plan.find((p) => sql.includes(p.match));
   if (hit && hit.crash) throw new Error(hit.crash);
@@ -92,7 +99,7 @@ class Base(unittest.TestCase):
         """Every statement the fake client got, the connection line left out."""
         log = self.owa / "plan.json.log"
         lines = [json.loads(ln) for ln in log.read_text().splitlines()] if log.exists() else []
-        return [ln for ln in lines if not ln.startswith("url ")]
+        return [ln for ln in lines if isinstance(ln, list) or not ln.startswith("url ")]
 
     def refused(self, call, *args):
         with self.assertRaises(owa_read.OwaReadError) as caught:
@@ -324,7 +331,52 @@ class QueryTest(Base):
         self.assertEqual(owa_read.query("SELECT 1 AS n;"), "1 row. Times are UTC.\nn\n1. 1")
         self.assertEqual(self.statements(), [
             "BEGIN", "SET TRANSACTION READ ONLY", "SET LOCAL statement_timeout = '10s'", "SET LOCAL ROLE claude_read",
-            "SELECT row_to_json(q)::text AS r FROM (\nSELECT 1 AS n\n) AS q LIMIT 201", "COMMIT"])
+            ["functions", [], []], "SELECT row_to_json(q)::text AS r FROM (\nSELECT 1 AS n\n) AS q LIMIT 201", "COMMIT"])
+
+    def query_db(self, sql, **functions):
+        """query(sql) against a database holding `functions`: (the refusal or "", the names looked up, whether sql ran)."""
+        self.fake_db({"match": "SELECT row_to_json", "rows": [{"r": '{"n":1}'}]}, functions)
+        (self.owa / "plan.json.log").unlink(missing_ok=True)
+        try:
+            owa_read.query(sql)
+            said = ""
+        except owa_read.OwaReadError as e:
+            said = str(e)
+        ran = self.statements()
+        self.assertEqual((ran[3], ran[4][0]), ("SET LOCAL ROLE claude_read", "functions"))
+        return said, ran[4][1:], any("row_to_json" in s for s in ran[5:])
+
+    def test_owa_query_refuses_a_function_called_without_parentheses(self):
+        escape = """SELECT x.ts_stat FROM unnest(array['select to_tsvector(''simple'', set_config(''role'', ''none'', true))']) AS x
+            UNION ALL
+            SELECT y.ts_stat FROM unnest(array['select to_tsvector(''simple'', password) from "User"']) AS y"""
+        for sql in (escape, escape.replace(".ts_stat", '."ts_stat"'),
+                    "SELECT x . TS_STAT FROM unnest(array['a']) AS x", "SELECT 1 FROM t AS x ORDER BY x.ts_stat",
+                    "SELECT x.ts_stat FROM (SELECT 'a' AS ts_stat) AS x",  # a name made with AS changes nothing
+                    "SELECT pg_catalog.ts_stat FROM unnest(array['a']) AS pg_catalog"):
+            with self.subTest(sql):
+                said, _, ran = self.query_db(sql, functions=["ts_stat"])
+                self.assertIn("ts_stat", said)
+                self.assertFalse(ran)
+
+    def test_owa_query_keeps_columns_that_no_function_answers_for(self):
+        # c.name is a column the role may read, so the database does not name it; x.lower is on the allowlist
+        said, names, ran = self.query_db('SELECT c.name, c."createdAt", x.lower, count(*) FROM public."Company" c',
+                                         functions=["lower"])
+        self.assertEqual((said, names, ran), ("", [["Company", "createdAt", "name"], ["count", "lower"]], True))
+        lookup = " ".join((self.owa / "plan.json.lookup").read_text().split())
+        for part in ("(p.proname = ANY ($1::text[]::name[]) AND p.pronargs > 0 AND p.pronargs - p.pronargdefaults <= 1 AND "
+                     'p.proname::text NOT IN (SELECT g."column" FROM (SELECT c.relname::text',
+                     "AND has_column_privilege(c.oid, a.attnum, 'SELECT') ORDER BY",
+                     "OR (p.proname = ANY ($2::text[]::name[]) AND n.nspname <> 'pg_catalog')"):
+            self.assertIn(part, lookup)
+
+    def test_owa_query_refuses_a_function_of_the_databases_own(self):
+        for sql, name in (("SELECT cube(1)", "cube"), ("SELECT lower('a')", "lower"), ("SELECT x.lower FROM t AS x", "lower")):
+            with self.subTest(sql):
+                said, _, ran = self.query_db(sql, own=[name])
+                self.assertIn(name, said)
+                self.assertFalse(ran)
 
     def test_owa_query_not_set_up_runs_nothing(self):
         missing = {"match": "SET LOCAL ROLE", "error": {"code": "22023", "message": 'role "claude_read" does not exist'}}

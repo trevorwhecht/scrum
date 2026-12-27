@@ -5,9 +5,10 @@
 // node owa-read.mjs --owa-dir DIR (--orders | --schema | --query | --setup [--dry-run]) [--rows JSON]
 //
 // --orders: every order in states 3 to 6 with what top customers needs. A plain read-only transaction, no role.
-// --schema: the columns the claude_read role may select. --query: the SQL on stdin, already checked by
-//   owa_read.check_sql. Both run as claude_read; when that role cannot be set, neither runs and the answer is
-//   {"notSetUp": "<why>"}.
+// --schema: the columns the claude_read role may select. --query: {"sql", "dotted", "called"} on stdin, the SQL already
+//   checked by owa_read.check_sql and the names in it that may reach a function. When one does (REACHED), the SQL does
+//   not run and the answer is {"functions": [names]}. Both run as claude_read; when that role cannot be set, neither runs
+//   and the answer is {"notSetUp": "<why>"}.
 // --setup: the one mode that writes: it makes the claude_read role and its column grants (--dry-run only lists them).
 //
 // Stdout is one JSON line, exit 0: {"orders"}, {"columns"}, {"rows"} (each row its JSON text, as Postgres writes it, so
@@ -47,6 +48,16 @@ WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT 
 ORDER BY c.relname, a.attnum`;
 const GRANTED = columnsSql("AND has_column_privilege(c.oid, a.attnum, 'SELECT')");
 const ROLE_READS = columnsSql(`AND has_column_privilege('${ROLE}', c.oid, a.attnum, 'SELECT')`);
+// Names in a query that would call a function owa_read.py does not allow. $1: names after a dot, where Postgres calls any
+// function that takes one argument, unless the name is a column the role may select. $2: names on the allowlist or before a
+// parenthesis, where only a function outside pg_catalog is wrong. ::name cuts a long name as Postgres cuts it in the query.
+const REACHED = `SELECT DISTINCT p.proname::text AS name
+FROM pg_catalog.pg_proc p
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+WHERE (p.proname = ANY ($1::text[]::name[]) AND p.pronargs > 0 AND p.pronargs - p.pronargdefaults <= 1
+    AND p.proname::text NOT IN (SELECT g."column" FROM (${GRANTED}) AS g))
+  OR (p.proname = ANY ($2::text[]::name[]) AND n.nspname <> 'pg_catalog')
+ORDER BY 1`;
 
 class NotSetUp extends Error {}
 
@@ -144,9 +155,11 @@ const MODES = {
       return { columns: await tx.$queryRawUnsafe(GRANTED) };
     }),
   query: (transaction) => {
-    const sql = fs.readFileSync(0, "utf8");
+    const { sql, dotted, called } = JSON.parse(fs.readFileSync(0, "utf8"));
     return transaction(async (tx) => {
       await asRole(tx);
+      const reached = await tx.$queryRawUnsafe(REACHED, dotted, called);
+      if (reached.length) return { functions: reached.map((row) => row.name) };
       const rows = await tx.$queryRawUnsafe(
         `SELECT row_to_json(q)::text AS r FROM (\n${sql}\n) AS q LIMIT ${ROW_LIMIT}`,
       );
