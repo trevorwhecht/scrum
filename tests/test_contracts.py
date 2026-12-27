@@ -1808,6 +1808,13 @@ class Cross:
         for phrase in ("Approve on such a job runs the held action once from the saved drafts",
                        "under the skill's own send rules", "still never sends to someone Trevor did not name"):
             self.assertIn(phrase, rule, phrase)
+        for phrase in ("`$F/jobs/$ID/pending-send.json`", "the exact recipient and text it will later pass to `approval-check`",
+                       "overwriting an older file and deleting it when there is nothing to send",
+                       "it runs `B approve-sends $ID` first and does not edit `pending-send.json`",
+                       "each send still going through **Send approval.**", "carries no draft_id"):
+            self.assertIn(phrase, rule, phrase)  # job 3143
+        self.assertLess(rule.index("pending-send.json"), rule.index("`B ask $ID"))
+        self.assertLess(rule.index("B approve-sends $ID"), rule.index("runs the held action once"))
         self.assertLess(task.index("**Do the task.**"), task.index("**For later.**"))
         self.assertLess(task.index("**For later.**"), task.index("**Finish.**"))
 

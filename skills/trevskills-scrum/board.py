@@ -61,7 +61,12 @@
                                    serve.py from scrum_add's approved_by_trevor) holds this person and message, each
                                    compared after trimming and collapsing whitespace, case-sensitive, and its Message
                                    Helper draft is still unsent, under an hour old and the same; a yes also carries
-                                   draft_id, person, channel and message. Anything else is false (stop for Trevor)
+                                   draft_id, person, channel and message. An approve-sends file instead approves a
+                                   person and message held by one entry of its `sends` list (no draft fields).
+                                   Anything else is false (stop for Trevor)
+  board.py approve-sends <id>      the approve of a For later task job: write approval.json from the pending-send.json
+                                   list its latest ask snapshotted, print {"recorded": N, "reason"}; records nothing
+                                   (0) when that ask is not one or the pick after it was automatic
   board.py approval-audit --since <YYYY-MM-DD>
                                    read every registered project's jobs/*/approval.json dated on or after that day, write
                                    nothing; exit 1 naming a job with no draft_id or words unlike its draft file, 75 when
