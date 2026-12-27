@@ -10073,6 +10073,36 @@ def seven_day_reset(account):
     return str(int(at)) if is_num(at) else ""
 
 
+def message_account(now):
+    """(account, None) for a message job (job 3109): any account without a fresh window at 100% and a reset ahead, past
+    every reserve, HARD_STOP_PCT and pace; one with no limit_until marker first, then pick_account's choice, then
+    ACCOUNTS order. Else (None, a plain reason naming every account and when it is back). A missing or stale reading
+    counts as under 100%."""
+    names = [a.name for a in accounts()]
+    free, used = [], []
+    for name in names:
+        usage = read_usage(name) or {}
+        limits, at = usage.get("rate_limits"), usage.get("written_at")
+        full = []
+        if isinstance(limits, dict) and is_num(at) and now - at <= USAGE_STALE_SECS:
+            for key, label in WINDOWS:
+                w = limits.get(key)
+                if not (isinstance(w, dict) and is_num(w.get("used_percentage")) and is_num(w.get("resets_at"))):
+                    continue
+                end = effective_reset(name, w["resets_at"], now) if key == "seven_day" else w["resets_at"]
+                if w["used_percentage"] >= 100 and end > now:
+                    full.append((end, "weekly" if key == "seven_day" else "5-hour"))
+        if full:
+            end, window = max(full)
+            used.append(f"{name} {window} until {datetime.fromtimestamp(end):%a %-I:%M %p}")
+        else:
+            free.append(name)
+    if not free:
+        return None, f"both Claude accounts are used up: {', '.join(used)}"
+    best = pick_account(now)[0]
+    return min(free, key=lambda n: (limited_until(n, now) is not None, n != best)), None
+
+
 def fallback_account(now, recorded):
     """Account for a spawn when none has room: the one whose limit marker ends soonest (no marker counts as now), the
     recorded one winning ties or when it is not limited; the first account when `recorded` is unlisted."""
@@ -11107,6 +11137,15 @@ def job_lane(root, job: dict):
         d = Path(root) / "jobs" / str(job["id"])
         lane = header_value(d / "feature.md", "Lane", LANES) or header_value(d / "spec.md", "Lane", LANES)
     return legacy_lane(lane)
+
+
+MESSAGE_REPO = "messagemanager"  # job 3109: this repo folder's task jobs are message jobs (any letter case)
+
+
+def message_job(root, job: dict) -> bool:
+    """A Lilguy lane job of the MESSAGE_REPO repo (job 3109): it runs on any account under 100%, in a lean session, and
+    Trevor is texted when it can't run."""
+    return Path(root).resolve().parent.name.lower() == MESSAGE_REPO and job_lane(root, job) == "task"
 
 
 def now_task(root, job: dict, manual: bool = False) -> bool:
@@ -17445,6 +17484,11 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         why = f"job {job_id} queued, not started on this Mac: {why}; {then}"
         note_queue_gate(root, job_id, "hot_mac", reason=why)  # job 1780
         raise HeldStart(why)
+    messages = bool(job) and message_job(root, job)
+    if messages:  # job 3109: past every reserve and the hard stop; only a used-up account holds it
+        account, why = message_account(time.time())
+        if account is None:
+            raise HardStop(f"job {job_id} not started: {why}")
     if account is None:
         recorded = job.get("account")
         if recorded and str(job.get("reset") or "").isdigit() and time.time() >= int(job["reset"]):
@@ -17452,7 +17496,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         # job 1184: never prefer the recorded account, so a restart takes the primary whenever it has room
         account = pick_account(time.time())[0] or fallback_account(time.time(), recorded)
     acc = next((a for a in accs if a.name == account), accs[0])  # an unlisted account (its dir gone) runs on the first
-    if why := hard_stop(acc.name, time.time()):
+    if not messages and (why := hard_stop(acc.name, time.time())):
         raise HardStop(f"job {job_id} not started: {why}")
     env = dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1",  # board.py plays scrum's sounds
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
