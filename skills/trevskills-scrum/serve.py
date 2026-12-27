@@ -3330,14 +3330,15 @@ def hard_stop_tick() -> list[str]:
     is a live claude process naming the job is held first (hold_limited, fixed at that 7d window's reset, which also writes the limit
     marker so pick_account skips the account), so auto_resume picks it up where it stopped after the reset, or sooner on
     another account with room; its RUNS entry is marked handled so respawn_exited never resumes it. A tracked run with
-    no board job (run-all, digest) is only stopped. Each processes.log stop line names its `job` (job 1561): the board
+    no board job (run-all, digest) is only stopped. A message job (board.message_job, job 3109) is left running and
+    unmarked. Each processes.log stop line names its `job` (job 1561): the board
     job's id, else the tracked run's RUNS key. Returns the `<project>/<id>` names stopped."""
     now = time.time()
     resets = {a.name: int(board.effective_reset(a.name, board.seven_day_window(a.name)["resets_at"], now)) - board.FINAL_HOUR_SECS for a in board.accounts()
               if board.hard_stop(a.name, now)}  # held until the final hour, when the line lifts
     if not resets:
         return []
-    first, stopped = board.accounts()[0].name, []
+    first, stopped, spared = board.accounts()[0].name, [], set()
 
     def runs_job(pid, job_id):  # a recorded pid can be recycled: only a claude process whose argv names the job
         try:
@@ -3353,6 +3354,9 @@ def hard_stop_tick() -> list[str]:
         except (SystemExit, OSError, KeyError):
             continue
         for job in jobs:
+            if board.message_job(root, job):
+                spared.add(f"{project}/{job['id']}")
+                continue
             acc, pid = job.get("account") or first, job.get("pid")
             if acc not in resets or job.get("stage") in ("done", "aborted") or not isinstance(pid, int) \
                     or not runs_job(pid, job["id"]):
@@ -3367,7 +3371,8 @@ def hard_stop_tick() -> list[str]:
                                   job=job["id"])
                 stopped.append(f"{project}/{job['id']}")
     with RUNS_LOCK:
-        runs = [(k, r) for k, r in RUNS.items() if r.get("account") in resets and r["proc"].poll() is None]
+        runs = [(k, r) for k, r in RUNS.items()
+                if k not in spared and r.get("account") in resets and r["proc"].poll() is None]
     for key, run in runs:
         run["handled"] = run["limit_noted"] = True
         if stop_group(run["proc"].pid) and key not in stopped:

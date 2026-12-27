@@ -1,5 +1,5 @@
 """Job 3109: messageManager task jobs ("message jobs") run past the usage holds, lean, and text Trevor when they can't."""
-import json, os, subprocess, tempfile, time, unittest
+import json, os, signal, subprocess, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -154,6 +154,41 @@ class MessageJobAccountTest(MessageJobBase):
         self.usage("owa", 99)
         root, job_id = self.job("MessageMANAGER")
         self.assertIsNotNone(self.spawn(root, job_id))
+
+
+class MessageJobHardStopTest(unittest.TestCase):
+    """AC2: real process groups whose argv reads like a scrum `claude -p`, as in test_serve.HardStopTickTest."""
+    setUp, reap, group = (test_serve.HotStopTest.setUp, test_serve.HotStopTest.reap, test_serve.HotStopTest.group)
+
+    def test_hard_stop_tick_spares_message_job(self):
+        base = Path(self.tmp.name)
+        (base / "main").mkdir()
+        (base / "main" / "usage.json").write_text(json.dumps({"written_at": time.time(), "rate_limits": {
+            "seven_day": {"used_percentage": 99, "resets_at": time.time() + 86400}}}))
+        repos = {name: Path(os.path.realpath(base)) / name for name in ("messageManager", "onewitharts")}
+        (base / "projects.json").write_text(json.dumps([str(r) for r in repos.values()]))
+        procs = {}
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps([["main", str(base / "main"), None]])):
+            os.environ.pop("SCRUM_USAGE", None)
+            for name, rows in (("messageManager", (("1-msg", "task"), ("2-build", "standard"))),
+                               ("onewitharts", (("3-task", "task"),))):
+                root = repos[name] / "scrum"
+                jobs = []
+                for job_id, lane in rows:
+                    proc = procs[job_id] = self.group(args=("claude", "-p", "/trevskills-scrum resume " + job_id))
+                    (root / "jobs" / job_id).mkdir(parents=True)
+                    jobs.append({"id": job_id, "stage": "build", "lane": lane, "pid": proc.pid, "account": "main"})
+                    self.serve.RUNS[name + "/" + job_id] = {"action": "resume", "started": time.time(), "proc": proc,
+                                                            "log": "x", "account": "main"}
+                (root / "board.json").write_text(json.dumps({"jobs": jobs}))
+            stopped = self.serve.hard_stop_tick()
+            rows = {j["id"]: j for j in board.read_board(repos["messageManager"] / "scrum")["jobs"]}
+        self.assertEqual(sorted(stopped), ["messageManager/2-build", "onewitharts/3-task"])
+        for job_id in ("2-build", "3-task"):
+            self.assertEqual(procs[job_id].wait(timeout=30), -signal.SIGTERM)
+        self.assertIsNone(procs["1-msg"].poll(), "the message job keeps running")
+        self.assertNotIn("limitResetAt", rows["1-msg"])
+        self.assertNotIn("handled", self.serve.RUNS["messageManager/1-msg"])
 
 
 if __name__ == "__main__":
