@@ -2182,7 +2182,8 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     checkout has no worktree or builder to resume; no job resumes while free RAM or disk is low
     (board.resume_gate: machine_ok, past the CPU load for a stall whose own session is alive and idle; cool-down holds
     automatic starts of new work, never a resume), nor, unless `manual`, while no
-    account has usage room (board.pick_account: a limit, a reserve, the ladder or the 5h pace); a Run-all/BigBoy child
+    account has usage room (board.pick_account: a limit, a reserve, the ladder or the 5h pace; never a message job,
+    board.message_job); a Run-all/BigBoy child
     also waits for the overlap rules `ready` applies to new claims.
     `timed` (the board.json build's step_timer; default: untimed, as start_ready's) times resume_gate, pick_account and
     resume_blocker as resume_refusal.<call>, so a slow one names itself in the slow line (job 2595).
@@ -2200,7 +2201,8 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
         MACHINE_WHY = machine  # job 2206: later queued launches this tick note this refusal, not tick_budget
     if machine:
         return f"{board.MACHINE_WAIT}{machine}. Fix: click Resume once memory or disk frees up."
-    if not manual and (pick := timed("resume_refusal.pick_account", board.pick_account, time.time()))[0] is None:  # usage or the 5h pace holds auto-resumes
+    if not manual and not board.message_job(root, job) and (pick := timed(  # job 3109: no usage hold on a message job
+            "resume_refusal.pick_account", board.pick_account, time.time()))[0] is None:  # usage or the 5h pace holds auto-resumes
         return f"{board.MACHINE_WAIT}{pick[1].reason}. Fix: click Resume to start it now."
     memo = {} if memo is None else memo  # the board.json build's: "jobs" is its already-read board, "alive" one ps scan
     alive_fn = lambda: memo["alive"] if "alive" in memo else memo.setdefault("alive", board.session_alive_fn())

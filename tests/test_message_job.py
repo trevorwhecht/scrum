@@ -187,6 +187,20 @@ class MessageJobAccountTest(MessageJobBase):
                 self.assertEqual(started, [message], "the other build stays skipped, as before")
 
 
+class MessageJobResumeTest(MessageJobBase):
+    def test_queued_resume_is_not_refused_on_usage(self):
+        """AC1: a queued resume (not a click) of a message job is not held back by pick_account."""
+        self.usage("main", 99)
+        self.usage("owa", 100)
+        for repo, refused in (("messageManager", False), ("onewitharts", True)):
+            root, job_id = self.job(repo, title="Text Sam " + repo)
+            self.edit(root, job_id, stage="needs-human", options=[{"label": "Send", "command": "resume " + job_id}])
+            with mock.patch.object(serve, "task_resume_pick", return_value=True), \
+                    mock.patch.object(serve.board, "resume_gate", return_value=None):
+                reason = serve.resume_refusal(repo, root, self.stored(root, job_id))
+            self.assertEqual(reason is not None, refused, (repo, reason))
+
+
 class MessageJobLeanTest(MessageJobBase):
     def disallowed(self, argv):
         return argv[argv.index("--disallowedTools") + 1:]

@@ -9265,6 +9265,8 @@ def resume_first(jobs: list[dict], root=None) -> int:
 # Trevor 2026-12-19: OWA as backup runs scrum to 97% 7d too ("we should allow to get to 97%"; main spent, owa held at 90).
 # Trevor 2026-12-21: main as backup too, so 90-97% runs in BAND_PCT's limp mode instead of parking ("we should be in
 # limp mode where they are just not running on highest effort"; owa used up, main parked at 92%).
+# Message jobs (message_job, job 3109) are the exception to every reserve and to HARD_STOP_PCT: message_account runs
+# one on any account without a fresh window at 100%.
 ACCOUNTS = (("main", "~/.claude", (None, 97)), ("owa", "~/.claude-owa", (None, 97)))
 # (5h, 7d) used % at which an account is held while it is primary_account; an unlisted account has no primary cap.
 # Trevor 2026-11-18 (job 1208): OWA as primary hands new work to main at 97% 7d, keeping room for messageManager and his chats.
