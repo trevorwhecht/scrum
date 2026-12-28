@@ -230,6 +230,8 @@ def find_art(name):
         skipped = f" Could not list {', '.join(unlistable)}, so {'it was' if len(unlistable) == 1 else 'they were'} not searched."
     if len(found) > 1:
         raise Refuse(f"More than one art file is named {name}: " + ", ".join(str(p) for p in found) + ". Give the full path. Nothing was saved.")
+    if unlistable and not searched:
+        raise Refuse(f"Could not list {', '.join(unlistable)}, so no art folder was searched for {name}. Give the full path. Nothing was saved.")
     if not found:
         raise Refuse(f"No art file named {name} is in {', '.join(searched)}.{skipped} Nothing was saved.")
     return found[0]
