@@ -4022,7 +4022,7 @@ class BoardTest(unittest.TestCase):
         def leave(job_id):
             try:
                 board.cmd_set(self.root, job_id, ["stage=build"], park=True)
-            except BaseException as e:  # noqa: BLE001 - reported below
+            except BaseException as e:  # reported below
                 errors.append(e)
         with mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg), SCRUM_COOLDOWN=str(Path(self.tmp.name) / "no-flag")), \
                 mock.patch.object(board, "session_alive_fn", side_effect=lambda *x, **k: (lambda job: job["id"] != others[1])), \

@@ -2254,7 +2254,9 @@ def idle_claim(project, root, jobs) -> bool:
     start past the CPU gates still needs board.ram_room(floor=0) >= 1. Each such run asks board.tag_low_cpu about one
     held job with no answer yet, on its own thread (ask_low_cpu), so the answer counts from a later run. A job tagged Runs on shop (board.stored_runs_on) is never held work here: shop_tick
     sends it. At this Mac's heavy cap (heavy_held, job 1314; its cap read and parent lanes are one pass, job 2227) a heavy waiting child is not held work here either: it waits for
-    the shop (a queued heavy start at stage spec is, job 3172: the cap never holds a spec). Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
+    the shop (a queued heavy start at stage spec is, job 3172: the cap never holds a spec), or for start_ready, whose cmd_ready
+    claims it ahead of the cap while board.heavy_ahead_count leaves room (job 3368). A job parked for a heavy slot is never
+    held work here (held_work without parked). Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
     (shop_may_send, job 1794).
     When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (pace_behind, held_work, pace_light,
     stored_runs_on, heavy_cap_reason, read_backlog, job_lane, heavy_held, shop_may_send, finish_first, light_job (each filter one call over its list), live_sessions,
@@ -6440,7 +6442,8 @@ def shop_held_pool(project, root, jobs) -> list:
 
 
 def shop_has_held(project, root, jobs) -> bool:
-    """Whether shop_held_pool(project, root, jobs) is non-empty, checking held_work's jobs lazily so it stops at the first held one."""
+    """Whether shop_held_pool(project, root, jobs) holds a job other than a parked one (held_work without parked, job 3368: no
+    git call per tick), checking held_work's jobs lazily so it stops at the first held one."""
     return any(shop_held_job(project, root, jobs, j) for j in held_work(project, jobs))
 
 
@@ -6467,7 +6470,8 @@ def shop_tick(project, repo, root) -> bool:
     """Whenever a worker has a free slot, send the project's next held job (fast first, then lowest id), whether or not
     this Mac's machine guard (machine_ok, cpu_hot) is holding it; this Mac keeps launching its own work, and the claim
     (cmd_ready shop= for a child, the stage-cloud mark with expect= for a launch) stops both taking one job
-    (held_work: a queued `start` launch or a waiting child; never paused, board.shop_excluded (simple: board lane,
+    (held_work: a queued `start` launch, a waiting child or, job 3368, a job parked for a heavy slot that parked_takeable
+    lets go, sent with no cmd_ready, simple-fit or pin, marked with expect_parked, then drop_home_worktree; never paused, board.shop_excluded (simple: board lane,
     `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent or a Run-all parent, unless this
     Mac's gates have held it over board.SHOP_SIMPLE_HELD_SECS, or board.SHOP_SIMPLE_MEM_HELD_SECS for swap or
     vm_pressure; or naming a digest proposals.json), setup pending,

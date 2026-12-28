@@ -16190,7 +16190,8 @@ def heavy_park(root, job: dict, new_stage: str, caller_pid: int | None) -> str |
     """The heavy_cap_reason text when cmd_set must park this job for a heavy slot (job 3172), else None: the job leaves
     stage `spec` for another WATCHED stage, the caller is a headless session (caller_pid) and the job's own (its recorded
     `pid` is unset or that pid), the job has no `manual_run`, and the cap is full for it once it is past spec and heavy
-    (heavy_cap_reason with its new stage; a fast or simple job is never heavy). Reads other boards and ps: never under a lock."""
+    (heavy_cap_reason with its new stage; a fast or simple job is never heavy). Reads other boards and ps: never under
+    the board lock; cmd_set calls it under heavy_slot_lock (job 3368), so two jobs leaving spec at once read in turn."""
     if job.get("stage") != "spec" or new_stage not in WATCHED or new_stage == "spec" or caller_pid is None \
             or job.get("pid") not in (None, caller_pid) or job.get("manual_run"):
         return None
