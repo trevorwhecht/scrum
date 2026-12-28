@@ -64,7 +64,7 @@ class DraftCardBox(unittest.TestCase):
 
 
 class DraftCardPosts(unittest.TestCase):
-    CLICK = 'await handlers.click({target: {closest: () => ({dataset: {draft: "%s"}})}}); await new Promise(r => setTimeout(r, 0));'
+    CLICK = 'await handlers.click({target: {closest: s => s.includes("data-draft") ? {dataset: {draft: "%s"}} : null}}); await new Promise(r => setTimeout(r, 0));'
     INPUT = 'handlers.input({target: {matches: s => s.includes("data-draft-field"), dataset: {draftField: "%s"}, value: %s}});'
 
     def test_send_posts_the_box_words_and_the_card_draft_id(self):
@@ -102,7 +102,7 @@ class DraftCardPosts(unittest.TestCase):
         self.assertNotIn("stale edits", new)
 
     def test_a_second_click_while_sending_posts_once(self):
-        sent, pending = run('let release; postWait = new Promise(r => release = r); const first = handlers.click({target: {closest: () => ({dataset: {draft: "send"}})}});'
+        sent, pending = run('let release; postWait = new Promise(r => release = r); const first = handlers.click({target: {closest: s => s.includes("data-draft") ? {dataset: {draft: "send"}} : null}});'
                             ' await new Promise(r => setTimeout(r, 0)); ' + self.CLICK % "send"
                             + ' out(posted.length); out(stopHtml); release(); await first;')
         self.assertEqual(sent, 1)

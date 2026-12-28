@@ -1915,8 +1915,9 @@ $("actions").addEventListener("click", e => {
     $("actions").querySelector("[data-kids-more]")?.focus();
     return;
   }
-  const b = e.target.closest("button[data-answer], button[data-send], button[data-view], button[data-draft]"), key = $("viewer").dataset.key;
-  if (b?.dataset.draft) draftSend(key, b.dataset.draft);
+  const b = e.target.closest("button[data-answer], button[data-send], button[data-view]"), key = $("viewer").dataset.key;
+  const d = !b && e.target.closest("button[data-draft]");  // a send-approval card's Send or Send back (job 3251)
+  if (d) draftSend(key, d.dataset.draft);
   else if (b && "view" in b.dataset) view(key);
   else if (b?.dataset.answer) answer(key, b.dataset.answer);
   else if (b) answer(key, b.dataset.send, $("actions").querySelector('.stop textarea[name="note"]')?.value ?? "");
