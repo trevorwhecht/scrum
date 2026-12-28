@@ -51,7 +51,7 @@
   board.py stuck-start <id>        serve.py stuck_tick: on a needs-human job under 2 unblocks and never unblocked for
                                    `stuck`, count a `stuck` unblock, set `stuck` (needs-human column, marked Stuck),
                                    print {"unblock": true, "n": N}; else escalate as stuck-escalate and print
-                                   {"unblock": false} (not needs-human: no write; edit lane: refused)
+                                   {"unblock": false} (not needs-human, or play_queued/queued_launch held: no write; edit lane: refused)
   board.py stuck-escalate <id>     the stuck pass failed (lanes/unblock.md Stuck stops): keep the job needs-human with
                                    `stuck` set and add one --top backlog item "Fix at its source: stop <TITLE> on job <id>
                                    parked as stuck (...)" to trevskills-scrum (none while that one is open), print
@@ -13932,12 +13932,14 @@ def cmd_stuck_start(root, job_id, expect=None):
     unblocks are under UNBLOCK_MAX and `stuck` is not in its unblockKinds, count the unblock, set `stuck` (the job stays
     in the dashboard's needs-human column, marked Stuck), log it to questions.log and return {"unblock": True, "n": N}; the job stays parked,
     question and all. Already unblocked for `stuck`, or at UNBLOCK_MAX: cmd_stuck_escalate at once and {"unblock": False}.
-    A job not at needs-human, or (given `expect`) whose updatedAt changed since the caller read it, gets {"unblock": False}
+    A job not at needs-human, holding play_queued or queued_launch (an answer already queued: job 3427, never wiped or
+    escalated), or (given `expect`) whose updatedAt changed since the caller read it, gets {"unblock": False}
     and no write. An edit-lane job is refused (SystemExit)."""
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
         _stuck_refusal(job, job_id, "stuck-start")
-        if job["stage"] != "needs-human" or (expect is not None and job.get("updatedAt") != expect):
+        if job["stage"] != "needs-human" or (expect is not None and job.get("updatedAt") != expect) \
+                or job.get("play_queued") or job.get("queued_launch"):
             return {"unblock": False}
         kinds = job.get("unblockKinds", [])
         if job.get("unblocks", 0) < UNBLOCK_MAX and STUCK_KIND not in kinds:
