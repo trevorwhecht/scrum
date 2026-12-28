@@ -3893,6 +3893,69 @@ def _real_review(p):
 FIT_PR_CACHE = {}  # PR url -> _fit_diff result of a merged PR, which never changes (job 2510)
 
 
+def fit_cache_path() -> Path:
+    """fit-pr-cache.json beside registry_path(): the disk copy of FIT_PR_CACHE (job 3348), so a restart keeps it."""
+    return registry_path().with_name("fit-pr-cache.json")
+
+
+def _fit_cache_real() -> bool:
+    """True under unittest when fit_cache_path() is the real ~/.claude/trevskills-scrum file: no test reads or writes it."""
+    return "unittest" in sys.modules and fit_cache_path() == Path.home() / ".claude" / "trevskills-scrum" / "fit-pr-cache.json"
+
+
+def _fit_cache_entry(v):
+    """A FIT_PR_CACHE value (added, deleted, files, paths) from one JSON entry, None when malformed."""
+    isint = lambda x: type(x) is int  # noqa: E731
+    if not (isinstance(v, list) and len(v) == 4 and all(isint(x) for x in v[:3])):
+        return None
+    if v[3] is None:
+        return (*v[:3], None)
+    if not (isinstance(v[3], list) and len(v[3]) == 2 and all(isinstance(x, list) for x in v[3])):
+        return None
+    rows, names = v[3]
+    if not all(isinstance(r, list) and len(r) == 3 and isint(r[0]) and isint(r[1]) and isinstance(r[2], str)
+               for r in rows) or not all(isinstance(n, str) for n in names):
+        return None
+    return (*v[:3], ([tuple(r) for r in rows], list(names)))
+
+
+def fit_cache_load() -> dict:
+    """url -> FIT_PR_CACHE value from fit_cache_path(). A missing or unreadable file, invalid JSON, a non-object top level
+    or a malformed entry is a miss (never raises)."""
+    if _fit_cache_real():
+        return {}
+    try:
+        data = json.loads(fit_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for url, v in data.items():
+        entry = _fit_cache_entry(v)
+        if entry is not None:
+            out[url] = entry
+    return out
+
+
+def fit_cache_save() -> None:
+    """Merge FIT_PR_CACHE into fit_cache_path(): under an flock on fit-pr-cache.json.lock, re-read the file (another
+    process may have added entries), add ours and write it with _write_json. A failure prints one `fit cache: <error>`
+    stderr line and never raises; the entries stay in FIT_PR_CACHE for the next save."""
+    if _fit_cache_real():
+        return
+    path = fit_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_name(path.name + ".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            merged = {**fit_cache_load(), **FIT_PR_CACHE}
+            _write_json(path, {u: [a, d, f, p and [[list(r) for r in p[0]], list(p[1])]]
+                               for u, (a, d, f, p) in merged.items()})
+    except (OSError, ValueError, TypeError) as e:
+        print(f"fit cache: {e}", file=sys.stderr)
+
+
 def _fit_diff(root, job):
     """(added, deleted, files, paths) from the worktree, else the PR's REST totals; paths is the (rows, names) pair
     _promote_trigger takes, None when unreadable. (None, None, None, None) when the diff is unreadable. A merged PR's
@@ -3911,6 +3974,10 @@ def _fit_diff(root, job):
     if url in FIT_PR_CACHE:
         added, deleted, files, paths = FIT_PR_CACHE[url]
         return added, deleted, files, paths and (list(paths[0]), list(paths[1]))
+    if url in (disk := fit_cache_load()):
+        FIT_PR_CACHE[url] = disk[url]
+        added, deleted, files, paths = disk[url]
+        return added, deleted, files, paths and (list(paths[0]), list(paths[1]))
     try:
         pr = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}")
         out = tuple(pr[k] for k in ("additions", "deletions", "changed_files"))
@@ -3922,6 +3989,7 @@ def _fit_diff(root, job):
     if out[0] + out[1] > FAST_MAX_LINES or out[2] > FAST_MAX_FILES:
         if merged:
             FIT_PR_CACHE[url] = (*out, None)
+            fit_cache_save()
         return *out, None  # too big to be over-routed: no files call
     try:  # one page is enough: at most FAST_MAX_FILES files
         listed = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}/files")
@@ -3933,6 +4001,7 @@ def _fit_diff(root, job):
         and all(type(n) is str for n in names)
     if ok and merged:
         FIT_PR_CACHE[url] = (*out, (list(rows), list(names)))
+        fit_cache_save()
     return *out, ((rows, names) if ok else None)
 
 
@@ -5861,10 +5930,21 @@ def _band_split(fits, jobs) -> dict:
     return {"band": band, "rest": rest, "worse": worse}
 
 
+SCORECARD_SLOW_S = 30  # _scorecard logs its slowest part as a Watchdog `slow step` when one call takes longer (job 3348)
+
+
 def _scorecard(root, e, t, board, questions, acc=None):
     """The scorecard dict for one remembered window entry `e` (resets_at <= t) of account `acc` (default: the first).
     Only that account's jobs (a job with no `account` is the first account's) and transcripts are counted."""
     root = Path(root)
+    began = last = time.monotonic()
+    parts = {}
+
+    def mark(part):  # the seconds since the last mark go to `part`, so the parts cover the whole call
+        nonlocal last
+        now = time.monotonic()
+        parts[part] = now - last
+        last = now
     first = accounts()[0]
     acc = acc or first
     end = e["resets_at"]
@@ -5887,8 +5967,10 @@ def _scorecard(root, e, t, board, questions, acc=None):
         pts = [it["points"] for it in items if it["job"] == i and it["points"] is not None]
         done_jobs.append({"id": i, "points": sum(pts) if pts else None})
     points_done = sum(d["points"] or 0 for d in done_jobs)
+    mark("done_jobs")
     globs = ui_globs(root)
     fits = [_fit_job(root, i, jobs[i], globs) for i in done if jobs[i].get("lane") not in ("bigboy", "runall")]
+    mark("fit_jobs")
     # tokens: only this project's rows
     me = root.resolve().parent
     name = next((n for n, p in projects().items() if p.resolve() == me), None)
@@ -5930,6 +6012,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
             wasted.add(q["job"])
     wasted = sorted(wasted)
     over = [f["id"] for f in fits if f["over_routed"]]
+    mark("transcripts")
     # reviewer yield
     findings = 0
     for p in root.glob("jobs/*/round-*/review-*.md"):
@@ -5941,9 +6024,11 @@ def _scorecard(root, e, t, board, questions, acc=None):
             continue
         findings += len(re.findall(r"^\d+\. \[", body, re.M))
     review_tokens = rows and sum(tok(r) for r in rows if str(r["agent"]).startswith("scrum-review"))
+    mark("review_yield")
     # local routing
     routed = [d for p in root.glob("jobs/*/routing.log")
               if p.parent.name in jobs for d in _json_lines(p) if within(_epoch(d.get("ts")))]
+    mark("routing")
     # escapes: merged-with-gaps bigboy parents, and done jobs a later debug-lane job names
     escaped, escapes = set(), 0
     for i in done:  # one per parent from board.json; step 7 files the gaps, so no questions.log line
@@ -5965,6 +6050,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
         if named:
             escapes += 1
             escaped.update(named)
+    mark("escapes")
     # needs-human time: each ask line's span until the job's next questions.log line, clipped to the window; a Discuss
     # note leaves the job waiting, so it ends no span
     needs_human = 0
@@ -5979,7 +6065,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
             nxt = end
         needs_human += max(0, min(nxt, end) - max(q["_ts"], start))
     label = dict(WINDOWS)[e["window"]]
-    return {
+    result = {
         "account": acc.name, "window": e["window"], "label": label, "resets_at": end, "start": start, "end": end,
         "written_at": datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds"),
         "budget": budget, "headline": round(points_done / used, 3) if is_num(used) and used else None,
@@ -5997,6 +6083,13 @@ def _scorecard(root, e, t, board, questions, acc=None):
         "escapes": escapes, "escaped_jobs": sorted(x for x in escaped if isinstance(x, str)),
         "idle": {"ready_idle_secs": e.get("idle_secs") or 0, "needs_human_secs": round(needs_human)},
     }
+    mark("needs_human")
+    total_s = time.monotonic() - began
+    if total_s > SCORECARD_SLOW_S:
+        slowest = max(parts, key=parts.get)
+        log_process("Watchdog", "slow step", step="window_tick", call=f"_scorecard.{slowest}",
+                    project=name or root.resolve().parent.name, secs=round(parts[slowest]), total=round(total_s))
+    return result
 
 
 def _write_text(path, text):

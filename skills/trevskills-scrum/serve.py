@@ -7618,9 +7618,58 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
     in place. Both also lose every `.next-e2e-*` folder in the worktree root (the per-shard dev builds a killed
     `next dev` E2E run leaves behind, GiBs each), never following a symlink. Job 3255: with `enough` (a callable) it
     stops once enough() is true, re-reading it before each folder, skips a folder a process has open (files_open), skips
-    a delete that raises, and appends each folder it removed to `removed`."""
+    a delete that raises, and appends each folder it removed to `removed`.
+    Job 3348: without `enough`, node_modules and .next are only renamed into their own subfolder of
+    repo/.claude/worktrees/.trash/ while REINSTALL_LOCK is held, and the trash is deleted (empty_trash) after the lock
+    is released, so a launch never waits behind a delete; every pass also empties what an earlier pass left there."""
     base = (repo / ".claude" / "worktrees").resolve()
     alive = alive or once(lambda: board.session_alive_fn())
+    try:
+        _prune_worktrees(repo, jobs, project, alive, enough, removed, base)
+    finally:
+        if enough is None:
+            empty_trash(base / ".trash")
+
+
+def _trash_folder(folder: Path, trash: Path) -> None:
+    """Rename `folder` into a new subfolder of `trash`: never a symlink or a missing folder. A symlinked trash, one that
+    cannot be made or a rename that fails leaves the folder where it is and prints one `prune: <path>: <error>` line."""
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    sub = None
+    try:
+        if trash.is_symlink():
+            raise OSError("trash is a symlink")
+        trash.mkdir(exist_ok=True)
+        sub = Path(tempfile.mkdtemp(dir=trash, prefix=folder.parent.name + "-"))
+        os.rename(folder, sub / folder.name)
+    except OSError as e:
+        print(f"prune: {folder}: {e}", file=sys.stderr, flush=True)
+        if sub is not None:
+            with contextlib.suppress(OSError):
+                sub.rmdir()
+
+
+def empty_trash(trash: Path) -> None:
+    """Delete everything in `trash` (job 3348): a symlink is unlinked, never followed; a symlinked trash is left alone.
+    Errors are ignored: what stays is deleted by the next pass."""
+    if trash.is_symlink() or not trash.is_dir():
+        return
+    try:
+        entries = list(trash.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            else:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _prune_worktrees(repo, jobs, project, alive, enough, removed, base) -> None:
     for job in jobs:
         if not job.get("worktree"):
             continue
@@ -7647,7 +7696,7 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
                 continue
             if enough is None:
                 for name in names:
-                    shutil.rmtree(wt / name, ignore_errors=True)
+                    _trash_folder(wt / name, base / ".trash")
         if enough is not None:
             live = False
             for name in names:  # job 3255: files_open's lsof scan runs outside the lock; the checks are re-read before the delete
