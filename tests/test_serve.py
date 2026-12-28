@@ -758,6 +758,26 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(got["904-s"]["activity"]["text"], "queued, starts next")
         self.assertEqual(rows("run log updated")["901-u"]["activity"]["text"], "run log updated")
 
+    def test_board_reuses_main_only_answer_until_job_changes(self):
+        """Job 3395: a second board build within ACTIVITY_REUSE_SECS does not call main_only_reason again for an unchanged
+        urgent queued job; a changed runs_on or updatedAt recomputes at once."""
+        job = {"id": "907-u", "stage": "spec", "urgent": True, "play_queued": "2026-01-01T00:00:00Z", "updatedAt": "t1"}
+        (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
+        folder = self.root / "jobs" / "907-u"
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.joinpath("feature.md").write_text("Fix it\nLane: fast\n")
+        def build():
+            with mock.patch.object(self.serve, "activity", return_value={"text": "x", "at": 1}):
+                return self.serve.board_with_activity(self.root, "repo")["jobs"][0]
+        with mock.patch.object(self.serve.board, "main_only_reason", return_value="why one") as only:
+            self.assertEqual(build().get("mainOnly"), "why one")
+            self.assertEqual(build().get("mainOnly"), "why one")
+            self.assertEqual(only.call_count, 1)
+            (self.root / "board.json").write_text(json.dumps({"jobs": [dict(job, runs_on="main")]}))
+            only.return_value = "why two"
+            self.assertEqual(build().get("mainOnly"), "why two")
+            self.assertEqual(only.call_count, 2)
+
     def test_board_names_a_term_only_once_tagged_main(self):
         """Job 3106: an untagged job that names a main-only term may still go to the shop (Jev decides), so its card
         says nothing; stored as main, it names the term."""
@@ -16372,6 +16392,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
             self.assertEqual(ps.call_count, ps_calls)
 
     def test_skips_child_in_progress(self):
+        self.calm_machine()  # job 3397: cmd_ready read the loaded machine, so a loaded run changed which stages spawned
         for stage in ("build", "merging", "cloud"):
             with self.subTest(stage=stage):
                 self.write("running", {"002-busy": stage, "003-wait": "waiting"}, lane="bigboy")
@@ -20366,12 +20387,17 @@ class ReclaimDiskTest(unittest.TestCase):
         reclaim, room, gate, _ = self.tick(["free disk 8.1 GB (< 10 GB)", "free disk 9.0 GB (< 10 GB)"])
         self.assertEqual(reclaim.call_count, 1)
         self.assertEqual(room, 0, "still short of disk: nothing resumes")
-        reclaim, room, gate, _ = self.tick(["free RAM 14% (< 20%)"])
-        reclaim.assert_not_called()
-        self.assertEqual((room, len(gate)), (0, 1))
-        reclaim, room, _, _ = self.tick([])
-        reclaim.assert_not_called()
-        self.assertEqual(room, 3)
+        with mock.patch.object(self.serve.board, "free_disk_gb", return_value=50.0):
+            reclaim, room, gate, _ = self.tick(["free RAM 14% (< 20%)"])
+            reclaim.assert_not_called()
+            self.assertEqual((room, len(gate)), (0, 1))
+            reclaim, room, _, _ = self.tick([])
+            reclaim.assert_not_called()
+            self.assertEqual(room, 3)
+        with mock.patch.object(self.serve.board, "free_disk_gb", return_value=2.0):  # job 3255: RAM refuses first, disk is short
+            reclaim, room, gate, _ = self.tick(["free RAM 14% (< 20%)"])
+            self.assertEqual(reclaim.call_count, 1)
+            self.assertEqual((room, len(gate)), (0, 1), "the RAM refusal still zeroes the room and is not re-asked")
 
 
 class WeeklyTest(unittest.TestCase):
@@ -28255,6 +28281,30 @@ class ParkedResumeTickTest(unittest.TestCase):
         return dict(self.parked, id=job_id, stage="build", lane="standard", updatedAt=at,
                     reason="stalled: " + self.serve.board.HEAVY_PARK)
 
+    def test_heavy_count_read_once_per_pass_and_after_a_resume(self):
+        """Job 3395: three jobs parked at the cap cost one heavy_counted call and stay held with the note; with one free
+        slot only one resumes."""
+        s = self.serve
+        s.RESUME_ROOM = 3
+        parked = [self.heavy_parked(f"300{n}-heavy", at=f"2026-12-10T21:1{n}:00+00:00") for n in range(3)]
+        self.put("onewitharts", *parked)
+        for j in parked:
+            (self.roots["onewitharts"] / "jobs" / j["id"]).mkdir(exist_ok=True)
+        base = (mock.patch.object(s.board, "cooling_down", return_value=False), mock.patch.object(s.board, "machine_ok", return_value=None),
+                mock.patch.object(s.board, "heavy_limit", return_value=2))
+        with base[0], base[1], base[2], mock.patch.object(s.board, "heavy_counted", return_value=(["a", "b"], 2)) as counted, \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), set())
+        self.assertEqual(counted.call_count, 1)
+        resume.assert_not_called()
+        for j in parked:
+            self.assertEqual((self.roots["onewitharts"] / "jobs" / j["id"] / "stall-holds.txt").read_text(), "heavy_cap\n")
+        counts = iter([(["a"], 1), (["a", "b"], 2)])  # one slot free, then full once a job resumed
+        with base[0], base[1], base[2], mock.patch.object(s.board, "heavy_counted", side_effect=lambda *a, **k: next(counts)), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), {"onewitharts"})
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["3000-heavy"])
+
     def test_heavy_park_waits_for_a_heavy_slot(self):
         """Job 3172: a HEAVY_PARK job is held (noted heavy_cap, no try spent) while the cap gives a reason, and resumes
         once it is None (one try)."""
@@ -28263,14 +28313,14 @@ class ParkedResumeTickTest(unittest.TestCase):
         self.put("onewitharts", self.heavy_parked("3000-heavy"))
         (self.roots["onewitharts"] / "jobs" / "3000-heavy").mkdir(exist_ok=True)
         with mock.patch.object(s.board, "cooling_down", return_value=False), mock.patch.object(s.board, "machine_ok", return_value=None), \
-                mock.patch.object(s.board, "heavy_cap_reason", return_value="heavy_cap(2/2): 2 heavy jobs on this Mac (a, b)"), \
+                mock.patch.object(s.board, "heavy_counted", return_value=(["a", "b"], 2)), mock.patch.object(s.board, "heavy_limit", return_value=2), \
                 mock.patch.object(s, "resume_job", return_value="log") as resume:
             self.assertEqual(s.parked_resume_tick(), set())
         resume.assert_not_called()
         self.assertNotIn("onewitharts/3000-heavy", s.AUTO_RESUME)
         self.assertEqual((self.roots["onewitharts"] / "jobs" / "3000-heavy" / "stall-holds.txt").read_text(), "heavy_cap\n")
         with mock.patch.object(s.board, "cooling_down", return_value=False), mock.patch.object(s.board, "machine_ok", return_value=None), \
-                mock.patch.object(s.board, "heavy_cap_reason", return_value=None), \
+                mock.patch.object(s.board, "heavy_counted", return_value=([], 0)), mock.patch.object(s.board, "heavy_limit", return_value=2), \
                 mock.patch.object(s, "resume_job", return_value="log") as resume:
             self.assertEqual(s.parked_resume_tick(), {"onewitharts"})
         self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["3000-heavy"])

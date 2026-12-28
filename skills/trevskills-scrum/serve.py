@@ -1807,8 +1807,8 @@ def parked_resume_tick() -> set[str]:
     the pass, as hand_queue_tick does), then resume_refusal (a MACHINE_WAIT refusal ends the pass, a blocker skips the
     job) and one take_room per resume (none left: noted resume_room, the pass ends). Each resume spends one try, as the
     park branch does. A HEAVY_PARK job (job 3172) is held, noted `heavy_cap` and spending no try, while
-    board.heavy_cap_reason(root, job) gives a reason; the cap is read again before each resume, so one free heavy slot
-    resumes one parked job. Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
+    the cap holds (board.heavy_cap_reason's test on one board.heavy_counted read, job 3395: read once per pass and again
+    only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
         return set()
@@ -1824,15 +1824,20 @@ def parked_resume_tick() -> set[str]:
                   and not j.get("paused") and not board.no_pr_job(j, root) and not board.simple_in_checkout(j)
                   and not (j.get("limitResetAt") and j["stage"] in board.WATCHED)]
     started = set()
+    at_cap = None  # job 3395: None = not read this pass (or a job resumed since); else whether the heavy count is at the cap
     for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
         key = f"{project}/{job_id}"
         tries = AUTO_RESUME.get(key, [0, 0.0])[0]
         if solo_only(root, job_id) or running(project, job_id) or tries >= AUTO_RESUME_MAX \
                 or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
             continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
-        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and board.heavy_cap_reason(root, job):
-            note_stall_hold(root, job_id, "heavy_cap")  # job 3172: the bare token, never the numbered text
-            continue
+        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and job.get("stage") != "spec" \
+                and board.heavy_job(root, job):
+            if at_cap is None:
+                at_cap = board.heavy_counted(root, skip=job_id)[1] >= board.heavy_limit()
+            if at_cap:
+                note_stall_hold(root, job_id, "heavy_cap")  # job 3172: the bare token, never the numbered text
+                continue
         machine = board.resume_gate(root, job)
         if machine and machine.startswith("free disk"):
             continue  # only this project's volume is full: a later project's park may still resume
@@ -1854,6 +1859,7 @@ def parked_resume_tick() -> set[str]:
             break
         AUTO_RESUME[key] = [tries + 1, now]
         resume_job(project, root, job, jobs)
+        at_cap = None  # a resume may fill a heavy slot: read the count again
         started.add(project)
         claim_cause(job_id, project)  # job 2662
     return started
@@ -7376,7 +7382,19 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
         log_slowest("auto_continue_tick", calls, started)
 
 
-def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None) -> None:
+def files_open(path: Path) -> bool:
+    """True when a process has a file under `path` open (`lsof -t +D`, 30 s). lsof missing, failing or timing out counts
+    as open, so a caller that cannot tell deletes nothing (job 3255). lsof exits 1 with no output when nothing matches;
+    an exit above 1, or a diagnostic on stderr with no pids, is a failure."""
+    try:
+        r = subprocess.run(["lsof", "-t", "+D", str(path)], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(r.stdout.strip()) or r.returncode > 1 or bool(r.stderr.strip())
+
+
+def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None, enough=None,
+                    removed: list | None = None) -> None:
     """Delete node_modules and .next in the worktree of every done or aborted job, and of a parked job (needs-human,
     paused or stalled) or a waiting one with no live session (dashboard-spawned or any other, per the `once` handle
     `alive`, scanned lazily); job 2552: its next launch reinstalls (reinstall_pruned, a ~18 s clone), and a worktree in
@@ -7384,7 +7402,9 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
     play_queue_tick starts in that worktree, so reinstall_async's install for it is not pruned and redone each tick. Only under
     repo/.claude/worktrees/ (never a simple job's main checkout). Errors are ignored, and a symlinked folder is left
     in place. Both also lose every `.next-e2e-*` folder in the worktree root (the per-shard dev builds a killed
-    `next dev` E2E run leaves behind, GiBs each), never following a symlink."""
+    `next dev` E2E run leaves behind, GiBs each), never following a symlink. Job 3255: with `enough` (a callable) it
+    stops once enough() is true, re-reading it before each folder, skips a folder a process has open (files_open), skips
+    a delete that raises, and appends each folder it removed to `removed`."""
     base = (repo / ".claude" / "worktrees").resolve()
     alive = alive or once(lambda: board.session_alive_fn())
     for job in jobs:
@@ -7399,18 +7419,64 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
         else:
             continue
         wt = Path(job["worktree"]).resolve()
-        with REINSTALL_LOCK:  # job 2552: a launch reinstalling here keeps it; one that starts now waits for the delete
+
+        def keep(wt=wt, parked=parked, job=job) -> bool:
+            """Read with REINSTALL_LOCK held: True when this worktree must be left alone."""
             if base not in wt.parents or not wt.is_dir() or wt in REINSTALLING:
-                continue
+                return True
             # job 2710: running and alive are read inside the lock, so a launch that started and finished before it was
             # taken (REINSTALLING already cleared) is seen as live and its node_modules is kept
-            if parked and ((project and running(project, job["id"])) or alive()(job)):
+            return bool(parked and ((project and running(project, job["id"])) or alive()(job)))
+
+        with REINSTALL_LOCK:  # job 2552: a launch reinstalling here keeps it; one that starts now waits for the delete
+            if keep():
                 continue
-            for name in names:
-                shutil.rmtree(wt / name, ignore_errors=True)
+            if enough is None:
+                for name in names:
+                    shutil.rmtree(wt / name, ignore_errors=True)
+        if enough is not None:
+            live = False
+            for name in names:  # job 3255: files_open's lsof scan runs outside the lock; the checks are re-read before the delete
+                if enough():
+                    return
+                if not prune_folder(wt / name, removed, keep) and keep_locked(keep):
+                    live = True  # a launch took it meanwhile: leave the rest of this worktree too
+                    break
+            if live:
+                continue
         for d in wt.glob(".next-e2e-*"):
-            if d.is_dir() and not d.is_symlink():
-                shutil.rmtree(d, ignore_errors=True)
+            if enough is None:
+                if d.is_dir() and not d.is_symlink():
+                    shutil.rmtree(d, ignore_errors=True)
+            elif enough():
+                return
+            elif d.is_dir():
+                prune_folder(d, removed)
+
+
+def keep_locked(keep) -> bool:
+    """keep() read with REINSTALL_LOCK held."""
+    with REINSTALL_LOCK:
+        return keep()
+
+
+def prune_folder(folder: Path, removed: list | None, keep=None) -> bool:
+    """Job 3255: delete `folder` for the disk reclaim: never a symlink or a missing folder, never one a process has open,
+    and a delete that raises is skipped. Appends it to `removed` when it is gone. True when removed. With `keep`, the
+    lsof scan runs without REINSTALL_LOCK, then the lock is taken and nothing is deleted when keep() is now true."""
+    if folder.is_symlink() or not folder.is_dir() or files_open(folder):
+        return False
+    with REINSTALL_LOCK if keep else contextlib.nullcontext():
+        if keep and keep():
+            return False
+        try:
+            shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            return False
+    gone = not folder.exists()
+    if gone and removed is not None:
+        removed.append(str(folder))
+    return gone
 
 
 PRUNE_WORKTREES_LOCK = threading.Lock()  # job 2115: held while prune_worktrees_bg's thread runs; one at a time
@@ -7439,28 +7505,70 @@ def prune_worktrees_bg(prunes) -> bool:
     return start_bg(PRUNE_WORKTREES_LOCK, PRUNE_WORKTREES_THREADS, "prune-worktrees", run)
 
 
+RECLAIM_LOCK = threading.Lock()  # job 3255: held while reclaim_regenerable's thread runs; one reclaim at a time
+RECLAIM_THREADS: list[threading.Thread] = []  # reclaim_disk's stage 2 threads still alive at the last start (tests join them)
+RECLAIM_KEEP = 1  # job 3255: shared node_modules cache keys kept per project when the disk is under the floor
+
+
+def reclaim_regenerable(repo: Path, jobs: list[dict], worktrees: int = 0) -> list[str]:
+    """Job 3255, stage 2 of reclaim_disk: while free disk on repo's volume is under board.MIN_FREE_DISK_GB, delete the
+    regenerable files the scrum's own jobs leave: shared node_modules cache keys beyond RECLAIM_KEEP per project (never a
+    project whose install lock is held, board.reclaim_node_cache), then node_modules, .next and .next-e2e-* in the
+    worktrees prune_worktrees may prune (never a live, queued or reinstalling job's), re-reading board.free_disk_gb after
+    each folder and stopping at the floor. An unknown reading removes nothing. Writes one `Disk reclaim` line when it, or
+    stage 1 (`worktrees` folders), removed anything, with the free GB after. Returns the paths removed here."""
+    floor = board.MIN_FREE_DISK_GB
+
+    def enough():
+        free = board.free_disk_gb(repo)
+        return free is None or free >= floor
+    removed: list[str] = []
+    if not enough():
+        removed += board.reclaim_node_cache(enough, keep=RECLAIM_KEEP, in_use=files_open)
+        project = next((n for n, r in board.projects().items() if Path(r) == repo), None)
+        prune_worktrees(repo, jobs, project, enough=enough, removed=removed)
+    if removed or worktrees:
+        free = board.free_disk_gb(repo)
+        board.log_process("Disk reclaim", "freed", repo=str(repo), removed=worktrees, files=len(removed),
+                          paths=removed[:10], free_gb=None if free is None else round(free, 1))
+    return removed
+
+
 def reclaim_disk(repo: Path, jobs: list[dict]) -> int:
-    """Free disk on a machine_ok free-disk refusal: `git worktree remove --force` the worktree of every done or aborted
+    """Free disk when a repo's volume is under board.MIN_FREE_DISK_GB (watchdog_tick, whatever else refuses the tick).
+    Stage 1: `git worktree remove --force` the worktree of every done or aborted
     job that resolves strictly inside repo/.claude/worktrees/ and exists as a folder, then `git worktree prune` once.
     Never a symlinked folder, a path outside that base (a simple job's main checkout) or a path a job not done or
     aborted also names. A failed remove (a locked worktree) is skipped. Branches stay. Returns the folders removed.
-    A no-git project (board.no_git, job 1362) has no worktrees: 0, with no git call."""
-    if board.no_git(repo / "scrum"):
-        return 0
-    base = (repo / ".claude" / "worktrees").resolve()
-    final = ("done", "aborted")
-    keep = {Path(j["worktree"]).resolve() for j in jobs if j.get("worktree") and j.get("stage") not in final}
+    A no-git project (board.no_git, job 1362) has no worktrees: stage 1 is skipped, with no git call.
+    Job 3255, stage 2: when free disk is still under the floor, reclaim_regenerable runs on a daemon thread (one at a
+    time, RECLAIM_LOCK non-blocking, so the watchdog is never held) and writes the `Disk reclaim` line; otherwise stage 1
+    writes it when it removed a folder."""
     removed = 0
-    for job in jobs:
-        if job.get("stage") not in final or not job.get("worktree"):
-            continue
-        wt = Path(job["worktree"]).resolve()
-        if Path(job["worktree"]).is_symlink() or wt in keep or base not in wt.parents or not wt.is_dir():
-            continue
-        if not git_run(repo, "worktree", "remove", "--force", "--", str(wt)).returncode:
-            removed += 1
-    git_run(repo, "worktree", "prune")
-    if removed:
+    if not board.no_git(repo / "scrum"):
+        base = (repo / ".claude" / "worktrees").resolve()
+        final = ("done", "aborted")
+        keep = {Path(j["worktree"]).resolve() for j in jobs if j.get("worktree") and j.get("stage") not in final}
+        for job in jobs:
+            if job.get("stage") not in final or not job.get("worktree"):
+                continue
+            wt = Path(job["worktree"]).resolve()
+            if Path(job["worktree"]).is_symlink() or wt in keep or base not in wt.parents or not wt.is_dir():
+                continue
+            if not git_run(repo, "worktree", "remove", "--force", "--", str(wt)).returncode:
+                removed += 1
+        git_run(repo, "worktree", "prune")
+    free = board.free_disk_gb(repo)
+    if free is not None and free < board.MIN_FREE_DISK_GB and RECLAIM_LOCK.acquire(blocking=False):
+        def run():
+            try:
+                reclaim_regenerable(repo, jobs, removed)
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: reclaim: {e}", file=sys.stderr, flush=True)
+            finally:
+                RECLAIM_LOCK.release()
+        start_bg(RECLAIM_LOCK, RECLAIM_THREADS, "disk-reclaim", run)
+    elif removed:
         board.log_process("Disk reclaim", "freed", repo=str(repo), removed=removed)
     return removed
 
@@ -9845,10 +9953,13 @@ def watchdog_tick():
                 seen.append((project, repo, root, jobs, flagged))
                 # disk_short: a free-disk refusal keeps checking later projects, so each reclaims its own worktrees
                 refused = board.machine_ok(root) if RESUME_ROOM or disk_short else None
-                if refused and refused.startswith("free disk"):
+                disk_refused = bool(refused and refused.startswith("free disk"))
+                free = board.free_disk_gb(repo)  # job 3255: read here, so a RAM or swap refusal or no room never hides it
+                if disk_refused or (free is not None and free < board.MIN_FREE_DISK_GB):
                     reclaim_disk(repo, jobs)
-                    refused = board.machine_ok(root)
-                    disk_short = bool(refused and refused.startswith("free disk"))
+                    if disk_refused:
+                        refused = board.machine_ok(root)
+                        disk_short = bool(refused and refused.startswith("free disk"))
                 if refused:
                     zero_room(refused)  # no room on this machine: nothing resumes this tick
                     MACHINE_WHY = refused  # job 1540: a queued launch launch_queued stops names it (machine_hold)
@@ -13991,6 +14102,7 @@ def last_commit(wt, branch):
 
 RUNS_ON_CACHE = {}  # (root, job id) -> (file_key of feature.md, its `Runs on:` header or None, checked_at); no lock, a race only reads twice
 ACTIVITY_REUSE_SECS = 30
+MAIN_ONLY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, runs_on, answer); no lock, a race only computes twice (job 3395)
 RUNS_ON_BUDGET_SECS = 1  # one board.json build's time in cached_runs_on; past it, no feature.md is stat-ed or read: a hit of any age is reused (job 3066: 3 to 4 s of a 633-job build), and a job with none shows its board `runs_on` (job 3363: the cache is empty after a reload)
 
 
@@ -14011,6 +14123,18 @@ def cached_runs_on(root, job, stale_ok=False):
             hit = (key, hit[1], now)
         RUNS_ON_CACHE[ck] = hit
     return (hit and hit[1]) or (job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None)
+
+
+def cached_main_only(root, job, jobs):
+    """board.main_only_reason for the board build, reused for ACTIVITY_REUSE_SECS per (root, job id) while the job's
+    updatedAt and runs_on are unchanged (job 3395); the add-now POST calls board.main_only_reason directly."""
+    ck, now = (str(root), job.get("id")), time.time()
+    hit = MAIN_ONLY_CACHE.get(ck)
+    if hit and now - hit[0] < ACTIVITY_REUSE_SECS and hit[1:3] == (job.get("updatedAt"), job.get("runs_on")):
+        return hit[3]
+    answer = board.main_only_reason(root, job.get("id"), jobs)
+    MAIN_ONLY_CACHE[ck] = (now, job.get("updatedAt"), job.get("runs_on"), answer)
+    return answer
 
 
 ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
@@ -15100,8 +15224,8 @@ def board_with_activity(root, project):
                 if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                                 or (job.get("queued_launch") or {}).get("action") == "start"):
                     job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
-                if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", board.main_only_reason,
-                                                                                  root, job.get("id"), cached.get("jobs", []))):
+                if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", cached_main_only,
+                                                                                  root, job, cached.get("jobs", []))):
                     job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
                     if act and act["text"] == PLAY_QUEUED:
                         job["activity"] = None  # no second line promising "starts next"
