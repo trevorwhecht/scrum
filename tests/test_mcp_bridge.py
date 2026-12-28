@@ -1150,7 +1150,7 @@ class BridgeTest(unittest.TestCase):
     def test_rules_file_keeps_newer_corrections(self):
         """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 10)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 11)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1164,7 +1164,12 @@ class BridgeTest(unittest.TestCase):
                 ("one call per note as he says it", "save true when he says save", "A later correction goes to take_note too",
                  "missing or failing", "never drop a detail"),
                 ("replaces=<old job id> so the old one is paused",),
-                ("without `OWA now: yes` in its text", "in the words of rule 3")), strict=True):
+                ("without `OWA now: yes` in its text", "in the words of rule 3"),
+                ("Quotes: give a total or say a quote is ready only from a quote that exists on the dashboard",
+                 "say its order number", "with none, say there is no quote yet",
+                 "builds the real quote unsent right away", "asks any open question after, with its link",
+                 "only sending it needs his yes", "A change goes on that same quote, never a second",
+                 "(Trevor 2026-12-27)")), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
 
