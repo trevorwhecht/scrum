@@ -6200,17 +6200,6 @@ def shop_tracked_tests(root) -> list[str]:
     return [ln.rstrip() for ln in text.splitlines() if re.match(r"\s*- \[ \]", ln) and "tests/" in ln]
 
 
-def live_board_pool_job(root, job) -> bool:
-    """Job 3121: board.live_board_job over the job's feature.md plus spec.md: an ops job that reads or edits this Mac's live
-    board, which a shop clone's throwaway board is not."""
-    folder = Path(root) / "jobs" / job["id"]
-    try:
-        text = "\n\n".join(f.read_text(encoding="utf-8", errors="replace") for f in (folder / "feature.md", folder / "spec.md") if f.is_file())
-    except OSError:
-        return False
-    return board.live_board_job(text)
-
-
 def shop_task_held(project, job) -> bool:
     """True when this Mac holds the shop_task `job` for low free RAM, memory pressure, swap, no RAM room for one light
     session, or another running now task (now_task_holder): only then may a worker take it (job 3167). Cool-down, disk
@@ -6224,12 +6213,12 @@ def shop_task_held(project, job) -> bool:
 def shop_held_pool(project, root, jobs) -> list:
     """The held jobs shop_tick may send or gate: held_work's waiting children and queued `start` launches that are not
     paused, whose setup is not pending and that board.shop_excluded lets through (job 2936: one filter for both branches),
-    and that are not live-board ops jobs (job 3121: live_board_pool_job; they stay on this Mac). A board.shop_task is
+    (shop_excluded refuses an ops job, job 3276). A board.shop_task is
     in it only while shop_task_held."""
     return [j for j in held_work(project, jobs)
             if ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start")
             and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)
-            and not live_board_pool_job(root, j) and (not board.shop_task(root, j) or shop_task_held(project, j))]
+            and (not board.shop_task(root, j) or shop_task_held(project, j))]
 
 
 def quick_order(job):
@@ -6303,8 +6292,8 @@ def shop_tick(project, repo, root) -> bool:
     Once it has a job to send it names it in SHOP_SENDING["job"], which shop_tick_bg's thread moves to SHOP_SENT (job 1794).
     Job 3121: a pass over SLOW_STEP_S, early returns and a raise too, logs its slowest timed call (board.read_board, heavy,
     shop_worker, board.cmd_ready and its cmd_ready.* parts, board.tag_runs_on, board.cmd_next, md_sync, setup, clone, env_copy, profile_copy, start)
-    as a Watchdog `slow step` with step=shop_tick (log_slowest), as cloud_tick does. A held ops job naming the live board
-    (board.live_board_job) stays out of the pool and of cmd_next's fits. The stale-marker gate reads
+    as a Watchdog `slow step` with step=shop_tick (log_slowest), as cloud_tick does. An ops job or backlog item (board.ops_home, job 3276)
+    stays out of the pool and of cmd_next's fits. The stale-marker gate reads
     `shop_no_tunnel:<port> (<alias>: <last line of its .err file | not wanted | worker down>; ...)`.
     """
     calls: list[tuple[str, str, float]] = []
@@ -6453,7 +6442,7 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
                     or board.needs_live_chat(board.feature_text(item["text"])) \
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main" \
                     or board.names_main_only(item["text"] + "\n" + (text or ""), terms) \
-                    or board.live_board_job(board.feature_text(item["text"]) + "\n" + (text or "")):  # job 3121: stays on this Mac
+                    or board.ops_home({}, board.feature_text(item["text"])):  # job 3276: ops items stay on this Mac
                 return False
             if full and board.heavy_job(root, item):  # job 1314: this worker already runs its heavy job
                 return False

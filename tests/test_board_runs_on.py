@@ -527,6 +527,37 @@ class RunsOnTest(unittest.TestCase):
             (d / "current-gates.json").write_text(held)
         return {"id": job_id, **job}
 
+    def test_shop_excluded_keeps_ops_jobs_home(self):
+        """Job 3276: every Kind: ops, ops-data and ops-content job stays on this Mac, quick, tagged any or held for hours
+        too, except one tagged Runs on: shop (no other Mac would start it)."""
+        stay = {
+            "Kind: ops.": self.held_job("100-a", feature="Kind: ops. Tidy the sheet\n"),
+            "Kind: ops-data": self.held_job("101-b", feature="Kind: ops-data\nFix rows\n"),
+            "Kind: ops-content": self.held_job("102-c", feature="Kind: ops-content\nWrite copy\n"),
+            "Critical: Kind: ops": self.held_job("103-d", feature="Critical: Kind: ops\nFix\n"),
+            "board kind ops-data": self.held_job("104-e", kind="ops-data"),
+            "board kind ops-content": self.held_job("105-f", kind="ops-content"),
+            "quick (urgent)": self.held_job("106-g", feature="Kind: ops\nFix\n", lane="simple", urgent=True),
+            "Runs on: any": self.held_job("107-h", feature="Runs on: any\nKind: ops\nFix\n"),
+            "board runs_on any": self.held_job("108-i", feature="Kind: ops\nFix\n", runs_on="any"),
+            "held for hours": self.held_job("109-j", feature="Kind: ops\nFix\n", lane="simple", held={"vm_pressure": 7260}),
+        }
+        for why, job in stay.items():
+            with self.subTest(why):
+                self.assertTrue(board.shop_excluded(self.root, job, [job]))
+        send = {
+            "Kind: ops-movie": self.held_job("110-a", feature="Kind: ops-movie\nFix\n"),
+            "Kind: knowledge": self.held_job("111-b", feature="Kind: knowledge\nFix\n"),
+            "Kind: edit-reel": self.held_job("112-c", feature="Kind: edit-reel\nFix\n"),
+            "Kind: ops mid-line": self.held_job("113-d", feature="Fix the Kind: ops label\n"),
+            "ops job tagged Runs on: shop": self.held_job("114-e", feature="Runs on: shop\nKind: ops-data\nFix\n"),
+            "ops job, board runs_on shop": self.held_job("115-f", feature="Kind: ops-data\nFix\n", runs_on="shop"),
+        }
+        for why, job in send.items():
+            with self.subTest(why):
+                self.assertFalse(board.shop_excluded(self.root, job, [job]))
+        self.assertEqual(board.shop_never(self.root, stay["Kind: ops."], "Kind: ops. x\n"), "ops jobs run only here")
+
     def test_shop_excluded_simple_held_over_15min(self):
         """Jobs 1246, 2246: a simple job this Mac's gates held over 15 min may go to the shop; job 1518: a swap or
         vm_pressure hold also counts wall time; from current-gates.json held seconds, never play_queued or updatedAt."""
@@ -559,6 +590,18 @@ class RunsOnTest(unittest.TestCase):
             "earliest start across heads: swap 40 min ago, vm_pressure 10 min ago": self.held_job(
                 "019-n", gates="swap\nvm_pressure\n", lane="simple",
                 held={"swap": rec(100, [[t - 2400, t - 2300]]), "vm_pressure": rec(100, [[t - 600, t - 500]])}),
+            "vm_pressure 14 min": self.held_job("020-r", lane="simple", held={"vm_pressure": 840}),
+            "swap 14 min 50 s": self.held_job("026-r", gates="swap\n", lane="simple", held={"swap": 890}),
+            "vm_pressure 181 s": self.held_job("020-s", lane="simple", held={"vm_pressure": 181}),
+            "Lane: simple, vm_pressure 14 min": self.held_job("021-r", feature="Lane: simple\n\nFix it\n",
+                                                              held={"vm_pressure": 840}),
+            "fit, vm_pressure 14 min": self.held_job("022-r", fit=True, held={"vm_pressure": 840}),
+            "split: swap 7 min + vm_pressure 7 min": self.held_job(
+                "061-r", gates="swap\nvm_pressure\n", lane="simple", held={"swap": 420, "vm_pressure": 420}),
+            "memory hold 10 min wall time, split": self.held_job(
+                "063-r", lane="simple", held={"vm_pressure": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
+            "swap hold 10 min wall time, split": self.held_job(
+                "064-r", gates="swap\n", lane="simple", held={"swap": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
             "malformed spans, held 31 min": self.held_job(
                 "019-o", lane="simple", held={"vm_pressure": rec(1860, "[[1, 2]]")}),
         }
@@ -567,11 +610,8 @@ class RunsOnTest(unittest.TestCase):
             with self.subTest(why):
                 self.assertFalse(board.shop_excluded(self.root, job, [parent, job]))
         kept = {
-            "vm_pressure 14 min": self.held_job("020-a", lane="simple", held={"vm_pressure": 840}),
-            "swap 14 min 50 s": self.held_job("026-g", gates="swap\n", lane="simple", held={"swap": 890}),
-            "Lane: simple, vm_pressure 14 min": self.held_job("021-b", feature="Lane: simple\n\nFix it\n",
-                                                              held={"vm_pressure": 840}),
-            "fit, vm_pressure 14 min": self.held_job("022-c", fit=True, held={"vm_pressure": 840}),
+            "vm_pressure 170 s": self.held_job("020-a", lane="simple", held={"vm_pressure": 170}),
+            "swap 170 s": self.held_job("026-g", gates="swap\n", lane="simple", held={"swap": 170}),
             "cpu_load 14 min": self.held_job("027-h", gates="cpu_load(804%)\n", lane="simple",
                                                  held={"cpu_load": 840}),
             "memory gate named, cpu_load 13 min": self.held_job("028-i", lane="simple",
@@ -604,26 +644,26 @@ class RunsOnTest(unittest.TestCase):
             "fit, no current-gates.json": self.held_job("049-j", fit=True),
             "split: 29 heads, 30 s each, 14 min 30 s": self.held_job(
                 "060-a", gates="cpu_load(804%)\n", lane="simple", held={f"ram_room:{i}-x": 30 for i in range(29)}),
-            "split: swap 7 min + vm_pressure 7 min": self.held_job(
-                "061-b", gates="swap\nvm_pressure\n", lane="simple", held={"swap": 420, "vm_pressure": 420}),
+            "split: swap 80 s + vm_pressure 80 s": self.held_job(
+                "061-b", gates="swap\nvm_pressure\n", lane="simple", held={"swap": 80, "vm_pressure": 80}),
             "split: memory heads 9 min of 14, not named in queue-gates.txt": self.held_job(
                 "062-c", gates="cpu_load(804%)\n", lane="simple", held={"swap": 280, "vm_pressure": 280, "cpu_load": 280}),
-            "memory hold 10 min wall time, split": self.held_job(
-                "063-d", lane="simple", held={"vm_pressure": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
-            "swap hold 10 min wall time, split": self.held_job(
-                "064-e", gates="swap\n", lane="simple", held={"swap": rec(300, [[t - 600, t - 500], [t - 300, t - 200]])}),
+            "memory hold 150 s wall time, split": self.held_job(
+                "063-d", lane="simple", held={"vm_pressure": rec(100, [[t - 150, t - 100], [t - 60, t - 20]])}),
+            "swap hold 150 s wall time, split": self.held_job(
+                "064-e", gates="swap\n", lane="simple", held={"swap": rec(100, [[t - 150, t - 100], [t - 60, t - 20]])}),
             "vm_pressure span 1 h 30 min old, queue-gates.txt names only cpu_load": self.held_job(
                 "065-f", gates="cpu_load(804%)\n", lane="simple", held={"vm_pressure": rec(300, [[t - 5400, t - 5000]])}),
-            "malformed spans, held 300": self.held_job(
-                "066-g", lane="simple", held={"vm_pressure": rec(300, "[[0, 1]]")}),
-            "malformed spans: pairs of strings, held 300": self.held_job(
-                "067-h", lane="simple", held={"vm_pressure": rec(300, [[str(t - 5400), str(t - 5000)]])}),
-            "malformed spans: a three-item pair, held 300": self.held_job(
-                "068-i", lane="simple", held={"vm_pressure": rec(300, [[t - 5400, t - 5000, t]])}),
-            "malformed spans: zero start, held 300": self.held_job(
-                "069-j", lane="simple", held={"vm_pressure": rec(300, [[0, t - 5000]])}),
-            "malformed spans: bool start, held 300": self.held_job(
-                "070-k", lane="simple", held={"vm_pressure": rec(300, [[True, t - 5000]])}),
+            "malformed spans, held 100": self.held_job(
+                "066-g", lane="simple", held={"vm_pressure": rec(100, "[[0, 1]]")}),
+            "malformed spans: pairs of strings, held 100": self.held_job(
+                "067-h", lane="simple", held={"vm_pressure": rec(100, [[str(t - 5400), str(t - 5000)]])}),
+            "malformed spans: a three-item pair, held 100": self.held_job(
+                "068-i", lane="simple", held={"vm_pressure": rec(100, [[t - 5400, t - 5000, t]])}),
+            "malformed spans: zero start, held 100": self.held_job(
+                "069-j", lane="simple", held={"vm_pressure": rec(100, [[0, t - 5000]])}),
+            "malformed spans: bool start, held 100": self.held_job(
+                "070-k", lane="simple", held={"vm_pressure": rec(100, [[True, t - 5000]])}),
         }
         for why, job in kept.items():
             with self.subTest(why):
@@ -636,7 +676,7 @@ class RunsOnTest(unittest.TestCase):
             (self.root.parent / "src").mkdir()
             self.runall(self.kid("060-a", "a", lane="simple", play_queued=now),
                         self.kid("061-b", "b", lane="simple", play_queued=three_h))
-            for job_id, secs in (("060-a", 960), ("061-b", 300)):
+            for job_id, secs in (("060-a", 960), ("061-b", 100)):
                 (self.root / "jobs" / job_id / "queue-gates.txt").write_text("vm_pressure\n")
                 (self.root / "jobs" / job_id / "current-gates.json").write_text(
                     json.dumps({"vm_pressure": {"at": time.time(), "held": secs}}))
@@ -646,7 +686,7 @@ class RunsOnTest(unittest.TestCase):
             self.assertEqual(self.job("060-a")["stage"], "waiting")
             self.assertIn("shop_first_since", self.job("060-a"))
         self.assertEqual(board.SHOP_SIMPLE_HELD_SECS, 900)
-        self.assertEqual(board.SHOP_SIMPLE_MEM_HELD_SECS, 900)
+        self.assertEqual(board.SHOP_SIMPLE_MEM_HELD_SECS, 180)
 
     def test_ready_claims_after_shop_first_max(self):
         (self.root.parent / "src").mkdir()

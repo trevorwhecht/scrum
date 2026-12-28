@@ -3508,6 +3508,21 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(out, {"claimed": [{"id": "001-beta", "feature": "Beta"}]})
         self.assertEqual((self.root / "backlog.md").read_text(), f"# Backlog\n- [ ] {ask}\n- [x] Beta → 001-beta\n")
 
+    def test_cloud_claim_skips_ops_item(self):
+        """Job 3276: an item starting `Kind: ops` (any form) stays open, plain or not, and the next item is claimed; one
+        tagged Runs on: shop is left to the shop's own rules and is claimed."""
+        for plain in (False, True):
+            for ops in ("Kind: ops. Tidy the sheet", "Kind: ops-data Tidy the sheet", "Kind: ops-content Write copy",
+                        "Critical: Kind: ops Tidy the sheet"):
+                with self.subTest(plain=plain, item=ops):
+                    (self.root / "board.json").unlink(missing_ok=True)  # a fresh board for each case
+                    shutil.rmtree(self.root / "jobs", ignore_errors=True)
+                    self.cloud_backlog([(ops, ["a.py"]), ("Beta", ["a.py"])])
+                    out = board.cmd_cloud_claim(self.root, 1, plain=plain)
+                    self.assertEqual(out, {"claimed": [{"id": "001-beta", "feature": "Beta"}]})
+                    self.assertEqual((self.root / "backlog.md").read_text(), f"# Backlog\n- [ ] {ops}\n- [x] Beta → 001-beta\n")
+                    self.assertEqual([j["id"] for j in board.read_board(self.root)["jobs"]], ["001-beta"], "no job for the ops item")
+
     def test_cloud_claim_skips_item_parked_on_human_setup(self):
         self.root.mkdir(parents=True)
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] Parked {setup: add the API key}\n- [ ] Free\n")
@@ -10564,6 +10579,8 @@ class QuickJobTest(unittest.TestCase):
                      ("Expand digests/3/proposals.json", "it expands a digest's proposals"),
                      ("Runs on: main\n\nFix the typo", "it is marked Runs on: main"),
                      ("Cut the clip\nKind: edit-reel", "edit jobs drive apps on this Mac"),
+                     ("Kind: ops.\nTidy the sheet", "ops jobs run only here"),
+                     ("Runs on: shop\nKind: ops\nTidy the sheet", None),
                      ("Render it in blender", None),  # untagged: dispatch asks Jev, which may send it to the shop
                      ("Runs on: any\n\nRender it in blender", None),
                      ("Runs on: any\n\nCut the clip\nKind: edit-reel", None)]  # a tag other than main/none lets an edit kind through
