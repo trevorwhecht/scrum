@@ -31248,5 +31248,241 @@ class HeldOrderTest(unittest.TestCase):
                 self.assertEqual(tuple(self.serve.cpu_first()), ("b", "012-cust"))
 
 
+WORDS_SAME = object()  # DraftCardTest: send the card's own words
+
+
+class DraftCardTest(unittest.TestCase):
+    """Job 3251: a Lilguy job stopped on a Message Helper draft shows its words on the card; Send approves them (an
+    edit is saved as a new draft first) and takes the job's resume option."""
+
+    DRAFT = "0123456789abcdef"
+    WORDS = "Hi Nick, your order is ready.\nSee you soon."
+
+    def setUp(self):
+        self.serve, self.board = serve, serve.board
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.root, self.drafts = base / "scrum", base / "drafts"
+        (self.root / "jobs").mkdir(parents=True)
+        self.drafts.mkdir()
+        env = mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": str(self.drafts), "SCRUM_COOLDOWN": str(base / "no-cooldown")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.job = self.board.cmd_new(self.root, "Text Nick")
+        self.board.cmd_set(self.root, self.job, ["lane=task", "stage=build"])
+        self.ask()
+        self.draft()
+        self.stop_md()
+        self.started = []
+        for name, value in (("resume_refusal", None), ("running", False)):
+            patch = mock.patch.object(self.serve, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(self.serve, "resume_job", side_effect=self.fake_resume)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fake_resume(self, project, root, job, jobs, manual=False):
+        self.started.append((job["id"], manual))
+        self.board.cmd_set(root, job["id"], ["stage=build"])  # the launched session leaves needs-human
+        return True
+
+    def ask(self, options=None):
+        self.board.cmd_ask(self.root, self.job, "Send to Nick by text?",
+                           options or [f"Send these words=resume {self.job}", f"Remove this job=abort {self.job} --cascade"],
+                           title="BUILDER_BLOCKED")
+
+    def draft(self, draft_id=None, **over):
+        record = {"id": draft_id or self.DRAFT, "person": "Nick Poma", "channel": "text", "text": self.WORDS,
+                  "created": time.time() - 5 * 3600, "sent": None, "order": 12345, "order_kind": "pickup",
+                  "phones": ["+12085550100"], "facts": ["it is ready"], **over}
+        (self.drafts / f"{record['id']}.json").write_text(json.dumps(record))
+        return record
+
+    def stop_md(self, ids=None):
+        lines = "".join(f"- Draft id: {i}\n" for i in ids or [self.DRAFT])
+        (self.root / "jobs" / self.job / "stop.md").write_text(f"# Send approval\n\n{lines}- Person: Nick Poma\n")
+
+    def jobrow(self):
+        return self.board.live(self.board.read_board(self.root), self.job)
+
+    def card(self):
+        return self.serve.draft_card(self.root, self.jobrow())
+
+    def send(self, text, draft_id=None, **kw):
+        return self.serve.send_draft("p", self.root, self.jobrow(), [], draft_id or self.DRAFT, text, **kw)
+
+    def files(self):
+        return sorted(p.name for p in self.drafts.iterdir())
+
+    def approval(self):
+        return self.root / "jobs" / self.job / "approval.json"
+
+    def test_draft_card_fields_and_fallbacks(self):
+        card, note = self.card()
+        self.assertEqual(note, "")
+        self.assertEqual(card, {"draft_id": self.DRAFT, "person": "Nick Poma", "channel": "text", "to": "", "text": self.WORDS,
+                                "subject": "", "cc": [], "attach": [],
+                                "orderUrl": "https://www.onewitharts.com/order/12345"})
+        long = "x" * 3000
+        self.draft(text=long, order=None, **{"to": "nick@example.com", "subject": "Ready", "cc": ["a@example.com"],
+                                              "attach": ["/tmp/proofs/front.pdf", "/tmp/back.png"], "channel": "gmail"})
+        card, _ = self.card()
+        self.assertEqual((card["text"], card["to"], card["subject"], card["cc"], card["attach"], card["orderUrl"]),
+                         (long, "nick@example.com", "Ready", ["a@example.com"], ["front.pdf", "back.png"], None))
+        self.draft(text="Details: https://www.onewitharts.com/order/777 and https://www.onewitharts.com/order/888", order=None)
+        self.assertEqual(self.card()[0]["orderUrl"], "https://www.onewitharts.com/order/777")
+        self.draft(order="12/../x", text="no link")
+        self.assertIsNone(self.card()[0]["orderUrl"])
+        for why, over, word in (("sent", {"sent": time.time()}, "already sent"), ("retired", {"retired": "fedcba9876543210"}, "replaced")):
+            with self.subTest(why):
+                self.draft(**over)
+                self.assertEqual((self.card()[0], word in self.card()[1]), (None, True))
+        (self.drafts / f"{self.DRAFT}.json").write_text("{not json")
+        self.assertIn("unreadable", self.card()[1])
+        (self.drafts / f"{self.DRAFT}.json").unlink()
+        self.assertIn("missing", self.card()[1])
+        self.draft()
+        self.stop_md(["0123456789abcdef", "fedcba9876543210"])  # two drafts: the old box
+        self.assertEqual(self.card(), (None, ""))
+        self.stop_md()
+        (self.root / "jobs" / self.job / "stop.md").write_text("# Stop\nDraft id: nothex\n")
+        self.assertEqual(self.card(), (None, ""))
+        self.stop_md()
+        self.assertIsNotNone(self.card()[0])
+        self.board.cmd_set(self.root, self.job, ["lane=fast"])  # not a Lilguy job
+        self.assertEqual(self.card(), (None, ""))
+        self.board.cmd_set(self.root, self.job, ["lane=task"])
+        self.ask([f"Approve=approve {self.job}", f"Remove this job=abort {self.job}"])  # jobs 488, 490 keep the old box
+        self.assertEqual(self.card(), (None, ""))
+
+    def test_board_with_activity_adds_card_or_note(self):
+        def row():
+            with mock.patch.object(self.serve, "cached_board", return_value=self.board.read_board(self.root)):
+                return next(j for j in self.serve.board_with_activity(self.root, "p")["jobs"] if j["id"] == self.job)
+        got = row()
+        self.assertEqual(got["draftCard"]["text"], self.WORDS)
+        self.assertNotIn("draftCardNote", got)
+        self.draft(sent=time.time())
+        got = row()
+        self.assertNotIn("draftCard", got)
+        self.assertIn("already sent", got["draftCardNote"])
+
+    def test_send_unchanged_and_edited(self):
+        status, out = self.send(self.WORDS)
+        self.assertEqual((status, out["command"]), (202, "resume"))
+        self.assertEqual(self.started, [(self.job, True)])
+        approval = json.loads(self.approval().read_text())
+        at = approval.pop("at")
+        self.assertTrue(at)
+        self.assertEqual(approval, {"draft_id": self.DRAFT, "person": "Nick Poma", "channel": "text", "message": self.WORDS,
+                                    "approved_by": "trevor", "via": "card"})
+        self.assertEqual(self.files(), [f"{self.DRAFT}.json"])
+        # an hours-old draft still passes approval-check for a card approval
+        self.assertTrue(self.board.cmd_approval_check(self.root, self.job, "Nick Poma", self.WORDS)["approved"])
+        # now an edit: one changed character, and a line break alone
+        for n, edited in enumerate((self.WORDS.replace("ready", "ready!"), self.WORDS.replace("\n", " "))):
+            with self.subTest(edited=edited):
+                self.setUp()
+                before = self.drafts / f"{self.DRAFT}.json"
+                status, out = self.send(edited)
+                self.assertEqual(status, 202)
+                new_file = [f for f in self.files() if f != before.name]
+                self.assertEqual(len(new_file), 1)
+                new_id = new_file[0][:-5]
+                self.assertRegex(new_id, r"^[0-9a-f]{16}$")
+                self.assertEqual(os.stat(self.drafts / new_file[0]).st_mode & 0o777, 0o600)
+                new = json.loads((self.drafts / new_file[0]).read_text())
+                self.assertEqual((new["text"], new["revises"], new["sent"], new["person"], new["channel"], new["order"],
+                                  new["order_kind"], new["phones"], "facts" in new, new["id"]),
+                                 (edited, self.DRAFT, None, "Nick Poma", "text", 12345, "pickup", ["+12085550100"], False, new_id))
+                self.assertLess(time.time() - new["created"], 60)
+                self.assertEqual(json.loads(before.read_text())["retired"], new_id)
+                self.assertEqual(json.loads(self.approval().read_text())["draft_id"], new_id)
+                self.assertEqual(json.loads(self.approval().read_text())["message"], edited)
+                stop = (self.root / "jobs" / self.job / "stop.md").read_text()
+                self.assertEqual(stop.count("Draft id:"), 1)
+                self.assertIn(f"- Draft id: {new_id}\n", stop)
+                self.assertIn("- Person: Nick Poma\n- Channel: text\n", stop)
+                self.assertTrue(stop.endswith(f"\n{edited}\n"))
+                self.assertTrue(self.board.cmd_approval_check(self.root, self.job, "Nick Poma", edited)["approved"])
+
+    def test_send_refusals(self):
+        def refused(status, why, text=WORDS_SAME, **kw):
+            files, stop = self.files(), (self.root / "jobs" / self.job / "stop.md").read_text()
+            got = self.send(self.WORDS if text is WORDS_SAME else text, **kw)
+            self.assertEqual(got[0], status, why)
+            self.assertIn("error", got[1], why)
+            self.assertEqual((self.files(), (self.root / "jobs" / self.job / "stop.md").read_text(), self.approval().exists(), self.started),
+                             (files, stop, False, []), why)
+        refused(409, "stale tab", draft_id="fedcba9876543210")
+        for blank in ("", "  \n", None, 5, ["x"]):
+            refused(400, f"blank {blank!r}", text=blank)
+        self.draft(channel="text", text="é" * 1601)
+        refused(400, "text over 1600", text="é" * 1601)
+        self.draft(channel="instagram")
+        refused(400, "instagram over 1000", text="a" * 1001)
+        self.assertEqual(self.send("a" * 1000)[0], 202)  # the limit itself passes, counted in code points
+        self.setUp()
+        self.draft(channel="text", text="e")
+        self.assertEqual(self.send("😀" * 1600)[0], 202)  # 1600 code points, 6400 bytes
+        self.setUp()
+        with mock.patch.object(self.board, "cooling_down", return_value=True):
+            refused(409, "cooling down")
+            self.assertEqual(self.send("Changed words", cooldown_bypass=True)[0], 202)
+        self.setUp()
+        self.draft(sent=time.time())
+        refused(409, "sent")
+        self.draft(retired="fedcba9876543210", sent=None)
+        refused(409, "retired")
+        self.draft()
+        with mock.patch.object(self.serve, "running", return_value=True):
+            refused(409, "running")
+        self.board.cmd_set(self.root, self.job, ["lane=fast"])
+        refused(409, "not a card")
+        self.board.cmd_set(self.root, self.job, ["lane=task"])
+        with mock.patch.object(self.board, "replaced_hold", return_value=True):
+            refused(409, "replaced")
+        self.board.cmd_set(self.root, self.job, ["stage=build"])
+        refused(409, "not waiting")
+        got = self.serve.send_draft("p", self.root, None, [], self.DRAFT, self.WORDS)
+        self.assertEqual(got[0], 409)
+
+    def test_refused_start_leaves_no_approval(self):
+        with mock.patch.object(self.serve, "resume_refusal", return_value="simple job: no pipeline"):
+            status, _ = self.send(self.WORDS)
+        self.assertGreaterEqual(status, 400)
+        self.assertFalse(self.approval().exists())
+        self.assertEqual(self.started, [])
+        with mock.patch.object(self.serve, "answer_job", return_value=(409, {"error": "job isn't waiting"})):  # refused after approval.json was written
+            self.assertEqual(self.send(self.WORDS)[0], 409)
+        self.assertFalse(self.approval().exists())
+
+    def test_queued_card_is_not_sent_twice(self):
+        with self.board.locked_board(self.root) as b:
+            self.board.find(b, self.job)["play_queued"] = self.board.now()
+        status, _ = self.send(self.WORDS)
+        self.assertEqual((status, self.approval().exists()), (409, False))
+
+    def test_two_sends_one_wins(self):
+        for texts in ((self.WORDS, self.WORDS), (self.WORDS + "!", self.WORDS + "?")):
+            with self.subTest(texts=texts):
+                self.setUp()
+                gate, results = threading.Barrier(2), []
+
+                def go(text):
+                    gate.wait()
+                    results.append(self.send(text)[0])
+                threads = [threading.Thread(target=go, args=(t,)) for t in texts]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(60)
+                self.assertEqual(sorted(results), [202, 409])
+                self.assertEqual(len(self.started), 1)
+                self.assertEqual(len(self.files()), 1 if texts[0] == texts[1] else 2)
+
+
 if __name__ == "__main__":
     unittest.main()
