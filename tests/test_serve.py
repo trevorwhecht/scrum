@@ -28833,6 +28833,72 @@ class ParkedResumeTickTest(unittest.TestCase):
     def put(self, project, *jobs):
         (self.roots[project] / "board.json").write_text(json.dumps({"jobs": list(jobs)}))
 
+    def passes(self, n=1):
+        s = self.serve
+        for r in self.roots.values():
+            self.addCleanup(s.BOARD_CACHE.pop, str(r), None)
+            s.BOARD_CACHE.pop(str(r), None)
+        out = []
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            for _ in range(n):
+                s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
+                out.append(s.parked_resume_tick())
+        return out, resume
+
+    def test_unchanged_boards_parse_once_and_a_changed_board_is_read_again(self):
+        s = self.serve
+        texts = {n: (r / "board.json").read_text() for n, r in self.roots.items()}
+        real, seen = json.loads, []
+
+        def spy(text, *a, **k):
+            seen.append(text)
+            return real(text, *a, **k)
+        for r in self.roots.values():
+            self.addCleanup(s.BOARD_CACHE.pop, str(r), None)
+            s.BOARD_CACHE.pop(str(r), None)
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume, \
+                mock.patch.object(s.json, "loads", spy):
+            for _ in range(2):
+                s.RESUME_ROOM, s.CLAIM_OFF_BY = 0, []
+                s.parked_resume_tick()
+            self.assertEqual([seen.count(t) for t in texts.values()], [1, 1])
+            self.put("billmeez", dict(self.parked, id="111-new", updatedAt="2026-12-10T20:00:00+00:00"))
+            new_text = (self.roots["billmeez"] / "board.json").read_text()
+            s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
+            s.parked_resume_tick()
+            self.assertEqual((seen.count(new_text), seen.count(texts["onewitharts"])), (1, 1))
+        self.assertIn("111-new", [c.args[2]["id"] for c in resume.call_args_list])
+
+    def test_bad_board_is_skipped(self):
+        for bad in ("{not json", None, "{}"):
+            if bad is None:
+                (self.roots["billmeez"] / "board.json").unlink()
+            else:
+                (self.roots["billmeez"] / "board.json").write_text(bad)
+            outs, resume = self.passes()
+            self.assertEqual(outs, [{"onewitharts"}])
+            self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["2967-parked"])
+            self.serve.AUTO_RESUME.clear()
+
+    def test_pass_leaves_cached_jobs_unchanged(self):
+        import copy
+        s = self.serve
+        outs, resume = self.passes()
+        self.assertEqual(len(resume.call_args_list), 1)
+        root = self.roots["onewitharts"]
+        before = copy.deepcopy(s.cached_board(root))
+        s.AUTO_RESUME.clear()
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log"):
+            s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
+            s.parked_resume_tick()
+        self.assertEqual(s.cached_board(root), before)
+
     def test_parked_job_resumes_before_first_projects_queued_start(self):
         s = self.serve
         s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
