@@ -521,15 +521,28 @@ def customer(args):
 
 
 def order_detail(args):
-    """One order by its number: state, customer, size and money."""
+    """One order by its number: state, customer, size and money, then each line's style, color, sizes and counts."""
     number = _number(args, "order", 1, 2147483647)
     if number is None:
         raise OwaReadError("order must be a whole number: the order's number.")
-    return query(
+    order = query(
         'SELECT o."id" AS "order", o."stateId" AS "state id", o."createdAt" AS "made", o."totalQty" AS "pieces", '
         'o."totalPrice" AS "total price", o."finalPrice" AS "final price", o."salesTax" AS "sales tax", '
         'u."id" AS "customer id", u."firstName" AS "first name", u."lastName" AS "last name", u."companyName" AS "company" '
         f'FROM "Order" o LEFT JOIN "User" u ON u."id" = o."userId" WHERE o."id" = {number}')
+    if order == "No rows.":
+        return order
+    # a line with no size rows still shows, with its own qty and variant color; a customer's garment keeps its own names
+    lines = query(
+        'SELECT l."id" AS "line", COALESCE(p."styleName", m."styleName") AS "style", '
+        'COALESCE(p."color", sv."color", lv."color") AS "color", s."size" AS "size", COALESCE(s."qty", l."qty") AS "qty" '
+        'FROM "OrderLineItem" l LEFT JOIN blank_masters m ON m."id" = l."blankMasterId" '
+        'LEFT JOIN provided_blanks p ON p."id" = l."providedBlankId" '
+        'LEFT JOIN order_line_item_sizes s ON s."orderLineItemId" = l."id" '
+        'LEFT JOIN blank_variants sv ON sv."id" = s."blankVariantId" '
+        'LEFT JOIN blank_variants lv ON lv."id" = l."blankVariantId" '
+        f'WHERE l."orderId" = {number} ORDER BY l."id", s."id"')
+    return f"{order}\nLines:\n{lines}"
 
 
 def recent_quotes(args):

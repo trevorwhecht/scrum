@@ -497,11 +497,74 @@ class LookupsTest(Base):
         self.assertEqual(self.statements(), [])
 
     def test_order_detail_by_number(self):
-        sql = self.sql(owa_read.order_detail, {"order": "557"})
-        self.assertIn('WHERE o."id" = 557', sql)
+        self.fake_db({"match": "SELECT row_to_json", "rows": [{"r": '{"n":1}'}]})
+        table = "1 row. Times are UTC.\nn\n1. 1"
+        self.assertEqual(owa_read.order_detail({"order": "557"}), f"{table}\nLines:\n{table}")
+        order_sql, lines_sql = (s for s in self.statements() if isinstance(s, str) and "row_to_json" in s)
+        self.assertIn('WHERE o."id" = 557', order_sql)
+        self.assertIn('WHERE l."orderId" = 557', lines_sql)
+        (self.owa / "plan.json.log").unlink()
         for bad in (None, "", 0, -1, 1.5, "x", 2 ** 31):
             with self.subTest(bad=bad):
                 self.assertIn("order must be", self.refused(owa_read.order_detail, {"order": bad}))
+
+    def order_db(self, order_rows, line_rows):
+        """The fake database answering the order read and the lines read separately."""
+        self.fake_db({"match": 'FROM "OrderLineItem" l', "rows": [{"r": r} for r in line_rows]},
+                     {"match": 'FROM "Order" o', "rows": [{"r": r} for r in order_rows]})
+
+    def reads(self):
+        return [s for s in self.statements() if isinstance(s, str) and "row_to_json" in s]
+
+    ORDER = "1 row. Times are UTC.\norder | pieces\n1. 602 | 9"
+
+    def test_order_detail_lists_each_lines_sizes(self):
+        self.order_db(['{"order":602,"pieces":9}'],
+                      ['{"line":11,"style":"Jersey Tee","color":"Black","size":"S","qty":2}',
+                       '{"line":11,"style":"Jersey Tee","color":"White","size":"S","qty":3}',
+                       '{"line":12,"style":"Hoodie","color":"Navy","size":"XL","qty":4}'])
+        self.assertEqual(owa_read.order_detail({"order": 602}),
+                         self.ORDER + "\nLines:\n3 rows. Times are UTC.\nline | style | color | size | qty\n"
+                         "1. 11 | Jersey Tee | Black | S | 2\n2. 11 | Jersey Tee | White | S | 3\n"
+                         "3. 12 | Hoodie | Navy | XL | 4")
+        lines = self.reads()[1]
+        self.assertIn('l."id" AS "line"', lines)
+        self.assertIn('s."size" AS "size"', lines)
+        self.assertIn('LEFT JOIN order_line_item_sizes s ON s."orderLineItemId" = l."id"', lines)
+        self.assertIn('LEFT JOIN blank_variants sv ON sv."id" = s."blankVariantId"', lines)
+        self.assertIn('WHERE l."orderId" = 602 ORDER BY l."id", s."id"\n', lines)
+
+    def test_order_detail_keeps_lines_without_sizes_and_provided_garments(self):
+        self.order_db(['{"order":602,"pieces":9}'],
+                      ['{"line":13,"style":"Their Jacket","color":"Red","size":null,"qty":9}'])
+        self.assertEqual(owa_read.order_detail({"order": 602}),
+                         self.ORDER + "\nLines:\n1 row. Times are UTC.\nline | style | color | size | qty\n"
+                         "1. 13 | Their Jacket | Red | null | 9")
+        lines = self.reads()[1]
+        self.assertIn('COALESCE(p."styleName", m."styleName") AS "style"', lines)
+        self.assertIn('COALESCE(p."color", sv."color", lv."color") AS "color"', lines)
+        self.assertIn('COALESCE(s."qty", l."qty") AS "qty"', lines)
+        self.assertIn('FROM "OrderLineItem" l LEFT JOIN blank_masters m ON m."id" = l."blankMasterId"', lines)
+        self.assertIn('LEFT JOIN provided_blanks p ON p."id" = l."providedBlankId"', lines)
+        self.assertIn('LEFT JOIN order_line_item_sizes s ON', lines)
+        self.assertIn('LEFT JOIN blank_variants lv ON lv."id" = l."blankVariantId"', lines)
+
+    def test_order_detail_unknown_or_empty_order(self):
+        self.order_db([], ['{"line":1}'])
+        self.assertEqual(owa_read.order_detail({"order": 999}), "No rows.")
+        self.assertEqual(len(self.reads()), 1)
+        self.order_db(['{"order":602,"pieces":9}'], [])
+        self.assertEqual(owa_read.order_detail({"order": 602}), self.ORDER + "\nLines:\nNo rows.")
+
+    def test_order_detail_not_set_up_or_lines_read_fails(self):
+        self.fake_db({"match": "SET LOCAL ROLE",
+                      "error": {"code": "22023", "message": 'role "claude_read" does not exist'}})
+        said = self.refused(owa_read.order_detail, {"order": 602})
+        self.assertIn("not set up yet", said)
+        self.assertIn("python3 ~/.claude/skills/trevskills-scrum/owa_read.py --setup", said)
+        self.fake_db({"match": 'FROM "OrderLineItem" l', "error": {"code": "42501", "message": "permission denied for table x"}},
+                     {"match": 'FROM "Order" o', "rows": [{"r": '{"order":602}'}]})
+        self.assertIn("permission denied for table x", self.refused(owa_read.order_detail, {"order": 602}))
 
     def test_recent_quotes_limit_and_state(self):
         sql = self.sql(owa_read.recent_quotes, {})
