@@ -67,6 +67,63 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
 """
 
 
+# Job 3168: a direct Now add shows its result below the form, which the next add, a reopen and a project change clear.
+SAY_SCRIPT = r"""
+let chromium;
+try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.stringify({skip: "playwright module not found"})); process.exit(0); }
+(async () => {
+  let browser;
+  try { browser = await chromium.launch(); }
+  catch (e) {
+    try { browser = await chromium.launch({channel: "chrome"}); }
+    catch (e2) { console.log(JSON.stringify({skip: "chromium failed to launch: " + String(e.message).split("\n")[0]})); return; }
+  }
+  try {
+    const page = await browser.newPage({viewport: {width: 390, height: 844}});
+    page.setDefaultTimeout(60000);
+    let gate = null;
+    await page.route("**/backlog", async route => { if (route.request().method() === "POST" && gate) await gate; await route.continue(); });
+    await page.goto(process.env.DASH_URL);
+    await page.waitForSelector(".card[data-key]");
+    const open = async () => { await page.$eval("#backlogBtn", b => b.click()); await page.waitForSelector("#blAdd textarea[name=text]"); };
+    const say = () => page.$eval("#blSay", s => s.textContent);
+    const idle = () => page.waitForFunction(() => !document.querySelector("#blAdd button[type=submit]").hasAttribute("aria-busy"));
+    const submit = async () => {
+      await page.selectOption("#blAdd select[name=urgency]", "now");
+      await page.fill("#blAdd textarea[name=text]", "print ink label black");
+      await page.click("#blAdd button[type=submit]");
+    };
+    const direct = async () => { await submit(); await page.waitForFunction(() => document.getElementById("blSay").textContent !== ""); await idle(); };
+    const held = () => { let release; gate = new Promise(r => release = r); return () => { gate = null; release(); }; };
+    const got = {};
+    await open();
+    await page.selectOption("#blProject", process.env.FIRST);
+    await direct();
+    got.shown = await page.evaluate(() => { const s = document.getElementById("blSay"), f = document.getElementById("blAdd");
+      return {say: s.textContent, open: document.getElementById("backlog").open, text: f.text.value,
+              below: s.getBoundingClientRect().top >= f.getBoundingClientRect().bottom, fits: s.scrollWidth <= s.clientWidth,
+              docFits: document.documentElement.scrollWidth <= document.documentElement.clientWidth}; });
+    let release = held();
+    await submit();
+    got.nextAdd = await say();
+    release(); await idle();
+    await page.click("#backlog .close"); await open();
+    got.reopened = await say();
+    await direct();
+    await page.selectOption("#blProject", process.env.SECOND);
+    got.otherProject = await say();
+    await page.selectOption("#blProject", process.env.FIRST);
+    release = held();
+    await submit();
+    await page.selectOption("#blProject", process.env.SECOND);
+    release(); await idle();
+    got.lateReply = await say();
+    console.log(JSON.stringify(got));
+  } finally { await browser.close(); }
+})().catch(e => { console.log(JSON.stringify({error: String(e.stack)})); });
+"""
+
+
 class DashboardBacklogUrgencyBrowserTest(unittest.TestCase):
     def setUp(self):
         self.node = shutil.which("node")
@@ -141,6 +198,24 @@ class DashboardBacklogUrgencyBrowserTest(unittest.TestCase):
         self.assertGreaterEqual(lay["height"], 44, lay)
         self.assertGreaterEqual(lay["width"], 44, lay)
         self.assertEqual(lay["font"], "16px", lay)
+
+    def test_direct_result_shows_and_clears(self):
+        other = self.repo.parent / "other-repo"
+        (other / "scrum" / "jobs").mkdir(parents=True)
+        (other / "scrum" / "backlog.md").write_text("# Backlog\n")
+        Path(os.environ["SCRUM_REGISTRY"]).write_text(json.dumps([str(self.repo), str(other)]))
+        registry = Path(self.tmp.name) / "direct.json"
+        registry.write_text(json.dumps([{"name": "label", "patterns": ["print ink label black"], "timeout": 15,
+                                         "command": ["{python}", "-c", "print('black label sent ' + 'x' * 120)"]}]))
+        env = dict(os.environ, DASH_URL=f"http://127.0.0.1:{self.server.server_address[1]}/dashboard.html",
+                   FIRST=PROJECT, SECOND="other-repo")
+        with mock.patch.dict(os.environ, SCRUM_DIRECT_TASKS=str(registry)):
+            got = browser_env.run(self, self.node, SAY_SCRIPT, env)
+        self.assertNotIn("error", got, got)
+        self.assertEqual(got["shown"], {"say": "black label sent " + "x" * 120, "open": True, "text": "", "below": True,
+                                        "fits": True, "docFits": True}, got)
+        self.assertEqual((got["nextAdd"], got["reopened"], got["otherProject"], got["lateReply"]), ("", "", "", ""), got)
+        self.spawn.assert_not_called()
 
 
 if __name__ == "__main__":

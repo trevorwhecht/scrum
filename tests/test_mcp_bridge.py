@@ -1397,7 +1397,7 @@ class BridgeTest(unittest.TestCase):
                         ("The command timed out and may already have gone through.", False)):
             raw = self.add_with_reply({"direct": "label", "ok": ok, "output": "x", "seconds": 1.0, "say": say},
                                       urgency="now")
-            self.assertEqual(json.loads(raw), {"direct": "label", "ok": ok, "say": say})
+            self.assertEqual(json.loads(raw), {"direct": "label", "ok": ok, "say": say.rstrip(".") + "."})
         raw = self.add_with_reply({"direct": "label", "ok": True, "say": "black label sent",
                                    "replaced": {"id": "3050", "held": True}}, urgency="now")
         self.assertEqual(json.loads(raw)["say"], "black label sent. Old job 3050 is on hold.")
