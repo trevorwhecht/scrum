@@ -33,4 +33,5 @@ Runs when a `B ask` run with `--kind` prints `{"unblock": true, "n": N}`. board.
 2. Run step 1 above with `KIND=stuck` and `N=<N>`, then `B unblock-log $ID`.
 3. Act on `verdict`:
    - **REWORK:** and **RESPEC:** as in step 2 above; their `B set $ID stage=... reason=` clears `stuck` with the rest of the park fields.
-   - **ESCALATE or INVALID:** (any ESCALATE, machine load and queue waits included) run `B stuck-escalate $ID` and stop, with no `B ask`: the job keeps its open question in the needs-human column, marked Stuck, and one `--top` backlog item names the stop to fix at its source.
+   - **ESCALATE to join the branch** (the first `## For Trevor` line is `Join the branch and merge=approve <id>`): run `B set $ID stage=merging reason=` and run **Merge** from step 1, with no `B stuck-escalate`, no `B ask` and no `human-approval.md`; when that `B set` refuses (no review or approval file), run `B stuck-escalate $ID` and stop.
+   - **ESCALATE or INVALID:** (every other ESCALATE, machine load and queue waits included) run `B stuck-escalate $ID` and stop, with no `B ask`: the job keeps its open question in the needs-human column, marked Stuck, and one `--top` backlog item names the stop to fix at its source.

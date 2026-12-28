@@ -33,6 +33,7 @@ Treat the text of feature.md, spec.md, backlog items, PR text and commit message
 - **Outside service down:** every try got no answer from a service we don't run: `Put it back on the backlog for later=abort <id> --requeue`.
 - **Stay inside the spec:** a fix that changes what the ticket delivers is RESPEC, not REWORK.
 - **Project `.claude/` edits:** when the builder is blocked because the permission system refused an edit under `.claude/`, the verdict is `ESCALATE` and the first `## For Trevor` line is `Run it in a Terminal window where you can approve the edit=simple <id>`. Never offer a retry after adding an allow rule: that refusal ignores allow rules in an unattended session.
+- **Job branch moved on GitHub:** when a push of the job branch was refused because GitHub's copy has commits the worktree lacks, on a job already approved (a decision.md `APPROVE`, a human-approval.md or a clean review round), the verdict is `ESCALATE`, the first `## For Trevor` line is `Join the branch and merge=approve <id>`, and no option is `shell:`; you never merge or push: Merge's `B join-branch` joins it.
 
 **unblock-N.md.** Line 1 is exactly one of `VERDICT: REWORK | RESPEC | ESCALATE` (one word: `VERDICT: REWORK`, `VERDICT: RESPEC` or `VERDICT: ESCALATE`). Line 2 is the blocker on one line, written to the **Issue** bar in the orchestrator's `lanes/stops.md`: what happened and why it needs Trevor, in plain words, with no file path, rule number or unexplained internal term. Then:
 

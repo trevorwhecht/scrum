@@ -164,7 +164,7 @@ Read `$HOME/.claude/skills/trevskills-scrum/lanes/migrate.md` when this section 
      - **Wrong branch:** run `B ask $ID '<repo name> main checkout is on <branch>, not <default>, so this job cannot go live. Run git checkout <default> there, then pick Carry on, the recommended option. Remove this job throws away this job.' --a "Carry on=resume $ID" --b "Remove this job=abort $ID --cascade" --title WRONG_BRANCH --recommend <key> '<why>'` and stop.
      - **Unpushed commits:** after the branch and clean checks pass, and only when `git -C "$REPO" fetch origin "$DEFAULT"` succeeds (a failed fetch skips this check): if `git -C "$REPO" rev-list --count "origin/$DEFAULT..$DEFAULT"` prints more than 0, run `B ask $ID 'Unpushed commits in <repo name>: its main copy has commits not on GitHub, so this job could not go live. Run git pull, then git push, then pick Carry on, the recommended option. Remove this job throws away this job.' --a "Carry on=resume $ID" --b "Remove this job=abort $ID --cascade" --title MERGE_BLOCKED --recommend <key> '<why>'` and stop.
      - All three asks recommend key `a`. Never stash, clean or switch branches in the main checkout on your own to make it pass. Only the Throw away the changes option Trevor picks throws anything away.
-2. Run `B set $ID stage=merging` (refuses prompt .md growth: read why). Then `git -C "$WT" push -u origin "scrum/$ID"`.
+2. Run `B set $ID stage=merging` (refuses prompt .md growth: read why). Then `git -C "$WT" push -u origin "scrum/$ID"`; refused: **Refused push**.
 
 Read `$HOME/.claude/skills/trevskills-scrum/lanes/merge.md` when this section runs.
 
