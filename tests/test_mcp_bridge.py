@@ -1186,8 +1186,8 @@ class BridgeTest(unittest.TestCase):
                  "builds the real quote unsent right away", "asks any open question after, with its link",
                  "only sending it needs his yes", "A change goes on that same quote, never a second",
                  "(Trevor 2026-12-27)"),
-                ("when he asks to empty the Trash", "`empty_trash`"),
                 ("Answer what he just asked first",),
+                ("when he asks to empty the Trash", "`empty_trash`"),
                 (VENDOR_BULLET,)), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
