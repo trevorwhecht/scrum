@@ -26038,7 +26038,7 @@ class ApprovalCheckTest(unittest.TestCase):
         args = ("Nick Poma", self.WORDS)
         self.approve()
         self.assertTrue(self.cli(*args)["approved"])
-        for why, over in (("already sent", {"sent": time.time()}), ("60 minutes", {"created": time.time() - 3601}),
+        for why, over in (("already sent", {"sent": time.time()}),
                           ("words", {"text": "Something else now."}), ("person", {"person": "Nick Pomas"}),
                           ("channel", {"channel": "gmail"})):
             with self.subTest(why):
@@ -26076,8 +26076,7 @@ class ApprovalCheckTest(unittest.TestCase):
 
 
 class ApprovalCheckCardTest(unittest.TestCase):
-    """Job 3251: a `via: "card"` approval (the dashboard's Send) holds at any draft age, since a queued resume may
-    start hours later; every other approval keeps the hour limit; a retired draft never approves."""
+    """Job 3251: a retired draft never approves. Job 3392: a draft has no age limit, whatever the approval's `via`."""
 
     DRAFT = ApprovalCheckTest.DRAFT
     WORDS = ApprovalCheckTest.WORDS
@@ -26087,17 +26086,18 @@ class ApprovalCheckCardTest(unittest.TestCase):
     cli = ApprovalCheckTest.cli
     store = ApprovalCheckTest.store
 
-    def test_card_approval_ignores_draft_age(self):
-        old = {"created": time.time() - 5 * 3600}
-        self.draft(**old)
-        self.approve(via="card")
-        out = self.cli("Nick Poma", self.WORDS)
-        self.assertEqual(out, {"approved": True, "reason": "matches the approval", "draft_id": self.DRAFT,
-                               "person": "Nick Poma", "channel": "text", "message": self.WORDS})
-        self.approve()  # no via: the 1 hour limit stays
-        self.assertIs(self.cli("Nick Poma", self.WORDS)["approved"], False)
-        self.approve(via="chat")
-        self.assertIn("60 minutes", self.cli("Nick Poma", self.WORDS)["reason"])
+    def test_approval_check_old_draft_still_approves(self):
+        self.draft(created=time.time() - 5 * 3600)
+        want = {"approved": True, "reason": "matches the approval", "draft_id": self.DRAFT,
+                "person": "Nick Poma", "channel": "text", "message": self.WORDS}
+        for via in ({"via": "card"}, {}, {"via": "chat"}):
+            with self.subTest(via=via):
+                self.approve(**via)
+                self.assertEqual(self.cli("Nick Poma", self.WORDS), want)
+        self.assertEqual(board.draft_check(self.DRAFT, "Nick Poma", "text", self.WORDS)[1], "")
+        self.assertEqual(board.approval_record({"draft_id": self.DRAFT, "person": "Nick Poma", "channel": "text",
+                                                "message": self.WORDS})["draft_id"], self.DRAFT)
+        self.assertFalse(hasattr(board, "DRAFT_TTL_S"))
 
     def test_retired_draft_never_approves(self):
         for via in ("card", None):
@@ -26115,11 +26115,10 @@ class ApprovalCheckCardTest(unittest.TestCase):
         self.draft(created=time.time() - 5 * 3600, text="Other words.")
         self.assertIn("words", self.cli("Nick Poma", self.WORDS)["reason"])
 
-    def test_draft_check_max_age_none_skips_only_the_age_test(self):
+    def test_draft_check_old_draft_still_needs_same_words(self):
         self.draft(created=time.time() - 7200)
-        self.assertIsNone(board.draft_check(self.DRAFT, "Nick Poma", "text", self.WORDS)[0])
-        self.assertIsNotNone(board.draft_check(self.DRAFT, "Nick Poma", "text", self.WORDS, max_age=None)[0])
-        self.assertIsNone(board.draft_check(self.DRAFT, "Nick Poma", "text", "Different.", max_age=None)[0])
+        self.assertIsNotNone(board.draft_check(self.DRAFT, "Nick Poma", "text", self.WORDS)[0])
+        self.assertIsNone(board.draft_check(self.DRAFT, "Nick Poma", "text", "Different.")[0])
 
 
 class ForLaterSendsTest(unittest.TestCase):
@@ -26385,7 +26384,7 @@ class ApprovalAuditTest(unittest.TestCase):
         self.assertEqual(self.audit()[0], 75)  # none yet
         self.job("100-old", at="2026-12-22T10:00:00+00:00", draft_id=None)  # before --since
         self.assertEqual(self.audit()[0], 75)
-        self.job("101-ok", message="Ready  for pickup.")  # a sent, expired draft still counts
+        self.job("101-ok", message="Ready  for pickup.")  # a sent draft still counts
         before = sorted((str(f), f.read_bytes()) for f in self.tmp.rglob("*") if f.is_file())
         self.assertEqual(self.audit()[0], 0)
         self.assertEqual(sorted((str(f), f.read_bytes()) for f in self.tmp.rglob("*") if f.is_file()), before)
