@@ -35,7 +35,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import email.utils, urllib.error, urllib.request  # noqa: E401
+import email.utils, urllib.error  # noqa: E401
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 HERE = Path(__file__).resolve().parent
@@ -54,6 +54,7 @@ import route  # noqa: E402
 import shop  # noqa: E402
 import shoplimit  # noqa: E402
 import task_size  # noqa: E402
+from sanmar_watch import GMAIL_API, GMAIL_TOKEN_URL, REPLY_KEYS, _reply_why, reply_fetch  # noqa: E402
 
 CLAUDE = board.CLAUDE  # the cloud estimate and terminal launches; board.spawn reads board.CLAUDE
 LOCAL = {"localhost", "127.0.0.1"}
@@ -8666,30 +8667,6 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
 
 REPLY_EVERY = 1800  # job 1922: seconds between one project's reply_tick Gmail checks, a failed one included
 REPLY_AT: dict[str, float] = {}  # project -> when reply_tick last checked its mail; memory only, a restart checks at once
-REPLY_KEYS = ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN")
-GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
-GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
-
-
-def reply_fetch(url, data=None, token=None) -> dict:
-    """GET url (POST the form `data` when given) with `token` as its Bearer token; the JSON object it answers. Raises
-    on a network or HTTP error, a 30 s timeout or a non-object answer (reply_tick's default fetch)."""
-    req = urllib.request.Request(url, data=data.encode() if data is not None else None,
-                                 headers={"Authorization": f"Bearer {token}"} if token else {})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        out = json.loads(r.read().decode())
-    if not isinstance(out, dict):
-        raise ValueError("answer is not a JSON object")
-    return out
-
-
-def _reply_why(e) -> str:
-    """A short reason for a failed Gmail or token call: the error's type and HTTP code, never its text (it may quote
-    a URL or body holding a token)."""
-    code = getattr(e, "code", None)
-    return f"{type(e).__name__}" + (f" {code}" if isinstance(code, int) else "")
-
-
 def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
     """Job 1922: for each open manual check with a dated {reply: <domain> <YYYY-MM-DD>} marker (board.reply_marker),
     ask Gmail for mail from that domain after that UTC day, Trash and Spam included, using repo/.env.local's
