@@ -16225,7 +16225,8 @@ class WatchdogIdleParentTest(unittest.TestCase):
                 mock.patch.object(self.board, "ram_room", return_value=2), \
                 mock.patch.object(self.board, "usage_allowance", return_value=None), \
                 mock.patch.object(self.board, "heavy_cap_reason",
-                                  return_value="heavy_cap(2/2): 2 heavy jobs on this Mac (001-a, 002-b)"):
+                                  return_value="heavy_cap(2/2): 2 heavy jobs on this Mac (001-a, 002-b)"), \
+                mock.patch.object(self.board, "heavy_ahead_count", return_value=2):  # job 3368: the spec-ahead room is full too
             self.serve.wake_waiting("idle", self.root)
         self.assertEqual(self.current_gates("002-second")["heavy_cap"]["text"],
                          "heavy_cap(2/2): 2 heavy jobs on this Mac (001-a, 002-b)")
