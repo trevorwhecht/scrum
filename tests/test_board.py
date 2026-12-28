@@ -4005,6 +4005,53 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((pid, sig), (4242, signal.SIGTERM))
         self.assertEqual((at_kill["stage"], at_kill.get("stalled"), at_kill.get("reason")), ("build", True, job["reason"]))
 
+    def test_set_two_heavy_jobs_at_once_park_one(self):
+        """Job 3368: two heavy jobs' own headless sessions leave spec at the same moment with one heavy slot free: the
+        heavy-slot.lock flock beside projects.json makes the second read the first's write, so exactly one is parked."""
+        others = self.heavy_cap_full(live=1)
+        a, b = self.spec_job("heavy a"), self.spec_job("heavy b")
+        reg = Path(self.tmp.name) / "reg" / "projects.json"
+        real = board.heavy_park
+
+        def slow(*args):  # both read the count before either writes, unless the lock orders them
+            out = real(*args)
+            time.sleep(0.5)
+            return out
+        errors = []
+
+        def leave(job_id):
+            try:
+                board.cmd_set(self.root, job_id, ["stage=build"], park=True)
+            except BaseException as e:  # reported below
+                errors.append(e)
+        with mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg), SCRUM_COOLDOWN=str(Path(self.tmp.name) / "no-flag")), \
+                mock.patch.object(board, "session_alive_fn", side_effect=lambda *x, **k: (lambda job: job["id"] != others[1])), \
+                mock.patch.object(board, "headless_caller_pid", return_value=4242, create=True), \
+                mock.patch.object(board, "heavy_park", side_effect=slow), mock.patch.object(board.os, "kill") as kill:
+            threads = [threading.Thread(target=leave, args=(i,)) for i in (a, b)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+        self.assertEqual(errors, [])
+        jobs = self.by_id()
+        self.assertEqual(sorted((jobs[i]["stage"], bool(jobs[i].get("stalled"))) for i in (a, b)),
+                         [("build", False), ("build", True)])
+        self.assertEqual(kill.call_count, 1)
+        self.assertTrue(reg.with_name("heavy-slot.lock").is_file())
+
+    def test_set_heavy_park_without_lock_file(self):
+        """Job 3368: a heavy-slot.lock that cannot be opened (projects.json's folder is a file) leaves today's unlocked
+        park: the job still parks at a full cap."""
+        self.heavy_cap_full()
+        job_id = self.spec_job("heavy")
+        blocker = Path(self.tmp.name) / "afile"
+        blocker.write_text("x")
+        with mock.patch.dict(os.environ, SCRUM_REGISTRY=str(blocker / "projects.json")):
+            job, killed = self.park_set(job_id, ["stage=build"])
+        self.assertEqual((job["stage"], job.get("stalled"), job.get("reason")), ("build", True, board.STALL + board.HEAVY_PARK))
+        self.assertIsNotNone(killed)
+
     def test_set_heavy_park_skips(self):
         """Job 3172: no park and no SIGTERM when a slot is free, the job is light after its spec, it has manual_run, the
         caller is not its headless session, the move does not start at spec or park is off; cool down parks as COOLDOWN_PARK."""
@@ -24667,10 +24714,69 @@ class HeavyCapReasonTest(HeavyCapBase):
         spec.write_text("# Spec\nLane: simple\n## Likely files\n")
         self.assertFalse(board.heavy_job(self.root, line("Specced thing", None)), "the pre-written spec's Lane")
 
+    def test_heavy_ahead_count(self):
+        """Job 3368: heavy jobs waiting ahead of the build, on every registered board: stage spec (a queued start too)
+        or stalled on HEAVY_PARK, with no shop, no cloudClaim and not paused."""
+        parked = {"stalled": True, "reason": board.STALL + board.HEAVY_PARK}
+        rows = (  # name, job fields, counted
+            ("spec", {"stage": "spec"}, 1),
+            ("queued start at spec", {"stage": "spec", "queued_launch": {"action": "start", "prompt": "/p", "stage": "spec"}}, 1),
+            ("parked at build", {"stage": "build", **parked}, 1),
+            ("parked at check", {"stage": "check", **parked}, 1),
+            ("build, not parked", {"stage": "build"}, 0),
+            ("stalled on cool down", {"stage": "build", "stalled": True, "reason": board.STALL + board.COOLDOWN_PARK}, 0),
+            ("HEAVY_PARK reason, stall cleared", {"stage": "build", "reason": board.STALL + board.HEAVY_PARK}, 0),
+            ("shop", {"stage": "spec", "shop": 4242}, 0),
+            ("cloudClaim", {"stage": "spec", "cloudClaim": "2026-12-28T10:00:00"}, 0),
+            ("paused", {"stage": "spec", "paused": True}, 0),
+            ("paused parked", {"stage": "build", "paused": True, **parked}, 0),
+            ("light lane", {"stage": "spec", "lane": "fast"}, 0),
+            ("waiting", {"stage": "waiting"}, 0))
+        for name, fields, want in rows:
+            with self.subTest(name):
+                self.jobs({"id": "001-a", "lane": "standard", **fields})
+                self.assertEqual(board.heavy_ahead_count(self.root), want)
+        other = Path(self.tmp.name) / "other"
+        (other / "scrum").mkdir(parents=True)
+        self.jobs({"id": "001-a", "stage": "spec", "lane": "standard"})
+        self.jobs({"id": "005-x", "stage": "spec", "lane": "standard"}, {"id": "006-y", "stage": "build", "lane": "debug", **parked},
+                  {"id": "007-z", "stage": "spec", "lane": "simple"}, root=other / "scrum")
+        with self.subTest("a second board"), mock.patch.object(board, "projects", return_value={"other": other}):
+            self.assertEqual(board.heavy_ahead_count(self.root), 3)
+
+    def test_heavy_claim_reason(self):
+        """Job 3368: None below the cap; at the cap None while heavy_ahead_count + claimed is under heavy_limit(), else
+        the heavy_cap_reason text."""
+        full = ({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "standard"})
+        self.jobs(*full)
+        why = "heavy_cap(2/2): 2 heavy jobs on this Mac (001-a, 002-b)"
+        self.assertEqual((board.heavy_claim_reason(self.root), board.heavy_claim_reason(self.root, claimed=1)), (None, None))
+        self.assertEqual(board.heavy_claim_reason(self.root, claimed=2), why)
+        self.jobs(*full, {"id": "003-c", "stage": "spec", "lane": "standard"})
+        self.assertEqual((board.heavy_claim_reason(self.root), board.heavy_claim_reason(self.root, claimed=1)), (None, why))
+        self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "003-c", "stage": "spec", "lane": "standard"},
+                  {"id": "004-d", "stage": "spec", "lane": "standard"})
+        self.assertIsNone(board.heavy_claim_reason(self.root), "below the cap: never held")
+
 
 class HeavyCapNextTest(HeavyCapBase):
-    def full(self):
-        self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "standard"})
+    def full(self, ahead=2):
+        """Two heavy jobs past spec fill the cap; `ahead` heavy jobs at stage spec fill the spec-ahead room (job 3368)."""
+        self.jobs({"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "standard"},
+                  *({"id": f"00{3 + n}-s", "stage": "spec", "lane": "standard"} for n in range(ahead)))
+
+    def test_next_claims_heavy_line_ahead_of_cap(self):
+        """Job 3368: at the cap a heavy line still claims while fewer than heavy_limit() heavy jobs wait ahead of the
+        build; a light line, an index claim and a shop claim are not held once that room is full."""
+        self.full(ahead=0)
+        self.backlog("[5] Rebuild everything", "[5] Rebuild again", "[5] Rebuild thrice", "[2] Polish the knob")
+        self.assertEqual(board.cmd_next(self.root)["feature"], "Rebuild everything")
+        self.assertEqual(board.cmd_next(self.root)["feature"], "Rebuild again")
+        self.assertEqual(board.cmd_next(self.root)["feature"], "Polish the knob", "two heavy jobs ahead: the room is full")
+        self.assertEqual(board.cmd_next(self.root), {"id": None, "feature": None})
+        self.assertEqual(board.cmd_next(self.root, index=2)["feature"], "Rebuild thrice")
+        self.backlog("[5] Rebuild once more")
+        self.assertEqual(board.cmd_next(self.root, shop=lambda item: True)["feature"], "Rebuild once more")
 
     def test_next_skips_heavy_line_at_cap(self):
         self.full()
@@ -24694,13 +24800,28 @@ class HeavyCapNextTest(HeavyCapBase):
 
 
 class HeavyCapReadyTest(HeavyCapBase):
-    def runall(self, *kids):
+    def runall(self, *kids, ahead=2):
+        """A running Run-all parent of `kids` with the heavy cap full (two heavy jobs past spec) and `ahead` heavy jobs
+        at stage spec filling the spec-ahead room (job 3368)."""
         (self.root.parent / "src").mkdir(exist_ok=True)
         self.jobs({"id": "010-p", "stage": "running", "lane": "runall", "children": [k["id"] for k in kids]},
                   {"id": "001-a", "stage": "build", "lane": "standard"}, {"id": "002-b", "stage": "check", "lane": "standard"},
+                  *({"id": f"00{3 + n}-s", "stage": "spec", "lane": "standard"} for n in range(ahead)),
                   *({"stage": "waiting", "parent": "010-p", "parallel": True, **k} for k in kids))
         for k in kids:
             (self.root / "jobs" / k["id"] / "spec.md").write_text(f"# Spec\n## Likely files\n- `src/{k['id']}.py`\n")
+
+    def test_ready_claims_heavy_child_ahead_of_cap(self):
+        """Job 3368: at the cap, with limit 2 and no heavy job ahead, one call claims two of three ready heavy children
+        (its own claims count) and still claims the light one; one heavy job ahead leaves room for one."""
+        kids = ({"id": "011-h"}, {"id": "012-h"}, {"id": "013-h"}, {"id": "014-f", "lane": "fast"})
+        for ahead, ready, held in ((0, ["011-h", "012-h", "014-f"], ["013-h"]), (1, ["011-h", "014-f"], ["012-h", "013-h"])):
+            with self.subTest(ahead=ahead), mock.patch.object(board, "machine_ok", return_value=None), \
+                    mock.patch.object(board, "ram_room", return_value=5), mock.patch.object(board, "pick_account", return_value=(None, None)):
+                self.runall(*kids, ahead=ahead)
+                out = board.cmd_ready(self.root, "010-p")
+                self.assertEqual((out["ready"], out.get("heavy")), (ready, held))
+                self.assertEqual([board.find(board.read_board(self.root), i)["stage"] for i in held], ["waiting"] * len(held))
 
     def test_ready_leaves_heavy_child_waiting_at_cap(self):
         self.runall({"id": "011-h"}, {"id": "012-f", "lane": "fast"})

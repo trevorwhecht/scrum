@@ -1320,7 +1320,9 @@ def wake_waiting(project, root):
     CPU load over the launch limit (cpu_hot, read just before the claim) leaves every one waiting. board.finish_first
     (work in flight waits on a queue or the machine) holds the plain waiting jobs as cool-down does, except a light_job
     one when finish_first(light=True) does not hold (job 3171). A heavy job
-    (board.heavy_job) stays waiting while board.heavy_cap_reason(root) holds (job 1314)."""
+    (board.heavy_job) stays waiting while board.heavy_claim_reason(root, job, claimed) holds (job 1314): at the heavy cap
+    it still starts while board.heavy_ahead_count plus the heavy jobs this pass already started is under
+    board.heavy_limit() (job 3368), so its spec runs ahead of the cap."""
     if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return
     why = board.machine_ok(root, claim=True) or board.finish_first(root)
@@ -1348,14 +1350,17 @@ def wake_waiting(project, root):
         note_held(root, cpu_token(), ready_waiting(root), cpu_text())
         return
     held = {}  # job id -> the gate hold() passed it over for, noted below (job 1406: a held job named no cause)
+    claimed = [0]  # job 3368: heavy jobs this pass let through, not yet written to board.json
 
     def hold(j):
         if j.get("wake"):
             return board.resume_blocker(root, j["id"], live_ids(project))
         if cooling and not passes(j):
             held[j["id"]] = (cool_gate, cool_why)
-        elif why_cap := board.heavy_cap_reason(root, j):  # job 1314: a heavy start at the cap waits
+        elif why_cap := board.heavy_claim_reason(root, j, claimed[0]):  # job 1314: a heavy start at the cap waits
             held[j["id"]] = ("heavy_cap", why_cap)
+        elif board.heavy_job(root, j):  # hold() False: board.wake_waiting claims it now
+            claimed[0] += 1
         return j["id"] in held
 
     out = board.wake_waiting(root, room, hold=hold)
@@ -1371,7 +1376,8 @@ def queue_ready_waiting(project, root):
     """Job 1428: a tick holding the claim (a queued launch waits on a slot) still queues each parentless plain waiting job whose
     depends_on are all done: stage -> spec, play_queued = its last blocker's updatedAt, queued_launch start, never manual, so
     play_queue_tick's order decides and every start gate holds. Cool-down, finish_first, heavy_cap and `wake` jobs stay waiting,
-    except that a light_job passes a finish_first hold that finish_first(light=True) does not repeat (job 3171).
+    except that a light_job passes a finish_first hold that finish_first(light=True) does not repeat (job 3171). heavy_cap is
+    board.heavy_claim_reason, counting the heavy jobs this pass already queued (job 3368: a heavy spec starts ahead of the cap).
     Returns the queued ids."""
     if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return []
@@ -1380,7 +1386,7 @@ def queue_ready_waiting(project, root):
     if why and not light_ok:  # job 3070 (onewitharts): a refusal named no gate for 4h07m
         note_held(root, held_gate(why), ready_waiting(root), why)
         return []
-    queued, capped = [], {}
+    queued, capped, heavy_queued = [], {}, 0  # job 3368: heavy_queued, the heavy jobs queued in this pass
     with board.locked_board(root) as b:
         by_id = {j["id"]: j for j in b["jobs"]}
         for j in filter(board.parked_waiting, b["jobs"]):
@@ -1388,9 +1394,10 @@ def queue_ready_waiting(project, root):
             if j.get("wake") or any(d is None or d["stage"] != "done" for d in deps) \
                     or light_ok and not board.light_job(root, j):
                 continue
-            if why_cap := board.heavy_cap_reason(root, j):
+            if why_cap := board.heavy_claim_reason(root, j, heavy_queued):
                 capped[j["id"]] = why_cap
                 continue
+            heavy_queued += board.heavy_job(root, j)
             j.update(stage="spec", reason=None, updatedAt=board.now(), started_by="wake",
                      play_queued=max(d.get("updatedAt") or board.now() for d in deps),
                      queued_launch={"action": "start", "prompt": f"/trevskills-scrum start {j['id']}", "stage": "spec"})
@@ -1865,7 +1872,8 @@ def parked_resume_tick() -> set[str]:
     the cap holds (board.heavy_cap_reason's test on one board.heavy_counted read, job 3395: read once per pass and again
     only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). A
     CPU_PARK job (job 3343) is held the same way, noted with its CPU gate, while board.cpu_refusal() names a limit, and
-    then on the heavy cap as a HEAVY_PARK job. Returns the projects where it resumed one or a queued one still holds
+    then on the heavy cap as a HEAVY_PARK job. A HEAVY_PARK job a shop pass is sending or sent this tick (shop_may_send,
+    job 3368) is skipped, noted shop_sending and spending no try. Returns the projects where it resumed one or a queued one still holds
     claims (queued_holds_claims), so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
@@ -1889,6 +1897,9 @@ def parked_resume_tick() -> set[str]:
         if solo_only(root, job_id) or running(project, job_id) or tries >= AUTO_RESUME_MAX \
                 or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
             continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
+        if heavy_parked(job) and shop_may_send(project, job):
+            note_stall_hold(root, job_id, "shop_sending")  # job 3368: a shop pass is sending it, or sent it this tick
+            continue  # no resume, no try spent
         if str(job.get("reason") or "").startswith(board.STALL + board.CPU_PARK) and (cpu := board.cpu_refusal()):
             note_stall_hold(root, job_id, cpu_token() if held_gate(cpu) == "cpu_load" else held_gate(cpu))
             continue  # job 3343: waits for CPU room, no try spent
@@ -2041,10 +2052,12 @@ def play_queue_tick(project, root, jobs) -> bool:
         log_slowest("play_queue_tick", calls, t0)
 
 
-def held_work(project, jobs) -> list[dict]:
+def held_work(project, jobs, parked: bool = False) -> list[dict]:
     """The project's held work: a queued launch (queued_launch, not running, still in its stage) or a waiting child of
     a running, unpaused Run-all/BigBoy parent that is not writing its child specs (board.child_specs_pending; setup not
-    pending, no wake, every depends_on done). idle_claim starts one here; shop_tick sends one to the shop Mac."""
+    pending, no wake, every depends_on done). idle_claim starts one here; shop_tick sends one to the shop Mac.
+    `parked` (only shop_held_pool passes it, job 3368) adds each job parked for a heavy slot that parked_takeable lets
+    the shop take; idle_claim, the CPU-holder pick, the UI sweep and offload never see one."""
     by_id = {j["id"]: j for j in jobs}
 
     def waiting_child(k):
@@ -2055,7 +2068,45 @@ def held_work(project, jobs) -> list[dict]:
             and all(board.dep_met(by_id.get(d)) for d in k.get("depends_on") or [])
 
     return [j for j in jobs if (launch := j.get("queued_launch")) and j.get("stage") == launch.get("stage")
-            and not running(project, j["id"]) or waiting_child(j)]
+            and not running(project, j["id"]) or waiting_child(j) or parked and parked_takeable(project, j, by_id)]
+
+
+def heavy_parked(job: dict) -> bool:
+    """True when `job` is stalled on board.HEAVY_PARK (job 3368): cmd_set parked it at its spec exit for a heavy slot."""
+    return board.stalled(job) and str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK)
+
+
+def home_worktree_clean(job: dict) -> bool:
+    """True when the job's home worktree holds no work (job 3368): no `worktree` field, or `git status --porcelain`
+    there lists only untracked `.env*` entries and `git rev-list --count HEAD --not --remotes=origin` is 0. A git
+    error (a missing folder, a timeout) is not clean."""
+    wt = job.get("worktree")
+    if not wt:
+        return True
+    status = git_run(wt, "status", "--porcelain")
+    ahead = git_run(wt, "rev-list", "--count", "HEAD", "--not", "--remotes=origin")
+    if status.returncode or ahead.returncode:
+        return False
+    for line in status.stdout.splitlines():
+        if not (line.startswith("?? ") and Path(line[3:].strip('"').rstrip("/")).name.startswith(".env")):
+            return False
+    return ahead.stdout.strip() == "0"
+
+
+def parked_takeable(project, job: dict, by_id: dict) -> bool:
+    """True when the shop may take a job parked for a heavy slot (job 3368): heavy_parked at stage `build` (board.stalled
+    is never true for a paused job), no queued_launch, no live run (running) or session (board.session_alive_fn), its
+    parent (if any) running and not paused, and its home worktree holds no work (home_worktree_clean). The cheap checks
+    go first; git runs last."""
+    if not heavy_parked(job) or job.get("stage") != "build" or job.get("queued_launch"):
+        return False
+    if job.get("parent"):
+        p = by_id.get(job["parent"]) or {}
+        if p.get("stage") != "running" or p.get("paused"):
+            return False
+    if running(project, job["id"]) or board.session_alive_fn()(job):
+        return False
+    return home_worktree_clean(job)
 
 
 IDLE_CLAIM_SECS = 0  # idle_claim: a free slot with held work this long starts one held job (0: the first tick that sees both)
@@ -2205,7 +2256,9 @@ def idle_claim(project, root, jobs) -> bool:
     start past the CPU gates still needs board.ram_room(floor=0) >= 1. Each such run asks board.tag_low_cpu about one
     held job with no answer yet, on its own thread (ask_low_cpu), so the answer counts from a later run. A job tagged Runs on shop (board.stored_runs_on) is never held work here: shop_tick
     sends it. At this Mac's heavy cap (heavy_held, job 1314; its cap read and parent lanes are one pass, job 2227) a heavy waiting child is not held work here either: it waits for
-    the shop (a queued heavy start at stage spec is, job 3172: the cap never holds a spec). Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
+    the shop (a queued heavy start at stage spec is, job 3172: the cap never holds a spec), or for start_ready, whose cmd_ready
+    claims it ahead of the cap while board.heavy_ahead_count leaves room (job 3368). A job parked for a heavy slot is never
+    held work here (held_work without parked). Nor is a queued start while this project's shop pass runs on its thread, nor a job a pass took this tick
     (shop_may_send, job 1794).
     When the run (with claim_picked) passes SLOW_STEP_S, early returns too, its slowest timed call (pace_behind, held_work, pace_light,
     stored_runs_on, heavy_cap_reason, read_backlog, job_lane, heavy_held, shop_may_send, finish_first, light_job (each filter one call over its list), live_sessions,
@@ -4601,7 +4654,8 @@ def auto_resume(project, root, jobs):
     next column for cool down (board.COOLDOWN_PARK, board.cmd_set) is held while board.cooling_down(), spending no try
     and not busy (noted cool_down), and resumed on the first pass after the flag is gone, whatever its parent, with no
     per-stage limit (job 1994). A job parked for a heavy slot (board.HEAVY_PARK, job 3172) is held while
-    board.heavy_cap_reason(root, job) gives a reason (noted heavy_cap, no try, not busy) and resumed like a cool-down park once it is None.
+    board.heavy_cap_reason(root, job) gives a reason (noted heavy_cap, no try, not busy) and resumed like a cool-down park once it is None;
+    one a shop pass is sending or sent this tick (shop_may_send, job 3368) is skipped, noted shop_sending, with no try spent.
     A job parked for CPU room (board.CPU_PARK, job 3343) is held the same way while board.cpu_refusal() names a limit
     (noted with its CPU gate) or the heavy cap holds it, and never gets the pace-light bypass below. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
     per call, once a check.lock slot is free and nobody waits on it. A spec stall with no spec.md (a claim whose
@@ -4780,6 +4834,9 @@ def auto_resume_pass(project, root, jobs, timed):
         if not board.stalled(job) or board.simple_in_checkout(job) or no_pr_job(job) or running(project, job["id"]):
             continue
         key = f"{project}/{job['id']}"
+        if heavy_parked(job) and shop_may_send(project, job):
+            note_stall_hold(root, job["id"], "shop_sending")  # job 3368: a shop pass is sending it, or sent it this tick
+            continue  # no resume here, no try spent
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
             note_stall_hold(root, job["id"], "cool_down")  # job 1994: held at its column while the flag is on, no try spent
             continue
@@ -6346,13 +6403,15 @@ def shop_may_send(project, job) -> bool:
     queued `start` launch (nothing claims it until the stage-cloud mark at the pass's end) or a child at stage spec
     (cmd_ready shop= claimed it; its ssh steps can outlast ORPHAN_MINUTES). launch_queued, idle_claim and
     respawn_orphans leave it to that pass, as when shop_tick ran inline on the watchdog thread; a waiting child needs no
-    check (cmd_ready claims under the board lock)."""
+    check (cmd_ready claims under the board lock). Job 3368: so may a job parked for a heavy slot at stage build
+    (heavy_parked), which parked_resume_tick and auto_resume then leave alone without spending a try."""
     with SHOP_SENT_LOCK:
         if (project, job["id"]) in SHOP_SENT:
             return True
         if SHOP_SENDING["project"] != project:
             return False
-    return (job.get("queued_launch") or {}).get("action") == "start" or job.get("stage") == "spec" and bool(job.get("parent"))
+    return (job.get("queued_launch") or {}).get("action") == "start" or job.get("stage") == "spec" and bool(job.get("parent")) \
+        or job.get("stage") == "build" and heavy_parked(job)
 
 
 def shop_tracked_tests(root) -> list[str]:
@@ -6376,9 +6435,11 @@ def shop_task_held(project, job) -> bool:
 
 
 def shop_held_job(project, root, jobs, j) -> bool:
-    """The one per-job filter of shop_held_pool and shop_has_held: held_work's job `j` is a waiting child or a queued
-    `start` launch, not paused, setup not pending, let through by board.shop_excluded, and a board.shop_task only while shop_task_held."""
-    return ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start") \
+    """The one per-job filter of shop_held_pool and shop_has_held: held_work's job `j` is a waiting child, a queued
+    `start` launch or a job parked for a heavy slot (heavy_parked with no queued_launch, job 3368), not paused, setup not pending, let through
+    by board.shop_excluded, and a board.shop_task only while shop_task_held."""
+    return ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start"
+            or heavy_parked(j) and not j.get("queued_launch")) \
         and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs) \
         and (not board.shop_task(root, j) or shop_task_held(project, j))
 
@@ -6387,12 +6448,14 @@ def shop_held_pool(project, root, jobs) -> list:
     """The held jobs shop_tick may send or gate: held_work's waiting children and queued `start` launches that are not
     paused, whose setup is not pending and that board.shop_excluded lets through (job 2936: one filter for both branches),
     (shop_excluded refuses an ops job, job 3276). A board.shop_task is
-    in it only while shop_task_held (shop_held_job holds that filter)."""
-    return [j for j in held_work(project, jobs) if shop_held_job(project, root, jobs, j)]
+    in it only while shop_task_held (shop_held_job holds that filter). Job 3368: so are the jobs parked for a heavy slot
+    that parked_takeable lets the shop take (held_work with parked=True)."""
+    return [j for j in held_work(project, jobs, parked=True) if shop_held_job(project, root, jobs, j)]
 
 
 def shop_has_held(project, root, jobs) -> bool:
-    """Whether shop_held_pool(project, root, jobs) is non-empty, checking held_work's jobs lazily so it stops at the first held one."""
+    """Whether shop_held_pool(project, root, jobs) holds a job other than a parked one (held_work without parked, job 3368: no
+    git call per tick), checking held_work's jobs lazily so it stops at the first held one."""
     return any(shop_held_job(project, root, jobs, j) for j in held_work(project, jobs))
 
 
@@ -6419,7 +6482,8 @@ def shop_tick(project, repo, root) -> bool:
     """Whenever a worker has a free slot, send the project's next held job (fast first, then lowest id), whether or not
     this Mac's machine guard (machine_ok, cpu_hot) is holding it; this Mac keeps launching its own work, and the claim
     (cmd_ready shop= for a child, the stage-cloud mark with expect= for a launch) stops both taking one job
-    (held_work: a queued `start` launch or a waiting child; never paused, board.shop_excluded (simple: board lane,
+    (held_work: a queued `start` launch, a waiting child or, job 3368, a job parked for a heavy slot that parked_takeable
+    lets go, sent with no cmd_ready, simple-fit or pin, marked with expect_parked, then drop_home_worktree; never paused, board.shop_excluded (simple: board lane,
     `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent or a Run-all parent, unless this
     Mac's gates have held it over board.SHOP_SIMPLE_HELD_SECS, or board.SHOP_SIMPLE_MEM_HELD_SECS for swap or
     vm_pressure; or naming a digest proposals.json), setup pending,
@@ -6651,7 +6715,8 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         if tm("board.tag_runs_on", board.tag_runs_on, root, job["id"]) == "main":  # Jev says it needs this Mac: held here, no step, no backoff
             hold_start(root, job["id"])
             return False
-    if not new and not board.shop_task(root, job) and (not child or by_id.get(job.get("parent"), {}).get("lane") == "runall"):  # job 2366: a Run-all child's home verdict, as new work; job 2695: so is a held queued launch (new work was pinned at its claim)
+    parked = not new and heavy_parked(job)  # job 3368: sent from its HEAVY_PARK stall, its spec.md as the pre-written spec
+    if not new and not parked and not board.shop_task(root, job) and (not child or by_id.get(job.get("parent"), {}).get("lane") == "runall"):  # job 2366: a Run-all child's home verdict, as new work; job 2695: so is a held queued launch (new work was pinned at its claim)
         pin_simple(job["id"])
     job_id, claimed = job["id"], "spec" if child else job["stage"]
     SHOP_SENDING["job"] = job_id  # job 1794: shop_tick_bg's thread puts it in SHOP_SENT once this pass ends
@@ -6770,8 +6835,8 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
     try:
         if running(project, job_id):
             raise SystemExit("a local session started it meanwhile")
-        board.cmd_set(root, job_id, ["stage=cloud", f"shop={pid}", f"account={account}", f"worker={alias}"],
-                      expect=claimed)
+        board.cmd_set(root, job_id, ["stage=cloud", f"shop={pid}", f"account={account}", f"worker={alias}",
+                                     *(["reason="] if parked else [])], expect=claimed, expect_parked=parked)
     except SystemExit as e:
         shop.run(f"kill {pid}", shop.STEP_TIMEOUT, alias=alias)
         print(f"shop: {project}: {job_id}: not marked ({e}); stopped shop pid {pid}", file=sys.stderr, flush=True)
@@ -6781,13 +6846,41 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         (jobs_dir / job_id / "shop-at.txt").write_text(f"{time.time()}\n", encoding="utf-8")
     except OSError:
         pass
-    if not child:
+    if parked:
+        drop_home_worktree(project, repo, root, job)
+    elif not child:
         unqueue(root, job)
     if not stashed:
         SHOP_NOTES.pop(alias, None)
     print(f"shop: {project}: {job_id}: started on {alias} (pid {pid}, account {account})", flush=True)
     passed_over(root, [j for j in pool if j["id"] != job_id], [f"shop_behind:{job_id}"])  # job 1568
     steps_line()
+    return True
+
+
+def drop_home_worktree(project, repo, root, job) -> bool:
+    """After a parked job's stage-cloud mark (job 3368): `git worktree remove --force` its home worktree (when it has a
+    `worktree` field), `git branch -D scrum/<id>`, then clear the job's `worktree`, `branch` and `builder` fields under
+    the board lock, so a later home run can `git worktree add` it again. A failed step prints one
+    `shop: <project>: <id>: home worktree not removed: <git's error>` line and keeps the fields; the dispatch stands."""
+    job_id = job["id"]
+    steps = [("worktree", "remove", "--force", "--", job["worktree"])] if job.get("worktree") else []
+    steps.append(("branch", "-D", f"scrum/{job_id}"))  # a branch-name never starts with `-`: scrum/<id>
+    for args in steps:
+        r = git_run(repo, *args)
+        if r.returncode and not (args[0] == "branch" and "not found" in (r.stderr or "")):
+            err = (r.stderr or r.stdout or f"exit {r.returncode}").strip().splitlines()
+            print(f"shop: {project}: {job_id}: home worktree not removed: {err[-1] if err else r.returncode}",
+                  file=sys.stderr, flush=True)
+            return False
+    try:
+        with board.locked_board(root) as b:
+            live = board.find(b, job_id)
+            for k in ("worktree", "branch", "builder"):
+                live.pop(k, None)
+    except SystemExit as e:
+        print(f"shop: {project}: {job_id}: home worktree fields not cleared: {e}", file=sys.stderr, flush=True)
+        return False
     return True
 
 
@@ -7648,7 +7741,8 @@ def sweep_items(items) -> tuple:
 def sweep_due(project, root) -> bool:
     """Job 2661: auto_continue_tick would try a run-all for this project this tick, before its machine, finish-first
     and allowance gates: opted in, no run-all running, a claimable line, not SWEEP_HELD on the same claimable items as
-    SWEEP_SEEN, and not at the heavy cap with only heavy lines. watchdog_tick holds a lower project's idle_claim for it.
+    SWEEP_SEEN, and not at the heavy cap with only heavy lines once the spec-ahead room is full (board.heavy_claim_reason,
+    job 3368). watchdog_tick holds a lower project's idle_claim for it.
     Job 2665: a free disk refusal of its own machine gate (board.machine_ok) is not due either, since
     auto_continue_tick skips that project without SWEEP_HELD and would otherwise hold lower idle starts for good."""
     if auto_continue(root) is None or running(project, "run-all") or not claimable(root):
@@ -7659,7 +7753,7 @@ def sweep_due(project, root) -> bool:
     items = board.backlog_items(root)
     if project in SWEEP_HELD and SWEEP_SEEN.get(project) == sweep_items(items):
         return False
-    return not (board.heavy_cap_reason(root) and not any(
+    return not (board.heavy_claim_reason(root) and not any(
         not i["done"] and not i["setup"] and not i["waits"] and not board.heavy_job(root, i) for i in items))
 
 
@@ -7679,10 +7773,12 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
     A gate hold marks the project (SWEEP_HELD); once marked, no sweep starts until its claimable items differ from
     the last sweep's (job 1132: 129 sweeps in 5 h while swap, CPU and memory gates flickered, nothing new to claim).
     At this Mac's heavy cap (board.heavy_cap_reason, job 1314) a project whose claimable lines are all heavy
-    (board.heavy_job) starts no sweep: noted heavy_cap, the shop takes them.
+    (board.heavy_job) starts no sweep once the spec-ahead room is full too (board.heavy_claim_reason, job 3368: while
+    fewer than board.heavy_limit() heavy jobs stand ahead of the build, the sweep starts and their specs run ahead):
+    noted heavy_cap, the shop takes them.
     A project missing from busy (its sweep failed this tick) is never a target.
     When the tick runs past SLOW_STEP_S (early returns too), its slowest timed call (claimable, machine_ok,
-    finish_first, heavy_cap_reason, backlog_items, live_sessions, pick_account, spawn) is logged as a Watchdog
+    finish_first, heavy_claim_reason, backlog_items, live_sessions, pick_account, spawn) is logged as a Watchdog
     `slow step` with its project and seconds (job 2118), so a digest names the cause."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this tick
     started = time.monotonic()
@@ -7707,7 +7803,7 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                         SWEEP_HELD.add(project)
                         return
                     # job 1314: only heavy lines left: the shop takes them
-                    if timed("heavy_cap_reason", board.heavy_cap_reason, root) and not any(
+                    if timed("heavy_claim_reason", board.heavy_claim_reason, root) and not any(
                             not i["done"] and not i["setup"] and not i["waits"] and not board.heavy_job(root, i)
                             for i in timed("backlog_items", board.backlog_items, root)):
                         note_hold(root, "heavy_cap")
