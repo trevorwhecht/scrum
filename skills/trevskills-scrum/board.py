@@ -1250,7 +1250,7 @@ def cmd_next(root, index=None, shop=None):
         capped = index is None and shop is None and (hold or heavy_cap_reason(root))
         if index is None:
             item = next((i for i in sorted(items, key=priority_key) if not i["done"] and not i["setup"] and not flag_item(i["text"])
-                         and auto_claim_ok(root, i["text"])
+                         and auto_claim_ok(root, i["text"]) and not fable_day_held(item_feature(i))
                          and not waiting_on(i, items, board) and not origin_open(i, board)
                          and (shop is None or shop(i)) and not (capped and heavy_job(root, i))), None)
             if item is None:
@@ -1321,6 +1321,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
                 continue
             if skip is not None and skip(item):
                 continue
+            if fable_day_held(item_feature(item)):
+                continue  # marked Fable overnight: waits for 22:00
             spec = spec_path(root, item["text"])
             text = spec.read_text(encoding="utf-8") if spec.is_file() else ""
             if (header_in(feature_text(item["text"]), "Lane", LANES) or header_in(text, "Lane", LANES)) in ("bigboy", "task"):
@@ -12362,6 +12364,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 feature = (jobs_dir / k["id"] / "feature.md").read_text(errors="replace")
             except OSError:
                 feature = ""
+            if not manual and fable_day_held(feature):  # marked Fable overnight: waits for 22:00 (Setup done or Play still claims)
+                note_queue_gate(root, k["id"], "fable_overnight")
+                continue
             if twin := e2e_full_duplicate(board, jobs_dir, feature, k["id"]):  # job 1301: never claimed, never ready
                 abort_job(root, k, False, f"duplicate of {twin}")
                 continue
@@ -17605,8 +17610,18 @@ def fable_marked_overnight(root: Path, job_id: str) -> bool:
         text = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    head = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+    return fable_marker_in(text)
+
+
+def fable_marker_in(text: str) -> bool:
+    """fable_marked_overnight's test on a feature text (a backlog item's too): the marker sits in the header block."""
+    head = re.split(r"^## ", text or "", maxsplit=1, flags=re.M)[0]
     return bool(re.search(r"Complex:\s*yes\s*[—–-][^\n]*\bFable overnight\b", head, re.I))
+
+
+def fable_day_held(text: str) -> bool:
+    """True when a job marked Fable overnight would start by day: an automatic claim waits for 22:00 (jobs 3382, 3415)."""
+    return fable_marker_in(text) and not fable_night(time.time())
 
 
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
