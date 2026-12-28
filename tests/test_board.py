@@ -25457,6 +25457,22 @@ class TaskLaneTest(unittest.TestCase):
         self.assertNotIn("simple.md", prompt)
         self.assertNotIn("simple-fit", prompt)
 
+    def test_spawn_records_task_lane(self):
+        """Job 3179: spawn writes lane=task on a board job with no lane whose feature.md header says Lane: task."""
+        for name, header, fields, want in (("header only", "Lane: task\n", [], "task"),
+                                           ("board lane kept", "Lane: task\n", ["lane=standard"], "standard"),
+                                           ("no header", "", [], None)):
+            with self.subTest(name):
+                jid = board.cmd_new(self.root, name)
+                (self.root / "jobs" / jid / "feature.md").write_text(f"{name}\n{header}\nDo it\n")
+                if fields:
+                    board.cmd_set(self.root, jid, fields)
+                with mock.patch.object(board, "CLAUDE", "true"), \
+                        mock.patch.object(board, "session_alive_fn", return_value=lambda job: False):
+                    proc, _ = board.spawn(self.root, jid, "resume", "/p", model="sonnet")
+                proc.wait(timeout=30)
+                self.assertEqual(board.find(board.read_board(self.root), jid).get("lane"), want)
+
 
 class ApprovalCheckTest(unittest.TestCase):
     """Job 2983: approval-check reads jobs/<id>/approval.json, which serve.py writes from scrum_add's approved_by_trevor."""

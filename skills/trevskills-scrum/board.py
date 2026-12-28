@@ -18299,7 +18299,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     proc.account = acc.name  # the account the session really runs on; serve.spawn records it in RUNS
     try:  # the run log link reads this; a job that isn't on the board (run-all, digest) has no row to set
         ahead_pair = [f"cpu_ahead={'true' if ahead and cpu_refusal() else ''}"] if action in ("start", "rework") else []  # job 3343: a calm start or rework drops it
-        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}", f"band={'true' if band else ''}", *ahead_pair], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
+        lane_pair = ["lane=task"] if job and not job.get("lane") and job_lane(root, job) == "task" else []  # job 3179: auto_resume reads the board lane
+        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}", f"band={'true' if band else ''}", *ahead_pair, *lane_pair], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
     except SystemExit:
         pass
     return proc, f"runs/{log.name}"
