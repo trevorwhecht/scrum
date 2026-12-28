@@ -1245,7 +1245,8 @@ def cmd_next(root, index=None, shop=None):
     does not repeat (job 3171) still claims the first line that is not heavy_job; an explicit index is Trevor's Run now
     and still claims. `shop` (serve.py's shop_tick, a claim for the shop Mac) is a predicate the automatic pick must
     also pass; neither cool-down nor finish_first refuses it (the shop runs on its own CPU and e2e.lock), and the job is started_by shop.
-    Without `shop` and index, while heavy_cap_reason(root) holds, a heavy line (heavy_job) is skipped for the shop Mac (job 1314)."""
+    Without `shop` and index, while heavy_claim_reason(root) holds, a heavy line (heavy_job) is skipped for the shop Mac (job 1314):
+    at the heavy cap a heavy line still claims while fewer than heavy_limit() heavy jobs wait ahead of the build (job 3368)."""
     if index is None and shop is None and cooling_down():
         raise SystemExit(COOLING_CLAIM)
     hold = index is None and shop is None and finish_first(root)
@@ -1254,8 +1255,8 @@ def cmd_next(root, index=None, shop=None):
         raise SystemExit(refusal)
     with locked_board(root) as board:
         lines, items = read_backlog(root)
-        # job 1314: heavy lines wait for the shop Mac; job 3171: a hold that passes light claims skips them too
-        capped = index is None and shop is None and (hold or heavy_cap_reason(root))
+        # job 1314: heavy lines wait for the shop Mac once the spec-ahead room is full too (job 3368); job 3171: a hold that passes light claims skips them too
+        capped = index is None and shop is None and (hold or heavy_claim_reason(root))
         if index is None:
             item = next((i for i in sorted(items, key=priority_key) if not i["done"] and not i["setup"] and not flag_item(i["text"])
                          and auto_claim_ok(root, i["text"]) and not fable_day_held(item_feature(i))
@@ -12040,6 +12041,40 @@ def heavy_cap_reason(root, job=None, counted=None) -> str | None:
     return f"heavy_cap({n}/{cap}): {n} heavy jobs on this Mac ({', '.join(ids[:n])})" if n >= cap else None
 
 
+def heavy_ahead_count(root) -> int:
+    """How many heavy (heavy_job) jobs wait ahead of their build on this Mac (job 3368): on any registered board (and
+    root's), with no `shop` field, no `cloudClaim` and not paused, at stage `spec` (a queued start included) or stalled
+    on HEAVY_PARK. heavy_claim_reason bounds this Mac's spec-ahead claims at its heavy cap by it."""
+    here = Path(root).resolve()
+    roots = {here: Path(root)}
+    for repo in projects().values():
+        roots.setdefault((repo / "scrum").resolve(), repo / "scrum")
+    n = 0
+    for r in roots.values():
+        try:
+            jobs = read_board(r)["jobs"]
+        except (SystemExit, OSError):
+            continue
+        by_id = {j["id"]: j for j in jobs}
+        for j in jobs:
+            if j.get("shop") or j.get("cloudClaim") or j.get("paused") or not (
+                    j.get("stage") == "spec" or stalled(j) and str(j.get("reason") or "").startswith(STALL + HEAVY_PARK)):
+                continue
+            pl = job_lane(r, by_id[j["parent"]]) if j.get("parent") in by_id else None
+            n += heavy_job(r, j, parent_lane=pl)
+    return n
+
+
+def heavy_claim_reason(root, job: dict | None = None, claimed: int = 0) -> str | None:
+    """None, or why this Mac claims no more heavy work now (job 3368): heavy_cap_reason(root, job), unless fewer than
+    heavy_limit() heavy jobs wait ahead of the build (heavy_ahead_count(root) plus `claimed`, the heavy claims the caller
+    already made in this call and has not written yet), so a heavy spec starts ahead of the cap."""
+    why = heavy_cap_reason(root, job)
+    if why is None or heavy_ahead_count(root) + claimed < heavy_limit():
+        return None
+    return why
+
+
 def shop_heavy_by_worker():
     """Counter of the heavy (heavy_job) stage-cloud `shop` jobs per worker alias, every registered board (shop_jobs_by_worker's
     alias rule); serve.py shop_tick keeps a worker at shoplimit.heavy_slots of its shop limit (job 3098), never under
@@ -12489,7 +12524,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     the lock (Jev is a network call), then leaves an `any` child (an untagged one counts as any; under the lock only the
     header and stored field are read) in waiting for the shop, setting `shop_first_since` once, until it is older than
     SHOP_FIRST_MAX_S; a claim keeps the stamp (job 1612: a shop claim put back to waiting never restarts the 300 s). Job 1314: a call without `shop` and not `manual`, while heavy_cap_reason(root)
-    holds, leaves each heavy_job child waiting for the shop Mac (like a `shop` tag), so only light children claim here.
+    holds, leaves each heavy_job child waiting for the shop Mac (like a `shop` tag), so only light children claim here,
+    except (job 3368) while heavy_ahead_count(root) plus this call's heavy claims is under heavy_limit(): such a child
+    claims and writes its spec ahead of the cap.
     `timed` (serve.py's step_timer, default untimed; job 2945) times the slow parts as cmd_ready.shop_first, .lock,
     .machine_ok, .finish_first, .child_files, .holder_files (the outside holders' reads), .spec_funcs and, per child,
     .heavy_job and .slot_conflict, so a slow-step line names the slow part.
@@ -12604,6 +12641,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         ready = []
         backlog_items = None  # read_backlog(root)[1], read once at the first child that needs it
         heavy_n = heavy_cap = None  # heavy_count and heavy_limit read once the first heavy waiting child is met (job 1314)
+        heavy_ahead, heavy_claims = None, 0  # job 3368: heavy_ahead_count, read once at the cap, and this call's heavy claims
         left = []  # children left in waiting for a shop Mac: the parent keeps running
         heavy_left = []  # children held at this Mac's heavy cap (job 1623: noted heavy_cap, never runs_on_shop)
         critical = lambda j: str(j.get("title") or "").startswith("Critical")
@@ -12639,9 +12677,13 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             if heavy:  # job 1314: counted once per call, then each heavy claim adds one
                 if heavy_n is None:
                     heavy_n, heavy_cap = heavy_count(root), heavy_limit()
-                if heavy_n >= heavy_cap and not undone:  # job 2401: a kid still waiting on depends_on is never noted heavy_cap; it falls through to its depends_on gate
-                    heavy_left.append(k["id"])  # at this Mac's heavy cap: waits for the shop Mac
-                    continue
+                # job 2401: a kid still waiting on depends_on is never noted heavy_cap; it falls through to its depends_on gate
+                if heavy_n >= heavy_cap and not undone:
+                    if heavy_ahead is None:
+                        heavy_ahead = heavy_ahead_count(root)
+                    if heavy_ahead + heavy_claims >= heavy_cap:  # job 3368: the spec-ahead room is full too
+                        heavy_left.append(k["id"])  # at this Mac's heavy cap: waits for the shop Mac
+                        continue
             file_lane = spec_lane(jobs_dir, k["id"])  # read once: the light and fast checks below both use it
             light = (k.get("lane") or file_lane) in LIGHT_LANES
             if len(ready) >= room:  # machine_ok passed for the first claim only: never burst past the free RAM
@@ -12718,6 +12760,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             ready.append(k["id"])
             if heavy:
                 heavy_n += 1
+                heavy_claims += 1
         shop_left = list(left)  # the BLOCKED branch below reuses `left` for its own list
         merged = sum(k["stage"] == "done" for k in kids)
         finished = sum(k["stage"] in ("done", "aborted") for k in kids)  # an aborted child never runs again
