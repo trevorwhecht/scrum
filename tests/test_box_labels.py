@@ -168,7 +168,7 @@ class RendererTest(unittest.TestCase):
     def test_a_design_that_cannot_be_fetched_is_a_404(self):
         out = self.js(self.DESIGNS + """
           const seen = [];
-          for (const [src, r] of [["https://files.example/a.png", { ok: false }], ["https://files.example/a.png", new Error("offline")], ["private:raw/a.pdf", new Error("bad scheme")]]) {
+          for (const [src, r] of [["https://files.example/a.png", { ...reply, ok: false }], ["https://files.example/a.png", new Error("offline")], ["private:raw/a.pdf", new Error("bad scheme")]]) {
             const get = m.pageDesigns({ orderLineItems: [li([], e("front", src))] }, undefined, answer(r));
             seen.push(await get("/__design/0"));
           }
