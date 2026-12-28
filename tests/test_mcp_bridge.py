@@ -203,6 +203,9 @@ class BridgeTest(unittest.TestCase):
         mcp_bridge.WAITING_CACHE.update(at=None, line="")  # job 3134: the opening text's waiting line is cached
         for name in ("projects", "boards", "board_delay"):  # a test that changes one gets the default back
             self.addCleanup(setattr, FakeDashboard, name, getattr(FakeDashboard, name))
+        patch = unittest.mock.patch.object(mcp_bridge, "WAITING_WAIT", 20)  # a loaded run still reads the line in time
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def post(self, msg, path=None, headers=None):
         req = urllib.request.Request(self.base + (path or f"/mcp/{self.secret}"), data=json.dumps(msg).encode(),
@@ -2634,6 +2637,13 @@ class BridgeTest(unittest.TestCase):
         self.assertLessEqual(len(line), 300)
         kept = line.count("Waiting job number")
         self.assertEqual(int(re.search(r"\+(\d+) more", line)[1]), 35 - kept)
+
+    def test_opening_text_waiting_line_on_a_slow_dashboard(self):
+        """A dashboard slower than the production WAITING_WAIT (a loaded Mac) still gives the tests their line."""
+        FakeDashboard.projects = [{"name": "vanguard"}]
+        FakeDashboard.boards = {"vanguard": self.waiting_boards(1)}
+        FakeDashboard.board_delay = 4
+        self.assertIn("Waiting on you: 1 (vanguard Waiting job number 0", self.init_text(waiting=True))
 
     def test_opening_text_waiting_line_cache_and_failures(self):
         """Job 3134: the line is read once a minute, waits at most WAITING_WAIT seconds, is absent with nothing waiting or no
