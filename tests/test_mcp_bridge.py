@@ -2161,7 +2161,7 @@ class BridgeTest(unittest.TestCase):
         with unittest.mock.patch.object(mcp_bridge, "_run_helper", REAL_RUN_HELPER), \
                 unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda: str(uv)), \
                 unittest.mock.patch.object(mcp_bridge, "CONTACTS_DIR", tmp), \
-                unittest.mock.patch.object(mcp_bridge, "SEND_SECONDS", 1):
+                unittest.mock.patch.object(mcp_bridge, "SEND_SECONDS", 8):  # long enough for a loaded Mac to start the fake uv
             said = self.refused("message_send", self.send_args(draft))
         self.assertIn("TimeoutExpired", said)
         pid = int(pidfile.read_text())
