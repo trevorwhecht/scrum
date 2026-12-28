@@ -171,6 +171,9 @@ def dashboard() -> str:
     return (os.environ.get("SCRUM_DASHBOARD_URL") or "http://127.0.0.1:8765").rstrip("/")
 
 
+DIRECT_ADD_WAIT = 120  # s: a Now add waits this long for a slow direct run (task_size.SLOW_TIMEOUT_MAX is 90)
+
+
 def call_dashboard(method, path, body=None, timeout=30):
     """(status, parsed JSON or text) from serve.py. Host is localhost and there is no Origin, as serve.py requires."""
     data = None if body is None else json.dumps(body).encode()
@@ -988,7 +991,8 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                                              **({"customer_waiting": True} if customer else {}),
                                              **({"approved_by_trevor": approval} if approval is not None else {}),
                                              **({"replaces": old or str(replaces).strip()} if replaces is not None else {}),
-                                             **({"machine": machine} if machine and not target else {})}))
+                                             **({"machine": machine} if machine and not target else {})},
+                                            timeout=DIRECT_ADD_WAIT if urgency == "now" else 30))  # job 3421: a Now add may run a 60 s quote edit
         out = added_summary(reply, urgency)
         if "direct" in out:
             return out  # job 3168: nothing was filed, so the same ask may run again

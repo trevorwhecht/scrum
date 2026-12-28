@@ -1239,6 +1239,22 @@ class BridgeTest(unittest.TestCase):
         r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick the order is ready"})
         self.assertFalse(r["isError"])
 
+    def test_now_add_waits_for_a_slow_direct_run(self):
+        """Job 3421: a quote edit run as a direct task can take 60 s, so a Now add waits 120 s for the dashboard; a later add keeps 30 s."""
+        waits = []
+        real = mcp_bridge.call_dashboard
+
+        def spy(method, path, body=None, timeout=30):
+            if path.endswith("/backlog") and method == "POST":
+                waits.append((body["urgency"], timeout))
+            return real(method, path, body, timeout)
+
+        with unittest.mock.patch.object(mcp_bridge, "call_dashboard", spy):
+            self.forget_adds()
+            self.call("scrum_add", {"project": "vanguard", "text": "swap the back art on quote 598 to /tmp/a.png", "urgency": "now"})
+            self.call("scrum_add", {"project": "vanguard", "text": "csv export of the order list", "urgency": "later"})
+        self.assertEqual(waits, [("now", 120), ("later", 30)])
+
     def test_add_lane_ignored_and_picked(self):
         """Job 3157: lane is accepted and ignored with any value; the connector picks `Lane: task.` for a one-off task
         (now) and the normal pipeline for anything else or any doubt (later)."""

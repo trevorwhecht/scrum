@@ -35,6 +35,7 @@ PLACEHOLDER_RE = re.compile(r"\{(\w+)(\?)?\}")  # {name} is needed, {name?} is l
 OWN = ("python", "here")  # placeholders the runner fills itself: sys.executable and this module's folder
 COMPOUND_RE = re.compile(r"[;\r\n\u2028\u2029]|\bthen\b|\band also\b|[.!?][\"')\]]*\s+\S", re.I)
 TIMEOUT_MAX = 15
+SLOW_TIMEOUT_MAX = 90  # an entry with "slow": true (a quote edit that remakes mockups) may run this long
 OUTPUT_MAX = 4000
 JEV_TIMEOUT = 5
 DIRECT_MAX = 200  # a longer ask is more than one script call
@@ -125,9 +126,10 @@ def command_of(entry: dict, args: dict) -> list[str]:
 
 
 def timeout_of(entry: dict) -> float:
-    """The entry's timeout in seconds, cut to TIMEOUT_MAX; TIMEOUT_MAX when missing or not a number over 0."""
-    t = entry.get("timeout")
-    return min(t, TIMEOUT_MAX) if type(t) in (int, float) and t > 0 else TIMEOUT_MAX
+    """The entry's timeout in seconds, cut to TIMEOUT_MAX (SLOW_TIMEOUT_MAX when the entry has `"slow": true`);
+    that maximum when missing or not a number over 0."""
+    t, top = entry.get("timeout"), SLOW_TIMEOUT_MAX if entry.get("slow") is True else TIMEOUT_MAX
+    return min(t, top) if type(t) in (int, float) and t > 0 else top
 
 
 def spawn(command: list[str], timeout: float, text: str = "", stderr: int = subprocess.STDOUT) -> tuple[int | None, str]:
