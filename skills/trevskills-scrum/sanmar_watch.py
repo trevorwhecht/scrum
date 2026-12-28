@@ -59,6 +59,10 @@ def from_sanmar(msg: dict) -> bool:
     return email.utils.parseaddr(header(msg, "From"))[1].lower() == ADDRESS
 
 
+def sent_after(msgs: list, at: int) -> bool:
+    return any("SENT" in m.get("labelIds", []) and int(m["internalDate"]) > at for m in msgs)
+
+
 def counting(msgs: list) -> list:
     """The thread's messages that want an answer, oldest first: from ADDRESS, after a SENT message, with no SENT one
     later (a DRAFT is never his answer)."""
@@ -217,3 +221,82 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
             except (Exception, SystemExit) as e:
                 print(f"watchdog: sanmar: start {job_id}: {e}", file=sys.stderr, flush=True)
     return True
+
+
+def draft_record(draft_id) -> dict | None:
+    """Message Helper's stored draft, or None (a bad id, no file; under unittest only MESSAGE_HELPER_DRAFTS)."""
+    if not isinstance(draft_id, str) or not re.fullmatch(r"[0-9a-f]{8,32}", draft_id):
+        return None
+    folder = os.environ.get("MESSAGE_HELPER_DRAFTS")
+    if not folder and "unittest" in sys.modules:
+        return None
+    try:
+        record = json.loads((Path(folder or Path.home() / ".claude" / "message-helper-drafts") / f"{draft_id}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def job_draft_id(root: Path, job_id: str):
+    try:
+        return json.loads((root / "jobs" / job_id / "reply-draft.json").read_text()).get("draft_id")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def to_address(record: dict) -> bool:
+    return email.utils.parseaddr(str(record.get("to", "")))[1].lower() == ADDRESS
+
+
+def watched_repo() -> Path | None:
+    return next((Path(p) for p in board.projects().values() if Path(p).name.lower() == PROJECT), None)
+
+
+def why_not_sendable(job_id: str, fetch) -> str | None:
+    """Why the job's draft must not go out now; None when it may."""
+    repo = watched_repo()
+    entry = next((e for e in read_state()["messages"].values() if e.get("job") == job_id), None)
+    if repo is None or entry is None:
+        return f"no SanMar reply is waiting on job {job_id}"
+    if entry.get("replaced"):
+        return "a newer SanMar message replaced this reply"
+    record = draft_record(job_draft_id(repo / "scrum", job_id))
+    if record is None:
+        return "no draft in reply-draft.json"
+    if record.get("channel") != "gmail":
+        return "not a gmail draft"
+    if not to_address(record):
+        return f"the draft is not to {ADDRESS}"
+    if record.get("sent"):
+        return "the draft is already sent"
+    if record.get("retired"):
+        return "the draft is retired"
+    if record.get("thread") != entry["thread"]:
+        return "the draft is in another thread than the reply"
+    try:
+        token = gmail_token(repo, fetch)
+        if token is None:
+            return "the Gmail keys are missing from .env.local"
+        msgs = fetch(f"{THREADS_API}{entry['thread']}?format=full", token=token).get("messages", [])
+    except Exception as e:
+        return f"Gmail could not be checked ({_reply_why(e)})"
+    if sent_after(msgs, entry["at"]):
+        return "the thread is already answered"
+    if any(from_sanmar(m) and int(m["internalDate"]) > entry["at"] for m in msgs):
+        return "a newer SanMar message replaced this reply"
+    return None
+
+
+def main(argv=None, fetch=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    fetch = fetch or reply_fetch
+    if len(argv) == 2 and argv[0] == "sendable":
+        why = why_not_sendable(argv[1], fetch)
+        print(why or "sendable")
+        return 1 if why else 0
+    print("usage: sanmar_watch.py sendable <job id>", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

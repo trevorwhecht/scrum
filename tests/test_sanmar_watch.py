@@ -47,6 +47,9 @@ class Watch(unittest.TestCase):
         os.environ.pop("SCRUM_PULSE", None)
         os.environ.pop("SCRUM_MCP_ACTIONS_LOG", None)
         (self.tmp / "state").mkdir()
+        self.drafts = self.tmp / "drafts"
+        self.drafts.mkdir()
+        os.environ["MESSAGE_HELPER_DRAFTS"] = str(self.drafts)
         self.repo = self.tmp / "onewitharts"
         self.root = self.repo / "scrum"
         self.root.mkdir(parents=True)
@@ -176,6 +179,75 @@ class Watch(unittest.TestCase):
         self.assertIn("Message: a13\n", self.feature(self.started[1]))
         self.assertTrue(self.state()["a12"]["replaced"])
         self.assertFalse(self.state()["a13"]["replaced"])
+
+    def started_job(self):
+        (self.tmp / "state" / "projects.json").write_text(json.dumps([str(self.repo)]))
+        self.threads = {"a1": [mine("a10"), msg("a11")]}
+        self.tick()
+        return self.started[-1]
+
+    def draft(self, job, draft_id="0123456789abcdef", point=True, **over):
+        record = {"person": "SanMar", "channel": "gmail", "to": "sanmarintegrations@sanmar.com", "thread": "a1",
+                  "text": "Thanks, it works now.", "sent": None, **over}
+        (self.drafts / f"{draft_id}.json").write_text(json.dumps(record))
+        if point:
+            (self.root / "jobs" / job / "reply-draft.json").write_text(json.dumps({"draft_id": draft_id}))
+
+    def sendable(self, job):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = sanmar_watch.main(["sendable", job], fetch=self.fetch)
+        return code, out.getvalue()
+
+    def test_sendable(self):
+        job = self.started_job()
+        code, why = self.sendable(job)
+        self.assertEqual(code, 1)
+        self.assertIn("no draft", why)
+        self.draft(job)
+        self.assertEqual(self.sendable(job)[0], 0)
+        for over, reason in (({"channel": "text"}, "not a gmail draft"),
+                             ({"to": "promo@sanmar.com"}, "not to sanmarintegrations@sanmar.com"),
+                             ({"sent": NOW}, "already sent"), ({"retired": True}, "retired")):
+            self.draft(job, **over)
+            code, why = self.sendable(job)
+            self.assertEqual(code, 1, over)
+            self.assertIn(reason, why)
+        self.draft(job)
+        (self.root / "jobs" / job / "reply-draft.json").write_text('{"draft_id": "../x"}')
+        self.assertEqual(self.sendable(job)[0], 1)
+        self.draft(job)
+        self.assertEqual(self.sendable("999-other")[0], 1)
+        self.threads["a1"].append(mine("a12", at=NOW - 20, labels=("DRAFT",)))
+        self.assertEqual(self.sendable(job)[0], 0)
+        self.boom = OSError("sec-2")
+        code, why = self.sendable(job)
+        self.assertEqual(code, 1)
+        self.assertNotIn("sec-2", why)
+        self.boom = None
+        self.threads["a1"].append(mine("a13", at=NOW - 10))
+        code, why = self.sendable(job)
+        self.assertEqual(code, 1)
+        self.assertIn("already answered", why)
+
+    def test_wrong_thread_not_sendable(self):
+        job = self.started_job()
+        self.draft(job, thread="zz9")
+        code, why = self.sendable(job)
+        self.assertEqual(code, 1)
+        self.assertIn("another thread", why)
+        self.draft(job)
+        self.threads["a1"].append(msg("a14", at=NOW - 10))
+        code, why = self.sendable(job)
+        self.assertEqual(code, 1)
+        self.assertIn("replaced", why)
+        self.threads["a1"].pop()
+        self.threads["a1"].append(msg("a15", at=NOW - 5))
+        self.tick(now=NOW + 60)
+        self.threads["a1"].pop()
+        code, why = self.sendable(job)
+        self.assertEqual(code, 1)
+        self.assertIn("replaced", why)
 
 
 if __name__ == "__main__":
