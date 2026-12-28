@@ -277,7 +277,7 @@ STASH = ('d="$HOME/scrum-work/{p}"; [ -d "$d/.git" ] || exit 3; f=$(git -C "$d" 
          ' if [ -n "$f" ]; then git -C "$d" stash push -q -m {m} || exit 1; fi; echo STASHED; printf "%s\\n" "$f"')
 SHOP_LOGS = ".git/scrum-shop"  # a session's prompt and log, inside the clone's .git so its worktree stays clean
 SHOP_ENV = (f'export SCRUM_PW_CHANNEL=chrome SCRUM_CHROME="{CFT_BIN}" SCRUM_SHOP=1 CLAUDE_NOTIFIER_DISABLE=1'
-            " CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0; ")  # no braces: START is a str.format template
+            " CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 CLAUDE_CODE_ARTIFACT=1; ")  # no braces: START is a str.format template
 JEV_KEY_ENV = f'[ -r "{JEV_KEY_FILE}" ] && export TYPESAFE_API_KEY="$(cat "{JEV_KEY_FILE}")"; '  # read on the shop only
 START = ("cd ~/scrum-work/{p} && (umask 077 && mkdir -p {d} && cat > {d}/{j}.prompt) || exit 1; {env}" + JEV_KEY_ENV
          + SHOP_ENV + '[ ! -f scrum/backlog.md ] || {backlog}; nohup claude -p "$(cat {d}/{j}.prompt)" --permission-mode acceptEdits{model}'
