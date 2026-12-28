@@ -1867,6 +1867,37 @@ class Cross:
         self.assertLess(task.index("**Code changes.**"), task.index("**Home repo save.**"))
         self.assertLess(task.index("**Home repo save.**"), task.index("**Mac permission.**"))
 
+    def test_quote_rules_build_on_dashboard(self):
+        """Job 3389: a One With Arts quote is created on the dashboard, never just told."""
+        text = self.lane("quotes")
+        self.assertIn("Read this before any One With Arts quote or mockup is built or changed.", text)
+        section = self.h2(text, "## Quotes")
+        for phrase in ("A quote job creates the real quote (Admin Review, `POST /api/quotes/agent`, unsent) right away "
+                       "from the best reading of the order.",
+                       "Creating or changing an unsent quote never waits for a yes.",
+                       "Sending it to the customer still does, through `lanes/task.md` **Send approval.**",
+                       "An open question (such as 1 or 2 colors) is asked after the quote exists, with its order number "
+                       "and link, and the answer is applied to that same quote.",
+                       "No chat or job gives a total or says a quote is ready unless it comes from a quote that exists "
+                       "on the dashboard, and it names the order number.",
+                       "If the create fails, the job says no quote exists, gives the error and gives no total."):
+            self.assertIn(phrase, section, phrase)
+
+    def test_quote_rules_never_a_second(self):
+        """Job 3389: one ask makes one quote, through a retry, resume or rework too."""
+        section = self.h2(self.lane("quotes"), "## Quotes")
+        for phrase in ("Never create a second quote for the same ask, including on a retry, resume or rework.",
+                       "Before creating, look for the quote in the job's `report.md` and on the customer's recent quotes.",
+                       "An existing one is changed with `POST /api/quotes/agent/update` or in the quote builder.",
+                       "Before the create call, save the request body to `$F/jobs/$ID/quote-request.json`.",
+                       "Send it with `Idempotency-Key: job-$ID`.",
+                       "A retry with no order number in `report.md` sends that saved body and key unchanged.",
+                       "Append `Quote <number> <link>` to `report.md` as soon as the reply arrives.",
+                       "A 409 that names an `orderId` (the open quote made today) means read that quote and change it "
+                       "if it is the same ask.",
+                       "`separateQuoteReason` is only for a different ask."):
+            self.assertIn(phrase, section, phrase)
+
     def test_lilguy_for_later_rule(self):
         """Job 2987: a `For later: yes` task preps only, parks at needs-human, and Approve runs the held action once."""
         task = self.lane("task")
