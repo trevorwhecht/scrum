@@ -4695,6 +4695,60 @@ class EmptyTrashTest(unittest.TestCase):
             self.fail("the script's child was left running")
         self.assertFalse(self.empty()[0])  # the lock is free again
 
+    def held_script(self):
+        """A fake that runs until the file "release" exists (120 s at most); "up" exists once it runs."""
+        self.fake(f"open({str(self.folder / 'up')!r}, 'w').close()\nend = time.monotonic() + 120\n"
+                  f"while not os.path.exists({str(self.folder / 'release')!r}) and time.monotonic() < end:\n"
+                  "    time.sleep(0.05)\n"
+                  + self.DONE)
+        self.addCleanup((self.folder / "release").touch)  # never left running
+
+    def wait_for(self, check, what):
+        deadline = time.monotonic() + 60
+        while not check():
+            if time.monotonic() > deadline:
+                self.fail(what)
+            time.sleep(0.05)
+
+    def refused(self):
+        error, text = self.empty()
+        self.assertTrue(error, text)
+        self.assertIn("already being emptied", text)
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_empty_trash_refuses_a_second_run(self):
+        self.held_script()
+        first = []
+        thread = threading.Thread(target=lambda: first.append(self.empty()))
+        thread.start()
+        self.wait_for((self.folder / "up").exists, "the script never started")
+        self.refused()
+        (self.folder / "release").touch()
+        thread.join(60)
+        self.assertFalse(first[0][0], first)
+        self.assertFalse(self.empty()[0])
+        self.assertEqual(len(self.runs()), 2)
+        self.fake("sys.exit(1)")
+        self.assertIn("exit 1", self.empty()[1])
+        self.fake(self.DONE)
+        self.assertFalse(self.empty()[0])  # free again after a failure too
+
+    def test_empty_trash_lock_is_held_by_the_script(self):
+        self.held_script()
+        connector = subprocess.Popen([sys.executable, "-c",
+                                      "import pathlib, sys; sys.path.insert(0, sys.argv[1]); import mcp_bridge; "
+                                      "mcp_bridge.TRASH_SCRIPT = pathlib.Path(sys.argv[2]); mcp_bridge.t_empty_trash({})",
+                                      str(Path(mcp_bridge.__file__).parent), str(self.script)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(connector.wait)
+        self.addCleanup(connector.kill)
+        self.wait_for((self.folder / "up").exists, "the script never started")
+        connector.kill()
+        connector.wait(60)
+        self.refused()  # the connector that started it is gone; the script still holds the lock
+        (self.folder / "release").touch()
+        self.wait_for(lambda: not self.empty()[0], "the lock was never freed")
+
     def test_empty_trash_reports_removed_and_gb(self):
         self.fake("print('   note: /t/.Trash is a symlink; skipped')\n" + self.DONE)
         error, text = self.empty()

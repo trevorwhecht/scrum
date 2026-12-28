@@ -76,7 +76,8 @@ returns one as a text block and a JPEG image block. Each call gets its own temp 
 PHOTOS_SECONDS to answer.
 empty_trash permanently deletes what is in this Mac's Trash and iCloud Drive Trash when Trevor asks: it runs the mac
 cleanup skill's `empty-trash --apply` itself (TRASH_SCRIPT), with no job, Claude launch or dashboard call, so it works
-under the scrum launch floor, and leaves external drives' Trash alone. It removes nothing any other way.
+under the scrum launch floor, and leaves external drives' Trash alone. It removes nothing any other way. A second call while
+one run is alive is refused (a flock on empty-trash.lock beside projects.json, which the script holds too).
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
@@ -1890,12 +1891,12 @@ def trash_reply(code, out, err):
     return ToolError("\n".join([f"Not done: {why}", *body]))
 
 
-def t_empty_trash(_a):
-    """The mac cleanup script's own `empty-trash --apply`; this connector removes nothing itself."""
+def run_trash_script(lock):
+    """(exit code or None when stopped at TRASH_SECONDS, stdout, stderr) of one run, which holds the lock while alive."""
     # MAC_CLEANUP_VOLUMES stands in for /Volumes in the script: /dev/null lists no drive, so their Trash is left alone.
     try:  # its own process group, so a late one is killed with its children; unbuffered, so their lines are kept
         script = subprocess.Popen([str(TRASH_SCRIPT), "empty-trash", "--apply"], stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=(lock,),
                                   env={**os.environ, "MAC_CLEANUP_VOLUMES": os.devnull, "PYTHONUNBUFFERED": "1"})
     except OSError as e:
         raise ToolError(f"Not done: nothing was removed. Could not run {TRASH_SCRIPT} ({e.strerror}).")
@@ -1913,7 +1914,22 @@ def t_empty_trash(_a):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(script.pid, signal.SIGKILL)
             script.wait()
-    reply = trash_reply(code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
+    return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def t_empty_trash(_a):
+    """The mac cleanup script's own `empty-trash --apply`, one run at a time; this connector removes nothing itself."""
+    lock_path = state_dir() / "empty-trash.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:  # never unlocked here: the script holds the same lock, so it lasts as long as a script this connector left
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ToolError("Not done: the Trash is already being emptied, so nothing more was started.")
+        reply = trash_reply(*run_trash_script(lock))
+    finally:
+        os.close(lock)
     if isinstance(reply, ToolError):
         raise reply
     return reply
