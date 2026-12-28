@@ -1105,6 +1105,16 @@ class OffloadHeldLaunchTest(OffloadBase):
     def stages(self):
         return {j["id"]: j["stage"] for j in self.jobs()}
 
+    def test_held_pinned_launch_is_not_offloaded(self):
+        """Job 3235: a job a phone send pinned to a shop worker waits for it, never the cloud."""
+        (self.base / "workers.txt").write_text("alpha 2 main\n")
+        self.project("mm", items=())
+        root = self.projects["mm"] / "scrum"
+        (root / "board.json").write_text(json.dumps({"jobs": [dict(
+            {"reason": None}, **self.held(root, "1903-held", "shop_full:alpha", runs_on="shop", runs_on_worker="alpha"))]}))
+        self.tick("mm")
+        self.assertEqual((self.jobs("mm")[0]["stage"], self.client.prompts), ("spec", []))
+
     def test_held_on_each_gate_goes_before_new_work(self):
         for n, gate in enumerate(("swap", "vm_pressure", "cpu_load", "cpu_busy", "shop_full:alpha", "shop_heavy:alpha")):
             self.client.prompts.clear()

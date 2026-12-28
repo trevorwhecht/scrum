@@ -974,6 +974,147 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.tick(), self.started("060-q"))
         self.assertEqual(self.job(root, "050-b")["stage"], "spec")
 
+    def test_shop_tick_honours_worker_pin(self):
+        """Job 3235: a job a phone send pinned to a worker (runs_on_worker) goes only there; a pin whose alias left
+        workers.txt is ignored."""
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        with self.subTest("an earlier worker with room is passed over"):
+            self.project("mm", [self.fast("050-q", urgent=True, runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), self.started("050-q", "mac2"))
+        with self.subTest("a pinned simple job is not under the simple hold"):
+            self.project("mm", [self.queued("051-s", lane="simple", runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), self.started("051-s", "mac2"))
+        with self.subTest("unpinned work still goes to the first worker"):
+            root = self.project("mm", [self.fast("052-p", urgent=True, runs_on_worker="mac2"),
+                                       self.fast("053-u", urgent=True)])
+            self.serve.SHOP_JOB_HOLD[("mac2", "052-p")] = (time.time() + 600, "clone")
+            self.assertEqual(self.tick(), self.started("053-u"))
+            self.assertEqual((root / "jobs" / "052-p" / "queue-gates.txt").read_text(), "shop_step_failed:mac2:clone\n")
+        with self.subTest("its worker full: it waits, naming that worker only"):
+            self.serve.SHOP_JOB_HOLD.clear()
+            self.workers("shopmac 8 owa,main\nmac2 1 owa,main\n")
+            self.running_builds(1, worker="mac2")
+            root = self.project("mm", [self.fast("054-p", runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual((root / "jobs" / "054-p" / "queue-gates.txt").read_text(), "shop_full:mac2\n")
+        with self.subTest("its worker unready: the reason names it"):
+            self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+            self.project("aa", [])
+            self.sh.ready.side_effect = lambda alias=None, **kw: {**READY, "ready": alias != "mac2", "gh": alias != "mac2"}
+            root = self.project("mm", [self.fast("055-p", urgent=True, runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual((root / "jobs" / "055-p" / "queue-gates.txt").read_text(), "shop_unready:mac2\n")
+            self.sh.ready.side_effect = None
+        with self.subTest("an alias that left workers.txt is ignored"):
+            self.project("mm", [self.fast("056-p", urgent=True, runs_on_worker="gone")])
+            self.assertEqual(self.tick(), self.started("056-p"))
+
+    def test_shop_tick_sends_in_order_each_to_its_own_worker(self):
+        """Job 3235: the pool's order holds with a pin in it: a pinned job goes to its worker, unpinned work to the first."""
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        pinned = lambda n="062-p", **kw: self.fast(n, runs_on_worker="mac2", **kw)
+        with self.subTest("a main job goes nowhere"):
+            self.project("mm", [self.fast("060-m", urgent=True, runs_on="main"), pinned(urgent=True)])
+            self.assertEqual(self.tick(), self.started("062-p", "mac2"))
+        with self.subTest("a job held on the first worker leaves the pinned one its turn"):
+            self.project("mm", [self.fast("061-u", urgent=True), pinned(urgent=True)])
+            self.serve.SHOP_JOB_HOLD[("shopmac", "061-u")] = (time.time() + 600, "clone")
+            self.assertEqual(self.tick(), self.started("062-p", "mac2"))
+        self.serve.SHOP_JOB_HOLD.clear()
+        heavy = lambda: self.queued("070-h", lane="standard", likely=["src/h.py"])
+        with self.subTest("an urgent pinned job goes before a later unpinned one"):
+            self.project("mm", [heavy(), pinned("071-p", urgent=True)])
+            self.assertEqual(self.tick(), self.started("071-p", "mac2"))
+        with self.subTest("an unpinned job goes before a later pinned one, which says so"):
+            root = self.project("mm", [self.fast("072-u", urgent=True), pinned("073-p")])
+            self.assertEqual(self.tick(), self.started("072-u"))
+            self.assertEqual(set(self.serve.gate_entries(root, {"id": "073-p"})), {"shop_behind:072-u"})
+        with self.subTest("a heavy job held on the first worker leaves the pinned one its turn"):
+            self.limit(limit=3, why="x")
+            self.running_builds(1, lane="standard")
+            self.project("mm", [heavy(), pinned("077-p")])
+            self.assertEqual(self.tick(), self.started("077-p", "mac2"))
+
+    def test_shop_tick_overlap_held_child_never_blocks_a_pinned_job(self):
+        """Job 3235: a Run-all child cmd_ready refuses (its files are a running job's) stays held on shopmac; the job
+        pinned to idle mac2 still starts, in the same pass."""
+        self.workers("shopmac 4 owa,main\nmac2 4 owa,main\n")
+        root = self.project("mm", self.runall({"id": "043-a", "likely": ["src/a.py"]}) + [
+            {"id": "010-busy", "stage": "building", "lane": "fast", "likely": ["src/a.py"]},
+            self.fast("071-p", runs_on_worker="mac2")])
+        self.assertEqual(self.tick(), self.started("071-p", "mac2"))
+        self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
+
+    def test_shop_tick_heavy_pinned_job_says_its_heavy_slot_is_taken(self):
+        """Job 3235: mac2 has room but its heavy slot is taken: the heavy job pinned there waits with that reason, sent
+        nowhere else, whether or not other work goes."""
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        self.limit("mac2", limit=3, why="x")
+        self.running_builds(1, worker="mac2", lane="standard")
+        heavy = lambda: self.queued("074-h", lane="standard", likely=["src/h.py"], runs_on_worker="mac2")
+        for name, others, want in (("nothing else to send", [], (False, "", "")),
+                                   ("other work goes", [self.fast("075-u")], self.started("075-u"))):
+            with self.subTest(name):
+                root = self.project("mm", [heavy(), *others])
+                self.assertEqual(self.tick(), want)
+                self.assertEqual(set(self.serve.gate_entries(root, {"id": "074-h"})), {"shop_heavy:mac2"})
+                self.assertEqual(self.job(root, "074-h")["stage"], "spec")
+        with self.subTest("a light pinned job still goes there"):
+            self.project("mm", [self.fast("076-l", runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), self.started("076-l", "mac2"))
+        with self.subTest("the heavy one starts there once the slot is free"):
+            self.running_builds(1, worker="mac2")
+            self.project("mm", [heavy()])
+            self.assertEqual(self.tick(), self.started("074-h", "mac2"))
+
+    def test_shop_tick_pinned_quick_job_takes_the_reserved_slot(self):
+        self.workers("shopmac 8 owa,main\nmac2 2 owa,main\n")
+        self.running_builds(1, worker="mac2")
+        self.project("mm", [self.fast("063-q", urgent=True, runs_on_worker="mac2")])
+        self.assertEqual(self.tick(), self.started("063-q", "mac2"))
+        with self.subTest("a long job is no work for a worker with only its quick slot left"):
+            self.workers("shopmac 2 owa,main\nmac2 8 owa,main\n")
+            self.running_builds(1)
+            self.project("mm", [self.fast("090-b"), self.fast("091-q", urgent=True, runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), self.started("091-q", "mac2"))
+
+        with self.subTest("a pinned quick job never holds unpinned work on a worker with only its quick slot left"):
+            self.running_builds(1)
+            self.project("mm", [self.fast("092-b"), self.fast("093-q", urgent=True, runs_on_worker="mac2")])
+            self.serve.SHOP_JOB_HOLD[("mac2", "093-q")] = (time.time() + 600, "clone")
+            self.assertEqual(self.tick(), self.started("092-b", "mac2"))
+
+    def test_shop_tick_probes_no_worker_past_the_pinned_one(self):
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\nmac3 8 owa,main\n")
+        self.project("mm", [self.fast("094-u", urgent=True), self.fast("095-p", runs_on_worker="mac2")])
+        self.assertEqual(self.tick(), self.started("094-u"))
+        self.assertEqual({c.kwargs.get("alias") for c in self.sh.ready.call_args_list}, {"shopmac", "mac2"})
+
+    def test_shop_tick_every_worker_full_names_only_the_pinned_one(self):
+        self.workers("shopmac 1 owa,main\nmac2 1 owa,main\n")
+        self.running_builds(1, name="aa")
+        self.running_builds(1, name="bb", worker="mac2")
+        root = self.project("mm", [self.fast("096-p", runs_on_worker="mac2"), self.fast("097-u")])
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(set(self.serve.gate_entries(root, {"id": "096-p"})), {"shop_full:mac2"})
+        self.assertEqual(set(self.serve.gate_entries(root, {"id": "097-u"})), {"shop_full:shopmac", "shop_full:mac2"})
+
+    def test_shop_tick_new_work_goes_to_the_first_spare_worker(self):
+        """Job 3235: a pinned job whose worker is full leaves new backlog work to the first other worker."""
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\nmac3 1 owa,main\n")
+        self.running_builds(1, worker="mac3")
+        root = self.project("mm", [self.fast("064-p", runs_on_worker="mac3")], profile=AUTO)
+        (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+        self.assertEqual(self.tick(), self.started("065-reword-the-widget-label"))
+
+    def test_shop_tick_cooled_pinned_worker_says_so(self):
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        root = self.project("mm", [self.fast("081-u", urgent=True), self.fast("082-p", runs_on_worker="mac2")])
+        with mock.patch.object(self.board, "cooling_down", side_effect=lambda worker=None: worker == "mac2"):
+            self.assertEqual(self.tick(), self.started("081-u"))
+        self.assertEqual(self.serve.gate_entries(root, {"id": "082-p"})["shop_unready:mac2"],
+                         "shop_unready:mac2 (cooled down)")
+
     def test_quick_slot_holds_new_backlog_work(self):
         self.running_builds(1)  # limit 2: the free slot is the quick one
         root = self.project("mm", [], profile=AUTO)

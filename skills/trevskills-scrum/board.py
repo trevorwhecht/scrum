@@ -9114,7 +9114,7 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
         feature = ""  # dispatched, then failed as a step: the claim is put back
     if shop_never(root, job, feature):
         return True
-    if quick_job(root, job):  # job 3106: the shop's reserved slot takes it at once, with no hold on this Mac first
+    if quick_job(root, job) or pinned_worker(job):  # jobs 3106, 3235: the shop takes it at once, with no hold on this Mac first
         return False
     runall = not job.get("parent") or next((j.get("lane") for j in jobs if j["id"] == job["parent"]), None) == "runall"
     if not (job_lane(root, job) == "simple" or header_in(feature, "Lane", LANES) == "simple"  # a pinned header Lane (legacy lilguy = simple), never prose
@@ -9141,6 +9141,15 @@ def shop_excluded(root, job: dict, jobs: list) -> bool:
     if gates and (total > SHOP_SIMPLE_HELD_SECS or mem_total > SHOP_SIMPLE_MEM_HELD_SECS):
         return False
     return True
+
+
+def pinned_worker(job: dict) -> str | None:
+    """The workers.txt alias a phone `machine` send pinned the job to (its `runs_on_worker`, job 3235): only that worker
+    takes it. None when unpinned, or when the alias has left workers.txt, so any worker may."""
+    if not (alias := job.get("runs_on_worker")):
+        return None
+    import shop  # shop.py never imports board.py
+    return alias if any(w.alias == alias for w in shop.workers()) else None
 
 
 def fit_file(folder: Path) -> Path:

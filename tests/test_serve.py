@@ -31930,6 +31930,177 @@ class SlowRequestTest(_OwnServer, unittest.TestCase):
 
 
 
+class MachineAddTest(_OwnServer, unittest.TestCase):
+    """Job 3235: a backlog add with `machine` (best, main, or a workers.txt alias; shop is shopmac)."""
+
+    def setUp(self):
+        self.start_server()
+        state = Path(self.tmp.name) / "state"
+        state.mkdir()
+        self.state = state
+        (state / "workers.txt").write_text("shopmac 4 owa,main\nmac2 2 main\n")
+        self.cool = state / "cooldown"
+        env = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(state / "projects.json"), SCRUM_COOLDOWN=str(self.cool))
+        env.start()
+        self.addCleanup(env.stop)
+        self.room(["shopmac"])
+        (self.root / "project.md").write_text("# Project\n- Test: x\n")
+        s = self.serve
+        for patch in (mock.patch.object(s.board, "main_only_terms", return_value=["Photoshop", "iMessage"]),
+                      mock.patch.object(s.board, "jev_main_only", return_value=None),
+                      mock.patch.object(s, "estimate"),
+                      mock.patch.object(s, "run_terminal", side_effect=AssertionError("no Terminal window"))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        spawn = mock.patch.object(s, "spawn", return_value="runs/x.log")
+        self.spawn = spawn.start()
+        self.addCleanup(spawn.stop)
+        tick = mock.patch.object(s, "shop_tick_bg")
+        self.tick = tick.start()
+        self.addCleanup(tick.stop)
+
+    def room(self, workers):
+        (self.state / "shop-room.json").write_text(json.dumps({"at": time.time(), "workers": workers}))
+
+    def add(self, text, **body):
+        return self.call_json("POST", "/api/p/repo/backlog", {"op": "add", "text": text, **body})
+
+    def jobs(self):
+        return {j["id"]: j for j in self.serve.board.read_board(self.root)["jobs"]}
+
+    def feature(self, job_id):
+        return (self.root / "jobs" / job_id / "feature.md").read_text()
+
+    def test_add_now_pinned_worker_waits_for_that_worker(self):
+        self.cool.write_text("")  # this Mac's cool down never refuses a send to a worker
+        code, out = self.add("Fix the header Lane: fast", machine="mac2")
+        self.assertEqual((code, out["machine"]), (202, "mac2"), out)
+        job = self.jobs()[out["id"]]
+        self.assertEqual((job["stage"], job["runs_on"], job["runs_on_worker"], job["queued_launch"]["action"],
+                          job.get("urgent")), ("spec", "shop", "mac2", "start", True))
+        self.assertIn("\nRuns on: shop\n", self.feature(out["id"]))
+        self.assertEqual(self.spawn.call_count, 0)
+        self.assertEqual(self.tick.call_count, 1)
+        with self.subTest("shop is shopmac"):
+            code, out = self.add("Fix the footer Lane: fast", machine="shop")
+            self.assertEqual((code, out["machine"], self.jobs()[out["id"]]["runs_on_worker"]), (202, "shopmac", "shopmac"))
+
+    def test_add_now_machine_main_and_best(self):
+        code, out = self.add("Fix the nav Lane: fast", machine="main")
+        self.assertEqual((code, out["machine"]), (202, "main"), out)
+        job = self.jobs()[out["id"]]
+        self.assertEqual((job["runs_on"], job.get("runs_on_worker")), ("main", None))
+        self.assertIn("\nRuns on: main\n", self.feature(out["id"]))
+        self.assertEqual(self.spawn.call_args.args[2:], (out["id"], "start", f"/trevskills-scrum start {out['id']}"))
+        with self.subTest("best with a worker free"):
+            code, out = self.add("Fix the menu Lane: fast", machine="best")
+            self.assertEqual((code, out["machine"]), (202, "shop"), out)
+            job = self.jobs()[out["id"]]
+            self.assertEqual((job["runs_on"], job.get("runs_on_worker")), ("shop", None))
+            self.assertEqual(self.spawn.call_count, 1)
+        for name, text, room in (("a main only term", "Open it in Photoshop Lane: fast", ["shopmac"]),
+                                 ("an ops job", "Kind: ops check the mail", ["shopmac"]),
+                                 ("no worker with room", "Fix the card Lane: fast", [])):
+            with self.subTest(name):
+                self.room(room)
+                had = self.spawn.call_count
+                code, out = self.add(text, machine="best")
+                self.assertEqual((code, out["machine"]), (202, "main"), out)
+                job = self.jobs()[out["id"]]
+                self.assertNotEqual(job.get("runs_on"), "shop")
+                self.assertIsNone(job.get("runs_on_worker"))
+                self.assertNotIn("Runs on: main", self.feature(out["id"]))
+                self.assertEqual(self.spawn.call_count, had + 1)
+
+    def test_add_now_machine_guards(self):
+        with self.subTest("a quick size under a lane header goes to the worker, sized once"), \
+                mock.patch.object(self.serve, "now_size", return_value=("quick", None, None)) as sized:
+            code, out = self.add("Fix it Lane: fast", machine="mac2")
+            self.assertEqual((code, out.get("machine"), sized.call_count), (202, "mac2", 1), out)
+        with self.subTest("a failing shop pass still files the job"):
+            self.tick.side_effect = RuntimeError("no pass")
+            code, out = self.add("Fix the other Lane: fast", machine="mac2")
+            self.assertEqual((code, self.jobs()[out["id"]]["runs_on_worker"]), (202, "mac2"), out)
+        with self.subTest("cool down never refuses a replacing send to a worker"):
+            self.cool.write_text("")
+            code, again = self.add("Fix it again Lane: fast", machine="mac2", replaces=out["id"])
+            self.assertEqual((code, again.get("machine")), (202, "mac2"), again)
+        with self.subTest("cool down never refuses a replacing backlog add"):
+            code, later = self.add("Fix it later", urgency="later", replaces=again["id"])
+            self.assertEqual(code, 200, later)
+
+    def test_add_now_machine_keeps_the_task_text(self):
+        """Job 3235: the picked tag replaces the request's own `Runs on:` clause and drops no other word of it."""
+        for text, kept in (
+                ("Runs on: any. Fix the checkout button Lane: fast", "Fix the checkout button Lane: fast\n"),
+                ("Runs on: the phone, the header overlaps Lane: fast", "Runs on: the phone, the header overlaps Lane: fast\n"),
+                ("Runs on: any.py crashes at start Lane: fast", "Runs on: any.py crashes at start Lane: fast\n"),
+                ("Runs on: shop page is cut off Lane: fast", "Runs on: shop page is cut off Lane: fast\n"),
+                ("## Fix the cart Lane: fast", "## Fix the cart Lane: fast\n")):
+            for machine, tag in (("mac2", "shop"), ("main", "main")):
+                with self.subTest(text, machine=machine):
+                    code, out = self.add(text, machine=machine)
+                    self.assertEqual((code, out.get("machine")), (202, machine), out)
+                    feature = self.feature(out["id"])
+                    self.assertIn("\n" + kept, "\n" + feature)
+                    self.assertEqual(self.serve.board.header_in(feature, "Runs on", ("any", "main", "shop")), tag, feature)
+                    self.assertNotIn("Runs on: any\n", feature)
+        with self.subTest("a clause alone on its line goes with the line"):
+            self.assertEqual(self.serve.tag_machine("Fix it\nRuns on: any\nLane: fast\n", "main"),
+                             "Fix it\nLane: fast\nRuns on: main\n")
+
+    def test_waiting_shop_job_shows_its_shop_hold(self):
+        """Job 3235: the board names why the shop passed a queued job over, for the phone's "Queued for" reply."""
+        code, out = self.add("Fix the header Lane: fast", machine="mac2")
+        self.assertEqual(code, 202, out)
+        for gate in ("shop_full:mac2", "shop_heavy:mac2"):
+            with self.subTest(gate):
+                (self.root / "jobs" / out["id"] / "current-gates.json").write_text(json.dumps(
+                    {gate: {"at": time.time(), "text": gate}, "swap": {"at": time.time(), "text": "swap"}}))
+                self.serve.BOARD_ACTIVITY_CACHE.clear()
+                code, data = self.call_json("GET", "/p/repo/board.json")
+                job = next(j for j in data["jobs"] if j["id"] == out["id"])
+                self.assertEqual((code, job["shopHold"]), (200, gate))
+
+    def test_add_now_machine_refusals(self):
+        code, run = self.add("Fix the old one Lane: fast", urgency="now")
+        self.assertEqual(code, 202)
+        before = (self.jobs(), (self.root / "backlog.md").read_text())
+        refused = lambda text, want, **body: self.check_refused(before, text, want, **body)
+        refused("Fix it", "unknown machine 'mac9': name best, main, shopmac, mac2", machine="mac9")
+        refused("Fix it", "machine needs urgency now", machine="mac2", urgency="later")
+        refused("Fix it", "machine needs urgency now", machine="best", urgency="next")
+        refused("Fix it in Photoshop Lane: fast", "it names Photoshop", machine="mac2")
+        refused("Fix it in Photoshop Lane: fast", "it names Photoshop", machine="mac2", replaces=run["id"])
+        refused("Kind: edit-reel cut the clip", "edit jobs", machine="mac2")
+        refused("Tidy up Lane: task", "one-off task", machine="mac2")
+        refused("Expand digests/12/proposals.json Lane: fast", "digest", machine="mac2")
+        refused("Fix it Lane: fast\nRuns on: main", "it says Runs on: main", machine="mac2")
+        with self.subTest("a project the shop does not take"):
+            (self.root / "project.md").write_text("# Project\n- Test: x\n- Runs on: main\n")
+            refused("Fix it Lane: fast", "the shop does not take this project", machine="mac2")
+            (self.root / "project.md").write_text("# Project\n- Test: x\n")
+        with self.subTest("approved_by_trevor"), mock.patch.object(self.serve.board, "approval_record",
+                                                                  return_value={"words": "yes"}):
+            refused("Fix it Lane: fast", "approved_by_trevor", machine="mac2", approved_by_trevor="yes")
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Old item\n")
+        before = (self.jobs(), (self.root / "backlog.md").read_text())
+        refused("Add the sizes. Ask Trevor about each one at a time Lane: fast", "one at a time", machine="mac2")
+        for size, args in (("direct", None), ("quick", None)):
+            with self.subTest(size=size), mock.patch.object(self.serve, "now_size", return_value=(size, None, args)):
+                refused("Do the small thing", "one-off task", machine="mac2")
+        with self.subTest("a stale database tunnel alone does not refuse"):
+            (self.root / "project.md").write_text("# Project\n- Test: x\n- Database: docker\n- Shop database: tunnel 5432\n")
+            code, out = self.add("Fix the tunnel one Lane: fast", machine="mac2")
+            self.assertEqual((code, out["machine"]), (202, "mac2"), out)
+
+    def check_refused(self, before, text, want, **body):
+        code, out = self.add(text, **body)
+        self.assertEqual(code, 400, out)
+        self.assertIn(want, out["error"])
+        self.assertEqual((self.jobs(), (self.root / "backlog.md").read_text()), before)
+
+
 class ChatOnlyAddTest(_OwnServer, unittest.TestCase):
     """Job 3014: /backlog op=add refuses a Lane: task text that reads Messages or Gmail, at every urgency, and makes nothing."""
 
