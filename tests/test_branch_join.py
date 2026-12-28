@@ -193,6 +193,7 @@ class BranchJoinTest(unittest.TestCase):
         self.assertEqual(git(self.a, "rev-parse", "HEAD^{tree}"), tree)
         git(self.a, "merge-base", "--is-ancestor", self.head(self.b), "HEAD")
         self.assertEqual(self.stage_limit(), ("merging", 2))
+        self.assertEqual(len(git(self.a, "worktree", "list").splitlines()), 1)  # no throwaway worktree left
 
     # --- criterion 3 ---
     def test_base_merge_changing_reviewed_file_needs_review(self):
@@ -245,13 +246,13 @@ class BranchJoinTest(unittest.TestCase):
         self.assertEqual(self.stage_limit(), ("check", 2))
 
     def test_merge_with_parent_not_on_base_needs_review(self):
-        git(self.b, "checkout", "-q", "-b", "side")
-        commit(self.b, "side.txt", "side\n", "side work")
-        git(self.b, "checkout", "-q", self.branch)
-        git(self.b, "merge", "-q", "--no-ff", "--no-edit", "side")
+        commit(self.a, "notes.txt", "notes\n", "more job work")
+        git(self.a, "push", "-q", "origin", "HEAD:refs/heads/side")
+        git(self.b, "fetch", "-q", "origin")
+        git(self.b, "merge", "-q", "--no-ff", "--no-edit", "origin/side")  # a clean merge, but of no main commit
         git(self.b, "push", "-q", "origin", self.branch)
         out = self.join()
-        self.assertEqual(out["outcome"], "review")
+        self.assertEqual((out["outcome"], out["files"]), ("review", []))
 
     def test_octopus_merge_needs_review(self):
         self.land_on_main("lib.txt", "lib 2\n")
@@ -293,7 +294,7 @@ class BranchJoinTest(unittest.TestCase):
     def test_git_errors_raise(self):
         with self.assertRaises(ValueError):
             board._is_ancestor(self.a, "no-such-ref", "HEAD")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "no-such-ref|worktree add"):
             board._merged_tree(self.a, "no-such-ref", "HEAD")
         self.assertEqual(git(self.a, "worktree", "list").count("\n"), 0)  # the throwaway worktree is gone
 
