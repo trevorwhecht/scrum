@@ -562,5 +562,57 @@ class ClaimOffSweepsCheckTest(unittest.TestCase):
                 self.assertEqual(self.main(self.SINCE + 86400 + 60)[0], 0)
 
 
+class SlowWindowTickTest(unittest.TestCase):
+    SINCE = 1_000_000
+    DAY = 86400
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("slow_window_tick", SKILL / "live" / "slow_window_tick.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        p = mock.patch.dict(os.environ, SCRUM_PULSE=str(self.dir / "pulse.log"), LIVE_CHECK_SINCE=str(self.SINCE))
+        p.start()
+        self.addCleanup(p.stop)
+        self.log = self.dir / "processes.log"
+
+    def write(self, *lines):
+        self.log.write_text("".join(json.dumps({"process": "Watchdog", "result": "slow step", **l}) + "\n" for l in lines))
+
+    def main(self, now=None):
+        with mock.patch("sys.stdout") as out:
+            code = self.mod.main(now=self.SINCE + 3 * self.DAY + 1 if now is None else now)
+        return code, "".join(c.args[0] for c in out.write.call_args_list)
+
+    def test_not_yet_before_the_span_ends(self):
+        self.write()
+        self.assertEqual(self.main(self.SINCE + 3 * self.DAY - 1)[0], 75)
+
+    def test_slow_window_tick_fails_and_prints_scorecard_lines(self):
+        t = self.SINCE + 2 * self.DAY
+        self.write({"t": t, "step": "window_tick", "secs": 301},
+                   {"t": t + 1, "step": "window_tick", "call": "_scorecard.fit_jobs", "secs": 290, "project": "bill"})
+        code, out = self.main()
+        self.assertEqual(code, 1)
+        self.assertIn("'secs': 301", out)
+        self.assertIn("_scorecard.fit_jobs", out)
+
+    def test_quick_or_out_of_span_lines_pass(self):
+        self.write({"t": self.SINCE + 2 * self.DAY, "step": "window_tick", "secs": 300},
+                   {"t": self.SINCE + 2 * self.DAY, "step": "window_tick", "call": "x", "secs": 900},
+                   {"t": self.SINCE + 3600, "step": "window_tick", "secs": 3514},
+                   {"t": self.SINCE + 2 * self.DAY, "step": "idle_claim", "secs": 900})
+        before = self.log.read_text()
+        self.assertEqual(self.main()[0], 0)
+        self.assertEqual(self.log.read_text(), before)
+
+    def test_missing_log(self):
+        code, out = self.main()
+        self.assertEqual(code, 1)
+        self.assertIn("no processes log", out)
+
+
+
 if __name__ == "__main__":
     unittest.main()
