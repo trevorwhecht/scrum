@@ -89,6 +89,9 @@ class LoginTest(Base):
         self.assertEqual(q["client_id"], "cid")
         self.assertIn("playlist-read-private", q["scope"].split())
         self.assertIn("playlist-read-collaborative", q["scope"].split())
+        for scope in ("user-read-playback-state", "user-modify-playback-state", "user-read-currently-playing",
+                      "user-library-modify", "user-library-read"):
+            self.assertIn(scope, q["scope"].split())
         tok = self.dir / "token.json"
         self.assertEqual(json.loads(tok.read_text()), {"refresh_token": "RT-NEW"})
         self.assertEqual(stat.S_IMODE(tok.stat().st_mode), 0o600)
@@ -371,20 +374,72 @@ class ControlTest(Base):
         spotify.set_volume(0)
         spotify.set_volume(100)
 
+    BASE_NP = {"track": "Song", "artists": "A, B", "album": "Alb", "device": "Living Room",
+               "playing": True, "progress_seconds": 65, "duration_seconds": 200}
+
+    def contains_calls(self):
+        return [c for c in self.api_calls() if c[1] == "/v1/me/library/contains"]
+
     def test_now_playing(self):
         self.routes["GET /me/player"] = (200, PLAYER)
-        self.assertEqual(spotify.now_playing(), {"track": "Song", "artists": "A, B", "album": "Alb", "device": "Living Room",
-                                                 "playing": True, "progress_seconds": 65, "duration_seconds": 200})
+        self.routes["GET /me/library/contains"] = (200, [True])
+        self.assertEqual(spotify.now_playing(), {**self.BASE_NP, "saved": True})
+        c = self.contains_calls()[0]
+        self.assertEqual((c[0], c[2]), ("GET", {"uris": "spotify:track:t1"}))
+        self.routes["GET /me/library/contains"] = (200, [False])
+        self.assertEqual(spotify.now_playing(), {**self.BASE_NP, "saved": False})
+
+    def test_now_playing_saved_check_fails(self):
+        self.routes["GET /me/player"] = (200, PLAYER)
+        self.routes["GET /me/library/contains"] = (500, {"error": {"message": "boom"}})
+        r = spotify.now_playing()
+        self.assertEqual({k: v for k, v in r.items() if k != "saved_error"}, {**self.BASE_NP, "saved": None})
+        self.assertIn("500", r["saved_error"])
+        self.assertNotIn(spotify.LOGIN, r["saved_error"])
+        self.routes["GET /me/library/contains"] = (403, {"error": {"message": "Insufficient client scope"}})
+        r = spotify.now_playing()
+        self.assertIsNone(r["saved"])
+        self.assertIn(spotify.LOGIN, r["saved_error"])
+        for bad in ([], {"a": 1}, ["x"], [None], "yes"):
+            self.routes["GET /me/library/contains"] = (200, bad)
+            r = spotify.now_playing()
+            self.assertIsNone(r["saved"], repr(bad))
+            self.assertTrue(r["saved_error"], repr(bad))
+        self.routes["GET /me/library/contains"] = (200, [True])
+        self.assertNotIn("saved_error", spotify.now_playing())
+        real = self.fake_http
+
+        def boom(method, url, headers=None, data=None):
+            if "/me/library/contains" in url:
+                raise urllib.error.URLError("down")
+            return real(method, url, headers, data)
+        with unittest.mock.patch.object(spotify, "_http", side_effect=boom):
+            r = spotify.now_playing()
+        self.assertIsNone(r["saved"])
+        self.assertTrue(r["saved_error"])
+        self.assertEqual(r["track"], "Song")
+
+    def test_now_playing_not_a_saveable_track(self):
+        for item in ({"name": "Local", "artists": [], "duration_ms": 1000},
+                     {**PLAYER["item"], "type": "episode"}):
+            self.calls.clear()
+            self.routes["GET /me/player"] = (200, {**PLAYER, "item": item})
+            r = spotify.now_playing()
+            self.assertIsNone(r["saved"])
+            self.assertNotIn("saved_error", r)
+            self.assertEqual(self.contains_calls(), [])
 
     def test_now_playing_empty(self):
         self.routes["GET /me/player"] = (204, None)
         self.assertEqual(spotify.now_playing(), "Nothing is playing")
+        self.assertEqual(self.contains_calls(), [])
 
     def test_save_current(self):
         self.routes["GET /me/player"] = (200, PLAYER)
         self.assertEqual(spotify.save_current(), "Saved Song to your library.")
         c = self.api_calls()[-1]
-        self.assertEqual((c[0], c[1], json.loads(c[3])), ("PUT", "/v1/me/tracks", {"ids": ["t1"]}))
+        self.assertEqual((c[0], c[1], c[2], c[3]), ("PUT", "/v1/me/library", {"uris": "spotify:track:t1"}, None))
+        self.assertFalse([x for x in self.api_calls() if x[1] == "/v1/me/tracks"])
 
     def test_save_current_nothing_playing(self):
         self.routes["GET /me/player"] = (204, None)

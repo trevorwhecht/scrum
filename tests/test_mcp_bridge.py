@@ -190,7 +190,7 @@ class BridgeTest(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()  # job 3156: initialize reads, and may create, the left off note under HOME
         self.addCleanup(home.cleanup)
-        patch = unittest.mock.patch.dict(os.environ, {"HOME": home.name})
+        patch = unittest.mock.patch.dict(os.environ, {"HOME": home.name, "SCRUM_CHEAT_SHEET": ""})  # no press cheat sheet (job 3242)
         patch.start()
         self.addCleanup(patch.stop)
         import notes
@@ -1166,7 +1166,7 @@ class BridgeTest(unittest.TestCase):
     def test_rules_file_keeps_newer_corrections(self):
         """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 12)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 13)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1186,9 +1186,19 @@ class BridgeTest(unittest.TestCase):
                  "builds the real quote unsent right away", "asks any open question after, with its link",
                  "only sending it needs his yes", "A change goes on that same quote, never a second",
                  "(Trevor 2026-12-27)"),
+                ("Answer what he just asked first",),
                 (VENDOR_BULLET,)), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
+
+    def test_phone_rule_55_press_question_first(self):
+        """Job 3242: a press question comes before every lookup, save and filing (rule 55 of the old numbering)."""
+        rules = PHONE_RULES_FILE.read_text().splitlines()
+        self.assertLess(len(rules), 150)
+        rule = next((ln for ln in rules if "Answer what he just asked first" in ln), "")
+        for phrase in ("A question asked while he is on press is answered first, on its own, before any other lookup, save or filing",
+                       "from the press cheat sheet when it covers it"):
+            self.assertIn(phrase, rule)
 
     def test_phone_rules_vendor_reply_needs_no_yes(self):
         """Job 3394: the vendor-reply carve-out is the last bullet, word for word; rules 6, 7 and 22 stay."""
@@ -2137,18 +2147,146 @@ class BridgeTest(unittest.TestCase):
                                       "\n\nThis connector has three tools", "\n\nActions by tool", "\n\nOpen orders, read at")]
         self.assertEqual(at, sorted(at))
 
-    def init_text(self, orders=None, waiting=False, **data):
+    def init_text(self, orders=None, waiting=False, sheet="", **data):
         """The initialize instructions with the "Open orders" cache holding `orders` and `data`; neither: no cache file.
-        The "Waiting on you" line (job 3134) is left out unless `waiting`."""
+        The "Waiting on you" line (job 3134) is left out unless `waiting`. `sheet` is SCRUM_CHEAT_SHEET: "" sends no
+        press cheat sheet (job 3242), None leaves it as the test set it."""
         if not waiting:
             mcp_bridge.WAITING_CACHE.update(at=time.monotonic(), line="")
-        env = {"SCRUM_ORDERS_DIGEST_CACHE": ""}
+        env = {"SCRUM_ORDERS_DIGEST_CACHE": "", **({} if sheet is None else {"SCRUM_CHEAT_SHEET": sheet})}
         if orders is not None or data:
             cache = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "digest.json"
             cache.write_text(json.dumps({"at": time.time(), "ok": True, "orders": orders or [], **data}))
             env["SCRUM_ORDERS_DIGEST_CACHE"] = str(cache)
         with unittest.mock.patch.dict(os.environ, env):
             return mcp_bridge.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})["result"]["instructions"]
+
+    # Invented lessons in the shape of the shop's notes: onboarding.md and the topic files in notes/ beside it.
+    ONBOARDING = ("# New employee onboarding\n\nPlain intro line.\n\n## Week one\n\n- Pick LSA for soft shirts.\n- Sweep the floor.\n"
+                  "- HSAX is no ink.\n- [ ] Tick the LSA box\n\n### Lining up the print height\n\nHeight one.\n\n- Height two.\n\n#### By size\n\n- Height three.\n\n"
+                  "## Floods and passes\n\nFlood one.\n- Pick LSA for soft shirts.\n\n## After\n\nNot on the sheet.\n")
+    TOPICS = {"screens.md": "# Screens\n\n## Mesh\n\n- Mesh one.\n\n## Washing out\n\n- Wash one.\n- An HSA screen is washed first.\n",
+              "flash.md": "# Flash\n\n## When to flash, when to spin\n\n- Flash one.\n\n## Off contact\n\n- Contact one.\n",
+              "squeegee.md": "## Picking a squeegee\n\n- Squeegee one.\n\n## Light ink (water-based HSA, print-flash-print)\n\n- Light one.\n",
+              "run-times.md": "# Run times\n\n| 2020-01-01 | LSA run |\n",
+              "ink.md": "# Ink\n\n## Usage\n\n- LSA jar use.\n\n## Underbase\n\n- White under LSA.\n- They are all HSAs.\n",
+              "index.md": "# Index\n\n- LSA index line.\n"}
+
+    def sheet_files(self, onboarding=ONBOARDING, topics=TOPICS):
+        """The path of a fixture onboarding.md with its notes/ folder, set as SCRUM_CHEAT_SHEET for this test."""
+        folder = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        (folder / "notes").mkdir()
+        (folder / "onboarding.md").write_text(onboarding)
+        for name, text in topics.items():
+            (folder / "notes" / name).write_text(text)
+        patch = unittest.mock.patch.dict(os.environ, {"SCRUM_CHEAT_SHEET": str(folder / "onboarding.md")})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return folder / "onboarding.md"
+
+    def test_cheat_sheet_is_built_from_onboarding(self):
+        """Job 3242: the listed sections whole, then every other line naming LSA or HSA, each under its heading, once."""
+        f = self.sheet_files()
+        first, *rest = mcp_bridge.cheat_sheet().split("\n")
+        for phrase in ("answer it from this sheet first and on its own", "with no notes_search", "never guess what it does not say"):
+            self.assertIn(phrase, first)
+        self.assertEqual(rest, [
+            "### Lining up the print height", "Height one.", "- Height two.", "#### By size", "- Height three.",
+            "## Floods and passes", "Flood one.", "- Pick LSA for soft shirts.",
+            "## Mesh", "- Mesh one.",
+            "## Picking a squeegee", "- Squeegee one.",
+            "## Light ink (water-based HSA, print-flash-print)", "- Light one.",
+            "## Off contact", "- Contact one.",
+            "## When to flash, when to spin", "- Flash one.",
+            "## Underbase", "- White under LSA.", "- They are all HSAs.",
+            "## Washing out", "- An HSA screen is washed first."])
+        f.write_text(f.read_text().replace("Flood one.", "Flood changed."))
+        self.assertIn("\nFlood changed.\n", mcp_bridge.cheat_sheet())
+        # a section left off the sheet in a topic file still counts in onboarding.md itself
+        f.write_text(f.read_text() + "\n## Usage\n\n- Use HSA dry.\n")
+        (f.parent / "notes" / "extra.md").write_text("## Usage\n\n- Used one LSA.\n")
+        self.assertIn("\n## Usage\n- Use HSA dry.", mcp_bridge.cheat_sheet())
+        self.assertNotIn("Used one LSA", mcp_bridge.cheat_sheet())
+        (f.parent / "notes" / "placement.md").write_text("# Placement\n\n- Placed by the collar.\n")
+        self.assertIn("\n- Height three.\n# Placement\n- Placed by the collar.\n", mcp_bridge.cheat_sheet())
+
+    def test_cheat_sheet_missing_renamed_and_over_cap(self):
+        """Job 3242: a missing file is one line, a missing section is named, and a long sheet is cut between lines, the
+        LSA and HSA lines last."""
+        f = self.sheet_files()
+        whole = mcp_bridge.cheat_sheet()
+        self.assertNotIn("is not in the notes", whole)
+        self.assertNotIn("Cut to fit", whole)
+        (f.parent / "notes" / "screens.md").write_text("# Screens\n\n## Mesh counts\n\n- Mesh one.\n")
+        lines = mcp_bridge.cheat_sheet().split("\n")
+        self.assertEqual([ln for ln in lines if "is not in the notes" in ln],
+                         ['Section "Mesh" is not in the notes now: say so, never guess it.'])
+        self.assertNotIn("- Mesh one.", lines)
+        (f.parent / "notes" / "bad.md").mkdir()  # a topic file that cannot be read is named, the rest still comes
+        self.assertIn("\nnotes/bad.md could not be read: say so, never guess what it holds.", mcp_bridge.cheat_sheet())
+        self.assertIn("\nFlood one.\n", mcp_bridge.cheat_sheet())
+        (f.parent / "notes" / "bad.md").rmdir()
+
+        # over the lines: 40 plain mesh lines and 40 HSA lines
+        (f.parent / "notes" / "screens.md").write_text("## Mesh\n\n" + "".join(f"- Mesh {n}.\n" for n in range(40))
+                                                       + "\n## Late\n\n" + "".join(f"- HSA fact {n}.\n" for n in range(40)))
+        lines = mcp_bridge.cheat_sheet().split("\n")
+        self.assertIn(len(lines), (59, 60))  # a cut line can take its section's heading with it
+        self.assertEqual([ln for ln in lines if ln.startswith("- HSA fact")], [f"- HSA fact {n}." for n in range(40)])
+        self.assertLess(len([ln for ln in lines if ln.startswith("- Mesh")]), 40)
+        self.assertEqual(lines[-1], f"Cut to fit: read the rest with notes_read, path {f}, and the files in notes/ beside it.")
+        # over the characters, with lines of 400: whole lines only
+        long = [f"- Mesh {n} " + "x" * 400 for n in range(30)]
+        (f.parent / "notes" / "screens.md").write_text("## Mesh\n\n" + "\n".join(long) + "\n\n## Late\n\n- HSA fact.\n")
+        sheet = mcp_bridge.cheat_sheet()
+        self.assertLessEqual(len(sheet), 9000)
+        self.assertGreater(len(sheet), 8500)
+        kept = [ln for ln in sheet.split("\n") if ln.startswith("- Mesh")]
+        self.assertEqual(kept, long[:len(kept)])
+        self.assertIn("\nFlood one.\n", sheet)  # the longest section is cut first, so the short ones stay
+        self.assertIn("\n- HSA fact.\n", sheet)
+        self.assertTrue(sheet.split("\n")[-1].startswith("Cut to fit: "))
+        # only LSA lines: they are cut too, from the end
+        (f.parent / "notes" / "screens.md").write_text("## Mesh\n\n" + "".join(f"- LSA {n}.\n" for n in range(90)))
+        lines = mcp_bridge.cheat_sheet().split("\n")
+        self.assertLessEqual(len(lines), 60)
+        self.assertIn("- LSA 0.", lines)
+        self.assertNotIn("- LSA 89.", lines)
+
+    def test_cheat_sheet_missing_file_and_env(self):
+        """Job 3242: no file, a folder in its place or a failure is one line and initialize answers; "" sends nothing;
+        unset reads the screenprint skill's onboarding.md under HOME."""
+        folder = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        for bad in (folder / "gone.md", folder):
+            with unittest.mock.patch.dict(os.environ, {"SCRUM_CHEAT_SHEET": str(bad)}):
+                self.assertEqual(mcp_bridge.cheat_sheet(), f"The press cheat sheet could not be loaded from {bad}: "
+                                 "say so when he asks a press question, never guess, and look with notes_search.")
+                self.assertIn("\n\nThe press cheat sheet could not be loaded", self.init_text(sheet=None))
+        self.sheet_files()
+        with unittest.mock.patch.object(mcp_bridge, "sheet_sections", side_effect=ValueError("boom")):
+            self.assertIn("\n\nThe press cheat sheet could not be loaded", self.init_text(sheet=None))
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_CHEAT_SHEET": ""}):
+            self.assertEqual(mcp_bridge.cheat_sheet(), "")
+        skill = Path(os.environ["HOME"]) / ".claude" / "skills" / "trevskills-screenprint"
+        skill.mkdir(parents=True)
+        (skill / "onboarding.md").write_text("## Mesh\n\n- The home mesh line.\n")
+        with unittest.mock.patch.dict(os.environ):
+            del os.environ["SCRUM_CHEAT_SHEET"]
+            self.assertIn("\n- The home mesh line.\n", mcp_bridge.cheat_sheet())
+
+    def test_cheat_sheet_in_instructions_and_phone_rules_note(self):
+        """Job 3242: after the actions and before the open orders; between the rules file and the orders in the note."""
+        import open_order
+        self.sheet_files()
+        init = self.init_text(sheet=None)
+        at = [init.index(x) for x in ("\n\nKnow this already.", "\n\nActions by tool", "\n\nPress cheat sheet",
+                                      "\nFlood one.\n", "\n\nOpen orders: ")]
+        self.assertEqual(at, sorted(at))
+        self.assertLessEqual(at[0], 3999)
+        self.assertEqual(init.count("\nFlood one.\n"), 1)
+        note = self.call("scrum_map", {"note": "phone rules"})["content"][0]["text"]
+        self.assertTrue(note.startswith(PHONE_RULES_FILE.read_text() + "\n\nPress cheat sheet"))
+        self.assertTrue(note.endswith("\n- An HSA screen is washed first.\n\n" + open_order.orders_digest_text()), note[-300:])
 
     def test_opening_text_know_this_part(self):
         """Job 3156: only what the 27 rules do not say, after the open part and before the waiting line and tool hints;
@@ -2607,6 +2745,26 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(out, {"content": [{"type": "text", "text": "query needs at least one real word"}], "isError": True})
+
+    def test_connector_starts_the_notes_index(self):
+        """Job 3242: main() starts notes_index.py; without it the connector still serves and searches the files."""
+        skill = Path(mcp_bridge.__file__).resolve().parent
+        code = ("import http.server, json, runpy, sys, threading\n"
+                "http.server.ThreadingHTTPServer.serve_forever = lambda self: None\n"
+                f"sys.argv = ['mcp_bridge.py', '--port', '0']; sys.path.insert(0, {str(skill)!r})  # as a script run\n"
+                "BROKEN\n"
+                f"g = runpy.run_path({str(skill / 'mcp_bridge.py')!r}, run_name='__main__')\n"
+                "out = g['call_tool']('notes_search', {'query': 'egret'})\n"
+                "print(json.dumps([out['isError'], sorted(t.name for t in threading.enumerate() if t.name == 'notes-index')]))\n"
+                "import notes; print(notes.INDEX is not None)\n")
+        home = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        for broken, want in (("", [[False, ["notes-index"]], True]), ("sys.modules['notes_index'] = None", [[False, []], False])):
+            r = subprocess.run([sys.executable, "-c", code.replace("BROKEN", broken)], capture_output=True, text=True, timeout=120,
+                               env={**os.environ, "HOME": str(home), "SCRUM_REGISTRY": str(home / "none.json")})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            first, second = r.stdout.strip().splitlines()[-2:]
+            self.assertEqual([json.loads(first), second == "True"], want, r.stderr)
+            self.assertEqual("the notes index did not start: " in r.stderr, bool(broken), r.stderr)
 
     def test_send_me_text_passes_message_as_argument(self):
         calls = []

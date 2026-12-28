@@ -36,6 +36,8 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
     await page.waitForSelector(".card[data-key]");
     await page.$eval("#backlogBtn", b => b.click());
     await page.waitForSelector("#blList li[data-i]");
+    // Under load the list can paint before every "waits on" label is in: wait for the last one, with a deadline.
+    await page.waitForFunction(() => document.querySelectorAll("#blList li[data-i] .needs").length >= 4, null, {timeout: 60000});
     const row = i => `#blList li[data-i="${i}"]`;
     const got = await page.evaluate(() => {
       const rows = [...document.querySelectorAll("#blList li[data-i]")];

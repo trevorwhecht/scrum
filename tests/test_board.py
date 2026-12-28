@@ -4778,6 +4778,19 @@ class BoardTest(unittest.TestCase):
         with mock.patch.dict(os.environ, SCRUM_VM_PRESSURE="2"), mock.patch.object(board, "live_sessions", return_value=0):
             self.assertEqual(board.vm_pressure_reason(), warn, "a sweep or full E2E is no job's work: always held")
 
+    def test_swap_hold_stays_with_a_live_session(self):
+        """Job 3176: a swap hold older than IDLE_HOLD_SECS releases only with no session live."""
+        hold = Path(self.tmp.name) / "idle-hold.json"
+        swap = "swap used 56.4% of RAM (> 25%)"
+        for live, want in ((1, swap), (3, swap), (0, None)):
+            hold.write_text(json.dumps({"since": time.time() - board.IDLE_HOLD_SECS - 60}))
+            with self.subTest(live=live), self.machine("30", "1000"), \
+                    mock.patch.dict(os.environ, SCRUM_VM_PRESSURE="1", SCRUM_SWAP_PCT="56.4", SCRUM_IDLE_HOLD=str(hold),
+                                    SCRUM_PULSE=str(Path(self.tmp.name) / "pulse.log")), \
+                    mock.patch.object(board, "live_sessions", return_value=live), \
+                    mock.patch.object(board, "swap_grew", return_value=False):
+                self.assertEqual(board.machine_ok(self.tmp.name), want)
+
     def test_idle_hold_releases_one_claim(self):
         """Job 1460: warn with no session live held the queue about 14 h; after IDLE_HOLD_SECS idle, one claim starts."""
         warn = "memory pressure warn (kernel level 2)"
