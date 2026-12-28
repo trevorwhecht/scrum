@@ -7160,7 +7160,10 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     the fresh text as its reason when that differs. A usage hold, which machine_ok cannot re-check, still calls start_ready.
     start_ready runs for at most SWEEP_TURN_MAX parents a pass (job 2289: 19 parents took 31 to 44 s a tick); the rest
     note sweep_turn on their ready waiting children, and the next pass starts after the last parent this one ran
-    start_ready for (SWEEP_TURN, per project; cleared by a pass that skipped none), so every parent gets a turn."""
+    start_ready for (SWEEP_TURN, per project; cleared by a pass that skipped none), so every parent gets a turn.
+    Behind pace (board.pace_behind, read once a pass, job 3343) a CPU hold (cpu_load or cpu_busy, the fresh gate's or
+    the pass's `held`) that machine_ok(pace_light=True) does not repeat still calls start_ready for a parent with a
+    board.pace_light waiting child, whose light_ready claims it."""
     claim_all = claim
     by_id = {j["id"]: j for j in jobs}
     after = SWEEP_TURN.get(project)
@@ -7176,6 +7179,14 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             pass_jobs[0] = timed("ready_waiting", lambda: board.read_board(root)["jobs"])
         return timed("ready_waiting", ready_waiting, root, pid, pass_jobs[0])
 
+    behind = once(lambda: timed("pace_behind", board.pace_behind, time.time()))
+    past_cpu = once(lambda: not timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True))
+
+    def cpu_light(p, held):  # job 3343: only the CPU holds, behind pace, and p has a pace-light waiting child
+        return bool(held) and held_gate(held) in CPU_GATES and behind() and past_cpu() and any(
+            by_id[k].get("stage") == "waiting" and all(by_id.get(d, {}).get("stage") == "done" for d in by_id[k].get("depends_on") or [])
+            and timed("pace_light", board.pace_light, root, by_id[k]) for k in p["children"] if k in by_id)
+
     def light_waiting(p):  # job 3171: a waiting child a finish_first hold on heavy work may still let through
         return any(by_id[k].get("stage") == "waiting" and timed("light_job", board.light_job, root, by_id[k])
                    for k in p["children"] if k in by_id)
@@ -7188,11 +7199,12 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
         A parent with no waiting child whose depends_on are all done (read from by_id) skips start_ready; once one
         start_ready returns `held`, the pass's remaining parents note that hold on their ready waiting children instead. Job 3171: a finish_first
         hold still calls start_ready for a parent with a light child, unless gate() holds."""
-        if not fresh:
+        if not fresh or cpu_light(p, fresh):
             if not any(by_id[k].get("stage") == "waiting" and all(by_id.get(d, {}).get("stage") == "done" for d in by_id[k].get("depends_on") or [])
                        for k in p["children"] if k in by_id):
                 return None
-            if pass_held and not (pass_held[0].startswith(board.FINISH_FIRST) and light_waiting(p) and not gate()):
+            if pass_held and not (pass_held[0].startswith(board.FINISH_FIRST) and light_waiting(p) and not gate()) \
+                    and not cpu_light(p, pass_held[0]):
                 timed("note_held", note_held, root, held_token(pass_held[0]), waiting(p["id"]), pass_held[0], timed=timed)
                 return {"ready": [], "held": pass_held[0]}
             if len(turns) >= SWEEP_TURN_MAX:

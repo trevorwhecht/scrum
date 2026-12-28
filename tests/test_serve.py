@@ -18253,6 +18253,39 @@ class IdleClaimTest(unittest.TestCase):
                 if gate:
                     self.assertIn(gate, self.gates("002-code"))
 
+    def test_sweep_parents_behind_pace_reaches_pace_light_child_past_cpu(self):
+        """Job 3343: behind pace at CPU load 400%, the sweep calls start_ready for each parent with a pace-light waiting
+        child, a parent after one whose start_ready returned the CPU hold included, and for a parent whose stored
+        machine wait the fresh gate repeats as CPU; not behind pace, nothing starts."""
+        s, b = self.serve, self.board
+        cpu = f"CPU load 400% of {os.cpu_count()} cores (> 300%)"
+        rows = (("no stored wait", True, None, ["003-docs", "005-docs"]),
+                ("stored CPU wait", True, b.MACHINE_WAIT + cpu, ["003-docs", "005-docs"]),
+                ("not behind pace", False, None, []))
+        self.addCleanup(s.SWEEP_TURN.clear)
+        for name, behind, reason, want in rows:
+            with self.subTest(name):
+                s.SWEEP_TURN.clear()
+                kids = {"002-code": ["c.py"], "003-docs": ["a.md"], "005-docs": ["b.md"]}
+                jobs = [{"id": "001-par", "stage": "running", "lane": "runall", "children": ["002-code", "003-docs"]},
+                        {"id": "004-par", "stage": "running", "lane": "runall", "children": ["005-docs"]}]
+                jobs += [{"id": k, "stage": "waiting", "parent": "004-par" if k == "005-docs" else "001-par"} for k in kids]
+                for j in jobs:
+                    j.update(updatedAt=b.now(), reason=reason if j.get("children") else None)
+                for k, paths in kids.items():
+                    self.files(k, paths)
+                (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+                self.pace(behind=behind)
+                with mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0", "SCRUM_VM_PRESSURE": "1",
+                                                  "SCRUM_FREE_DISK_GB": "500", "SCRUM_CPU_BUSY_PCT": "10",
+                                                  "SCRUM_COOLDOWN": str(self.repo / "no-cooldown")}), \
+                        mock.patch.object(b, "live_sessions", return_value=0), mock.patch.object(b, "shop_room", return_value=False), \
+                        mock.patch.object(s, "note_held"), mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+                    s.sweep_parents("ic", self.root, self.jobs())
+                self.assertEqual([(c.args[2], c.kwargs.get("pace_light")) for c in spawn.call_args_list],
+                                 [(k, True) for k in want])
+                self.assertEqual(self.stage("002-code"), "waiting")
+
     def test_launch_reserved_behind_pace_heavy_spec_spends_cpu_room(self):
         """Job 3343: a queued heavy spec start behind pace spends the one session a CPU refusal saved (CPU_ROOM) and
         launches; a second finds none left; a budget a RAM refusal zeroed, or not behind pace, stops it."""
