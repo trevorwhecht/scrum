@@ -2739,6 +2739,88 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(code, 409, out)
         self.assert_nothing_ran(m)
 
+    # --- /answer with a pick among an edit job's 2 or more previews (job 3252) ---
+    def edit_asked(self, names, *commands, preview=True):
+        """An edit job (lane edit, needs-human) whose preview.md lists one new PNG per name under the project folder.
+        Returns (job id, [(n, rev, absolute path)])."""
+        job_id = self.asked(*(commands or ("approve 1", 'rework 1 "preset words"')), lane="edit")
+        files = []
+        for name in names:
+            f = self.root.parent / name
+            f.write_bytes(b"png" + name.encode())
+            files.append(os.path.realpath(f))
+        d = self.root / "jobs" / job_id
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "preview.md").write_text("".join(f"- {f}\n" for f in files) if preview else "")
+        got = self.serve.preview_files(self.root, {"id": job_id, "lane": "edit"})
+        return job_id, [(i, g[3], g[0]) for i, g in enumerate(got)]
+
+    def test_pick_reaches_the_approve_command(self):
+        name = 'cut "v2" \U0001F600 a b.png'
+        job_id, files = self.edit_asked([name, "other.png"])
+        n, rev, path = files[0]
+        code, out, m = self.answer(job_id, {"key": "a", "pick": {"n": n, "rev": rev}},
+                                   {"key": "a", "label": "Approve", "command": "approve 1"})
+        self.assertEqual(code, 202, out)
+        self.assertEqual([c.args[2:] for c in m["spawn"].call_args_list],
+                         [(job_id, "approve", f"/trevskills-scrum approve {job_id} \u2014 Trevor picked {json.dumps(path, ensure_ascii=False)}")])
+        cmd = m["spawn"].call_args_list[0].args[4]
+        self.assertIn('\\"v2\\"', cmd)
+        self.assertIn("\U0001F600", cmd)
+        self.assertNotIn("\\ud83d", cmd)
+
+    def test_approve_without_a_pick_is_refused(self):
+        job_id, files = self.edit_asked(["a.png", "b.png"])
+        code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Approve", "command": "approve 1"})
+        self.assertEqual((code, out), (400, {"error": "Pick one first"}))
+        self.assert_nothing_ran(m)
+
+    def test_stale_pick_is_refused(self):
+        job_id, files = self.edit_asked(["a.png", "b.png"])
+        n, rev, path = files[1]
+        for name, pick in {"rev": {"n": n, "rev": "1-1"}, "range": {"n": 2, "rev": rev}, "negative": {"n": -1, "rev": rev},
+                           "bool": {"n": True, "rev": files[1][1]}, "string": "0", "no rev": {"n": 0}, "list": [0, rev]}.items():
+            for key in ("a", "b"):
+                with self.subTest(name, key=key):
+                    code, out, m = self.answer(job_id, {"key": key, "pick": pick}, {"key": key, "label": "x", "command": "approve 1"})
+                    self.assertEqual((code, out), (409, {"error": "the files changed, pick again"}))
+                    self.assert_nothing_ran(m)
+
+    def test_send_back_note_names_the_picked_file(self):
+        job_id, files = self.edit_asked(["a b.png", "c.png"])
+        n, rev, path = files[0]
+        for body_note, text in (("make it brighter", "make it brighter"), ("   ", "preset words")):
+            with self.subTest(body_note):
+                code, out, m = self.answer(job_id, {"key": "b", "note": body_note, "pick": {"n": n, "rev": rev}},
+                                           {"key": "b", "label": "Send back", "command": 'rework 1 "preset words"'})
+                self.assertEqual(code, 202, out)
+                self.assertEqual([c.args[2:] for c in m["spawn"].call_args_list],
+                                 [(job_id, "rework", f'/trevskills-scrum rework {job_id} {json.dumps("About a b.png: " + text)}')])
+        code, out, m = self.answer(job_id, {"key": "b", "note": "plain"}, {"key": "b", "label": "Send back", "command": 'rework 1 "preset words"'})
+        self.assertEqual([c.args[4] for c in m["spawn"].call_args_list], [f'/trevskills-scrum rework {job_id} "plain"'], "no pick: unchanged")
+
+    def test_send_back_too_long_with_name_records_nothing(self):
+        job_id, files = self.edit_asked(["a b.png", "c.png"])
+        n, rev, path = files[0]
+        note = "x" * self.serve.board.ITEM_MAX
+        code, out, m = self.answer(job_id, {"key": "b", "note": note, "pick": {"n": n, "rev": rev}},
+                                   {"key": "b", "label": "Send back", "command": 'rework 1 "preset words"'})
+        self.assertEqual(code, 400, out)
+        self.assert_nothing_ran(m)
+        code, out, m = self.answer(job_id, {"key": "b", "note": note}, {"key": "b", "label": "Send back", "command": 'rework 1 "preset words"'})
+        self.assertEqual(code, 202, out)
+
+    def test_one_preview_unchanged(self):
+        for names in ([], ["only.png"]):
+            job_id, files = self.edit_asked(names, preview=bool(names))
+            for pick in (None, {"n": 0, "rev": "stale"}, "junk"):
+                with self.subTest(names=names, pick=pick):
+                    code, out, m = self.answer(job_id, {"key": "a", "pick": pick}, {"key": "a", "label": "Approve", "command": "approve 1"})
+                    self.assertEqual(code, 202, out)
+                    self.assertEqual([c.args[4] for c in m["spawn"].call_args_list], [f"/trevskills-scrum approve {job_id}"])
+                    code, out, m = self.answer(job_id, {"key": "b", "note": "n", "pick": pick}, {"key": "b", "label": "S", "command": 'rework 1 "p"'})
+                    self.assertEqual([c.args[4] for c in m["spawn"].call_args_list], [f'/trevskills-scrum rework {job_id} "n"'])
+
     def test_answer_dispatch_approve(self):
         job_id = self.asked("approve 77", "abort 77")
         code, out, m = self.answer(job_id, {"key": "a"}, {"key": "a", "label": "Ship it", "command": "approve 77"})

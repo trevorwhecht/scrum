@@ -2251,9 +2251,12 @@ def waiting_on(blocker):
     return {"ids": list(blocker.ids), "why": ", ".join(dict.fromkeys(parts))}
 
 
-def approve_job(project, root, job_id, migrated=False):
-    """The Approve & merge button, and an `approve` answer."""
+def approve_job(project, root, job_id, migrated=False, picked=None):
+    """The Approve & merge button, and an `approve` answer. picked: the absolute path Trevor picked among an edit job's
+    2 or more previews; the command then ends `— Trevor picked "<path>"` (a JSON string, so a quote or emoji in the name is safe)."""
     note = " — Trevor confirms /trevskills-migrate has already been run for this job." if migrated else ""
+    if picked:
+        note += f" — Trevor picked {json.dumps(picked, ensure_ascii=False)}"
     return spawn(project, root, job_id, "approve", f"/trevskills-scrum approve {job_id}{note}")
 
 
@@ -2540,7 +2543,26 @@ def note_terminal_open(root, job_id):
         pass  # timing.md only: an open never fails on its note
 
 
-def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False, by=None):
+def resolve_pick(root, job, pick, need=False):
+    """The preview file an answer's `pick` ({"n", "rev"}) names: (realpath, None), or (None, (status, error text)) when a job
+    with 2 or more preview files got no pick while `need` (an approve) or a malformed, out of range or stale one.
+    Never records anything. (None, None): nothing to apply."""
+    files = preview_files(root, job)
+    if len(files) < 2:
+        return None, None  # 0 or 1 preview: a pick is ignored
+    if pick is None:
+        return (None, (400, PICK_FIRST)) if need else (None, None)
+    n, rev = (pick.get("n"), pick.get("rev")) if isinstance(pick, dict) else (None, None)
+    if not isinstance(n, int) or isinstance(n, bool) or not isinstance(rev, str) or not 0 <= n < len(files) or files[n][3] != rev:
+        return None, (409, PICK_STALE)
+    return files[n][0], None
+
+
+PICK_FIRST = "Pick one first"
+PICK_STALE = "the files changed, pick again"
+
+
+def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False, by=None, pick=None):
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
     A non-blank note replaces a rework option's preset text; other options ignore it.
@@ -2549,6 +2571,9 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     cooldown_bypass: the body's {"cooldown_bypass": true} (job 2041): while this Mac cools down, a pick that starts work
     (everything but abort, followup and apply) is refused with board.COOLDOWN_CHAT before any pick is recorded.
     by: who picked for Trevor (auto_answer_tick passes "auto-answer"); the pick line carries "by": by.
+    pick: {"n", "rev"} of the preview file Trevor picked. With 2 or more preview files an approve with no pick is a 400
+    PICK_FIRST and a malformed or stale pick a 409 PICK_STALE, both before any pick is recorded; a valid pick goes to
+    approve_job, and starts a rework's feedback with `About <file name>: `. With 0 or 1 preview a pick is ignored.
     A CONFIRM card (job 3087) starts no session: board.cmd_confirm_answer writes his typed note, else the picked
     option's text, into every tagged place and closes the card; the typed-answer option with no note is a 400."""
     opts = job.get("options") if job else None
@@ -2570,7 +2595,16 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if option_command(opt.get("command"))[0] not in ("abort", "followup", "apply") and not cooldown_bypass \
             and board.cooling_down():
         return 409, {"error": board.COOLDOWN_CHAT}
+    verb, arg = option_command(opt.get("command"))
+    picked_file = None
+    if verb in ("approve", "rework"):
+        picked_file, why = resolve_pick(root, job, pick, need=verb == "approve")
+        if why:
+            return why[0], {"error": why[1]}
+    prefix = f"About {os.path.basename(picked_file)}: " if picked_file and verb == "rework" else ""
     board.check_item_length(note or "")
+    if prefix:
+        board.check_item_length(prefix + (note if board.clean(note or "") else arg or ""))  # refused before any pick is recorded
     typed = {"note": n} if (n := board.clean(note or "", board.ITEM_MAX)) else {}  # the pick line keeps what he typed
     typed.update({"auto": True} if auto else {})
     typed.update({"by": by} if by else {})
@@ -2607,9 +2641,9 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         return 200, {"id": job_id, "action": "answer", "command": "followup", "stage": "done"}
     board.drop_dead_deps(root, job_id)  # every verb left runs the job: it goes without an aborted or missing blocker
     if verb == "approve":
-        started = approve_job(project, root, job_id, migrated=arg == "migrated")
+        started = approve_job(project, root, job_id, migrated=arg == "migrated", picked=picked_file)
     elif verb == "rework":
-        started = rework_job(project, root, job_id, note if board.clean(note or "") else arg)
+        started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""))
     elif verb == "resume":
         started = resume_job(project, root, job, jobs, manual=True)
     else:
@@ -17889,7 +17923,7 @@ class Handler(BaseHTTPRequestHandler):
                               cooldown_bypass=body.get("cooldown_bypass") is True)
         if action == "answer":
             return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True,
-                              cooldown_bypass=body.get("cooldown_bypass") is True)
+                              cooldown_bypass=body.get("cooldown_bypass") is True, pick=body.get("pick"))
         if action == "resume" and board.replaced_hold(job):  # job 3134: Play on a replaced needs-human or waiting job only clears the hold
             with board.locked_board(root) as b:
                 if board.replaced_hold(live := board.find(b, job_id)):
