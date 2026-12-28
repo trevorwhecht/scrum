@@ -3275,7 +3275,7 @@ class BridgeTest(unittest.TestCase):
                     seen["never"] = True
                     os.killpg(self.pid, signal.SIGKILL)
                     return super().communicate()
-                seen["up"] = time.monotonic()
+                seen.setdefault("up", time.monotonic())  # _photos calls communicate again in its finally block after a timeout
                 return super().communicate(input, timeout)
 
         with unittest.mock.patch.dict(os.environ, PIDFILE=str(pidfile)), \
