@@ -8787,6 +8787,31 @@ def reply_tick_bg(replies) -> bool:
             REPLY_TICK_LOCK.release()
     return start_bg(REPLY_TICK_LOCK, REPLY_TICK_THREADS, "reply-tick", run)
 
+SANMAR_TICK_LOCK = threading.Lock()  # held while sanmar_tick's thread runs; one at a time
+SANMAR_TICK_THREADS: list[threading.Thread] = []  # sanmar_tick's threads still alive at the last start (tests join them)
+
+
+def sanmar_tick(replies) -> bool:
+    """Job 3245: sanmar_watch.tick(repo, root) for each tuple of `replies` (it acts for onewitharts only) on one daemon
+    thread, every watchdog tick, not every REPLY_EVERY. A job it makes starts as a Now add does. True when it started
+    the thread."""
+    if not replies or not SANMAR_TICK_LOCK.acquire(blocking=False):
+        return False
+    watch = sanmar_watch.tick
+
+    def run():
+        try:
+            for project, repo, root in replies:
+                try:
+                    watch(repo, root, start_job=lambda job_id: spawn(
+                        project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True))
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: sanmar: {e}", file=sys.stderr, flush=True)
+        finally:
+            SANMAR_TICK_LOCK.release()
+    return start_bg(SANMAR_TICK_LOCK, SANMAR_TICK_THREADS, "sanmar-tick", run)
+
+
 ACTIONS_ALERT_EVERY = 600  # seconds between one repo's actions_alert gh checks (run by the watchdog only)
 ACTIONS_ALERT: dict[str, tuple[float, str | None]] = {}  # str(repo) -> (checked at, alert or None)
 
@@ -10621,6 +10646,10 @@ def watchdog_tick():
         reply_tick_bg(replies)  # job 1922: vendor replies to manual checks, off the watchdog thread (Gmail calls)
     except (Exception, SystemExit) as e:
         print(f"watchdog: reply: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        sanmar_tick(replies)  # job 3245: SanMar integration replies, off the watchdog thread (Gmail calls)
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: sanmar: {e}", file=sys.stderr, flush=True)
     try:  # its own guard: a thread start failure must not skip the steps below
         prune_worktrees_bg(prunes)  # job 2115: every project's prune_worktrees, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:

@@ -30448,6 +30448,51 @@ class CreditTest(_OwnServer, unittest.TestCase):
         self.assertFalse(self.dir.exists(), "the 400s wrote no credit file")
 
 
+class SanmarTickTest(unittest.TestCase):
+    """Job 3245: every watchdog tick runs the SanMar watch off its own thread, and a new job starts like a Now add."""
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.root = self.base / "onewitharts" / "scrum"
+        self.root.mkdir(parents=True)
+
+    def test_start_job_spawns_the_task_job(self):
+        spawned = []
+
+        def watch(repo, root, start_job=None):
+            if repo.name == "bad":
+                raise OSError("no disk")
+            start_job("001-answer")
+
+        replies = [("bad", self.base / "bad", self.base / "bad" / "scrum"), ("onewitharts", self.root.parent, self.root)]
+        with mock.patch.object(self.serve.sanmar_watch, "tick", watch), \
+                mock.patch.object(self.serve, "spawn", lambda *a, **k: spawned.append((a, k))), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertTrue(self.serve.sanmar_tick(replies))
+            for t in list(self.serve.SANMAR_TICK_THREADS):
+                t.join(60)
+        self.assertEqual(spawned, [(("onewitharts", self.root, "001-answer", "start",
+                                     "/trevskills-scrum start 001-answer"), {"manual": True})])
+        self.assertEqual(err.getvalue(), "watchdog: bad: sanmar: no disk\n")
+
+    def test_watchdog_tick_runs_the_watch(self):
+        seen = []
+        (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+        env = mock.patch.dict(os.environ, SCRUM_USAGE=str(self.base / "no-usage.json"))
+        with env, mock.patch.object(self.serve.board, "projects", return_value={"onewitharts": self.root.parent}), \
+                mock.patch.object(self.serve, "idle_claim", return_value=False), \
+                mock.patch.object(self.serve, "resume_job"), mock.patch.object(self.serve, "spawn"), \
+                mock.patch.object(self.serve, "sanmar_tick", lambda replies: seen.extend(replies), create=True), \
+                mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()):
+            self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS):
+                t.join(30)
+        self.assertEqual(seen, [("onewitharts", self.root.parent, self.root)])
+
+
 class ReplyTickTest(unittest.TestCase):
     """Job 1922: reply_tick watches Gmail for a vendor's reply to a manual check's {reply: <domain> <date>} marker."""
 
