@@ -257,6 +257,26 @@ class QuoteTest(unittest.TestCase):
             self.assertIn("No art file named zzz.png", self.run_ask("art", "--order=598", "--art=zzz.png", "--yes=yes"))
         self.assertEqual(self.stub.log, [])  # refused before anything was read
 
+    def test_only_a_bare_name_that_is_not_here_is_looked_up(self):
+        art = self.tmp / "art"
+        art.mkdir()
+        (art / "Logo.png").write_bytes(b"\x89PNG a")
+        (art / "logo.jpg").mkdir()  # a folder is never the art
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": str(art), "HOME": "home"}):
+            self.assertTrue(owa_quote.art_source("Logo").startswith("data:image/png;base64,"))
+            for text in ("sub/nope.png", "~"):
+                with self.subTest(text=text), self.assertRaisesRegex(owa_quote.Refuse, "does not exist"):
+                    owa_quote.art_source(text)
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(self.tmp)
+            self.assertTrue(owa_quote.art_source("new art.png").startswith("data:image/png;base64,"))
+
+    def test_art_folders_default_to_the_home_ones(self):
+        (self.tmp / "Desktop").mkdir()  # no Downloads or Documents here
+        (self.tmp / "Desktop" / "mark.svg").write_bytes(b"<svg/>")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": "", "HOME": str(self.tmp)}):
+            self.assertTrue(owa_quote.art_source("mark").startswith("data:image/svg+xml;base64,"))
+
     def test_bad_input_is_refused(self):
         bad = self.tmp / "x.gif"
         bad.write_bytes(b"GIF")
