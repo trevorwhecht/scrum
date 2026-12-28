@@ -17770,7 +17770,15 @@ def cmd_live_record(root: Path, job_id: str) -> int:
 def orchestrator_model(root: Path, job_id: str | None = None) -> str | None:
     """The `- Orchestrator model:` line of scrum/project.md: None for `inherit` (no --model), else the model.
     Missing, blank or malformed values give `sonnet`. The optional `- Big ticket model:` line wins for a big_ticket
-    job; the board and backlog are only read when that line is present and valid."""
+    job; the board and backlog are only read when that line is present and valid. A `Size: quick` task job is always
+    `sonnet`, whatever project.md says (job 3168)."""
+    if job_id and header_value(root / "jobs" / job_id / "feature.md", "Size", ("quick",)):
+        try:
+            job = find(read_board(root), job_id)
+        except SystemExit:  # not on the board, or a broken board.json
+            job = {"id": job_id}
+        if job_lane(root, job) == "task":
+            return "sonnet"
     try:
         text = (root / "project.md").read_text()
     except (OSError, ValueError):  # missing, or not UTF-8

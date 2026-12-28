@@ -25,6 +25,7 @@ os.environ["SCRUM_CPU_BUSY_PCT"] = "1"  # CPU nearly idle unless a test says so;
 os.environ["SCRUM_CPU_LOAD_PCT"] = "1"  # load nearly nil unless a test says so; no test reads the real load average
 os.environ["SCRUM_NET_UP"] = "1"  # the network lookup passes unless a test says so; no test resolves api.anthropic.com
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
+os.environ["SCRUM_SIZE_JEV"] = os.devnull  # job 3168: a now add sorts to build with no live Jev call
 os.environ["SCRUM_REPLAY_DIR"] = tempfile.mkdtemp()  # job 2628: no frozen replay cases, so digest_auto applies as before
 os.environ["SCRUM_HEAVY_STEPS_LOG"] = os.path.join(tempfile.mkdtemp(), "heavy-steps.log")  # e2e_full_run's buildlock.py
 os.environ.setdefault("SCRUM_USAGE", os.path.join(os.devnull, "no-usage.json"))  # never Trevor's real usage.json
@@ -619,7 +620,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(out["feature"], "Do it")
         job = next(j for j in self.serve.board.read_board(self.root)["jobs"] if j["id"] == job_id)
         self.assertEqual((job["title"], job["stage"]), ("Do it", "spec"))
-        self.assertEqual((self.root / "jobs" / job_id / "feature.md").read_text(), "Do it\n")
+        self.assertEqual((self.root / "jobs" / job_id / "feature.md").read_text(), "Do it\nSize: build\n")
         self.assertEqual(spawn.call_args.args[2:], (job_id, "start", f"/trevskills-scrum start {job_id}"))
         self.assertEqual(path.read_text(), before)
 
@@ -815,7 +816,7 @@ class ServeTest(unittest.TestCase):
                 "approved_by_trevor": {**approval, "message": " Your order is ready  for pickup. "}})
         self.assertEqual(code, 202)
         folder = self.root / "jobs" / out["id"]
-        self.assertEqual((folder / "feature.md").read_text(), "Text Nick that the order is ready\n")
+        self.assertEqual((folder / "feature.md").read_text(), "Text Nick that the order is ready\nSize: build\n")
         saved = json.loads((folder / "approval.json").read_text())
         self.assertEqual(set(saved), {"draft_id", "person", "channel", "message", "approved_by", "at"})
         self.assertEqual((saved["draft_id"], saved["person"], saved["channel"], saved["message"], saved["approved_by"]),

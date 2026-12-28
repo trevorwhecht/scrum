@@ -1401,6 +1401,32 @@ class BridgeTest(unittest.TestCase):
         raw = self.add_with_reply({"id": "3070", "feature": "x", "held": "hot_mac", "note": note}, urgency="now")
         self.assertEqual(json.loads(raw).get("note"), note)
 
+    def test_add_reports_direct_result(self):
+        """Job 3168: a direct run answers its say and claims no job."""
+        for say, ok in (("black label sent", True),
+                        ("The command timed out and may already have gone through.", False)):
+            raw = self.add_with_reply({"direct": "label", "ok": ok, "output": "x", "seconds": 1.0, "say": say},
+                                      urgency="now")
+            self.assertEqual(json.loads(raw), {"direct": "label", "ok": ok, "say": say.rstrip(".") + "."})
+        raw = self.add_with_reply({"direct": "label", "ok": True, "say": "black label sent",
+                                   "replaced": {"id": "3050", "held": True}}, urgency="now")
+        self.assertEqual(json.loads(raw)["say"], "black label sent. Old job 3050 is on hold.")
+
+    def test_add_reports_direct_failed(self):
+        raw = self.add_with_reply({"id": "3060", "feature": "flash the lamp", "direct_failed": "lamp not found"},
+                                  urgency="now")
+        self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "flash the lamp", "started": True,
+                                           "say": "The command failed, so a task session has it. Started."})
+
+    def test_direct_run_can_repeat(self):
+        self.forget_adds()
+        FakeDashboard.add_reply = {"direct": "label", "ok": True, "say": "black label sent"}
+        self.addCleanup(setattr, FakeDashboard, "add_reply", None)
+        for _ in range(2):
+            r = self.call("scrum_add", {"project": "vanguard", "text": "print ink label black", "urgency": "now"})
+            self.assertIn("black label sent", r["content"][0]["text"])
+        self.assertEqual([m for m, path, _, _ in FakeDashboard.seen if m == "POST"], ["POST", "POST"])
+
     def test_add_unknown_reply_shape(self):
         for reply in (None, [], {"weird": "SECRET"}):
             raw = self.add_with_reply(reply)

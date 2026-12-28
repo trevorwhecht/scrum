@@ -1,6 +1,8 @@
 # Lilguy lane
 
-A one-off task that is not a code change (send a text or email, run a skill, check something, a quick Mac setup step) runs as a job of board lane `task`, which Trevor calls Lilguy. One session does it right away: no spec writer, no worktree, branch or PR, no Check gate, review, approver or Merge, and it never spawns a scrum agent or a stand-in for one. It runs only on the main Mac (shop dispatch and the cloud never take it).
+A one-off task that is not a code change (send a text or email, run a skill, check something, a quick Mac setup step) runs as a job of board lane `task`, which Trevor calls Lilguy. One session does it right away: no spec writer, no worktree, branch or PR, no Check gate, review, approver or Merge, and it never spawns a scrum agent or a stand-in for one. It runs on the main Mac, but a One With Arts task may run on the shop Mac when the main Mac holds it (`board.shop_task`); the cloud never takes it.
+
+**Sizes.** An urgency Now add is sorted by `serve.py` (`task_size.sort_ask`) into three sizes. **Direct:** the whole ask is a command in `direct-tasks.json`, which runs once with no job and no session (a failure other than a timeout becomes a quick job). **Quick:** this lane, `Size: quick`, on sonnet, reading only the files the ask needs. **Build:** today's job, `Size: build`. A now task is not held for CPU busy or CPU load, while memory, disk and usage limits still hold it. Now tasks run one at a time and go ahead of Run all, digests and sweeps.
 
 **Entry.** `/trevskills-scrum lilguy <task text>` or `/trevskills-scrum task <task text>`; a `scrum_add` item with `lane=lilguy` (its text starts `Lane: task. `); any command on a job whose board lane is `task` or whose feature.md has a `Lane: task` header line. `/trevskills-scrum lilguy <id>` for a `needs-human` job is the old Simple scrum form: run the **Simple scrum lane** for it instead.
 
