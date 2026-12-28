@@ -60,7 +60,7 @@ ask; main() starts the thread that watches (watch_loop). "Delivered" is said onl
 message_draft and message_send are how a chat messages anyone but Trevor, with no scrum job: message_draft has
 message_helper (messageManager, uv run) write the draft and returns its exact words, redrafting with every fact given so
 far and retiring the old draft; message_send runs message_helper send with that text, only for words this connector
-showed, or with his "right away" or "just send". The facts and the words shown are kept in message-drafts.json beside
+showed and a his_yes (his reply after he heard them; "just send it" still gets them read first). The facts and the words shown are kept in message-drafts.json beside
 projects.json. scrum_add's approved_by_trevor is {draft_id, person, channel, message}, a draft he said yes to.
 Job 3158: every act reply carries `say` (act_say), the one true sentence a voice chat may say, ending with the Pacific
 time. Printing mode (a running Timers line in the left off note, or handoff's printing flag in phone-printing.json
@@ -1573,7 +1573,7 @@ def printing_mode():
 
 
 def right_away(words):
-    """True when his words ask for the send now, as message_send reads send_right_away (SEND_AT_ONCE)."""
+    """True when his words ask for the send now, as send_me_text reads send_right_away (SEND_AT_ONCE)."""
     return any(p in str(words or "").lower() for p in SEND_AT_ONCE)
 
 
@@ -2102,18 +2102,48 @@ def t_scrum_messages(a):
     return out or "{}"
 
 
-def _message_helper(name, args, after=""):
-    """message_helper's JSON as a string. after ends the error of a run that may have done its work before failing."""
+SEND_SECONDS = 600  # message_helper send: several parts at messageManager's own limits (30 s a text, 90 s a link)
+HELPER_SECONDS = 120
+
+
+def _run_helper(argv, timeout, group=False):
+    """subprocess.run for message_helper. With group (send), it runs in its own process group and at the time limit
+    the whole group is killed, even when uv itself already exited, so no child keeps sending. Raises TimeoutExpired."""
+    if not group:
+        return subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    proc = subprocess.Popen(argv, cwd=CONTACTS_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=5)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _tail(text):
+    """The last 5 lines of text, cut to the last 600 characters."""
+    return "\n".join((text or "").strip().splitlines()[-5:])[-600:]
+
+
+def _message_helper(name, args, after="", seconds=HELPER_SECONDS, timed_out=None, group=False):
+    """message_helper's JSON as a string. after ends the error of a run that may have done its work before failing;
+    timed_out, when given, ends the error of a run that ran out of seconds instead."""
     argv = [_find_uv(), "run", "python", "-m", "message_manager.core.message_helper", *args]
     try:
-        r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        r = _run_helper(argv, seconds, group)
     except FileNotFoundError:
         raise ToolError(f"could not run {name}: uv or {CONTACTS_DIR} was not found")
+    except subprocess.TimeoutExpired as e:
+        raise ToolError(f"could not run {name} ({e.__class__.__name__}); {timed_out or after or 'this tool only works on the Mac'}")
     except (OSError, subprocess.SubprocessError) as e:
         raise ToolError(f"could not run {name} ({e.__class__.__name__}); {after or 'this tool only works on the Mac'}")
     out = (r.stdout or "").strip()
     if r.returncode != 0:
-        said = (out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"
+        said = _tail(r.stderr) or _tail(out) or f"exit {r.returncode}"
         raise ToolError(f"{name} failed: {said}" + (f"; {after}" if after else ""))
     return out or "{}"
 
@@ -2148,9 +2178,15 @@ MAYBE_SENT = "it may have gone out: check the thread before trying again"
 SEND_AT_ONCE = ("right away", "just send")
 
 
-def _helper_json(name, args, after=""):
+SEND_TIMED_OUT = {"text": "it may have gone out: check the thread. The same draft can be sent again, which sends only "
+                          "what is missing; Message Helper may ask to wait 5 minutes",
+                  "gmail": "it may have gone out: check the thread before drafting it again",
+                  "instagram": "it may have gone out: check the thread before drafting it again"}
+
+
+def _helper_json(name, args, after="", **kw):
     try:
-        out = json.loads(_message_helper(name, args, after))
+        out = json.loads(_message_helper(name, args, after, **kw))
     except ValueError:
         out = None
     if not isinstance(out, dict):
@@ -2257,7 +2293,7 @@ def t_message_draft(a):
     replaced = record.get("superseded")
     if not about:
         note = (f"replaced by draft {replaced}" if replaced else "already sent" if record.get("sent") is not None
-                else "expired: redraft it with about" if time.time() - record["created"] >= board.DRAFT_TTL_S else "")
+                else "")
         return _shown(draft_id, record, note)
     if replaced:
         raise ToolError(f"that draft was already replaced by {replaced}")
@@ -2280,22 +2316,24 @@ def t_message_draft(a):
 def t_message_send(a):
     import board  # beside this file
     draft_id, person, channel, message = (str(a.get(k) or "") for k in ("draft_id", "person", "channel", "message"))
+    his_yes = str(a.get("his_yes") or "").strip()
+    if not his_yes:
+        raise ToolError("message_send needs his_yes: his own words answering the draft, said after he heard these exact "
+                        "words and who they go to")
     record, why = board.draft_check(draft_id, person, channel, message)
     if record is None:
         raise ToolError(f"not sent: {why}. message_draft with that draft_id shows its words")
     if record.get("channel") == "gmail" and to_self(record.get("person"), record.get("to")) and printing_mode():  # job 3158
         point = f"{record['subject']}: {record['text']}" if record.get("subject") else record["text"]
         return park_reply(f"Email to you: {point}", "Not sent", sent=False, draft_id=draft_id)
-    words = str(a.get("send_right_away") or "")
-    if any(p in words.lower() for p in SEND_AT_ONCE):
-        print(f"message_send {draft_id} with no read back, he said: {words!r}", file=sys.stderr, flush=True)
-    elif _draft_state().get(draft_id, {}).get("read") != _words(record):
+    if _draft_state().get(draft_id, {}).get("read") != _words(record):
         raise ToolError("not sent: these words were not shown here. Run message_draft with this draft_id, read them "
                         "to him and get his yes")
+    print(f"message_send {draft_id} his yes: {his_yes!r}, words: {record['text']!r}", file=sys.stderr, flush=True)
     out = _helper_json("message_send", ["send", draft_id, f"--person={record['person']}",
                                         f"--channel={record['channel']}", f"--text={record['text']}",
                                         *([f"--subject={record['subject']}"] if record.get("subject") else []), "--yes"],
-                       MAYBE_SENT)
+                       MAYBE_SENT, seconds=SEND_SECONDS, group=True, timed_out=SEND_TIMED_OUT.get(record["channel"], MAYBE_SENT))
     if out.get("status") != "sent":
         raise ToolError(f"not sent: {out.get('reason') or out.get('status')}")
     return json.dumps({"status": "sent", "draft_id": draft_id, "person": record["person"], "channel": record["channel"],
@@ -2583,13 +2621,16 @@ TOOLS = {
                        "body": {"type": "string", "description": "A new email's exact words, a pipe table stays plain text"}},
                       [], RW),
     "message_send": (t_message_send, "Send a Message Helper draft to its person, only after he said yes to the words "
-                     "message_draft showed; a reply to a vendor's email needs no yes. Pass its draft_id, person, channel and exact words. send_right_away is his "
-                     "own words, only when he said to send that one right away; then tell him what went out.",
+                     "message_draft showed; a reply to a vendor's email needs no yes. Pass its draft_id, person, channel and exact words, "
+                     "and his_yes: his reply after he heard these exact words and who they go to. A request to hear them, or a "
+                     "send said before them, is not a yes; just send it still gets the words read first. For a vendor reply "
+                     "pass his_yes as the standing permission. Then tell him what went out.",
                      {"draft_id": {"type": "string"}, "person": {"type": "string"},
                       "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
                       "message": {"type": "string", "description": "The draft's exact words"},
-                      "send_right_away": {"type": "string", "description": "His words, e.g. just send it"}},
-                     ["draft_id", "person", "channel", "message"], RW),
+                      "his_yes": {"type": "string", "description": "His reply, quoted, said after he heard these exact words "
+                                                                   "and who they go to; not a request to hear them and not a send said before them"}},
+                     ["draft_id", "person", "channel", "message", "his_yes"], RW),
     "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
                     "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
                     "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
