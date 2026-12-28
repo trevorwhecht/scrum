@@ -1792,6 +1792,20 @@ class Cross:
                        "to Trevor himself needs no draft or approval"):
             self.assertIn(phrase, send, phrase)
 
+    def test_pick_resume_and_vector_lane_text(self):
+        """Job 3258: resume reads a PICK answer with pick-note, and a task session writes `Customer has no vector:` only for the customer's own words."""
+        resume = next(l for l in self.lane("commands").splitlines() if l.startswith("- **`/trevskills-scrum resume <id>`**"))
+        branch = resume.index("**`PICK:`**")
+        self.assertLess(branch, resume.index("**Answered question** (any other reason)"))
+        text = resume[branch:resume.index("**Answered question** (any other reason)")]
+        for phrase in ("`B pick-note <id>`", "`{\"note\": null}`", "--title PICK", "`## Q&A`", "`B set --unpause <id> stage=build reason=`",
+                       "**Resuming the builder**", "`B set --unpause <id> stage=spec reason=`", "**New job** from step 2"):
+            self.assertIn(phrase, text, phrase)
+        self.assertIn("`B pick-note $ID`", next(l for l in self.lane("stops").splitlines() if l.startswith("- **Pick**")))
+        task = self.lane("task")
+        for phrase in ("`Customer has no vector: <their words>`", "to `$F/jobs/$ID/stop.md` before its `B ask`", "It never writes that line otherwise"):
+            self.assertIn(phrase, task, phrase)
+
     def test_task_lane_contract(self):
         """Job 2976: the Lilguy lane (board lane task) does a one-off task with no pipeline, reports it and sends safely."""
         skill_md = (SKILL_DIR / "SKILL.md").read_text()
