@@ -26612,15 +26612,81 @@ class StuckAlertTest(unittest.TestCase):
         self.assertEqual(len(self.notes), 1)
 
     def test_timeout_never_notifies_or_waits(self):
-        """Job 2472: a timeout (job 1458) retries on the next pulse and sends no notification."""
+        """Job 2472: one timeout (job 1458) retries on the next pulse and sends no notification (job 3486: a 2nd in a row does)."""
+        calls = []
+
         def timed_out(argv):
+            calls.append(argv)
             raise subprocess.TimeoutExpired(argv, 120)
         self.alert(0)
         with contextlib.redirect_stderr(io.StringIO()):
-            for t in (150, 300, 450):
-                self.assertIsNone(self.serve.stuck_alert(self.NOW + t, self.MEM, 0, send=timed_out))
+            self.assertIsNone(self.serve.stuck_alert(self.NOW + 150, self.MEM, 0, send=timed_out))
         self.assertEqual(self.notes, [])
-        self.assertEqual(self.alert(600), self.LEFTOVER)
+        self.assertEqual(self.alert(300), self.LEFTOVER, "the next pulse sends again")
+        self.assertEqual(len(calls), 1)
+
+    def test_repeated_timeout_notifies_once_and_waits(self):
+        """Job 3486: the 2nd timeout in a row shows the text once and waits 10 min; the 3rd is tried after it, no 2nd note."""
+        calls = []
+
+        def timed_out(argv):
+            calls.append(argv)
+            raise subprocess.TimeoutExpired(argv, 120)
+        self.alert(0)
+        counts = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            for t in (150, 300, 450, 901, 1050):
+                self.serve.stuck_alert(self.NOW + t, self.MEM, 0, send=timed_out)
+                counts.append((len(calls), len(self.notes)))
+        self.assertEqual(counts, [(1, 0), (2, 1), (2, 1), (3, 1), (3, 1)])
+        self.assertEqual(self.notes, [self.LEFTOVER + " (text not sent: timed out)"])
+
+    def test_repeated_timeout_counts_across_a_moving_reading(self):
+        calls = []
+
+        def timed_out(argv):
+            calls.append(argv)
+            raise subprocess.TimeoutExpired(argv, 120)
+        path = Path(tempfile.mkdtemp()) / "stuck-alert.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for i, t in enumerate((0, 150, 300, 450)):
+                self.serve.stuck_deliver(path, self.NOW + t, f"free RAM {5 + i}%", ["x", "text"], send=timed_out)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.notes, ["text (text not sent: timed out)"])
+
+    def test_timeout_count_restarts_after_a_send_or_another_error(self):
+        path = Path(tempfile.mkdtemp()) / "stuck-alert.json"
+        self.addCleanup(shutil.rmtree, path.parent, True)
+        calls = []
+
+        def timed_out(argv):
+            calls.append("t")
+            raise subprocess.TimeoutExpired(argv, 120)
+
+        def sent(argv):
+            calls.append("ok")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        def bad(argv):
+            calls.append("bad")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="oops")
+        deliver = lambda t, send: self.serve.stuck_deliver(path, self.NOW + t, self.MEM, ["x", "text"], send=send)  # noqa: E731
+        with contextlib.redirect_stderr(io.StringIO()):
+            deliver(0, timed_out), deliver(10, sent), deliver(20, timed_out), deliver(30, timed_out)
+            self.assertEqual(calls, ["t", "ok", "t", "t"])
+            self.assertEqual(len(self.notes), 1, "the 2nd timeout after a send is the 2nd in a row")
+            self.notes.clear()
+            self.serve.STUCK_FAILS.clear()
+            calls.clear()
+            deliver(0, timed_out), deliver(10, sent), deliver(20, timed_out)
+            self.assertEqual((calls, self.notes), (["t", "ok", "t"], []), "timeout, success, timeout: no note, no wait")
+            deliver(30, sent)
+            self.serve.STUCK_FAILS.clear()
+            calls.clear()
+            deliver(0, timed_out), deliver(10, bad), deliver(20, timed_out), deliver(30, timed_out)
+        self.assertEqual(calls, ["t", "bad", "t", "t"], "timeout, nonzero exit, timeout is not 2 in a row")
+        self.assertEqual(self.notes, ["text (text not sent: oops)", "text (text not sent: timed out)"])
 
     def test_never_sends_under_unittest_without_a_sender(self):
         for t in (0, 150, 300):
@@ -31045,6 +31111,28 @@ class AutoAnswerTest(unittest.TestCase):
         d.mkdir(exist_ok=True)
         (d / "feature.md").write_text(f"x\n{header}\n## Request\nSend the texts.\n")
         return jid
+
+    def test_trevor_decides_job_is_never_auto_answered(self):
+        """Job 3486: a job whose feature.md starts `Trevor decides` is Trevor's to pick, whatever its stop, and gets no unblocker pass."""
+        def job_with(feature):
+            jid = self.ask("REVIEW_ESCALATED")
+            if feature is not None:
+                d = self.root / "jobs" / jid
+                d.mkdir(exist_ok=True)
+                (d / "feature.md").write_text(feature)
+            return jid
+        mine = job_with("Trevor decides which logo.\n")
+        later = job_with("Notes\nTrevor decides later.\n")
+        none = job_with(None)
+        self.assertTrue(self.serve.auto_answer_blocked(self.root, self.job(mine)))
+        for jid in (later, none):
+            self.assertFalse(self.serve.auto_answer_blocked(self.root, self.job(jid)))
+        gate, ans = self.tick(yes=lambda text: {mine, later, none})
+        self.assertNotIn(mine, gate.call_args[0][1])
+        answered = sorted(c.args[2]["id"] for c in ans.call_args_list)
+        self.assertEqual(answered, sorted([later, none]))
+        for jid, want in ((mine, False), (later, True), (none, True)):
+            self.assertEqual(self.serve.stuck_eligible(self.root, self.job(jid), self.NOW, "reg", self.NOW), want, jid)
 
     def test_for_later_approval_is_never_auto_answered(self):
         """Job 3143: a For later task job's Approve sends messages, so none of its options is ever picked for Trevor."""
