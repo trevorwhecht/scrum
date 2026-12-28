@@ -119,8 +119,8 @@ All are in `serve.py`.
 - `parked_resume_tick`: yes before job 3176, since a resume that came back queued still claimed. Now limited by
   `queued_holds_claims`.
 - `play_queue_tick`, queued launch: `waits` is age-limited and `capped` excluded; `stop` has no age limit.
-- `play_queue_tick`, unqueued click: claims with no room or a queued spawn for one tick, before it moves to the queued
-  path.
+- `play_queue_tick`, unqueued click: with no room it claims again on every tick while the budget stays spent, with no age
+  limit, since nothing writes `queued_launch`. A spawn that queues claims for that tick, then takes the queued path above.
 - `play_queue_tick`, real start: not a held launch.
 - `claim_picked` (two calls): only when `spawn` started. No.
 - `auto_resume_pass` (two calls): yes before job 3176, for a limit-held or limit-hit job refused by a sibling's files
@@ -130,5 +130,6 @@ All are in `serve.py`.
   tick.
 - `auto_play`: only after the refusal check passes, on a paused job. A queued result claims for one tick.
 
-A resume still keeps claims off when it waits for the tick's budget, a machine or usage refusal, another job's solo run
-or the network.
+A resume still keeps claims off when it waits for the tick's budget (which another job's solo run also spends), a machine
+or usage refusal or the network, or when `resume_refusal` says "this job runs alone": the job itself is parallel=no or has
+no readable Likely files, and waits for its busy siblings.

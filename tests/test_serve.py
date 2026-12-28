@@ -13343,6 +13343,20 @@ class ClaimOffRefusedResumeTest(unittest.TestCase):
                 got = self.queued_sweep(lambda: s.play_queue_tick("p", self.root, [job]))
                 self.assertEqual(got[:2], (holds, ["010-queued"] if holds else []))
 
+    def test_unqueued_resume_that_returns_nothing_spends_its_session(self):
+        """resume_job returned None but left no queued_launch: claims stay off and the session is not handed back."""
+        s = self.serve
+        park = {"id": "010-none", "stage": "build", "stalled": True, "reason": s.board.STALL + s.board.COOLDOWN_PARK}
+        held = {"id": "010-none", "stage": "build", "limitResetAt": self.RESET}
+        for name, job in (("auto_resume", park), ("resume_held", held)):
+            with self.subTest(name):
+                self.write(job)
+                got = self.queued_sweep(lambda: s.auto_resume("p", self.root, [job]))
+                self.assertEqual(got, (True, ["010-none"], 1))
+        with self.subTest("parked_resume_tick"), mock.patch.object(s.board, "projects", return_value={"p": self.root.parent}):
+            self.write(park)
+            self.assertEqual(self.queued_sweep(s.parked_resume_tick), ({"p"}, ["010-none"], 1))
+
     def test_queued_resume_guards_keep_claims_off(self):
         """A launch that started holds claims even if the board still shows its old queued_launch; a later job that does
         not hold never clears an earlier job's hold; a job gone from the board holds them."""

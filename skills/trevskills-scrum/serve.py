@@ -1798,8 +1798,9 @@ PARKED_RESUME_REASONS = (board.STALL + board.COOLDOWN_PARK, board.STALL + board.
 
 
 def holds_claims(refusal) -> bool:
-    """True when a resume_refusal keeps claims off: a machine or usage wait, or another job's solo run. A refusal of
-    the job's own (a sibling's files, a simple or ops job) does not, as it would hold them for as long as it stands."""
+    """True when a resume_refusal keeps claims off: a machine or usage wait, or "this job runs alone" (board.slot_conflict:
+    the job is parallel=no or has no readable Likely files, and waits for its siblings). Any other refusal (a sibling's
+    files, a simple or ops job) does not, as it would hold them for as long as it stands."""
     return refusal.startswith(board.MACHINE_WAIT) or getattr(refusal, "blocker", None) == "this job runs alone"
 
 
