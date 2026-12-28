@@ -2180,7 +2180,7 @@ class MdSyncTest(SetupCase):
                          "new.md": b"untracked, not ignored\n"})
         self.write(self.mac / "shared", {"x.md": b"via dir link\n"})
         (art / "linked").symlink_to(self.mac / "shared")  # check-ignore refuses paths beyond a link
-        (here / ".gitignore").write_text("*.png\ndistress/packs/\n")
+        (here / ".gitignore").write_text("*.png\ntrevskills-vectorcraft/distress/packs/\n")
         for args in (["init", "-q"], ["add", "-f", "trevskills-vectorcraft/tracked.png"]):
             shop.REAL_RUN(["git", "-C", str(here), *args], check=True)
         with tarfile.open(fileobj=io.BytesIO(shop._md_tar())) as tar:
