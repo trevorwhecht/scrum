@@ -68,6 +68,7 @@ CACHE_PATTERNS = [{"urlPattern": CLOUDINARY + "*", "requestStage": "Request"}]
 # UB-47 busy check (job 2375): a click's fetch/XHR requests are held HOLD s; by BUSY_WITHIN s after the click the
 # clicked button must show a spinner, be disabled or be aria-busy. PROBE_MAX dialog/form buttons are probed per page.
 HOLD, BUSY_WITHIN, PROBE_MAX = 0.8, 0.15, 8
+INITIATOR_WAIT = 2.0  # s after a click that _checked_click reads on for a held request's requestWillBeSent
 HOLD_KINDS = ("Fetch", "XHR", "Document")  # Document only while probing (_hold(nav=True)): a probe never navigates
 COOKIE_KEYS = ("name", "value", "url", "domain", "path", "secure", "httpOnly", "sameSite", "expires")
 
@@ -672,6 +673,15 @@ def _checked_click(cdp: CDP, selector: str, path: str, width: int, log, probe: b
     while (left := t0 + BUSY_WITHIN - time.monotonic()) > 0:
         if (ev := cdp.event(left)) is not None:
             events.append(ev)
+    seen = {e["params"].get("requestId") for e in events if e.get("method") == "Network.requestWillBeSent"}
+    # A request paused in the window can have its requestWillBeSent still unread (Chrome may send it after the pause, and a
+    # loaded machine delays it): read on, up to INITIATOR_WAIT s, so a poll is never taken for the click's own request.
+    while (left := t0 + INITIATOR_WAIT - time.monotonic()) > 0 and any(
+            p.get("networkId") and p["networkId"] not in seen for p in cdp.held[before:]):
+        if (ev := cdp.event(min(left, 0.05))) is not None:
+            events.append(ev)
+            if ev.get("method") == "Network.requestWillBeSent":
+                seen.add(ev["params"].get("requestId"))
     timers = {e["params"].get("requestId") for e in events
               if e.get("method") == "Network.requestWillBeSent" and _timer_started(e)}
     held = [p for p in cdp.held[before:] if p.get("networkId") not in timers]  # only the click's own requests
