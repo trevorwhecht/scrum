@@ -2026,6 +2026,21 @@ class ShopTickTest(unittest.TestCase):
         got = [j["id"] for j in self.serve.shop_held_pool("mm", root, jobs)]
         self.assertEqual(got, ["043-a"])
 
+    def test_shop_has_held_stops_at_first_held_job(self):
+        """Job 3369: shop_has_held skips paused, setup-pending and shop-excluded jobs ahead of a held one, stops at the
+        first held job (shop_excluded is not asked about the second), and is False with none."""
+        root = self.project("mm", self.runall(
+            {"id": "044-b", "paused": True}, {"id": "045-c", "setup": "pending"},
+            {"id": "046-d", "feature": "Lane: simple\nFix the widget\n"}, {"id": "047-e"}, {"id": "048-f"}))
+        jobs = self.board.read_board(root)["jobs"]
+        asked = []
+        real = self.board.shop_excluded
+        with mock.patch.object(self.board, "shop_excluded", side_effect=lambda r, j, js: asked.append(j["id"]) or real(r, j, js)):
+            self.assertTrue(self.serve.shop_has_held("mm", root, jobs))
+        self.assertEqual(asked, ["046-d", "047-e"])
+        root = self.project("mm", self.runall({"id": "044-b", "paused": True}))
+        self.assertFalse(self.serve.shop_has_held("mm", root, self.board.read_board(root)["jobs"]))
+
     def test_worker_account_list_limits_pick(self):
         (self.owa / "limit_until").write_text(f"{int(time.time()) + 3600}\n")  # pick_account names only main
         self.workers("solo 1 owa\nnewmac 2 main,owa\n")
@@ -4733,6 +4748,41 @@ class ShopTunnelStderrTest(unittest.TestCase):
             board_file.write_text(json.dumps({"jobs": []}))
             now[0] += 3600
             self.assertEqual(down(), [], "pool emptied")
+
+    def test_tunnel_tick_scans_held_work_once_per_project(self):
+        """Job 3369: a tick reads the board once and scans for held work once for the project, with a stale marker (down
+        note active) and with a fresh one."""
+        held = {"id": "050-q", "stage": "spec", "play_queued": True, "updatedAt": "2026-01-01T00:00:00Z", "reason": None,
+                "queued_launch": {"action": "start", "prompt": "/trevskills-scrum start 050-q", "stage": "spec"}}
+        (self.root / "jobs" / "050-q").mkdir()
+        (self.root / "jobs" / "050-q" / "feature.md").write_text("Fix the widget\n")
+        (self.root / "board.json").write_text(json.dumps({"jobs": [held]}))
+        real_read = self.serve.board.read_board
+        for fresh in (False, True):
+            marker = self.base / "shop-tunnel-5434-shopmac.json"
+            marker.unlink(missing_ok=True)
+            if fresh:
+                marker.write_text(json.dumps({"at": time.time()}))
+            with self.subTest(fresh=fresh), \
+                    mock.patch.object(self.serve.board, "read_board", side_effect=real_read) as read, \
+                    mock.patch.object(self.serve, "shop_held_pool", side_effect=self.serve.shop_held_pool) as pool, \
+                    mock.patch.object(self.serve, "shop_has_held", side_effect=self.serve.shop_has_held) as has:
+                self.tick()
+                self.assertEqual(read.call_count, 1)
+                self.assertEqual(pool.call_count + has.call_count, 1)
+
+    def test_tunnel_tick_keeps_tunnels_when_board_read_fails(self):
+        """Job 3369: a project whose board read raises prints `watchdog: billmeez: shop tunnel: ...` and keeps its tunnel."""
+        self.codes = [None]
+        self.stderr_text = [None]
+        self.tick()
+        key = (5434, "shopmac")
+        proc = self.serve.SHOP_TUNNELS[key]
+        (self.root / "board.json").write_text("{not json")
+        out = self.tick()
+        self.assertIn("watchdog: billmeez: shop tunnel: ", out)
+        self.assertIs(self.serve.SHOP_TUNNELS.get(key), proc)
+        self.assertIsNone(proc.poll(), "not stopped")
 
     def test_exit_print_has_last_stderr_line(self):
         self.tick()

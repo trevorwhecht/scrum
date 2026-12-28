@@ -15365,7 +15365,150 @@ class GuardMutantsTest(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     def test_usage_names_the_command(self):
-        self.assertIn("board.py guard-mutants <id>", board.__doc__)
+        usage = board.__doc__[board.__doc__.index("board.py guard-mutants <id>"):board.__doc__.index("board.py simple-tests")]
+        for phrase in ("chained comparison", "bare call", "over 1 MB is not run whole", "(unknown: tests timed out"):
+            self.assertIn(phrase, usage)
+
+    CHAIN = "def rng(x):\n    return 0 <= x < 5\n"
+
+    def test_lists_an_untested_chained_half_and_not_a_tested_one(self):
+        self.change(self.GUARD + "\n\n" + self.CHAIN, self.HEAD + "    def test_b(self):\n"
+                    "        self.assertEqual(mod.ok(1, 0), 0)\n        self.assertEqual(mod.ok(0, 1), 0)\n"
+                    "        self.assertTrue(mod.rng(3))\n        self.assertFalse(mod.rng(7))\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:10 dropped half 1 of a chained comparison"])
+
+    def test_a_chained_comparison_drops_one_half_and_keeps_the_rest(self):
+        src = "def f(a, b, c, d):\n    return a < b < c < d\n"
+        got = board.guard_mutations(src, {2})
+        self.assertEqual([(l, w) for l, w, _ in got], [(2, f"dropped half {n} of a chained comparison") for n in (1, 2, 3)])
+        self.assertEqual([m for _, _, m in got], [
+            "def f(a, b, c, d):\n    return b < c and c < d",
+            "def f(a, b, c, d):\n    return a < b and c < d",
+            "def f(a, b, c, d):\n    return a < b and b < c"])
+        self.assertEqual(board.guard_mutations("def f(a, b):\n    return a < b\n", {2}), [])
+        # added when only the left operand's line is: the right one is reported when added, else the left one
+        self.assertEqual([l for l, _, _ in board.guard_mutations("def f(a, b, c):\n    return (a +\n 1) < b < c\n", {2})], [2])
+
+    def test_lists_an_untested_call_and_not_a_tested_one(self):
+        mod = (self.GUARD + "\n\ndef tick(log):\n    return log.append(1)\n\n\ndef run(log):\n    tick(log)\n"
+               "    log.append(2)\n")
+        self.change(mod, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n"
+                    "        self.assertEqual(mod.ok(0, 1), 0)\n        log = []\n        mod.run(log)\n"
+                    "        self.assertEqual(log[-1], 2)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:14 dropped call `tick`"])
+
+    def test_a_bare_call_is_replaced_by_pass_and_a_used_call_is_not(self):
+        got = board.guard_mutations("async def f(o):\n    if o:\n        o.g(1)\n    await h(2)\n", {3, 4})
+        self.assertEqual([(l, w) for l, w, _ in got], [(3, "dropped call `o.g`"), (4, "dropped call `h`")])
+        self.assertEqual(got[0][2], "async def f(o):\n    if o:\n        pass\n    await h(2)")
+        self.assertEqual(board.guard_mutations("def f():\n    x = g()\n    assert g()\n    return h()\n", {2, 3, 4}), [])
+
+    # a module of cases over the patched size limit: `ok` is named by one case, `load` by none
+    LONG = ("import sys, unittest\nsys.path.insert(0, '.')\nimport mod\nopen(%r, 'a').write('imported\\n')\n\n\n"
+            "class T(unittest.TestCase):\n    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n"
+            "        self.assertEqual(mod.ok(0, 1), 0)\n\n    def test_slow(self):\n"
+            "        open(%r, 'a').write('slow\\n')\n")
+
+    def long_base(self, test, tag="ran"):
+        marker = Path(self.tmp.name) / tag
+        self.git("checkout", "-q", "main")
+        (self.repo / "tests/test_mod.py").write_text(test % (str(marker), str(marker)) if "%r" in test else test)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "tests")
+        self.git("checkout", "-q", "-B", "work")
+        return marker
+
+    def commit_mod(self, mod):
+        (self.repo / "mod.py").write_text(mod)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+
+    def test_a_long_module_runs_only_the_naming_and_changed_cases(self):
+        marker = self.long_base(self.LONG)
+        self.commit_mod(self.GUARD)
+        with mock.patch.object(board, "GUARD_LONG_TEST_BYTES", 10):
+            self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+        self.assertEqual(marker.read_text().count("slow"), 0)
+        self.assertIn("imported", marker.read_text())
+        # at or under the limit the module runs whole, the slow case too
+        marker.unlink()
+        self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+        self.assertIn("slow", marker.read_text())
+
+    def test_a_long_module_with_no_matching_case_lists_the_mutant_and_runs_nothing(self):
+        marker = self.long_base(self.LONG)
+        self.commit_mod("def ok(a, b):\n    return a\n\n\ndef load(x):\n    return x and int(x)\n")
+        with mock.patch.object(board, "GUARD_LONG_TEST_BYTES", 10):
+            missed = board.guard_mutants(self.repo, "main")
+        self.assertEqual(missed, ["mod.py:6 dropped operand 1 of `and`", "mod.py:6 dropped operand 2 of `and`"])
+        self.assertFalse(marker.exists())
+
+    def test_a_module_level_mutant_runs_only_the_changed_cases(self):
+        marker = self.long_base(self.LONG)
+        (self.repo / "tests/test_mod.py").write_text((self.repo / "tests/test_mod.py").read_text() +
+                                                     "\n    def test_new(self):\n        self.assertEqual(mod.LOG, [1])\n")
+        self.commit_mod(self.GUARD + "\n\nLOG = []\nLOG.append(1)\n")
+        with mock.patch.object(board, "GUARD_LONG_TEST_BYTES", 10):
+            self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+        self.assertNotIn("slow", marker.read_text())
+        (self.repo / "tests/test_mod.py").write_text(
+            (self.repo / "tests/test_mod.py").read_text().replace("mod.LOG, [1]", "mod.ok(1, 0), 0"))
+        self.commit_mod(self.GUARD + "\n\nLOG = []\nLOG.append(1)\n")
+        with mock.patch.object(board, "GUARD_LONG_TEST_BYTES", 10):
+            self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:10 dropped call `LOG.append`"])
+
+    def test_an_inherited_case_runs_under_its_subclass(self):
+        test = ("import sys, unittest\nsys.path.insert(0, '.')\nimport mod\n\n\nclass Mix:\n"
+                "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n"
+                "        self.assertEqual(mod.ok(0, 1), 0)\n\n\nclass T(Mix, unittest.TestCase):\n    pass\n")
+        self.long_base(test)
+        self.commit_mod(self.GUARD)
+        with mock.patch.object(board, "GUARD_LONG_TEST_BYTES", 10):
+            self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+        self.assertEqual(board.guard_cases(self.repo, ["tests/test_mod.py"], "ok", {}), ["tests.test_mod.T.test_b"])
+
+    def test_an_unmutated_timeout_has_its_own_message(self):
+        self.long_base("import sys, time, unittest\nsys.path.insert(0, '.')\nimport mod\n\n\n"
+                       "class T(unittest.TestCase):\n    def test_b(self):\n        time.sleep(30)\n")
+        self.commit_mod(self.GUARD)
+        with self.assertRaises(SystemExit) as cm:
+            board.guard_mutants_report(self.repo, "main", timeout=3)
+        self.assertEqual(str(cm.exception), "guard-mutants: the job's related tests timed out after 3 s on the unmutated copy")
+
+    def test_a_mutant_timeout_is_unknown_not_caught(self):
+        self.long_base("import sys, time, unittest\nsys.path.insert(0, '.')\nimport mod\n\n\n"
+                       "class T(unittest.TestCase):\n    def test_b(self):\n        if mod.ok(1, 0) == 1:\n"
+                       "            time.sleep(30)\n        self.assertEqual(mod.ok(0, 1), 0)\n")
+        self.commit_mod(self.GUARD)
+        self.assertEqual(board.guard_mutants(self.repo, "main", timeout=5),
+                         ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 5 s)"])
+
+    # a stand-in for jest: a mutant holding COMPILE prints a TS diagnostic and exits 1, one holding FAILS a failed test
+    TS_JEST = ("#!/usr/bin/env node\nconst fs = require('fs'), path = require('path');\n"
+               "const a = process.argv.slice(2);\n"
+               "if (a.includes('--listTests')) { console.log(path.resolve('mod.test.ts')); process.exit(0); }\n"
+               "const src = fs.readFileSync('mod.ts', 'utf8');\n"
+               "if (src.includes('COMPILE')) { console.log('\\x1b[91merror\\x1b[0m\\x1b[90m TS2322: \\x1b[0mbad'); "
+               "if (src.includes('FAILS')) console.log('Tests:       1 failed, 1 total'); process.exit(1); }\n"
+               "if (src.includes('FAILS')) { console.log('Tests:       1 failed, 1 total'); process.exit(1); }\n")
+
+    def test_a_ts_compile_error_is_not_caught_and_a_failed_test_is(self):
+        jest = self.repo / "node_modules/.bin/jest"
+        jest.parent.mkdir(parents=True)
+        jest.write_text(self.TS_JEST)
+        jest.chmod(0o755)
+        (self.repo / "mod.ts").write_text("export const a = 1;\n")
+        (self.repo / "mod.test.ts").write_text("test\n")
+        self.git("add", "-A", "-f")
+        self.git("commit", "-q", "-m", "ts")
+        self.git("checkout", "-q", "-B", "work")
+        (self.repo / "mod.ts").write_text("export const a = 1;\nexport const b = 2;\n")
+        self.git("add", "-A", "-f")
+        self.git("commit", "-q", "-m", "change")
+        muts = [("mod.ts", 2, "dropped A", "COMPILE\n"), ("mod.ts", 2, "dropped B", "FAILS\n"),
+                ("mod.ts", 2, "dropped C", "COMPILE FAILS\n"), ("mod.ts", 2, "dropped D", "fine\n")]
+        with mock.patch.object(board, "ts_mutations", return_value=muts):
+            self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.ts:2 dropped A", "mod.ts:2 dropped D"])
 
 
 class GuardMutantsTsTest(unittest.TestCase):
@@ -26660,3 +26803,81 @@ class LightOnlyReadyTest(unittest.TestCase):
         self.assertEqual(self.stages()["001-par"], parked, "a light pass that claims nothing leaves the parent's reason")
         self.assertEqual(self.stages()["002-code"][0], "waiting")
         self.assertEqual(self.stages()["001-par"][0], "running", "a light pass that claims nothing leaves the parent running")
+
+
+class DbUnrunTest(unittest.TestCase):
+    """Job 3445: `board.py db-unrun <id>` flags a passed check.md whose database suites never ran."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        (self.root / "jobs" / "001-a").mkdir(parents=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "001-a", "stage": "check", "lane": "standard"}]}))
+        self.job = self.root / "jobs" / "001-a"
+
+    def put(self, text, rnd=None):
+        d = self.job / f"round-{rnd}" if rnd is not None else self.job
+        d.mkdir(exist_ok=True)
+        (d / "check.md").write_text(text)
+        return d / "check.md"
+
+    def run_cmd(self):
+        r = run_board("--dir", str(self.root), "db-unrun", "001-a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_db_unrun_flags_passed_check_with_environment_line(self):
+        f = self.put("CHECK: PASS\nTest: 3 passed, Test: environment for orderStepMoves.test.ts\nLint: ok\n", 2)
+        got = self.run_cmd()
+        self.assertEqual(got["unrun"], "Test: 3 passed, Test: environment for orderStepMoves.test.ts")
+        self.assertEqual(got["file"], str(f))
+        for word in ("db-up", "local database down", "Test:", "check.md"):
+            self.assertIn(word, got["do"])
+        # a line starting `Test: environment, `
+        self.put("CHECK: PASS\nTest: environment, crossShopLeak.test.ts\n", 2)
+        self.assertEqual(self.run_cmd()["unrun"], "Test: environment, crossShopLeak.test.ts")
+        # mid-line
+        self.put("CHECK: PASS\nTest: 40 passed; Test: environment for leak.test.ts\n", 3)
+        self.assertIn("leak.test.ts", self.run_cmd()["unrun"])
+        # newest round is 10 (numeric, not round-9), long line cut at 200
+        long = "x" * 250 + " Can't reach database server"
+        self.put("CHECK: PASS\n  " + long + "\n", 10)
+        self.put("CHECK: PASS\nclean\n", 9)
+        self.assertEqual(self.run_cmd()["unrun"], "x" * 200)
+
+    def test_db_unrun_reports_every_flagged_line(self):
+        self.put("CHECK: PASS\nTest: environment, a.test.ts\nok\n```\nCan't reach database server\n```\nCan't reach database server for b.test.ts\n", 1)
+        got = self.run_cmd()
+        self.assertEqual(got["unrun"], "Test: environment, a.test.ts\nCan't reach database server for b.test.ts")
+        self.assertIn("every `unrun` line", got["do"])
+
+    def test_db_unrun_fallback_and_reused_copy(self):
+        self.put("CHECK: PASS\nTest: environment, a.test.ts\n")
+        got = self.run_cmd()
+        self.assertEqual(got["file"], str(self.job / "check.md"))
+        self.put("CHECK: PASS\nCheck: reused from round 1\nTest: environment, a.test.ts\n", 2)
+        self.assertEqual(self.run_cmd()["unrun"], "Test: environment, a.test.ts")
+
+    def test_db_unrun_passes_clean_check(self):
+        self.assertEqual(self.run_cmd(), {"unrun": None})  # missing check.md
+        self.put("CHECK: PASS\nTest: 5 passed\n", 1)
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+        self.put("CHECK: FAIL\nTest: environment, a.test.ts\nCan't reach database server\n", 1)
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+        self.put("CHECK: PASS\nTest: environment, a.test.ts\n", 1)
+        self.put("CHECK: PASS\nTest: ok\n", 2)  # older round has it, newest does not
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+        self.put("CHECK: PASS\n```\nCan't reach database server\nTest: environment\n```\nok\n", 2)
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+        self.put("CHECK: PASS\nTest: environmental, flaky\n", 2)
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+
+    def test_db_unrun_flags_apostrophe_variants(self):
+        for line in ("Cant reach database server", "Can’t reach database server", "Can't reach database server"):
+            self.put(f"CHECK: PASS\n{line} at 127.0.0.1:5434\n", 1)
+            self.assertEqual(self.run_cmd()["unrun"], f"{line} at 127.0.0.1:5434")
+
+    def test_db_unrun_unknown_job_fails(self):
+        r = run_board("--dir", str(self.root), "db-unrun", "999-nope")
+        self.assertNotEqual(r.returncode, 0)

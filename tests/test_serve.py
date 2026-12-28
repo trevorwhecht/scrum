@@ -19021,7 +19021,9 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
     """Job 2215: when sweep_parents runs past SLOW_STEP_S it logs its slowest timed call as a Watchdog `slow step` with
     step=sweep_parents, the call and the project. A fake monotonic clock advances by each mocked call's cost."""
 
-    def sweep_slow(self, **secs):
+    def sweep_slow(self, extra=(), claim=False, caller_alive=None, **secs):
+        """One pass on the fake clock. `extra`: (object, attribute, name, return value) to mock too, each costing
+        secs[name] (0.1 default); `caller_alive` is the caller's own alive (its call costs secs["caller"])."""
         self.now = [1000.0]
 
         def costs(name, ret):
@@ -19029,14 +19031,79 @@ class SweepParentsSlowStepTest(SweepParentsHeldTest):
                 self.now[0] += secs.get(name, 0.1)
                 return ret
             return mock.Mock(side_effect=call)
-        with mock.patch.object(self.serve, "respawn_orphans", costs("respawn_orphans", False)), \
-                mock.patch.object(self.serve, "start_ready", costs("start_ready", None)), \
-                mock.patch.object(self.serve, "note_held", costs("note_held", None)), \
-                mock.patch.object(self.board, "session_alive_fn", costs("alive", lambda j: True)), \
-                mock.patch.object(self.board, "log_process") as log, \
-                mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: self.now[0]):
-            getattr(self.serve.sweep_parents, "__wrapped__", self.serve.sweep_parents)("p", self.root, self.jobs, claim=False)
+        alive = None
+        if caller_alive is not None:
+            alive = lambda: costs("caller", caller_alive)()
+        with contextlib.ExitStack() as stack:
+            for obj, attr, name, ret in extra:
+                stack.enter_context(mock.patch.object(obj, attr, costs(name, ret)))
+            stack.enter_context(mock.patch.object(self.serve, "respawn_orphans", costs("respawn_orphans", False)))
+            stack.enter_context(mock.patch.object(self.serve, "start_ready", costs("start_ready", None)))
+            stack.enter_context(mock.patch.object(self.serve, "note_held", costs("note_held", None)))
+            stack.enter_context(mock.patch.object(self.board, "session_alive_fn", costs("alive", lambda j: True)))
+            log = stack.enter_context(mock.patch.object(self.board, "log_process"))
+            stack.enter_context(mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: self.now[0]))
+            getattr(self.serve.sweep_parents, "__wrapped__", self.serve.sweep_parents)(
+                "p", self.root, self.jobs, alive=alive, claim=claim)
         return [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+
+    def slow_call(self, extra, name, claim=False, **kw):
+        """The `call` of the one slow step line when the mocked call `name` costs 40 s."""
+        slow = self.sweep_slow(extra, claim, **{name: 40.0}, **kw)
+        self.assertEqual(len(slow), 1)
+        return slow[0].kwargs["call"]
+
+    def test_note_held_resolves_root_once(self):
+        """Job 3369: note_held with 3 job ids resolves root once for itself and note_hold; no ids records no hold."""
+        resolved, real = [], self.serve.Path
+
+        class CountingPath:
+            def __init__(self, *a):
+                self.path = real(*a)
+
+            def resolve(self):
+                resolved.append(self.path)
+                return self.path.resolve()
+        key = real(self.root).resolve()
+        with mock.patch.object(self.serve, "queue_held_write") as queued, \
+                mock.patch.dict(self.serve.PULSE_HOLDS, clear=True), \
+                mock.patch.dict(self.serve.CLAIM_HOLD_TEXT, clear=True), \
+                mock.patch.dict(self.serve.HELD_STAMPS, clear=True), \
+                mock.patch.object(self.serve, "Path", CountingPath):
+            self.serve.note_held(self.root, "swap", ["002-kid", "003-kid", "004-kid"], "swap: full")
+            self.assertEqual(len(resolved), 1)
+            self.assertEqual(queued.call_count, 3)
+            self.assertEqual(list(self.serve.PULSE_HOLDS), [key])
+            self.assertEqual(self.serve.CLAIM_HOLD_TEXT[key][0], "swap: full")
+            self.serve.PULSE_HOLDS.clear()
+            self.serve.note_held(self.root, "swap", [], "swap: full")
+            self.assertEqual(self.serve.PULSE_HOLDS, {})
+
+    def test_slow_chain_lock_live_names_itself(self):
+        """Job 3369: a slow board.chain_lock_live read in _sweep_parents is `chain_lock_live`, not untimed."""
+        self.assertEqual(self.slow_call([(self.board, "chain_lock_live", "chain_lock_live", False)], "chain_lock_live"),
+                         "chain_lock_live")
+
+    def test_slow_untimed_sweep_calls_name_themselves(self):
+        """Job 3369: a slow finished_bigboy, cmd_set, running or alive check in _sweep_parents names itself, and a
+        caller's own alive is timed as alive_check."""
+        self.jobs[0]["reason"] = None
+        (self.root / "board.json").write_text(json.dumps({"jobs": self.jobs}))
+        idle = (self.board, "idle", "idle", True)
+        parked = (self.serve, "parked_parent", "parked_parent", [])
+        with self.subTest("finished_bigboy"):
+            self.assertEqual(self.slow_call([idle, parked, (self.serve, "finished_bigboy", "finished_bigboy", False)],
+                                            "finished_bigboy"), "finished_bigboy")
+        with self.subTest("cmd_set"):
+            for k in self.jobs[1:]:
+                k["stage"] = "done"
+            self.assertEqual(self.slow_call([idle, (self.board, "cmd_set", "cmd_set", None)], "cmd_set"), "cmd_set")
+            self.jobs[1]["stage"] = "waiting"
+        with self.subTest("running"):
+            self.assertEqual(self.slow_call([idle, parked, (self.serve, "running", "running", False)], "running"), "running")
+        with self.subTest("alive_check on the caller's alive"):
+            self.assertEqual(self.slow_call([idle, parked], "caller", caller_alive=lambda j: True), "alive_check")
+
 
     def test_slow_alive_scan_names_itself(self):
         self.jobs[0]["reason"] = None

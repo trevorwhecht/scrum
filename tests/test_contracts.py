@@ -3471,6 +3471,17 @@ class Cross:
         self.assertIn("Build check could not run: local database down", step2)
         self.assertIn("board.py db-up --env <file>", (SKILL_DIR / "board.py").read_text())
 
+    def test_check_gate_runs_db_unrun(self):  # job 3445
+        check = self.lane("newjob").split("## Check gate")[1]
+        step5 = check[check.index("5. If it says PASS"):]
+        step5 = step5[:step5.index("\n", 1)]
+        self.assertLess(step5.index("B db-unrun $ID"), step5.index("Visual diff"))
+        self.assertIn("non-null `do`", step5)
+        simple = self.lane("simple")
+        step4 = simple[simple.index("4. **Route.**"):simple.index("\n5. ")]
+        self.assertLess(step4.index("B db-unrun $ID"), step4.index("B route-check $ID`. A non-null"))
+        self.assertIn("non-null `do`", step4)
+
     def test_check_gate_syncs_main_on_round_one(self):
         check = self.lane("newjob").split("## Check gate")[1]
         step1 = check[:check.index("2. **Runtime files**")]

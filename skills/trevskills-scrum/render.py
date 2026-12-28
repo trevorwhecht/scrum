@@ -52,6 +52,9 @@ MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 WIDTHS = ((430, True), (1920, False))
 HEIGHT = {430: 739, 1920: 960}  # CSS px viewport height per width
 SCALE = {430: 2, 1920: 1}  # deviceScaleFactor per width; a CSS px rect times this is the screenshot's pixels
+START_WAIT = 20  # seconds for a launched Chrome to list its DevTools page
+CONNECT_WAIT = 10  # seconds to connect the CDP websocket
+CALL_WAIT = 30  # seconds for a CDP call that passes no timeout
 LOAD_CAP = 60  # seconds per page load
 BUDGET = 240  # seconds for the whole run, counted after main()'s hold (HOLD_CAP): both fit the 600 s Bash timeout
 #              of lanes/review.md's and lanes/uisweep.md's render steps
@@ -126,7 +129,7 @@ def decode_frame(buf: bytes):
 class WebSocket:
     def __init__(self, url: str):
         u = urlparse(url)
-        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=10)
+        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=CONNECT_WAIT)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall((f"GET {u.path or '/'} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\n"
                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
@@ -242,7 +245,8 @@ class CDP:
             self.reply("Fetch.continueRequest", {"requestId": p["requestId"]})
         return True
 
-    def call(self, method: str, params: dict | None = None, timeout: float = 30):
+    def call(self, method: str, params: dict | None = None, timeout: float | None = None):
+        timeout = CALL_WAIT if timeout is None else timeout
         self.n += 1
         self.ws.send(json.dumps({"id": self.n, "method": method, "params": params or {}}))
         deadline = time.monotonic() + timeout
@@ -275,7 +279,7 @@ def _free_port() -> int:
 
 
 def _start_chrome(chrome: str, tmp: str):
-    """(process, page websocket URL); raises OSError when Chrome does not come up within 20 s."""
+    """(process, page websocket URL); raises OSError when Chrome does not come up within START_WAIT s."""
     port = _free_port()
     # Without MacAppCodeSignClone off, every Chrome.app launch leaves a com.google.Chrome.code_sign_clone folder.
     proc = subprocess.Popen([chrome, "--headless=new", f"--remote-debugging-port={port}",
@@ -284,7 +288,7 @@ def _start_chrome(chrome: str, tmp: str):
                              "--disable-gpu", "--hide-scrollbars", "--disable-extensions", "--mute-audio",
                              "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True)
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + START_WAIT
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             return proc, None
@@ -746,7 +750,7 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
             manifest["error"] = f"Chrome failed to start: {e.strerror or e}"
             return manifest
         if not ws_url:
-            manifest["error"] = "Chrome failed to start: no DevTools page within 20 s"
+            manifest["error"] = f"Chrome failed to start: no DevTools page within {START_WAIT} s"
             return manifest
         try:
             ws = WebSocket(ws_url)
