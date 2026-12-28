@@ -10444,6 +10444,13 @@ class QuickJobTest(unittest.TestCase):
         self.assertEqual(rb.call_count, 0)
         self.assertEqual(board.main_only_reason(self.root, "040-j"), "it is marked Runs on: main", "no list: reads it as before")
 
+    def test_main_only_reason_never_calls_shop_excluded(self):
+        """Job 3395: shop_never alone gives the answer; shop_excluded's second pass and gate file reads are skipped."""
+        self.write_board(self.job("041-j", urgent=True), "Look it up\nLane: task")
+        with mock.patch.object(board, "shop_excluded", side_effect=AssertionError("second pass")) as ex:
+            self.assertEqual(board.main_only_reason(self.root, "041-j"), "task jobs run only here")
+        self.assertEqual(ex.call_count, 0)
+
     def test_main_only_reason(self):
         """Job 3106: why only this Mac can run a job, by shop dispatch's own checks and with no model call."""
         base = self.root.parent.parent
@@ -10473,7 +10480,7 @@ class QuickJobTest(unittest.TestCase):
                 self.assertEqual(board.main_only_reason(self.root, "020-s"),
                                  "it needs Xcode, which the shop Mac cannot run")
             with self.subTest("a task job shop dispatch lets through"), \
-                    mock.patch.object(board, "shop_excluded", return_value=False):
+                    mock.patch.object(board, "shop_task", return_value=True):
                 self.write_board(self.job("021-t", "task", urgent=True), "Look it up\nLane: task")
                 self.assertIsNone(board.main_only_reason(self.root, "021-t"))
             with self.subTest("a simple job held here only for now"):
