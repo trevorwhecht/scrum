@@ -49,7 +49,7 @@
   board.py unblock-log <id>        read jobs/<id>/unblock-<unblocks>.md, log its verdict line to questions.log, print
                                    {"verdict","blocker","kind","n"} (verdict INVALID when missing or unreadable)
   board.py stuck-start <id>        serve.py stuck_tick: on a needs-human job under 2 unblocks and never unblocked for
-                                   `stuck`, count a `stuck` unblock, set `stuck` (dashboard Stuck: Claude clears column),
+                                   `stuck`, count a `stuck` unblock, set `stuck` (needs-human column, marked Stuck),
                                    print {"unblock": true, "n": N}; else escalate as stuck-escalate and print
                                    {"unblock": false} (not needs-human: no write; edit lane: refused)
   board.py stuck-escalate <id>     the stuck pass failed (lanes/unblock.md Stuck stops): keep the job needs-human with
@@ -512,7 +512,7 @@ def locked_board(root):
                 job.pop("options", None)
                 job.pop("recommend", None)
                 job.pop("stopTitle", None)
-                job.pop("stuck", None)  # job 2761: the Stuck column holds only a parked job
+                job.pop("stuck", None)  # job 2761: only a parked job is marked Stuck
                 job.pop("stuckFiled", None)
         tmp = path.with_name("board.json.tmp")
         tmp.write_text(json.dumps(board, indent=2) + "\n")
@@ -13783,8 +13783,8 @@ def _stuck_refusal(job, job_id, cmd):
 
 def cmd_stuck_start(root, job_id, expect=None):
     """`stuck-start <id>` (job 2761, serve.py stuck_tick): start one `stuck` unblock on a needs-human job. While its
-    unblocks are under UNBLOCK_MAX and `stuck` is not in its unblockKinds, count the unblock, set `stuck` (the dashboard's
-    Stuck: Claude clears column), log it to questions.log and return {"unblock": True, "n": N}; the job stays parked,
+    unblocks are under UNBLOCK_MAX and `stuck` is not in its unblockKinds, count the unblock, set `stuck` (the job stays
+    in the dashboard's needs-human column, marked Stuck), log it to questions.log and return {"unblock": True, "n": N}; the job stays parked,
     question and all. Already unblocked for `stuck`, or at UNBLOCK_MAX: cmd_stuck_escalate at once and {"unblock": False}.
     A job not at needs-human, or (given `expect`) whose updatedAt changed since the caller read it, gets {"unblock": False}
     and no write. An edit-lane job is refused (SystemExit)."""
@@ -13856,7 +13856,7 @@ def cmd_answer(root, job_id, key, note=None, auto=False, by=None):
             entry["auto"] = True
         if by:
             entry["by"] = by
-        job.pop("stuck", None)  # job 2761: an answered stop leaves the Stuck column
+        job.pop("stuck", None)  # job 2761: an answered stop drops the Stuck mark
         job.pop("stuckFiled", None)
         questions_log(root, entry)
     return option

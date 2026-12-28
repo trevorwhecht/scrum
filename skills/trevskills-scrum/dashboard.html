@@ -577,7 +577,7 @@ const WATCHED = ["spec", "build", "check", "review", "approve", "merging", "depl
 const isStalled = job => !job.paused && (job.stalled ? WATCHED.includes(job.stage) : job.stage === "needs-human" && (job.reason || "").startsWith("stalled in "));
 // serve.py limit_held(): held in its stage until the usage limit resets.
 const limitHeld = job => !!job.limitResetAt && WATCHED.includes(job.stage) && !job.paused;
-// A stalled job whose Resume the machine guard queued (serve.py play_queued): nothing left for Trevor to do.
+// A stalled or needs-human job whose launch is queued (serve.py play_queued): it starts without another click.
 const playQueued = job => (job.stage === "needs-human" || !!job.stalled) && !!job.play_queued;
 // board.py stuck-start/stuck-escalate (job 2761): a needs-human stop Claude's stuck pass owns, never Trevor's.
 const isStuck = job => job.stage === "needs-human" && !!job.stuck;
