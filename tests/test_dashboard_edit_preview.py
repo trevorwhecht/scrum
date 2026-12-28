@@ -1,6 +1,6 @@
 """Job 1398: an edit job waiting on Trevor's VIDEO_REVIEW shows its clip and pictures (serve.py `preview`) in the stop
-box above the option buttons, and the box and its board card are green (`approve`), not red. A job with no preview
-keeps the stop box it had; every other stop title stays red."""
+box above the option buttons, and the box is green (`approve`), not red. Every needs-human board card is green (job 3406). A job with no preview
+keeps the stop box it had; every other stop title's box stays red."""
 import json, re, unittest
 
 from test_dashboard_play_queued import DASHBOARD, run
@@ -47,8 +47,7 @@ class EditPreview(unittest.TestCase):
         self.assertTrue(stop.startswith('<div class="stop approve" role="status"'), stop)
         self.assertTrue(blocked.startswith('<div class="stop" role="status"'), blocked)
         self.assertRegex(card, r'^<button class="card human approve"')
-        self.assertRegex(blocked_card, r'^<button class="card human"')
-        self.assertNotIn("approve", re.match(r'<button class="([^"]*)"', blocked_card).group(1))
+        self.assertRegex(blocked_card, r'^<button class="card human approve"')
         self.assertNotIn("approve", re.match(r'<button class="([^"]*)"', built_card).group(1))
 
     def test_css_draws_approve_green(self):

@@ -1,5 +1,5 @@
 """Job 2761: a needs-human job with `stuck` (serve.py stuck_tick's pass, or its failure) waits on Claude, not on Trevor:
-it sits in its own "Stuck: Claude clears" column, is never counted in Waiting on you (needs-human) nor in a parent's
+it stays in the needs-human column (job 3406), marked Stuck, is never counted in a parent's
 "Waiting on you in:", and its stop box offers no answer buttons. SPEC_QUESTION and EDIT_APPROVE stops stay put."""
 import json, re, unittest
 
@@ -20,28 +20,26 @@ def heading(html, col):
     return (m[1], int(m[2])) if m else None
 
 
-class StuckColumn(unittest.TestCase):
+class StuckCard(unittest.TestCase):
     def test_col_of(self):
         (cols,) = run(f"out([colOf({json.dumps(STUCK)}), colOf({json.dumps(SPEC)}), colOf({json.dumps(EDIT)})]);")
-        self.assertEqual(cols, ["stuck", "needs-human", "needs-human"])
+        self.assertEqual(cols, ["needs-human", "needs-human", "needs-human"])
 
-    def test_board_shows_stuck_apart_from_waiting_on_you(self):
+    def test_board_keeps_stuck_with_the_needs_human_jobs(self):
         html, labels, pick = run(f"""
             jobs = [{json.dumps(STUCK)}, {json.dumps(SPEC)}]; render();
             out(els.board.innerHTML); out(els.colPick.dataset.list.split("\\n")); out(els.colPick.value);""")
-        self.assertEqual(column_of(html, "p/301-s"), "stuck")
+        self.assertEqual(column_of(html, "p/301-s"), "needs-human")
         self.assertEqual(column_of(html, "p/302-q"), "needs-human")
-        self.assertEqual(heading(html, "stuck"), ("Stuck: Claude clears", 1))
-        self.assertEqual(heading(html, "needs-human"), ("needs-human", 1))
-        self.assertIn("Stuck: Claude clears (1)", labels)
-        self.assertIn("needs-human (1)", labels)
+        self.assertIsNone(heading(html, "stuck"))
+        self.assertEqual(heading(html, "needs-human"), ("needs-human", 2))
+        self.assertIn("needs-human (2)", labels)
         self.assertEqual(pick, "needs-human")
-        self.assertNotIn('class="col human pick" data-col="stuck"', html)
 
-    def test_phone_pick_never_lands_on_needs_human_for_a_stuck_job(self):
+    def test_phone_pick_lands_on_needs_human_for_a_stuck_job(self):
         html, pick = run(f"""jobs = [{json.dumps(STUCK)}]; render(); out(els.board.innerHTML); out(els.colPick.value);""")
-        self.assertEqual(heading(html, "needs-human"), ("needs-human", 0))
-        self.assertEqual(pick, "stuck")
+        self.assertEqual(heading(html, "needs-human"), ("needs-human", 1))
+        self.assertEqual(pick, "needs-human")
 
     def test_not_needs_you_and_no_answer_buttons(self):
         needs, note, card_html, box, status = run(f"""
@@ -49,7 +47,7 @@ class StuckColumn(unittest.TestCase):
             out([needsYou(s), needsYou(q)]); out(waitingNote(jobs[0], "meta")); out(card(s)); out(stopBox(s)); out(statusLine(s));""")
         self.assertEqual(needs, [False, True])
         self.assertEqual(note, '<span class="meta">Waiting on you in: 302-q</span>')
-        self.assertNotIn('class="card human', card_html)
+        self.assertIn('class="card human approve"', card_html)
         self.assertIn("DATABASE CHANGE", card_html)
         self.assertNotIn("data-answer", box)
         self.assertIn("Stuck: Claude clears", box)
