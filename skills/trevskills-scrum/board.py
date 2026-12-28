@@ -72,6 +72,7 @@
                                    nothing; exit 1 naming a job with no draft_id or words unlike its draft file, 75 when
                                    there are none yet, else 0
   board.py answer <id> <a|b|c>     log the pick on the job's open question to questions.log, print that option as JSON
+  board.py pick-note <id>          print {"note": ...}: the typed note on the job's latest pick line in questions.log, else null (job 3258)
   board.py followup <id> "<fix>"   a Prod check stop's follow-up answer: add "<fix> (from <id>)" to the backlog (once),
                                    then set the job stage=done
   board.py project-note "<line>"   append a spec's Project note line to project.md's "- Notes:" line (backup in
@@ -8295,8 +8296,9 @@ def shop_limit_path() -> Path:
 
 
 def mac_limit_path() -> Path:
-    """mac-limit.json beside projects.json (SCRUM_MAC_LIMIT overrides it): this Mac's session and heavy job limits
-    (job 3138), kept by serve.py's mac_limit_tick through shoplimit.update_mac; session_limit and heavy_limit read it."""
+    """mac-limit.json beside projects.json (SCRUM_MAC_LIMIT overrides it): this Mac's heavy job limit
+    (job 3138), which heavy_limit reads, and the most sessions seen at once (job 3398), kept by serve.py's mac_limit_tick
+    through shoplimit.update_mac."""
     return Path(os.environ.get("SCRUM_MAC_LIMIT") or registry_path().parent / "mac-limit.json")
 
 
@@ -8626,7 +8628,7 @@ def main_only_reason(root, job_id: str, jobs: list | None = None) -> str | None:
     feature = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
     if shop_project_excluded(root, shop=True, tunnel=True):
         return "the shop Mac does not take this project"
-    if shop_excluded(root, job, jobs) and (why := shop_never(root, job, feature)):
+    if why := shop_never(root, job, feature):  # job 3395: shop_excluded is True whenever this gives a reason
         return why
     tag = stored_runs_on(root, job)
     if tag in (None, "main") and edit_kind(feature):
@@ -10737,6 +10739,8 @@ SESSION_RAMP_SECS = 120  # ram_room: a session younger than this has not grown i
 #                          the room; two projects claiming within that minute both burst (the 2026-10-24 pile-up)
 MAX_YOUNG_SESSIONS = 2  # ram_room: at most this many sessions younger than SESSION_RAMP_SECS at once, so starts ramp 2 per
 #                         2 min and the CPU gates see each pair's load first (2026-11-04: 10 started on wake, load 70 on 8 cores)
+START_GAP_SECS = 60  # job 3398: serve.spawn starts no automatic launch while a session is younger than this, so the 1-minute
+#                      CPU load reading has the last start in it before the next one is judged
 FREE_RAM_RE = re.compile(r"System-wide memory free percentage: (\d+(?:\.\d+)?)%")  # memory_pressure; serve.py: the shop Mac
 
 
@@ -10747,7 +10751,8 @@ _READINGS = threading.local()  # machine_readings(): .cache is a dict on a threa
 def machine_readings():
     """While open on this thread, free_ram_pct, swap_used_pct, vm_pressure_level, session_ages and session_rss_pct keep
     their first value (a None too), so a pass that checks several held launches runs memory_pressure, sysctl and ps once
-    (job 2309). spawn drops the values when it starts a session, so a start later in the pass is still counted (job 624).
+    (job 2309). spawn drops the values when it starts a session, so a start later in the pass is still counted (job 624);
+    reread_sessions drops session_ages alone.
     Nested blocks share the outer one's values."""
     outer = getattr(_READINGS, "cache", None)
     if outer is None:
@@ -10757,6 +10762,12 @@ def machine_readings():
     finally:
         if outer is None:
             _READINGS.cache = None
+
+
+def reread_sessions():
+    """Drop this thread's kept session_ages, so its next read runs ps again (job 3398): serve.spawn calls it once it
+    holds LAUNCH_LOCK, since another thread may have started a session after the pass read them."""
+    (getattr(_READINGS, "cache", None) or {}).pop("session_ages", None)
 
 
 def _once_per_readings(fn):
@@ -11176,15 +11187,16 @@ def idle_hold_release(held) -> bool:
     return True
 
 
-def machine_ok(path, manual=False, claim=False, own_load=False, cool=True, pace_light=False):
+def machine_ok(path, manual=False, claim=False, own_load=False, cool=True, pace_light=False, ceiling=True):
     """None when the machine has room for new work, else why not: cool-down (only for an automatic start of new or
     not-yet-started work, claim=True, and skipped for Trevor's manual clicks and with cool=False, the cloud runner's
     claim: serve.offload_tick), then free RAM, then the kernel memory
     pressure level (vm_pressure_reason: 4 and 3 refuse, 2 past its limits), then swap, then free
     disk, then CPU busy, then CPU load (the 5-minute load average over the cores; both CPU checks also skipped for
     manual clicks; CPU load also skipped with own_load, a resume whose own idle session is already in it: resume_gate),
-    then the session ceiling (session_limit(): this Mac's adaptive limit, MAX_SESSIONS at most; job 3138). pace_light
-    (behind-pace light work, pace_light(), job 3173) skips the CPU busy and CPU load checks only.
+    then the session ceiling (session_limit(): the fixed MAX_SESSIONS backstop; job 3398). pace_light
+    (behind-pace light work, pace_light(), job 3173) skips the CPU busy and CPU load checks only, and ceiling=False (a
+    customer_waiting job, job 3398) the session ceiling only.
     Gates new claims, resumes and auto-continue starts only; a running job's heavy steps wait on heavy_hold instead.
     An unknown reading passes."""
     if claim and not manual and cool and cooling_down():
@@ -11208,9 +11220,8 @@ def machine_ok(path, manual=False, claim=False, own_load=False, cool=True, pace_
     load = None if manual or own_load or pace_light else cpu_load_pct()
     if load is not None and load > MAX_CPU_LOAD_PCT:
         return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
-    live, ceiling = live_sessions(), session_limit()
-    if live >= ceiling:
-        return f"{live} sessions running (ceiling {ceiling})"
+    if ceiling and (live := live_sessions()) >= session_limit():
+        return f"{live} sessions running (ceiling {session_limit()})"
     return None
 
 
@@ -11232,11 +11243,11 @@ def heavy_hold(warn_ok=False, cpu=True) -> str | None:
     return None
 
 
-def hand_hold(root, now_task=False) -> str | None:
+def hand_hold(root, now_task=False, ceiling=True) -> str | None:
     """Why Trevor's hand start (Run now, Start now, a chat hand-off) of a not-yet-started job waits: heavy_hold, else
     machine_ok(root, manual=True) (memory, swap, disk; no CPU checks), else None (job 1312). With now_task (see now_task),
-    heavy_hold skips its CPU load check too."""
-    return heavy_hold(cpu=not now_task) or machine_ok(root, manual=True)
+    heavy_hold skips its CPU load check too; ceiling=False (a customer_waiting job, job 3398) skips the session ceiling."""
+    return heavy_hold(cpu=not now_task) or machine_ok(root, manual=True, ceiling=ceiling)
 
 
 LIGHT_LANES = ("fast", "simple", "task")  # light_job: lanes that run no E2E, so ram_room sizes them at LIGHT_SESSION_RAM_PCT
@@ -11428,7 +11439,7 @@ SHOP_HEAVY_PER_WORKER = 1  # the fewest heavy jobs one shop worker runs at once:
 
 
 def mac_limits() -> dict:
-    """{"sessions": state, "heavy": state} from mac_limit_path() (shoplimit.next_limit states; job 3138); {} when the
+    """{"heavy": state, "sessions": {"peak_running", "at"}} from mac_limit_path() (shoplimit.update_mac; job 3138); {} when the
     file is missing, unreadable or not a JSON object, and a record that is not an object is left out. Under unittest
     it reads only with SCRUM_REGISTRY or SCRUM_MAC_LIMIT set, so no test reads the real file (as serve.shop_limits)."""
     if "unittest" in sys.modules and not (os.environ.get("SCRUM_REGISTRY") or os.environ.get("SCRUM_MAC_LIMIT")):
@@ -11447,10 +11458,9 @@ def _mac_limit(name):
 
 
 def session_limit() -> int:
-    """How many headless sessions this Mac runs at once (job 3138): the stored session limit clamped to WARN_SESSIONS
-    .. MAX_SESSIONS, or MAX_SESSIONS with none. A limit under the live count refuses new starts only."""
-    v = _mac_limit("sessions")
-    return MAX_SESSIONS if v is None else max(WARN_SESSIONS, min(v, MAX_SESSIONS))
+    """How many headless sessions this Mac runs at once: MAX_SESSIONS, a fixed crash backstop (job 3398: a stored limit
+    that stepped with load dropped to 3 and never climbed back). Each start is judged on the live readings instead."""
+    return MAX_SESSIONS
 
 
 def heavy_limit() -> int:
@@ -11593,17 +11603,28 @@ def ram_room_reason(light=False):
             f"min={MIN_FREE_RAM_PCT}%,young={young}/{MAX_YOUNG_SESSIONS},sessions={len(ages)}/{session_limit()})")
 
 
-def ram_room(floor=1, light=False, ceiling=True):
+def ram_hold_head(light=False, ceiling=True) -> str:
+    """The queue-gates.txt token for a launch ram_room(floor=0, light, ceiling) refused, naming the real hold (job 3398):
+    session_cap(<live>/<limit>) at the session ceiling (never with ceiling=False), start_gap when only the young-session
+    limit refuses, else ram_room_reason (RAM, memory pressure or swap)."""
+    live, limit = live_sessions(), session_limit()
+    if ceiling and live >= limit:
+        return f"session_cap({live}/{limit})"
+    return "start_gap" if ram_room(floor=0, light=light, ceiling=False, young_cap=False) >= 1 else ram_room_reason(light)
+
+
+def ram_room(floor=1, light=False, ceiling=True, young_cap=True):
     """How many new sessions one claim batch may start once machine_ok passed: the free RAM above MIN_FREE_RAM_PCT
     split into shares of the measured session_rss_pct (SESSION_RAM_PCT when unknown, never below MIN_SESSION_RAM_PCT),
     minus one share per session younger than SESSION_RAMP_SECS (its RAM is spoken
-    for but not used yet), never past session_limit() (job 3138) in all nor MAX_YOUNG_SESSIONS young ones, at least `floor`. An unknown reading allows 1, so a batch never
+    for but not used yet), never past session_limit() in all nor MAX_YOUNG_SESSIONS young ones, at least `floor`. An unknown reading allows 1, so a batch never
     bursts blind, and so does swap past MAX_SWAP_PCT / 2 while free RAM is low or swap is growing (swap_pressing); stale swap at healthy free RAM uses the RAM math.
     A kernel memory pressure level (vm_pressure_level) of 2 or more also allows 1.
     floor=0 (serve.py's launch gate) returns the raw room, 0 or less when full, and in the swap, pressure or unknown case 1 only
     while no session is younger than SESSION_RAMP_SECS. light (serve.py, light_job): the free RAM left after the young
     sessions' standard shares, split into ram_share(light=True) shares; the swap, unknown and ceiling cases are the same.
-    ceiling=False (serve.py shop_task_held, job 3167) leaves session_limit() out, so only RAM and young sessions count."""
+    ceiling=False (serve.py shop_task_held, job 3167, and a customer_waiting job, job 3398) leaves session_limit() out, so
+    only RAM and young sessions count; young_cap=False (ram_hold_head) leaves MAX_YOUNG_SESSIONS out."""
     ram = free_ram_pct()
     swap = swap_used_pct()
     if ram is None or (vm_pressure_level() or 0) >= 2 or swap_pressing(ram, swap, MAX_SWAP_PCT / 2):
@@ -11616,7 +11637,7 @@ def ram_room(floor=1, light=False, ceiling=True):
     else:
         fit = int((ram - MIN_FREE_RAM_PCT) // share) - young
     young_room = MAX_YOUNG_SESSIONS - young if light else (MAX_YOUNG_SESSIONS - young) // 2  # a heavy start counts as 2 young
-    room = min(fit, session_limit() - len(ages), young_room) if ceiling else min(fit, young_room)
+    room = min([fit, *([session_limit() - len(ages)] if ceiling else []), *([young_room] if young_cap else [])])
     return max(floor, room) if floor else room
 
 
@@ -12751,6 +12772,44 @@ def _owned_dev_drift(root, job_id):
         return None
 
 
+NO_VECTOR_RES = (re.compile(r"\b(?:no|without|missing)\s+(?:\S+\s+)?vector", re.I),
+                 re.compile(r"\bvector(?:\s+(?:art|files?|logo))*\s+(?:is missing|are missing|does not exist|do not exist)", re.I),
+                 re.compile(r"\b(?:cropped|raster)\b.{0,30}?(?:png|\bart\b)", re.I | re.S))
+NO_VECTOR_SAID_RE = re.compile(r"^Customer has no vector:[ \t]*\S", re.M)
+NO_VECTOR_SENT_RE = re.compile(r"^SENT .*vector", re.M | re.I)
+
+
+def _no_vector_ask(root, job, question, parsed):
+    """(question, options, recommend) replacing a task-lane job's ask about missing vector art (job 3258): the quote is
+    saved with the art pending and the customer is asked for the vector, or the job is removed; never the cropped or raster
+    PNG. None when the ask is not about missing vector art, is a send approval (an option labelled "Send these words"), is
+    not a task job, or feature.md, rework.md, report.md or stop.md holds a `Customer has no vector: <words>` line. When
+    report.md already has a `SENT ... vector` line the customer was asked, so option a closes the job instead of drafting again."""
+    if job_lane(root, job) != "task" or any(o["label"] == "Send these words" for o in parsed):
+        return None
+    if not any(r.search(t) for r in NO_VECTOR_RES for t in [question, *(f'{o["label"]} {o["command"]}' for o in parsed)]):
+        return None
+    folder = Path(root) / "jobs" / job["id"]
+    texts = {}
+    for name in ("feature.md", "rework.md", "report.md", "stop.md"):
+        try:
+            texts[name] = (folder / name).read_text(errors="replace")
+        except OSError:
+            texts[name] = ""
+    if any(NO_VECTOR_SAID_RE.search(t) for t in texts.values()):
+        return None
+    jid = job["id"]
+    if NO_VECTOR_SENT_RE.search(texts["report.md"]):
+        question = "blocked: no vector art yet, and the customer was already asked for it. Keep the art pending and close, or remove the job?"
+        first = {"key": "a", "label": "Keep art pending and close", "command": f'rework {jid} "The customer was already asked for the vector art. Save the quote with the art pending if it is not saved, send nothing, and mark the job done."'}
+        why = "the customer was already asked, so the quote is kept with the art pending and nothing is sent"
+    else:
+        question = "blocked: no vector art for this quote. Save it with the art pending and draft a note asking the customer for the vector, or remove the job?"
+        first = {"key": "a", "label": "Save quote, ask for vector", "command": f'rework {jid} "Save the quote with the art left pending, with no cropped or raster art. Make a Message Helper draft asking the customer for the vector art files and stop for Trevor\'s send approval with the full draft. Send nothing."'}
+        why = "the quote is saved with the art pending and the customer is asked for the vector; nothing is sent without your approval"
+    return question, [first, {"key": "b", "label": "Remove this job", "command": f"abort {jid} --cascade"}], {"key": "a", "why": why}
+
+
 def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title):
     """Park the job at needs-human with a closed question: options are 2-3 "label=command" strings, keyed a, b, c in
     order. recommend is an optional (key, why) naming the option the agent advises. Returns the stored option dicts.
@@ -12798,6 +12857,9 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             if not any(t[0] for t in tries) and not serve.preview_files(r, after):
                 raise SystemExit("EDIT_APPROVE needs something to open: " + "; ".join(t[2] for t in tries)
                                  + "; and preview.md lists no valid picture. Write view.md or preview.md first, then ask again")
+        if swap := _no_vector_ask(root, job, question, parsed):  # job 3258: ask the customer for the vector, never build with the PNG
+            question, parsed, recommend = swap
+            kind = None  # no unblocker session for it
         send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too
         # job 2063: unless the question itself says the failure is on main or not from load
@@ -14703,19 +14765,37 @@ def cmd_home_options(root, job_id):
     own = _for_trevor(root, job_id)
     with locked_board(root) as board:
         job = live(board, job_id)
-        if job["stage"] != "needs-human" or (job.get("options") and not (own and job.get("homeFallback"))):
+        pick = any(str(job.get(k) or "").startswith("PICK:") for k in ("reason", "question"))  # job 3258: Answer carries Trevor's note
+        if job["stage"] != "needs-human" or (job.get("options") and not ((own or pick) and job.get("homeFallback"))):
             return False
-        if own:
+        if pick:
+            opts = [{"key": "a", "label": "Answer", "command": f"resume {job_id}"},
+                    {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
+        if pick:
+            job.pop("homeFallback", None)
+        elif own:
             opts = [{"key": k, "label": ln.partition("=")[0].strip(), "command": ln.partition("=")[2].strip()} for k, ln in zip("abc", own)]
             job.pop("homeFallback", None)
         else:
             opts = [{"key": "a", "label": "Try again", "command": f"resume {job_id}"},
                     {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
             job["homeFallback"] = 1
-        keep = job.get("stopTitle") if job.get("stopTitle") in STOP_TITLES else "REVIEW_ESCALATED"
+        keep = "PICK" if pick else job.get("stopTitle") if job.get("stopTitle") in STOP_TITLES else "REVIEW_ESCALATED"
         job.update(question=job.get("question") or job.get("reason") or "", options=opts, stopTitle=keep,
-                   recommend={"key": "a", "why": "the first choice is the one the session itself advised" if own else "running it again is the cheapest fix"})
+                   recommend={"key": "a", "why": "the answer you type is read when the job resumes" if pick else "the first choice is the one the session itself advised" if own else "running it again is the cheapest fix"})
         return True
+
+
+def cmd_pick_note(root, job_id) -> str | None:
+    """The typed note on the job's latest `pick` line in questions.log, or None when that line has none or the job has no
+    pick line. Another job's lines, and an older note under a newer noteless pick, are never read (job 3258)."""
+    job_id = check_id(job_id)
+    latest = None
+    for q in _json_lines(Path(root) / "questions.log"):
+        if q.get("job") == job_id and "pick" in q:
+            latest = q
+    note = latest.get("note") if latest else None
+    return note if isinstance(note, str) and note.strip() else None
 
 
 def _guard_options(root, job_id, reason):
@@ -15479,6 +15559,8 @@ def resume_gate(root, job: dict, manual=False, memo: dict | None = None) -> str 
     if why and why.startswith("CPU load") and stalled(job) and (
             LIVE_IDLE in str(job.get("reason") or "") and session_alive_fn()(job) or approved_stall(root, job)):
         why = gate(own_load=True)
+    if why and "sessions running" in why and job.get("customer_waiting"):
+        return None  # job 3398: machine_ok's last check, so every other guard passed; the ceiling never holds customer work
     return why
 
 
@@ -16914,6 +16996,7 @@ def main(argv=None):
     sub.add_parser("watchdog")
     sub.add_parser("cloud-sync")
     sub.add_parser("home-options").add_argument("id")
+    sub.add_parser("pick-note").add_argument("id")
     cl = sub.add_parser("chain-lock")
     cl.add_argument("id")
     cl.add_argument("holder")
@@ -17167,6 +17250,8 @@ def main(argv=None):
         return 1 if out["error"] else 0
     elif a.cmd == "home-options":
         print(json.dumps({"written": cmd_home_options(a.dir, a.id)}))
+    elif a.cmd == "pick-note":
+        print(json.dumps({"note": cmd_pick_note(a.dir, a.id)}))
     elif a.cmd == "chain-lock":
         print(json.dumps(cmd_chain_lock(a.dir, a.id, a.holder, a.wait)))
     elif a.cmd == "chain-unlock":
@@ -17315,6 +17400,31 @@ def _spec_model_score(root: Path, job_id: str) -> float:
     return 1.0
 
 
+def fable_night(now) -> bool:
+    """True from 22:00 to 07:00 local: the only hours a job marked `Fable overnight` gets Fable."""
+    return not 7 <= time.localtime(now).tm_hour < 22
+
+
+def fable_held(now) -> bool:
+    """True while the account's fable-hold file (beside its usage.json, one UTC ISO time) names a time after now."""
+    try:
+        until = free_reset_epoch(usage_path().with_name("fable-hold").read_text())
+    except (OSError, ValueError):
+        return False
+    return until is not None and now < until
+
+
+def fable_marked_overnight(root: Path, job_id: str) -> bool:
+    """True when feature.md's header block carries the marker `Complex: yes — ... Fable overnight` (a BigBoy child's
+    ticket line too); prose that only names the two, with no dash after yes, is no marker."""
+    try:
+        text = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    head = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+    return bool(re.search(r"Complex:\s*yes\s*[—–-][^\n]*\bFable overnight\b", head, re.I))
+
+
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     """fable-ok: FABLE_AGENT or "none" for a new planner, spec-writer or builder spawn (the builder on any lane, only
     within FABLE_BUILDER_RESET_H of a known 7-day reset). Only a job on the board is eligible: for
@@ -17322,7 +17432,8 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     header says `Complex: yes` (spec.md is the file it is about to rewrite), and only when the board lane is missing, empty
     or standard and jev.log's spec-model score is not under 0.5 (fully specified). An eligible call gets Fable
     only while fable_state is ok, and appends a tab-separated line to jobs/<id>/fable.log (skipped when that dir is
-    missing); an ineligible one writes nothing."""
+    missing); an ineligible one writes nothing. A live fable_held, or a fable_marked_overnight job outside fable_night,
+    answers none and logs `held` or `day` as its state."""
     if role not in ("planner", "spec-writer", "builder"):
         raise SystemExit(f"fable-ok: role must be planner, spec-writer or builder, not {role!r}")
     check_id(job_id)
@@ -17353,6 +17464,10 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
             left = 0
         if not 0 < left <= FABLE_BUILDER_RESET_H * 3600:
             return "none"
+    if fable_held(now):
+        state = "held"
+    elif fable_marked_overnight(root, job_id) and not fable_night(now):
+        state = "day"
     model = FABLE_AGENT if state == "ok" else "none"
     job = Path(root) / "jobs" / job_id
     if job.is_dir():
@@ -17716,7 +17831,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     MESSAGE_UNUSED_TOOLS). A message job runs on message_account's account whatever `account` says, past every reserve
     and hard_stop; HardStop only when every account is used up. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
-    reason (with `now_task`, serve.spawn's now task, no CPU load reason): queue_start queues it (job 3172: the heavy cap
+    reason (with `now_task`, serve.spawn's now task, no CPU load reason; for a customer_waiting job no session ceiling, job
+    3398): queue_start queues it (job 3172: the heavy cap
     never holds a spec start, heavy_cap_reason gives None at stage spec; it holds the build, see heavy_park),
     note_queue_gate names it (hot_mac, job 1780) and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
     root = Path(root)  # a chat hand-off passes a str
@@ -17754,7 +17870,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         note_queue_gate(root, job_id, "disk", reason=why)
         raise HeldStart(why)
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") and not printing \
-            and (why := hand_hold(root, now_task=now_task or pace_light)) and queue_start(root, job_id, prompt):
+            and (why := hand_hold(root, now_task=now_task or pace_light, ceiling=not job.get("customer_waiting"))) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
         then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else
                 "the shop Mac takes it when a worker has room, else it starts here once this Mac's guard clears")

@@ -439,6 +439,94 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((self.root / "board.json").read_text(), before)
 
     # --- ask / answer ---
+    # --- job 3258: a Lilguy ask about missing vector art asks the customer for it ---
+    VQ1 = "blocked: no vector art for Callie's quote, only the cropped PNG from her email. Build it with the cropped PNG art?"
+    VQ1_OPTS = ["Build with the PNG=rework {id} \"Build the quote with the cropped PNG art\"", "Remove this job=abort {id} --requeue"]
+    VQ2 = ("blocked: which size should the quote use? Callie was already emailed for vectors Dec 22, no reply. "
+           "Its art is vector from her mockup PDF, so the size is the only open point.")
+    VQ_SAVE = ('rework {id} "Save the quote with the art left pending, with no cropped or raster art. Make a Message Helper draft asking '
+               "the customer for the vector art files and stop for Trevor's send approval with the full draft. Send nothing.\"")
+    VQ_Q = "blocked: no vector art for this quote. Save it with the art pending and draft a note asking the customer for the vector, or remove the job?"
+
+    def task_job(self, lane="task"):
+        job_id = board.cmd_new(self.root, "Lilguy quote")
+        board.cmd_set(self.root, job_id, [f"lane={lane}"])
+        return job_id
+
+    def vask(self, job_id, question, opts, **kw):
+        out = board.cmd_ask(self.root, job_id, question, [o.format(id=job_id) for o in opts], title="BUILDER_BLOCKED", **kw)
+        return out, next(j for j in self.jobs() if j["id"] == job_id)
+
+    def test_ask_no_vector_replaces_options(self):
+        job_id = self.task_job()
+        out, job = self.vask(job_id, self.VQ1, self.VQ1_OPTS, kind="check-fail", recommend=("a", "the PNG is all we have"))
+        want = [{"key": "a", "label": "Save quote, ask for vector", "command": self.VQ_SAVE.format(id=job_id)},
+                {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
+        self.assertEqual(out, want)
+        self.assertEqual((job["stage"], job["question"], job["options"], job["recommend"]["key"], job["stopTitle"]),
+                         ("needs-human", self.VQ_Q, want, "a", "BUILDER_BLOCKED"))
+        self.assertNotIn("unblocks", job)  # --kind never started an unblocker
+
+    def test_ask_no_vector_leaves_other_asks(self):
+        opts2 = ["Use size M=rework {id} \"Use size M\"", "Remove this job=abort {id} --cascade"]
+        job_id = self.task_job()
+        _, job = self.vask(job_id, self.VQ2, opts2)
+        self.assertEqual((job["question"], [o["label"] for o in job["options"]]), (self.VQ2, ["Use size M", "Remove this job"]))
+        other = self.task_job("fast")  # not a task job
+        _, job = self.vask(other, self.VQ1, self.VQ1_OPTS)
+        self.assertEqual((job["question"], job["options"][0]["label"]), (self.VQ1, "Build with the PNG"))
+        send = self.task_job()  # a send approval quoting a draft that says "no vector"
+        board.cmd_set(self.root, send, ["stage=build"])
+        draft = "Send this to Callie? Draft: Hi Callie, we have no vector for the logo yet, can you send one?"
+        out, job = self.vask(send, draft, ["Send these words=resume {id}", "Remove this job=abort {id} --cascade"])
+        self.assertEqual((job["question"], out[0]["label"]), (draft, "Send these words"))
+        for text in ("Which cropped PNG do you want?", "the vector logo is missing", "without a vector file", "vector art is missing"):
+            again = self.task_job()
+            self.assertEqual(self.vask(again, text, opts2)[1]["options"][0]["label"], "Save quote, ask for vector", text)
+        for text in ("no reply yet from the printer", "cropping the art to fit", "a raster is not what the printer wants for this large job art"):
+            again = self.task_job()
+            self.assertEqual(self.vask(again, text, opts2)[1]["question"], text)
+
+    def test_ask_no_vector_png_only_when_customer_said(self):
+        for name, text, kept in (("stop.md", "Customer has no vector: she only has a PNG\n", True),
+                                 ("feature.md", "Quote it.\nCustomer has no vector:  \n", False),
+                                 ("report.md", "The customer has no vector: no vector exists\n", False),
+                                 ("rework.md", "## 2026-12-01\nCustomer has no vector: logo is a photo\n", True)):
+            job_id = self.task_job()
+            self.write(f"{job_id}/{name}", text)
+            _, job = self.vask(job_id, self.VQ1, self.VQ1_OPTS)
+            self.assertEqual(job["question"] == self.VQ1, kept, name)
+
+    def test_ask_no_vector_already_asked(self):
+        job_id = self.task_job()
+        self.write(f"{job_id}/report.md", "Quote saved.\nSENT to Callie: please send the vector files\n")
+        out, job = self.vask(job_id, self.VQ1, self.VQ1_OPTS)
+        self.assertEqual(job["question"], "blocked: no vector art yet, and the customer was already asked for it. Keep the art pending and close, or remove the job?")
+        self.assertEqual(out[0], {"key": "a", "label": "Keep art pending and close", "command":
+                                  f'rework {job_id} "The customer was already asked for the vector art. Save the quote with the art pending if it is not saved, send nothing, and mark the job done."'})
+        self.assertEqual((len(out), out[1]["command"], job["recommend"]["key"]), (2, f"abort {job_id} --cascade", "a"))
+        other = self.task_job()  # a SENT line that is not about the vector leaves the draft option
+        self.write(f"{other}/report.md", "SENT to Callie: the quote total\n")
+        self.assertEqual(self.vask(other, self.VQ1, self.VQ1_OPTS)[0][0]["label"], "Save quote, ask for vector")
+
+    def test_pick_note_latest_only(self):
+        job_id, other = "101-a", "102-b"
+        self.root.mkdir(parents=True, exist_ok=True)
+        log = self.root / "questions.log"
+        self.assertEqual(board.cmd_pick_note(self.root, job_id), None)
+        lines = [{"job": job_id, "pick": "Answer", "note": "first"}, {"job": other, "pick": "Answer", "note": "other"}]
+        log.write_text("".join(json.dumps(l) + "\n" for l in lines))
+        self.assertEqual(board.cmd_pick_note(self.root, job_id), "first")
+        with open(log, "a") as f:
+            f.write(json.dumps({"job": job_id, "pick": "Answer"}) + "\n" + json.dumps({"job": other, "pick": "Answer", "note": "later"}) + "\n")
+        self.assertIsNone(board.cmd_pick_note(self.root, job_id))
+        with open(log, "a") as f:
+            f.write(json.dumps({"job": job_id, "pick": "Answer", "note": "newest"}) + "\n" + json.dumps({"job": job_id, "kind": "ask", "question": "PICK: x"}) + "\n")
+        self.assertEqual(board.cmd_pick_note(self.root, job_id), "newest")
+        out = run_board("--dir", str(self.root), "pick-note", job_id)
+        self.assertEqual(json.loads(out.stdout), {"note": "newest"})
+        self.assertEqual(json.loads(run_board("--dir", str(self.root), "pick-note", "103-c").stdout), {"note": None})
+
     def test_guard_ask_logged_auto(self):
         job_id = board.cmd_new(self.root, "x")
         opts = [f"Carry on=resume {job_id}", f"Remove=abort {job_id}"]
@@ -1991,7 +2079,7 @@ class BoardTest(unittest.TestCase):
         board.cmd_set(self.root, fast1, ["lane=fast"])
         self.write(f"{fast2}/spec.md", "# x\nLane: fast\n## Likely files\n- `src/c.py`: why\n")
         rooms = lambda std_room, light_room: mock.patch.object(
-            board, "ram_room", side_effect=lambda floor=1, light=False: light_room if light else std_room)
+            board, "ram_room", side_effect=lambda floor=1, light=False, **_: light_room if light else std_room)
         with rooms(0, 0):
             out = board.cmd_ready(self.root, parent)
         self.assertEqual((out["ready"], out["held"]), ([], "ram_room"))
@@ -2461,13 +2549,13 @@ class BoardTest(unittest.TestCase):
         p = self.root / "jobs" / job_id / "queue-gates.txt"
         return p.read_text().split() if p.exists() else []
 
-    @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
+    @mock.patch.object(board, "ram_room", lambda floor=1, light=False, **_: 5)
     def test_ready_fast_kids_share_board_py_when_functions_differ(self):
         parent, h, c1, c2 = self.board_py_kids(["cmd_hook"], ["slot_conflict"], ["likely_funcs", "cmd_next"])
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1, c2])
         self.assertEqual(self.gates_of(c2), [])
 
-    @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
+    @mock.patch.object(board, "ram_room", lambda floor=1, light=False, **_: 5)
     def test_ready_holds_board_py_kids_on_common_or_unnamed_functions(self):
         # c2 is held once both h and c1 count toward the 2-holder limit: each shares a function with c2 or names none
         for name, sets in (("one name common to all", (["cmd_hook", "cmd_ready"], ["slot_conflict", "cmd_ready"], ["cmd_ready"])),
@@ -2481,7 +2569,7 @@ class BoardTest(unittest.TestCase):
                 self.assertIn(f"overlap:{h}:{self.BOARD_PY}", self.gates_of(c2))
                 self.assertEqual(self.overlap_of(c2)["text"], f"sibling {h} shares {self.BOARD_PY}; sibling {c1} shares {self.BOARD_PY}")
 
-    @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
+    @mock.patch.object(board, "ram_room", lambda floor=1, light=False, **_: 5)
     def test_ready_non_fast_kid_ignores_functions(self):
         parent, h, c1, c2 = self.board_py_kids(["cmd_hook"], ["slot_conflict"], ["cmd_next"], lane="standard")
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
@@ -2797,7 +2885,7 @@ class BoardTest(unittest.TestCase):
         bp = "skills/trevskills-scrum/board.py"
         self.assertEqual(board.shared_files({bp, "scrum/a.md"}, {bp}), {bp})
 
-    @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
+    @mock.patch.object(board, "ram_room", lambda floor=1, light=False, **_: 5)
     def test_cmd_ready_project_shared_files(self):
         parent = self.plan(self.ticket(1), self.ticket(2), self.ticket(3),
                            self.ticket(4, deps="T1, T2, T3", exposure="yes"))
@@ -10444,6 +10532,13 @@ class QuickJobTest(unittest.TestCase):
         self.assertEqual(rb.call_count, 0)
         self.assertEqual(board.main_only_reason(self.root, "040-j"), "it is marked Runs on: main", "no list: reads it as before")
 
+    def test_main_only_reason_never_calls_shop_excluded(self):
+        """Job 3395: shop_never alone gives the answer; shop_excluded's second pass and gate file reads are skipped."""
+        self.write_board(self.job("041-j", urgent=True), "Look it up\nLane: task")
+        with mock.patch.object(board, "shop_excluded", side_effect=AssertionError("second pass")) as ex:
+            self.assertEqual(board.main_only_reason(self.root, "041-j"), "task jobs run only here")
+        self.assertEqual(ex.call_count, 0)
+
     def test_main_only_reason(self):
         """Job 3106: why only this Mac can run a job, by shop dispatch's own checks and with no model call."""
         base = self.root.parent.parent
@@ -10473,7 +10568,7 @@ class QuickJobTest(unittest.TestCase):
                 self.assertEqual(board.main_only_reason(self.root, "020-s"),
                                  "it needs Xcode, which the shop Mac cannot run")
             with self.subTest("a task job shop dispatch lets through"), \
-                    mock.patch.object(board, "shop_excluded", return_value=False):
+                    mock.patch.object(board, "shop_task", return_value=True):
                 self.write_board(self.job("021-t", "task", urgent=True), "Look it up\nLane: task")
                 self.assertIsNone(board.main_only_reason(self.root, "021-t"))
             with self.subTest("a simple job held here only for now"):
@@ -12267,6 +12362,39 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual([o["command"] for o in job["options"]], [f"approve {self.job}", f"abort {self.job}"])
         self.assertNotIn("homeFallback", job)
         self.assertFalse(board.cmd_home_options(self.root, self.job))
+
+    def test_home_options_pick(self):
+        folder = self.root / "jobs" / self.job
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "stop.md").write_text(f"## For Trevor\nApprove it anyway=approve {self.job}\n")
+        with board.locked_board(self.root) as b:
+            j = board.live(b, self.job)
+            j.update(stage="needs-human", reason="PICK: 1) red 2) blue", question="PICK: 1) red 2) blue", stopTitle="REVIEW_ESCALATED")
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        job = self.get()
+        want = [{"key": "a", "label": "Answer", "command": f"resume {self.job}"},
+                {"key": "b", "label": "Remove this job", "command": f"abort {self.job} --cascade"}]
+        self.assertEqual((job["options"], job["stopTitle"], job["recommend"]["key"]), (want, "PICK", "a"))
+        self.assertNotIn("homeFallback", job)
+        self.assertFalse(board.cmd_home_options(self.root, self.job))
+        with board.locked_board(self.root) as b:  # a card already on Try again
+            j = board.live(b, self.job)
+            j.update(homeFallback=1, stopTitle="REVIEW_ESCALATED", options=[{"key": "a", "label": "Try again", "command": f"resume {self.job}"}])
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        job = self.get()
+        self.assertEqual((job["options"], job["stopTitle"]), (want, "PICK"))
+        self.assertNotIn("homeFallback", job)
+        before = (self.root / "board.json").read_text()
+        self.assertFalse(board.cmd_home_options(self.root, self.job))
+        self.assertEqual((self.root / "board.json").read_text(), before)
+
+    def test_cloud_sync_homed_pick_keeps_answer_option(self):
+        self.needs_human([{"user": self.TREV, "body": "PICK: 1) red 2) blue" + self.MARK}], None)
+        job = self.get()
+        self.assertEqual([(o["label"], o["command"]) for o in job["options"]],
+                         [("Answer", f"resume {self.job}"), ("Remove this job", f"abort {self.job} --cascade")])
+        self.assertEqual(job["stopTitle"], "PICK")
+        self.assertNotIn("homeFallback", job)
 
     def test_cloud_sync_guard_ask_titles(self):
         for reason, title in (("Unpushed commits in repo: its main copy has commits not on GitHub.", "MERGE_BLOCKED"),
@@ -20601,14 +20729,14 @@ class ReadyUsageTest(unittest.TestCase):
     def test_ready_claims_nothing_without_ram_room(self):
         """ram_room(floor=0) == 0 with machine_ok passing: nothing claimed, no claimed-at.txt, parent left as it was."""
         before = self.parent_job()
-        with mock.patch.object(board, "ram_room", side_effect=lambda floor=1, light=False: 0 if floor == 0 else 1):
+        with mock.patch.object(board, "ram_room", side_effect=lambda floor=1, light=False, **_: 0 if floor == 0 else 1):
             self.assertEqual(board.cmd_ready(self.root, self.parent)["ready"], [])
         jobs = {j["id"]: j for j in json.loads((self.root / "board.json").read_text())["jobs"]}
         self.assertEqual({jobs[k]["stage"] for k in self.kids}, {"waiting"})
         self.assertFalse(any((self.root / "jobs" / k / "claimed-at.txt").exists() for k in self.kids))
         self.assertEqual((jobs[self.parent]["stage"], jobs[self.parent].get("reason")),
                          (before["stage"], before.get("reason")))
-        with mock.patch.object(board, "ram_room", side_effect=lambda floor=1, light=False: 1):
+        with mock.patch.object(board, "ram_room", side_effect=lambda floor=1, light=False, **_: 1):
             self.assertEqual(board.cmd_ready(self.root, self.parent)["ready"], self.kids[:1], "room back: one claim")
 
 
@@ -20892,6 +21020,53 @@ class FableTest(unittest.TestCase):
             data["written_at"] -= 17 * 3600
             self.usage_file.write_text(json.dumps(data))
             self.assertEqual(self.cli("001-std", "planner").stdout.strip(), want, (five, seven))
+
+    def test_fable_night_hours(self):
+        for hour, want in ((22, True), (23, True), (0, True), (6, True), (7, False), (15, False), (21, False)):
+            at = time.mktime((2026, 12, 27, hour, 30, 0, 0, 0, -1))
+            self.assertEqual(board.fable_night(at), want, hour)
+
+    def test_fable_overnight_job_gets_no_fable_by_day(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        marked = "Complex: yes \u2014 Trevor 2026-12-22: Fable overnight. Keep screens.\n"
+        folder = self.root / "jobs" / "001-std"
+        for text in (f"# Item\n{marked}", f"# Item\nTicket T1 of BigBoy 9: {marked}Complex: yes\n"):
+            (folder / "feature.md").write_text(text)
+            with mock.patch.object(board, "fable_night", return_value=False):
+                self.assertEqual(board.cmd_fable_ok(self.root, "001-std", "planner"), "none", text)
+                self.assertEqual(board.cmd_fable_ok(self.root, "002-empty", "planner"), "fable", "unmarked job")
+            with mock.patch.object(board, "fable_night", return_value=True):
+                self.assertEqual(board.cmd_fable_ok(self.root, "001-std", "planner"), "fable", text)
+        self.assertIn("\topus\t5h 10%\t7d 10%\tday\n", (folder / "fable.log").read_text())
+
+    def test_fable_overnight_words_outside_the_marker_do_not_count(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        prose = "Fable only does a Complex: yes job, and the jobs marked Fable overnight only run overnight.\nComplex: yes\n"
+        below = "Complex: yes\n\n## Notes\nComplex: yes \u2014 Trevor 2026-12-22: Fable overnight.\n"
+        for text in (prose, below):
+            with self.subTest(text), mock.patch.object(board, "fable_night", return_value=False):
+                (self.root / "jobs" / "001-std" / "feature.md").write_text(text)
+                self.assertEqual(board.cmd_fable_ok(self.root, "001-std", "planner"), "fable")
+
+    def test_fable_hold_time_with_no_zone_is_utc(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        past = datetime.fromtimestamp(time.time() - 1800, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        self.usage_file.with_name("fable-hold").write_text(past + "\n")
+        with mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):  # the child process takes TZ at start
+            self.assertEqual(self.cli("001-std", "planner").stdout.strip(), "fable")
+
+    def test_fable_hold_file_stops_fable_until_its_time(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        hold = self.usage_file.with_name("fable-hold")
+        for text, want in (("2999-01-01T00:00:00Z", "none"), ("2999-01-01T00:00:00", "none"),
+                           ("2000-01-01T00:00:00Z", "fable"), ("junk", "fable")):
+            hold.write_text(text + "\n")
+            self.assertEqual(self.cli("001-std", "planner").stdout.strip(), want, text)
+        self.assertIn("\theld\n", (self.root / "jobs" / "001-std" / "fable.log").read_text())
 
     def test_fable_ok_logs_decision(self):
         self.setup_jobs()
@@ -23637,7 +23812,8 @@ class HeavyCapReadyTest(HeavyCapBase):
 
 
 class MacLimitsTest(HeavyCapBase):
-    """Job 3138: this Mac's adaptive session and heavy job limits (mac-limit.json, written by serve.py mac_limit_tick)."""
+    """Job 3138: this Mac's adaptive heavy job limit (mac-limit.json, written by serve.py mac_limit_tick). Job 3398: the
+    session limit is the fixed MAX_SESSIONS."""
 
     def setUp(self):
         super().setUp()
@@ -23659,7 +23835,7 @@ class MacLimitsTest(HeavyCapBase):
             with self.subTest(text=text):
                 self.path.write_text(text)
                 self.assertEqual((board.session_limit(), board.heavy_limit()), (14, 2))
-        for stored, want in (((6, 3), (6, 3)), ((1, 9), (3, 4)), ((99, 1), (14, 1)), ((3, 4), (3, 4))):
+        for stored, want in (((6, 3), (14, 3)), ((1, 9), (14, 4)), ((99, 1), (14, 1)), ((3, 4), (14, 4))):
             with self.subTest(stored=stored):
                 self.store(*stored)
                 self.assertEqual((board.session_limit(), board.heavy_limit()), want)
@@ -23674,17 +23850,40 @@ class MacLimitsTest(HeavyCapBase):
                 self.assertEqual((board.mac_limits(), board.session_limit(), board.heavy_limit()), ({}, 14, 2),
                                  "under unittest with no SCRUM_REGISTRY no file is read")
 
+    def test_session_limit_ignores_stored_record(self):
+        """Job 3398: 8 live sessions, none young, 60% free RAM, load 150%, no swap or pressure: a stored session limit of
+        3 holds nothing. Each live guard still refuses in the same state, and so does the fixed ceiling at 14."""
+        self.store(3, 2)
+        self.assertEqual(board.session_limit(), 14)
+        ps = Path(self.tmp.name) / "ps8.txt"
+        ps.write_text("   02:01 claude -p /trevskills-scrum start 1-a\n" * 8)
+        self.live.side_effect = lambda: len(board.session_ages())
+        env = {"SCRUM_PS": str(ps), "SCRUM_FREE_RAM": "60", "SCRUM_CPU_LOAD_PCT": "150", "SCRUM_CPU_BUSY_PCT": "50",
+               "SCRUM_SWAP_PCT": "0", "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500",
+               "SCRUM_SWAP_LOG": str(Path(self.tmp.name) / "swap.json"), "SCRUM_IDLE_HOLD": str(Path(self.tmp.name) / "idle.json")}
+        with mock.patch.dict(os.environ, env):
+            self.assertIsNone(board.machine_ok(self.root))
+            self.assertIsNone(board.machine_ok(self.root, claim=True, cool=False))
+            self.assertGreaterEqual(board.ram_room(floor=0, light=True), 1)
+            for name, value, why in (("SCRUM_FREE_RAM", "19", "free RAM 19% (< 20%)"), ("SCRUM_CPU_LOAD_PCT", "301", "CPU load 301%"),
+                                     ("SCRUM_VM_PRESSURE", "4", "memory pressure critical"), ("SCRUM_FREE_DISK_GB", "9", "free disk 9.0 GB (< 10 GB)")):
+                with self.subTest(name), mock.patch.dict(os.environ, {name: value}):
+                    self.assertIn(why, board.machine_ok(self.root) or "")
+            with self.subTest("swap pressing"), mock.patch.dict(os.environ, SCRUM_SWAP_PCT="26", SCRUM_FREE_RAM="30"):
+                self.assertEqual(board.machine_ok(self.root), "swap used 26.0% of RAM (> 25%)")
+            ps.write_text("   02:01 claude -p /trevskills-scrum start 1-a\n" * 14)
+            self.assertEqual(board.machine_ok(self.root), "14 sessions running (ceiling 14)")
+            self.assertIsNone(board.machine_ok(self.root, ceiling=False), "customer work passes the ceiling only")
+            with mock.patch.dict(os.environ, SCRUM_FREE_RAM="19"):
+                self.assertEqual(board.machine_ok(self.root, ceiling=False), "free RAM 19% (< 20%)")
+
     def test_gates_use_adaptive_limits(self):
         self.store(5, 3)
-        self.live.return_value = 5
-        self.assertEqual(board.machine_ok(self.root), "5 sessions running (ceiling 5)")
-        self.live.return_value = 4
-        self.assertIsNone(board.machine_ok(self.root))
-        with mock.patch.object(board, "session_ages", return_value=[10 ** 6] * 4), \
+        with mock.patch.object(board, "session_ages", return_value=[10 ** 6] * 13), \
                 mock.patch.object(board, "MAX_YOUNG_SESSIONS", 28):
-            self.assertEqual(board.ram_room(floor=0), 1, "one under the session limit of 5")
+            self.assertEqual(board.ram_room(floor=0), 1, "one under the session limit of 14")
             self.assertEqual(board.ram_room(floor=0, light=True), 1)
-            self.assertTrue(board.ram_room_reason().endswith(",sessions=4/5)"), board.ram_room_reason())
+            self.assertTrue(board.ram_room_reason().endswith(",sessions=13/14)"), board.ram_room_reason())
         jobs = [{"id": f"00{i}-a", "stage": "build", "lane": "standard"} for i in (1, 2, 3)]
         self.jobs(*jobs[:2])
         self.assertIsNone(board.heavy_cap_reason(self.root), "2 heavy jobs under a heavy limit of 3")
