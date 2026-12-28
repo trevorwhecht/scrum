@@ -814,8 +814,23 @@ class AccountAlertTest(AlertBase):
 
     def test_wrong_then_matching_is_a_new_problem(self):
         self.expect()
-        self.assertEqual(len(self.check(owa=self.OTHER)), 1)
         self.assertEqual(len(self.check(main=self.OTHER)), 1)
+        self.assertEqual(len(self.check(main=self.MAIN, owa=self.OTHER)), 1)
+        self.assertEqual(len(self.check(main=self.OTHER)), 1)  # each email seen before, both dirs on it is new
+
+    def test_matching_text_covers_each_side_after_a_restart(self):
+        self.expect()
+        self.assertEqual(len(self.check(main=self.OTHER, owa=self.OTHER)), 1)
+        serve.ACCOUNT_ALERTS = []
+        self.assertEqual(self.check(owa=None), [])
+
+    def test_unread_account_keeps_the_record_after_a_restart(self):
+        self.expect()
+        self.assertEqual(len(self.check(main=self.OTHER)), 1)
+        serve.ACCOUNT_ALERTS = []
+        self.assertEqual(self.check(main=None), [])
+        self.assertTrue((self.dir / "account-alert.json").exists())
+        self.assertEqual(self.check(main=self.OTHER), [])
 
 
 class FreeResetAlertTest(AlertBase):

@@ -610,7 +610,7 @@ class MachineMeter(unittest.TestCase):
         wrong = [{"account": "owa", "email": "<x>@example.com", "expected": "owa@example.com", "same_as": None}]
         pair = [{"account": "main", "email": "a@example.com", "expected": "a@example.com", "same_as": "owa"},
                 {"account": "owa", "email": "a@example.com", "expected": None, "same_as": "main"}]
-        cases = [[claude, wrong], [None, wrong], [claude, pair], [claude, []], [None, None]]
+        cases = [[claude, wrong], [None, wrong], [claude, pair], [claude, []], [None, None], [None, pair]]
         out = self.node_meter(f"console.log(JSON.stringify({json.dumps(cases)}.map(([c, a]) => aiUsageHtml(c, undefined, null, a))));")
         text = [re.sub(r' data-agent-hint="[^"]*"', "", h) for h in out]
         bar = T("Claude main", acct("ok", 49, "main 49%"))
@@ -619,7 +619,9 @@ class MachineMeter(unittest.TestCase):
             bar + owa, owa,
             T("Claude main", acct("ok", 49, "main 49%") + ' <span class="danger wsi">Same sign-in as Claude owa: a@example.com</span>')
             + T("Claude owa", '<span class="danger wsi">Same sign-in as Claude main: a@example.com</span>'),
-            bar, ""])
+            bar, "",
+            T("Claude main", '<span class="danger wsi">Same sign-in as Claude owa: a@example.com</span>')
+            + T("Claude owa", '<span class="danger wsi">Same sign-in as Claude main: a@example.com</span>')])
         hint = re.search(r'data-agent-hint="([^"]*)"', out[0]).group(1)
         for want in ("owa@example.com", "CLAUDE_CONFIG_DIR=~/.claude-owa claude auth login",
                      "CLAUDE_CONFIG_DIR=~/.claude-owa claude auth status"):
