@@ -521,6 +521,260 @@ class ClaudeMissingTest(AlertBase):
         probe.assert_not_called()
 
 
+class UrgentWaitTest(AlertBase):
+    """Job 3237: an urgent or now job queued or stalled with no session texts once, after 15 minutes; a missing CLI texts at once."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.repo / "scrum"
+        self.live = set()
+        q = mock.patch.object(serve.board, "session_alive_fn", return_value=lambda job: job["id"] in self.live)
+        q.start()
+        self.addCleanup(q.stop)
+
+    def write_board(self, jobs):
+        queued = {"action": "start", "prompt": "p", "stage": "spec"}
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"stage": "spec", "queued_launch": queued, **j} for j in jobs]}))
+
+    def marks(self):
+        return json.loads((Path(os.environ["SCRUM_PULSE"]).parent / "urgent-wait.json").read_text())
+
+    def test_urgent_wait_texts_once_after_15_minutes(self):
+        (self.root / "jobs" / "1-urgent-queued").mkdir()
+        serve.board.note_queue_gate(self.root, "1-urgent-queued", "cool_down", reason="cool down is on")
+        self.write_board([
+            {"id": "1-urgent-queued", "urgent": True},
+            {"id": "2-plain-queued"},
+            {"id": "3-urgent-done", "urgent": True, "stage": "done"},
+            {"id": "4-urgent-stalled", "urgent": True, "stage": "build", "stalled": True, "queued_launch": None,
+             "reason": "stalled in build: no output"},
+            {"id": "5-urgent-paused", "urgent": True, "paused": True},
+            {"id": "6-urgent-asking", "urgent": True, "stage": "needs-human", "queued_launch": None},
+            {"id": "7-urgent-live", "urgent": True},
+            {"id": "8-now-task", "lane": "task", "started_by": "hand"},
+            {"id": "9-urgent-aborted", "urgent": True, "stage": "aborted"}])
+        self.live.add("7-urgent-live")
+        self.assertEqual(serve.urgent_wait_tick(1000.0, send=self.send), [])
+        self.assertEqual(serve.urgent_wait_tick(1899.0, send=self.send), [])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(serve.urgent_wait_tick(1900.0, send=self.send), ["p/1-urgent-queued", "p/4-urgent-stalled", "p/8-now-task"])
+        self.assertEqual(self.sent, [
+            "p 1-urgent-queued is urgent and has waited 15 minutes with no session. It is held by cool down is on. To free it, turn off Cool down.",
+            "p 4-urgent-stalled is urgent and has waited 15 minutes with no session. It is held by stalled in build: no output. To free it, press Resume on it.",
+            "p 8-now-task is urgent and has waited 15 minutes with no session. It is held by no hold recorded. To free it, press Start now on it."])
+        for text in self.sent:
+            self.assertNotRegex(text, r"^\w+:")
+        self.assertEqual(serve.urgent_wait_tick(5000.0, send=self.send), [])  # once per job
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.marks()["p/1-urgent-queued"], {"since": 1000.0, "sent": 1900.0})
+        self.assertEqual(sorted(self.marks()), ["p/1-urgent-queued", "p/4-urgent-stalled", "p/8-now-task"])
+        self.write_board([])  # the jobs left the wait: their marks go, so a later wait is a new one
+        serve.urgent_wait_tick(6000.0, send=self.send)
+        self.assertEqual(self.marks(), {})
+
+    def test_urgent_wait_failed_send_is_retried_and_mark_survives_reload(self):
+        self.write_board([{"id": "1-urgent-queued", "urgent": True}])
+        serve.urgent_wait_tick(1000.0, send=self.send)
+        self.ok = False
+        self.assertEqual(serve.urgent_wait_tick(1900.0, send=self.send), [])
+        self.assertIsNone(self.marks()["p/1-urgent-queued"]["sent"])
+        self.ok = True
+        self.assertEqual(serve.urgent_wait_tick(1960.0, send=self.send), ["p/1-urgent-queued"])  # the wait began at 1000, kept in the file
+        self.assertEqual(len(self.sent), 2)  # the failed try and the retry
+        self.assertEqual(serve.urgent_wait_tick(2020.0, send=self.send), [])  # a restarted serve.py reads the mark from the file
+
+    def test_urgent_wait_full_disk_texts_once(self):
+        self.write_board([{"id": "1-urgent-queued", "urgent": True}])
+        full = OSError(28, "No space left on device")
+        with mock.patch.object(serve.board, "_write_json", side_effect=full):  # the disk is full from the first sight
+            self.assertEqual(serve.urgent_wait_tick(1000.0, send=self.send), [])
+            self.assertEqual(serve.urgent_wait_tick(1960.0, send=self.send), ["p/1-urgent-queued"])  # the wait is kept in memory
+            self.assertEqual(serve.urgent_wait_tick(2020.0, send=self.send), [])  # the sent mark too
+        self.assertEqual(len(self.sent), 1)
+        self.write_board([{"id": "2-urgent-queued", "urgent": True}])
+        serve.urgent_wait_tick(3000.0, send=self.send)  # the first sight is saved, then the disk fills
+        with mock.patch.object(serve.board, "_write_json", side_effect=full):
+            self.assertEqual(serve.urgent_wait_tick(3960.0, send=self.send), ["p/2-urgent-queued"])
+            for t in (4020.0, 4080.0, 4140.0):
+                self.assertEqual(serve.urgent_wait_tick(t, send=self.send), [])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_urgent_wait_fix_by_gate(self):
+        heads = {"claude_missing": "reinstall the claude CLI with npm install -g @anthropic-ai/claude-code",
+                 "cool_down": "turn off Cool down", "ram_room": "close a Claude session or app on the main Mac",
+                 "net_down": "reconnect the internet", "other": "press Start now on it"}
+        for head, fix in heads.items():
+            self.assertEqual(serve.urgent_fix({head}, False), fix, head)
+        self.assertEqual(serve.urgent_fix(set(), True), "press Resume on it")
+        self.assertEqual(serve.urgent_fix({"cool_down"}, True), "turn off Cool down")
+
+    def test_urgent_claude_missing_texts_at_once_only(self):
+        job = {"id": "1-urgent-queued", "urgent": True}
+        self.write_board([job])
+        serve.claude_missing_note(1000.0)
+        self.assertTrue(serve.urgent_missing_text("p", self.root, job, send=self.send))
+        self.assertEqual(self.sent, ["p 1-urgent-queued is urgent and did not start: the claude CLI is missing on this Mac. "
+                                     "Reinstall it with npm install -g @anthropic-ai/claude-code"])
+        self.assertFalse(serve.urgent_missing_text("p", self.root, job, send=self.send))  # a retry
+        self.assertIsNone(serve.claude_missing_tick(1400.0, probe=lambda: False, send=self.send))  # stands for the outage text
+        self.assertEqual(serve.urgent_wait_tick(1000.0, send=self.send), [])
+        self.assertEqual(serve.urgent_wait_tick(3000.0, send=self.send), [])  # and for the wait text
+        self.assertEqual(len(self.sent), 1)
+        record = json.loads((Path(os.environ["SCRUM_PULSE"]).parent / "claude-missing.json").read_text())
+        self.assertEqual(record["since"], 1000.0)
+        self.assertIsNotNone(record["sent"])
+
+    def test_urgent_claude_missing_text_survives_full_disk(self):
+        job = {"id": "1-urgent-queued", "urgent": True}
+        self.write_board([job])
+        with mock.patch.object(serve.board, "_write_json", side_effect=OSError(28, "No space left on device")):
+            self.assertTrue(serve.urgent_missing_text("p", self.root, job, send=self.send))
+            self.assertFalse(serve.urgent_missing_text("p", self.root, job, send=self.send))
+        self.assertEqual(len(self.sent), 1)
+
+
+class LoopGuardTest(AlertBase):
+    """Job 3237: the HTTP thread repairs a watchdog or pulse thread that died, or a pulse.log that stopped moving."""
+    M = 1_700_000_000.0  # 2023-11-14 22:13:20 UTC: 2:13 pm PST
+
+    def setUp(self):
+        super().setUp()
+        self.now = 5000.0
+        self.m = self.M
+        self.started, self.reloads = [], []
+        self.dead = mock.Mock(**{"is_alive.return_value": False})
+        self.alive = mock.Mock(**{"is_alive.return_value": True})
+        for target in (mock.patch.dict(serve.LOOP_STATE, clear=True), mock.patch.dict(os.environ),
+                       mock.patch.object(serve.board, "_write_json", side_effect=OSError(28, "No space left on device")),
+                       mock.patch.object(serve.board, "_append_log", side_effect=OSError(28, "No space left on device")),
+                       mock.patch.object(Path, "write_text", side_effect=OSError(28, "No space left on device"))):
+            target.start()
+            self.addCleanup(target.stop)
+        os.environ.pop(serve.LOOP_GUARD_ENV, None)
+
+    def guard(self, threads, send=None):
+        with mock.patch.dict(serve.LOOP_THREADS, threads, clear=True):
+            out = serve.loop_guard(clock=lambda: self.now, mtime=lambda: self.m, send=send or self.send,
+                                   reload=lambda **kw: self.reloads.append(kw), start=self.started.append)
+        sender = serve.LOOP_STATE.get("sender")
+        if sender is not None and send is None:
+            sender.join(30)  # the text goes out on its own thread
+        return out
+
+    def test_loop_guard_slow_text_never_holds_the_repair(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        calls = []
+
+        def slow(argv):  # imsg-send.sh hangs
+            calls.append(argv[-1])
+            release.wait(30)
+            return CompletedProcess(argv, 0)
+
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.guard({"watchdog": self.dead, "pulse": self.alive}, send=slow)),
+                             daemon=True)
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive(), "loop_guard waited on the text")
+        self.assertEqual((out, self.started), (["restart"], ["watchdog"]))
+        self.m += 60
+        self.now += serve.LOOP_TEXT_REPEAT_S
+        self.assertEqual(self.guard({"watchdog": self.dead, "pulse": self.alive}, send=slow), "restart")
+        deadline = time.monotonic() + 30
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(calls), 1)  # the first text is still in flight: no second sender
+        serve.LOOP_STATE.clear()  # a fresh serve.py whose pulse.log then stops moving
+        self.guard({"watchdog": self.alive, "pulse": self.alive}, send=slow)
+        self.now += serve.LOOP_STALE_S
+        with mock.patch.object(serve, "LOOP_TEXT_JOIN_S", 0.2, create=True):
+            t = threading.Thread(target=lambda: out.append(self.guard({"watchdog": self.alive, "pulse": self.alive}, send=slow)),
+                                 daemon=True)
+            t.start()
+            t.join(5)
+        self.assertFalse(t.is_alive(), "loop_guard waited on the text before the re-exec")
+        self.assertEqual((out, self.reloads), (["restart", "reexec"], [{"force": True}]))
+        release.set()
+
+    def test_loop_guard_restarts_dead_thread_and_texts_once(self):
+        threads = {"watchdog": self.dead, "pulse": self.alive}
+        self.assertEqual(self.guard(threads), "restart")
+        self.assertEqual(self.started, ["watchdog"])
+        self.assertEqual(self.sent, ["scrum watchdog was down since 2023-11-14 2:13 pm PST, restarted"])
+        self.now += 1
+        self.assertIsNone(self.guard(threads))  # still dead, no new pulse line: nothing again
+        self.assertEqual((self.started, len(self.sent), self.reloads), (["watchdog"], 1, []))
+        self.m += 60  # a new pulse line, then the thread dies again soon after: restarted, no second text inside the hour
+        self.now += 60
+        self.assertEqual(self.guard({"watchdog": self.alive, "pulse": self.dead}), "restart")
+        self.assertEqual((self.started, len(self.sent)), (["watchdog", "pulse"], 1))
+        self.now += serve.LOOP_TEXT_REPEAT_S
+        self.m += 60
+        self.assertEqual(self.guard({"watchdog": self.dead, "pulse": self.alive}), "restart")
+        self.assertEqual(len(self.sent), 2)
+
+    def test_loop_guard_stale_pulse_reexecs_once(self):
+        threads = {"watchdog": self.alive, "pulse": self.alive}
+        self.assertIsNone(self.guard(threads))  # a fresh serve.py: the count starts now, whatever the file's age
+        self.now += serve.LOOP_STALE_S - 1
+        self.assertIsNone(self.guard(threads))
+        self.assertEqual(self.sent, [])
+        self.now += 1
+        self.assertEqual(self.guard(threads), "reexec")
+        self.assertEqual(self.reloads, [{"force": True}])
+        self.assertEqual(self.sent, ["scrum watchdog was down since 2023-11-14 2:13 pm PST, restarted"])
+        self.assertEqual(os.environ[serve.LOOP_GUARD_ENV], repr(self.M))  # the re-exec's process reads it
+        for _ in range(3):
+            self.now += 400
+            self.assertIsNone(self.guard(threads))  # no new pulse line: no second text, no second re-exec
+        self.assertEqual((len(self.sent), len(self.reloads)), (1, 1))
+
+    def test_loop_guard_new_process_does_not_repeat_the_reexec(self):
+        os.environ[serve.LOOP_GUARD_ENV] = repr(self.M)
+        threads = {"watchdog": self.alive, "pulse": self.alive}
+        self.assertIsNone(self.guard(threads))
+        self.now += 5 * serve.LOOP_STALE_S
+        self.assertIsNone(self.guard(threads))
+        self.assertEqual((self.sent, self.reloads), ([], []))
+
+    def test_loop_guard_a_moving_pulse_or_no_threads_does_nothing(self):
+        threads = {"watchdog": self.alive, "pulse": self.alive}
+        self.guard(threads)
+        for _ in range(5):
+            self.now += 200
+            self.m += 60
+            self.assertIsNone(self.guard(threads))
+        self.assertIsNone(self.guard({}))  # loops not started yet (a server made by a test)
+        self.assertEqual((self.sent, self.reloads, self.started), ([], [], []))
+
+    def test_loop_guard_error_never_escapes(self):
+        with mock.patch.dict(serve.LOOP_THREADS, {"watchdog": self.dead}, clear=True):
+            self.assertIsNone(serve.loop_guard(clock=lambda: 1.0, mtime=mock.Mock(side_effect=RuntimeError("boom")),
+                                               send=self.send, start=mock.Mock(side_effect=RuntimeError("boom"))))
+            self.assertIsNone(serve.loop_guard(clock=lambda: 1.0, mtime=lambda: None, send=self.send,
+                                               start=mock.Mock(side_effect=RuntimeError("boom"))))
+
+    def test_server_service_actions_runs_the_guard(self):
+        server = serve.make_server(0)
+        self.addCleanup(server.server_close)
+        with mock.patch.object(serve, "loop_guard") as guard:
+            server.service_actions()
+        guard.assert_called_once_with()
+
+    def test_start_loop_records_the_thread_and_main_uses_it(self):
+        ran = threading.Event()
+        with mock.patch.dict(serve.LOOP_THREADS, clear=True), mock.patch.dict(serve.LOOP_LOOPS, {"pulse": ran.set}):
+            t = serve.start_loop("pulse")
+            self.assertTrue(ran.wait(30))
+            self.assertIs(serve.LOOP_THREADS["pulse"], t)
+        src = (ROOT / "skills" / "trevskills-scrum" / "serve.py").read_text()
+        self.assertIn('start_loop("watchdog")', src)
+        self.assertIn('start_loop("pulse")', src)
+
+
 class TailnetDownTest(AlertBase):
     """Job 1652: tailnet_down_tick runs tailscale up once, then texts once, per episode."""
 

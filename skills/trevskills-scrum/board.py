@@ -2662,10 +2662,22 @@ def jev_rank_kind(root, text):
     return m[1] if m else None
 
 
+PULSE_FRESH_S = 300  # job 3237: a pulse.log line older than this is no live reading; the watchdog writes one a minute
+
+
+def pacific_time(t) -> str:
+    """Epoch seconds as Pacific local time, `2026-12-21 2:08 pm PST`."""
+    from zoneinfo import ZoneInfo
+    d = datetime.fromtimestamp(t, ZoneInfo("America/Los_Angeles"))
+    return f"{d:%Y-%m-%d} {d.hour % 12 or 12}:{d:%M} {'am' if d.hour < 12 else 'pm'} {d:%Z}"
+
+
 def cmd_item_status(root, item_id) -> list[str]:
     """Read-only status lines for the backlog item whose {#id} is item_id (with or without the #): "item #id: open" or
     "claimed"; a claimed item adds its job, that job's stage, PR and merged (stage done) state; an open item adds
-    pulse.log's latest non-empty `guard` line (job 1863). Exits with a message when no item carries that id."""
+    pulse.log's latest non-empty `guard` line (job 1863), taken only from lines at most PULSE_FRESH_S old; when the newest
+    line is older (job 3237: the watchdog is down) it prints `guard: scrum watchdog down since <Pacific time of that line>`
+    instead. Exits with a message when no item carries that id."""
     want = str(item_id).lstrip("#")
     item = next((i for i in read_backlog(root)[1] if i["id"] == want), None)
     if not item:
@@ -2680,8 +2692,14 @@ def cmd_item_status(root, item_id) -> list[str]:
             out += [f"stage: {job.get('stage')}", f"pr: {job.get('pr') or 'none'}",
                     f"merged: {'yes' if job.get('stage') == 'done' else 'no'}"]
     if not item["done"] and not item["job"]:
-        last = next((d for d in reversed(_json_lines(pulse_path())) if isinstance(d.get("guard"), str) and d["guard"]), None)
-        out.append(f"guard: {last['guard']} (t={last.get('t')})" if last else "guard: none")
+        lines = _json_lines(pulse_path())
+        newest = max((d["t"] for d in lines if is_num(d.get("t"))), default=None)
+        if newest is not None and time.time() - newest > PULSE_FRESH_S:
+            out.append(f"guard: scrum watchdog down since {pacific_time(newest)}")
+        else:
+            last = next((d for d in reversed(lines) if isinstance(d.get("guard"), str) and d["guard"]
+                         and (not is_num(d.get("t")) or time.time() - d["t"] <= PULSE_FRESH_S)), None)
+            out.append(f"guard: {last['guard']} (t={last.get('t')})" if last else "guard: none")
     return out
 
 
@@ -3398,7 +3416,7 @@ PROCESSES = (
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "mac_limit_tick", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
                "shop_cool_sync", "shop_resume_parked"), ()),
-    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "tailnet_down_tick", "signin_alert_tick", "account_check_tick", "free_reset_alert_tick", "shop_unready_tick", "notes_backup_tick"), ()),
+    ("Stuck alert", ("stuck_alert", "stuck_process", "disk_alert_tick", "claude_missing_tick", "urgent_wait_tick", "tailnet_down_tick", "signin_alert_tick", "account_check_tick", "free_reset_alert_tick", "shop_unready_tick", "notes_backup_tick"), ()),
     ("Live checks", ("live_check_tick",), ("jobs/*/live-checks.json",)),
     ("Run all and triage", ("cmd_runall_start", "cmd_triage_start", "cmd_triage_apply"), ("triage/*",)),
     ("Roadmap and BigBoy", ("cmd_roadmap_next",), ("roadmap.md", "jobs/*/track-*.md", "jobs/*/bigboy-review.md")),
