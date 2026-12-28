@@ -34,6 +34,7 @@ h1{font-size:16px;margin:0}
 #meters .bar{position:relative;display:inline-block;width:40px;height:6px;border-radius:3px;vertical-align:middle;background:linear-gradient(90deg,var(--ring) calc(var(--pct) * 1%),var(--pending) 0)}#meters .bar::after{content:"";position:absolute;top:-2px;bottom:-2px;left:calc(var(--cap) * 1%);width:1px;background:var(--ink)}  /* the tick: the account's reserve */
 #meters .crl{display:block;margin-top:2px}#meters .bar.nt::after{display:none}#meters .crl .bar{--ring:var(--pass)}#meters .crl .rd{color:var(--muted)}  /* a credit line under an account's plan line (job 1916): no tick, never amber or red */
 #meters .frl,#meters .pcl{display:block;margin-top:2px}#meters .frl .rd,#meters .pcl .rd{color:var(--muted)}  /* the free weekly reset's line under an account's bar: muted; the pace line (.pcl, job 3129) above it: muted, never the bar's amber or red */
+#meters .acct>.pcl{width:0;min-width:100%;white-space:normal}  /* job 3174: the projected percent makes the line long; it wraps under the bar line and never widens the account block */
 #meters .spark{vertical-align:middle}#meters .spark polyline{fill:none;stroke:currentColor;stroke-width:1.5;stroke-linejoin:round}
 #meters .hog{display:block}#meters .memhold>span{white-space:nowrap}#meters .hogname{display:inline-block;max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}  /* one line per CPU hog under the groups; a long name ends in …, its full name in the title */
 #meters .shopnote{display:block;width:0;min-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}  /* a shop Mac's last dispatch note under the groups: as wide as the groups above it (width 0 adds nothing to the row's width), one line ending in …, the full line in its title */
@@ -895,13 +896,16 @@ function usagePart(u, credits, part) {
 // The pace line under an account's bar, after its credit line (job 3129): "needs 94% by now · 9 h left", from serve.py
 // machine_usage's pace_pct (board.elapsed_pct: the share of the account's week already gone) and hours_left (to its
 // weekly reset), both rounded; under an hour it reads minutes ("40 min left"). "" when either is not a number, when the
-// account has no weekly % or a stale one, and at or past the reset. Muted text: no colour for ahead or behind.
+// account has no weekly % or a stale one, and at or past the reset. end_pct (serve.py pace_end_pct), when a number, adds
+// "on track for 71% at reset", rounded, and its hint sentence. Muted text: no colour for ahead or behind.
 function paceLine(a) {
   const ok = n => typeof n === "number" && Number.isFinite(n);
   if (!ok(a.pace_pct) || !ok(a.hours_left) || !ok(a.seven_day_pct) || a.stale === true || a.hours_left <= 0) return "";
   const mins = Math.round(a.hours_left * 60);
   const left = mins < 60 ? `${Math.max(1, mins)} min left` : `${Math.round(a.hours_left)} h left`;
-  return `<span class="pcl" data-agent-hint="The first number is the share of this account's week already gone, so the percent it needs to have used by now to use the whole week; the second is the time left until its weekly reset."><span class="rd">needs ${Math.round(a.pace_pct)}% by now · ${left}</span></span>`;
+  const end = ok(a.end_pct) ? ` · on track for ${Math.round(a.end_pct)}% at reset` : "";
+  const endHint = end ? " The last number is where the account ends the week at the last 3 hours' rate." : "";
+  return `<span class="pcl" data-agent-hint="The first number is the share of this account's week already gone, so the percent it needs to have used by now to use the whole week; the second is the time left until its weekly reset.${endHint}"><span class="rd">needs ${Math.round(a.pace_pct)}% by now · ${left}${end}</span></span>`;
 }
 
 // "Wed Dec 10 2:00 PM": the local day, date and time of an epoch (the free weekly reset's expiry).
