@@ -27848,7 +27848,8 @@ class WatchdogSlowLogTest(unittest.TestCase):
 
         with mock.patch.object(self.serve, "watchdog_tick", side_effect=tick), \
                 mock.patch.object(self.serve.board, "log_process") as lp, mock.patch("sys.stderr", new=io.StringIO()), \
-                mock.patch.object(self.serve, "reload_if_changed", side_effect=Stop):
+                mock.patch.object(self.serve, "reload_if_changed"), \
+                mock.patch.object(self.serve.time, "sleep", side_effect=Stop):
             with self.assertRaises(Stop):
                 self.serve.watchdog_loop(clock=lambda: next(ticks))
         return lp
