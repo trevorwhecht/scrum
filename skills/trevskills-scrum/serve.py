@@ -7258,12 +7258,13 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
 
 def files_open(path: Path) -> bool:
     """True when a process has a file under `path` open (`lsof -t +D`, 30 s). lsof missing, failing or timing out counts
-    as open, so a caller that cannot tell deletes nothing (job 3255)."""
+    as open, so a caller that cannot tell deletes nothing (job 3255). lsof exits 1 with no output when nothing matches;
+    an exit above 1, or a diagnostic on stderr with no pids, is a failure."""
     try:
-        out = subprocess.run(["lsof", "-t", "+D", str(path)], capture_output=True, text=True, timeout=30).stdout
+        r = subprocess.run(["lsof", "-t", "+D", str(path)], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return True
-    return bool(out.strip())
+    return bool(r.stdout.strip()) or r.returncode > 1 or bool(r.stderr.strip())
 
 
 def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None, enough=None,
@@ -7292,20 +7293,31 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
         else:
             continue
         wt = Path(job["worktree"]).resolve()
-        with REINSTALL_LOCK:  # job 2552: a launch reinstalling here keeps it; one that starts now waits for the delete
+
+        def keep(wt=wt, parked=parked, job=job) -> bool:
+            """Read with REINSTALL_LOCK held: True when this worktree must be left alone."""
             if base not in wt.parents or not wt.is_dir() or wt in REINSTALLING:
-                continue
+                return True
             # job 2710: running and alive are read inside the lock, so a launch that started and finished before it was
             # taken (REINSTALLING already cleared) is seen as live and its node_modules is kept
-            if parked and ((project and running(project, job["id"])) or alive()(job)):
+            return bool(parked and ((project and running(project, job["id"])) or alive()(job)))
+
+        with REINSTALL_LOCK:  # job 2552: a launch reinstalling here keeps it; one that starts now waits for the delete
+            if keep():
                 continue
-            for name in names:
-                if enough is None:
+            if enough is None:
+                for name in names:
                     shutil.rmtree(wt / name, ignore_errors=True)
-                elif enough():
+        if enough is not None:
+            live = False
+            for name in names:  # job 3255: files_open's lsof scan runs outside the lock; the checks are re-read before the delete
+                if enough():
                     return
-                else:
-                    prune_folder(wt / name, removed)
+                if not prune_folder(wt / name, removed, keep) and keep_locked(keep):
+                    live = True  # a launch took it meanwhile: leave the rest of this worktree too
+                    break
+            if live:
+                continue
         for d in wt.glob(".next-e2e-*"):
             if enough is None:
                 if d.is_dir() and not d.is_symlink():
@@ -7316,15 +7328,25 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
                 prune_folder(d, removed)
 
 
-def prune_folder(folder: Path, removed: list | None) -> bool:
+def keep_locked(keep) -> bool:
+    """keep() read with REINSTALL_LOCK held."""
+    with REINSTALL_LOCK:
+        return keep()
+
+
+def prune_folder(folder: Path, removed: list | None, keep=None) -> bool:
     """Job 3255: delete `folder` for the disk reclaim: never a symlink or a missing folder, never one a process has open,
-    and a delete that raises is skipped. Appends it to `removed` when it is gone. True when removed."""
+    and a delete that raises is skipped. Appends it to `removed` when it is gone. True when removed. With `keep`, the
+    lsof scan runs without REINSTALL_LOCK, then the lock is taken and nothing is deleted when keep() is now true."""
     if folder.is_symlink() or not folder.is_dir() or files_open(folder):
         return False
-    try:
-        shutil.rmtree(folder, ignore_errors=True)
-    except OSError:
-        return False
+    with REINSTALL_LOCK if keep else contextlib.nullcontext():
+        if keep and keep():
+            return False
+        try:
+            shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            return False
     gone = not folder.exists()
     if gone and removed is not None:
         removed.append(str(folder))

@@ -20,6 +20,7 @@ class DiskReclaimTest(unittest.TestCase):
                    mock.patch.object(self.serve.board, "session_alive_fn", return_value=lambda job: False),
                    mock.patch.object(self.serve, "install_is_npm", return_value=True),
                    mock.patch.object(self.serve, "files_open", return_value=False)]
+        self.files_open = patches[-1]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -144,6 +145,41 @@ class DiskReclaimTest(unittest.TestCase):
         self.assertEqual(lines, [{"process": "Disk reclaim", "result": "freed", "repo": str(self.repo), "removed": 1,
                                   "files": 1, "paths": [str(old)], "free_gb": 12.0}])
         self.assertFalse(done.exists())
+
+    def test_disk_reclaim_lsof_scan_runs_outside_reinstall_lock(self):
+        parked = self.wt("parked")
+        nm = self.folder(parked / "node_modules")
+        jobs = [{"id": "1", "stage": "needs-human", "worktree": str(parked)}]
+        scanning, release, got = threading.Event(), threading.Event(), []
+
+        def scan(path):
+            scanning.set()
+            release.wait(30)
+            return False
+        with self.reading(lambda path: 1.0), mock.patch.object(self.serve, "files_open", side_effect=scan):
+            t = threading.Thread(target=lambda: self.serve.prune_worktrees(self.repo, jobs, enough=lambda: False, removed=[]))
+            t.start()
+            self.assertTrue(scanning.wait(30))
+            free = self.serve.REINSTALL_LOCK.acquire(timeout=5)
+            got.append(free)
+            if free:
+                self.serve.REINSTALLING.add(parked.resolve())  # a launch starts reinstalling here during the scan
+                self.serve.REINSTALL_LOCK.release()
+            self.addCleanup(self.serve.REINSTALLING.discard, parked.resolve())
+            release.set()
+            t.join(30)
+        self.assertEqual(got, [True], "REINSTALL_LOCK is free while lsof scans")
+        self.assertTrue(nm.is_dir(), "a launch that took the worktree during the scan keeps its node_modules")
+
+    def test_files_open_counts_lsof_failure_as_open(self):
+        def lsof(code, out="", err=""):
+            return mock.patch.object(self.serve.subprocess, "run", return_value=mock.Mock(returncode=code, stdout=out, stderr=err))
+        self.files_open.stop()
+        cases = [((1, "", ""), False), ((0, "123\n", ""), True), ((2, "", ""), True), ((1, "", "lsof: status error\n"), True)]
+        for args, want in cases:
+            with lsof(*args):
+                self.assertEqual(self.serve.files_open(self.tmp), want, args)
+        self.files_open.start()
 
 
 if __name__ == "__main__":
