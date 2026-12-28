@@ -5,6 +5,9 @@ from test_dashboard_play_queued import run
 
 BASE = {"project": "p", "stage": "needs-human", "reason": "CHANGES after 3 rounds.", "updatedAt": "2026-12-27T10:00:00Z"}
 QUEUED_AT = "2026-12-27T10:05:00Z"
+OPTIONS = [{"key": "a", "label": "Approve this cut", "command": "approve 601-q"},
+           {"key": "b", "label": "Send back with a note", "command": "rework 601-q \"notes\""},
+           {"key": "c", "label": "Remove this job", "command": "abort 601-q --cascade"}]
 
 
 def job(job_id, **fields):
@@ -32,6 +35,20 @@ class NeedsHuman(unittest.TestCase):
         self.assertEqual(statuses[7], "Stuck, Claude clears it: Dev database drifted.")
         self.assertIn('<span class="status">Stuck, Claude clears it: Dev database drifted.</span>', cards[7])
         self.assertIn('<span class="badge">MERGE CONFLICT</span>', cards[1])
+
+    def test_queued_needs_human_job_shows_question_and_options(self):
+        queued = job("601-q", play_queued=QUEUED_AT, queued_launch={"action": "resume", "stage": "needs-human"},
+                     question="Keep the inverted print?", page="view.html", worktree="/w",
+                     preview=[{"n": 0, "name": "v2.jpg", "type": "image"}], options=OPTIONS[1:])
+        box, actions = run(f"""jobs = [{json.dumps(queued)}]; runs = {{}}; out(stopBox(jobs[0]));
+            renderActions(jobs[0]); out(els.actions.innerHTML);""")
+        self.assertIn("<p>Keep the inverted print?</p>", box)
+        self.assertIn('href="api/p/p/jobs/601-q/page/view.html" target="_blank" rel="noopener">Open the page', box)
+        self.assertIn('src="api/p/p/jobs/601-q/preview/0"', box)
+        self.assertEqual(re.findall(r'data-answer="(\w)"', box), ["b", "c"])
+        self.assertIn("Send back with a note", box)
+        self.assertIn('<button class="btn primary tall" type="submit">Start now</button>', actions)
+        self.assertIn('<p class="note" role="status">queued, starts next</p>', actions)
 
 
 if __name__ == "__main__":

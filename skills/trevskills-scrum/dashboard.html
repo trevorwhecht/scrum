@@ -1777,7 +1777,7 @@ function stopBox(job) {
   if (paused(job)) return `<div class="stop" role="status"
     data-agent-hint="This job's interactive session is paused on a permission prompt, a question or a reply. The first line is what it is waiting for.">
     <b>Waiting on you</b><p>${linkify(job.waiting)}</p><p>Answer it in the job's terminal.</p></div>`;
-  if (job.stage !== "needs-human" || playQueued(job) || isStalled(job) || answering(job)) return "";
+  if (job.stage !== "needs-human" || isStalled(job) || answering(job)) return "";
   if (isStuck(job)) return `<div class="stop" role="status"
     data-agent-hint="Claude's stuck pass owns this stop (job 2761): no answer is needed from Trevor.">
     <b>${esc(COL_LABELS.stuck)}</b><p>${linkify(job.question || stopIssue(job.reason))}</p></div>`;
@@ -1790,12 +1790,12 @@ function stopBox(job) {
   // A job with a page (serve.py `page`, an .html line in view.md) gets a link the dashboard serves, so it opens on the phone too.
   const pageLink = job.page
     ? `<a class="btn tall" data-page href="api/p/${enc(job.project)}/jobs/${enc(job.id)}/page/${job.page}" target="_blank" rel="noopener">Open the page ↗</a>` : "";
-  const buttons = view + (job.play_queued ? "" : stopOptions(job).map((o, i) => {
+  const buttons = view + stopOptions(job).map((o, i) => {
     const armed = st.armed === o.key, top = i === 0 && !!rec && o.key === rec.key, gate = need && /^approve\b/.test(o.command || "");
     return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${gate ? " data-approve disabled" : dis}>${st.pending === o.key && !st.noteOpen ? "Sending…" : `${armed ? "Confirm: " : ""}${esc(o.label)}${top ? ' <span class="badge">Recommended</span>' : ""}`}</button>`
       + (gate ? '<p class="note" data-pick-need>Pick one first</p>' : "")
       + (top && rec.why ? `<p class="note">${esc(rec.why)}</p>` : "");
-  }).join(""));
+  }).join("");
   // Without options the reason's own fix (after " Fix: ") stays as the box's second line, as before.
   const fix = buttons ? "" : (job.reason || "").split(" Fix: ").slice(1).join(" Fix: ");
   const asks = specAnswer(job, job.options?.find(o => o.key === st.noteOpen)), hint = asks ? "Your answer" : "Anything the builder should know? (optional)";
