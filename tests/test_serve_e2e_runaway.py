@@ -653,10 +653,51 @@ class LoopGuardTest(AlertBase):
             self.addCleanup(target.stop)
         os.environ.pop(serve.LOOP_GUARD_ENV, None)
 
-    def guard(self, threads):
+    def guard(self, threads, send=None):
         with mock.patch.dict(serve.LOOP_THREADS, threads, clear=True):
-            return serve.loop_guard(clock=lambda: self.now, mtime=lambda: self.m, send=self.send,
-                                    reload=lambda **kw: self.reloads.append(kw), start=self.started.append)
+            out = serve.loop_guard(clock=lambda: self.now, mtime=lambda: self.m, send=send or self.send,
+                                   reload=lambda **kw: self.reloads.append(kw), start=self.started.append)
+        sender = serve.LOOP_STATE.get("sender")
+        if sender is not None and send is None:
+            sender.join(30)  # the text goes out on its own thread
+        return out
+
+    def test_loop_guard_slow_text_never_holds_the_repair(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        calls = []
+
+        def slow(argv):  # imsg-send.sh hangs
+            calls.append(argv[-1])
+            release.wait(30)
+            return CompletedProcess(argv, 0)
+
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.guard({"watchdog": self.dead, "pulse": self.alive}, send=slow)),
+                             daemon=True)
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive(), "loop_guard waited on the text")
+        self.assertEqual((out, self.started), (["restart"], ["watchdog"]))
+        self.m += 60
+        self.now += serve.LOOP_TEXT_REPEAT_S
+        self.assertEqual(self.guard({"watchdog": self.dead, "pulse": self.alive}, send=slow), "restart")
+        deadline = time.monotonic() + 30
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(len(calls), 1)  # the first text is still in flight: no second sender
+        serve.LOOP_STATE.clear()  # a fresh serve.py whose pulse.log then stops moving
+        self.guard({"watchdog": self.alive, "pulse": self.alive}, send=slow)
+        self.now += serve.LOOP_STALE_S
+        with mock.patch.object(serve, "LOOP_TEXT_JOIN_S", 0.2, create=True):
+            t = threading.Thread(target=lambda: out.append(self.guard({"watchdog": self.alive, "pulse": self.alive}, send=slow)),
+                                 daemon=True)
+            t.start()
+            t.join(5)
+        self.assertFalse(t.is_alive(), "loop_guard waited on the text before the re-exec")
+        self.assertEqual((out, self.reloads), (["restart", "reexec"], [{"force": True}]))
+        release.set()
 
     def test_loop_guard_restarts_dead_thread_and_texts_once(self):
         threads = {"watchdog": self.dead, "pulse": self.alive}

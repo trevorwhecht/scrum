@@ -19625,7 +19625,8 @@ LOOP_THREADS: dict[str, threading.Thread] = {}  # loop name -> its thread, set b
 LOOP_STALE_S = 300  # loop_guard: pulse.log unchanged this long (time.monotonic, so a sleeping Mac never counts) is a dead pulse
 LOOP_TEXT_REPEAT_S = 3600  # loop_guard: a thread that keeps dying texts at most this often
 LOOP_GUARD_ENV = "SCRUM_LOOP_GUARD_M"  # the pulse.log mtime a guard re-exec was made for: the new process does not repeat it
-LOOP_STATE: dict = {}  # loop_guard's: m (pulse.log mtime last seen), at (its monotonic time), acted (the m a repair ran for), texted_at
+LOOP_STATE: dict = {}  # loop_guard's: m (pulse.log mtime last seen), at (its monotonic time), acted (the m a repair ran for), texted_at, sender
+LOOP_TEXT_JOIN_S = 5  # loop_guard: a re-exec waits at most this long for its text's thread before execv
 
 
 def start_loop(name: str) -> threading.Thread:
@@ -19670,7 +19671,8 @@ def loop_guard(clock=None, mtime=None, send=None, reload=None, start=None) -> st
     watchdog and pulse threads). A loop thread in LOOP_THREADS that is no longer alive is started again in place; with
     both alive, pulse.log unchanged for LOOP_STALE_S of `clock` (time.monotonic) re-execs serve.py through
     reload_if_changed(force=True) (the RELOAD_RUNS handoff). Either repair texts once `scrum watchdog was down since
-    <Pacific time of the last pulse line>, restarted` (loop_text_send) and acts once per pulse.log mtime: with no new line
+    <Pacific time of the last pulse line>, restarted` (loop_text_send, on its own daemon thread started after the restart,
+    joined for at most LOOP_TEXT_JOIN_S before a re-exec) and acts once per pulse.log mtime: with no new line
     there is no second text and no second re-exec; the re-exec's new process reads that mtime from LOOP_GUARD_ENV. A fresh
     server starts its count at the first call. Nothing here writes a file or raises; returns "restart", "reexec" or None."""
     try:
@@ -19695,16 +19697,29 @@ def loop_guard(clock=None, mtime=None, send=None, reload=None, start=None) -> st
         if not dead and not stale:
             return None
         st["acted"] = m
-        text = loop_down_text(m)
-        if st.get("texted_at") is None or now - st["texted_at"] >= LOOP_TEXT_REPEAT_S:
-            if loop_text_send(text, send):
-                st["texted_at"] = now
+        sender = None
+        busy = st.get("sender") is not None and st["sender"].is_alive()
+        if not busy and (st.get("texted_at") is None or now - st["texted_at"] >= LOOP_TEXT_REPEAT_S):
+            text = loop_down_text(m)
+
+            def deliver():
+                if loop_text_send(text, send):
+                    st["texted_at"] = now
+
+            sender = threading.Thread(target=deliver, daemon=True)  # a slow or hung send never holds the HTTP thread
         if dead:
             for n in dead:
                 (start or start_loop)(n)
+            if sender is not None:
+                st["sender"] = sender
+                sender.start()
             return "restart"
         if m is not None:
             os.environ[LOOP_GUARD_ENV] = repr(m)
+        if sender is not None:
+            st["sender"] = sender
+            sender.start()
+            sender.join(LOOP_TEXT_JOIN_S)  # execv ends the thread: give the text a few seconds first
         (reload or reload_if_changed)(force=True)
         return "reexec"
     except Exception as e:  # noqa: BLE001  # the guard never stops serve_forever
