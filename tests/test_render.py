@@ -707,6 +707,41 @@ class RenderHoldTest(unittest.TestCase):
 
 
 @unittest.skipUnless(render.find_chrome(), "no Chrome found")
+class CheckedClickBusyReadTest(unittest.TestCase):
+    """Job 3462: _checked_click reads the busy state at BUSY_WITHIN, before the INITIATOR_WAIT read-on loop."""
+
+    def test_busy_read_before_read_on(self):
+        order, held = [], []
+
+        class Fake:
+            def __init__(self):
+                self.held, self.n = held, 0
+
+            def event(self, timeout):
+                time.sleep(min(timeout, 0.01))
+                return None
+
+        cdp = Fake()
+        # a request paused at the click whose requestWillBeSent never arrives: the read-on loop runs the full wait
+        def click(*a):
+            held.append({"networkId": "n1", "requestId": "r1", "resourceType": "Fetch", "request": {"url": "/x", "headers": {}}})
+            return "Save"
+
+        def ev(c, js):
+            order.append(("read", time.monotonic() - t0))
+            return False  # no spinner at the BUSY_WITHIN reading
+
+        log = io.StringIO()
+        t0 = time.monotonic()
+        with mock.patch.object(render, "_click", click), mock.patch.object(render, "_eval", ev), \
+                mock.patch.object(render, "BUSY_WITHIN", 0.05), mock.patch.object(render, "INITIATOR_WAIT", 0.5), \
+                mock.patch.object(render, "HOLD", 0.6), mock.patch.object(render, "_answer"):
+            clicked, fail = render._checked_click(cdp, "#b", "/p", 430, log, probe=True)
+        self.assertEqual((clicked, fail), (True, 'UB-47 busy: "Save" on /p'))
+        self.assertEqual(len(order), 1, "one reading only")
+        self.assertLess(order[0][1], 0.2, "taken near BUSY_WITHIN, not after the 0.5 s read-on")
+
+
 class RenderChromeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

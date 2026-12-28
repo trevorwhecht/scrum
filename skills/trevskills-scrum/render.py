@@ -661,6 +661,13 @@ def _timer_started(ev: dict) -> bool:
     return False
 
 
+def _navigates(events: list, held: list) -> bool:
+    """True when the click's events show a navigation, or a held request is a document or RSC fetch."""
+    return any(e.get("method") in NAV_EVENTS for e in events) or any(
+        p.get("resourceType") == "Document" or "_rsc=" in p.get("request", {}).get("url", "")
+        or "rsc" in {k.lower() for k in p.get("request", {}).get("headers", {})} for p in held)
+
+
 def _checked_click(cdp: CDP, selector: str, path: str, width: int, log, probe: bool = False):
     """Click selector with its requests held (_hold already on); (clicked, UB-47 FAIL string or None). A click that
     starts no request or navigates is not checked; a checked one writes a `<path> <width> hold:` line to log. The
@@ -673,6 +680,13 @@ def _checked_click(cdp: CDP, selector: str, path: str, width: int, log, probe: b
     while (left := t0 + BUSY_WITHIN - time.monotonic()) > 0:
         if (ev := cdp.event(left)) is not None:
             events.append(ev)
+    # The busy reading is taken here, BUSY_WITHIN s after the click, before the read-on below can run it up to INITIATOR_WAIT
+    # s late: a spinner that shows only after 150 ms must still fail. Not read mid-navigation (it would hang), nor with
+    # nothing held; a request paused during the read-on is read after it.
+    unread = object()
+    busy = unread
+    if (mine := cdp.held[before:]) and not _navigates(events, mine):
+        busy = _eval(cdp, BUSY_CHECK_JS)
     seen = {e["params"].get("requestId") for e in events if e.get("method") == "Network.requestWillBeSent"}
     # A request paused in the window can have its requestWillBeSent still unread (Chrome may send it after the pause, and a
     # loaded machine delays it): read on, up to INITIATOR_WAIT s, so a poll is never taken for the click's own request.
@@ -685,10 +699,9 @@ def _checked_click(cdp: CDP, selector: str, path: str, width: int, log, probe: b
     timers = {e["params"].get("requestId") for e in events
               if e.get("method") == "Network.requestWillBeSent" and _timer_started(e)}
     held = [p for p in cdp.held[before:] if p.get("networkId") not in timers]  # only the click's own requests
-    nav = any(e.get("method") in NAV_EVENTS for e in events) or any(
-        p.get("resourceType") == "Document" or "_rsc=" in p.get("request", {}).get("url", "")
-        or "rsc" in {k.lower() for k in p.get("request", {}).get("headers", {})} for p in held)
-    busy = None if nav or not held else _eval(cdp, BUSY_CHECK_JS)  # never evaluated mid-navigation: it would hang
+    nav = _navigates(events, held)
+    if busy is unread:
+        busy = None if nav or not held else _eval(cdp, BUSY_CHECK_JS)  # never evaluated mid-navigation: it would hang
     nav = nav or busy is None
     fail = None
     if held:
