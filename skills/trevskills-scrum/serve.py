@@ -922,6 +922,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             reinstall_hold.close()
             raise
         try:
+            board.reread_sessions()  # job 3398: another thread may have started a session since this pass read them
             now = action == "start" and board.now_task(root, job, manual)
             prints = print_launch(root, job, action, manual)  # job 3247: no machine gate, no one-now-task wait, no ceiling
             disk_why = board.print_disk_hold(root) if prints else None
@@ -946,7 +947,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 first = lead[:2] if waits_customer else None
             behind = first is not None and tuple(first) != (project, job_id)  # the longest-held CPU launch goes first
             holder = now_task_holder(job_id, project) if now and not prints else None
-            # job 3398: read under LAUNCH_LOCK, so each automatic start is judged on readings the last one is already in
+            # job 3398: re-read under LAUNCH_LOCK (reread_sessions), so each automatic start is judged on readings the last one is already in
             gap = young or not now and not prints and (not manual or bool(queued_at)) and any(a < board.START_GAP_SECS for a in board.session_ages())
             if disk_why or ram_short or cpu_short or behind or net_short or reinstall_short or holder or gap:
                 proc = None

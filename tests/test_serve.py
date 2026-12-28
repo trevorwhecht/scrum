@@ -1620,6 +1620,19 @@ class ServeTest(unittest.TestCase):
             self.drain(two)
             self.assertEqual(started()[-1], two, "60 s old: the gap is over")
 
+    def test_start_gap_sees_a_session_started_mid_pass(self):
+        """A pass that already read the sessions still holds its next start when another thread has just started one."""
+        b = self.serve.board
+        job = self.queue_start("Gap mid pass")
+        ps, fake = self.launch_ps(self.OLD.format(1))
+        with self.live_mac(ps), mock.patch.object(b, "spawn", side_effect=fake) as spawn, b.machine_readings():
+            self.assertEqual(b.session_ages(), [600])
+            with ps.open("a") as fh:
+                fh.write("\n   00:01 claude -p /trevskills-scrum start 990-click\n")
+            self.assertIsNone(self.auto_start(job))
+            self.assertEqual(self.gates(job), ["start_gap"])
+            spawn.assert_not_called()
+
     def test_customer_job_passes_session_ceiling(self):
         """At 14 live sessions only a customer_waiting job starts, and every other guard still holds it."""
         s, b = self.serve, self.serve.board

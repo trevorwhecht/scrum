@@ -10750,7 +10750,8 @@ _READINGS = threading.local()  # machine_readings(): .cache is a dict on a threa
 def machine_readings():
     """While open on this thread, free_ram_pct, swap_used_pct, vm_pressure_level, session_ages and session_rss_pct keep
     their first value (a None too), so a pass that checks several held launches runs memory_pressure, sysctl and ps once
-    (job 2309). spawn drops the values when it starts a session, so a start later in the pass is still counted (job 624).
+    (job 2309). spawn drops the values when it starts a session, so a start later in the pass is still counted (job 624);
+    reread_sessions drops session_ages alone.
     Nested blocks share the outer one's values."""
     outer = getattr(_READINGS, "cache", None)
     if outer is None:
@@ -10760,6 +10761,12 @@ def machine_readings():
     finally:
         if outer is None:
             _READINGS.cache = None
+
+
+def reread_sessions():
+    """Drop this thread's kept session_ages, so its next read runs ps again (job 3398): serve.spawn calls it once it
+    holds LAUNCH_LOCK, since another thread may have started a session after the pass read them."""
+    (getattr(_READINGS, "cache", None) or {}).pop("session_ages", None)
 
 
 def _once_per_readings(fn):
