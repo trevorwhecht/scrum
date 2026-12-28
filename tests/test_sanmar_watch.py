@@ -460,5 +460,28 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.state(), {"a": {"job": "1"}, "b": {"job": "2"}})
 
 
+    def check(self, now):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return sanmar_watch.main(["check"], fetch=self.fetch, now=now)
+
+    def test_check(self):
+        self.handle()
+        (self.tmp / "state" / "projects.json").write_text(json.dumps([str(self.repo)]))
+        self.assertEqual(self.check(NOW), 0)
+        self.started_job()
+        self.assertEqual(self.check(NOW + 700), 75)
+        self.assertEqual(self.check(NOW + 900), 1)
+        self.tick(now=NOW + 900)
+        self.assertEqual(self.check(NOW + 960), 0)
+        self.boom = OSError("x")
+        self.assertEqual(self.check(NOW + 960), 75)
+        self.boom = None
+        self.threads["a1"].append(msg("a13", at=NOW + 2000))
+        self.assertEqual(self.check(NOW + 5000), 1)
+        self.threads["a1"].append(mine("a14", at=NOW + 2100))
+        self.assertEqual(self.check(NOW + 5000), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

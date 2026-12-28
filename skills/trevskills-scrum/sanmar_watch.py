@@ -20,6 +20,7 @@ NOTHING_AFTER = 600  # seconds after its job was made before he is told that not
 CHAT_OPEN = 600  # a connector call this recent means a voice chat is open
 CHAT_WAIT = 300  # seconds an open chat has to carry a notice before it is texted
 REMIND_AFTER = 3600  # seconds after he was told nothing went out before the one reminder
+CHECK_GRACE = 900  # `check` gives the job and the text this long before it fails
 TEXT_STALE = 300  # a "texting" mark older than this was left by a process that died
 
 
@@ -452,14 +453,45 @@ def why_not_sendable(job_id: str, fetch) -> str | None:
     return None
 
 
-def main(argv=None, fetch=None) -> int:
+def check(fetch, now: float) -> int:
+    """The live check: 0 when no SanMar reply waits, or he was told about each one that does; 75 while too early or
+    Gmail cannot be read; 1 otherwise."""
+    repo = watched_repo()
+    if repo is None:
+        print(f"no {PROJECT} project is registered")
+        return 1
+    try:
+        token = gmail_token(repo, fetch)
+        if token is None:
+            print("the Gmail keys are missing from .env.local")
+            return 1
+        threads = read_threads(fetch, token)
+    except Exception as e:
+        print(f"Gmail could not be checked ({_reply_why(e)})")
+        return 75
+    told = {n["msg"] for n in read_state()["notices"] if n["delivered"] in ("text", "chat")}
+    code = 0
+    for msgs in threads.values():
+        waiting_msgs = counting(msgs)
+        if not waiting_msgs or waiting_msgs[-1]["id"] in told:
+            continue
+        newest = waiting_msgs[-1]
+        early = now - int(newest["internalDate"]) / 1000 < CHECK_GRACE
+        print(f"{newest['id']}: unanswered and he has not been told{' yet' if early else ''}")
+        code = 1 if not early or code == 1 else 75
+    return code
+
+
+def main(argv=None, fetch=None, now=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     fetch = fetch or reply_fetch
     if len(argv) == 2 and argv[0] == "sendable":
         why = why_not_sendable(argv[1], fetch)
         print(why or "sendable")
         return 1 if why else 0
-    print("usage: sanmar_watch.py sendable <job id>", file=sys.stderr)
+    if argv == ["check"]:
+        return check(fetch, time.time() if now is None else now)
+    print("usage: sanmar_watch.py sendable <job id> | check", file=sys.stderr)
     return 2
 
 
