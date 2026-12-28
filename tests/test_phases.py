@@ -110,8 +110,12 @@ class AddPhaseTest(PhaseBase):
         # duplicate refusal and unless_open: nothing written, as before
         before = self.lines()
         self.assertIsNone(board.backlog_op(self.root, "add", text="Google sign-in again", unless_open="Google sign-in"))
+        self.assertIsNone(board.backlog_op(self.root, "add", text="Google sign-in later", unless_any="sign-in for owners"))
+        self.assertEqual(self.choice.call_count, 1)  # a refused add asks Jev nothing
         board.backlog_op(self.root, "add", text="Fix the export (from 042-x)")
+        self.assertEqual(self.choice.call_count, 2)
         self.assertIsNone(board.backlog_op(self.root, "add", text="Fix the export (from 042-x)"))
+        self.assertEqual(self.choice.call_count, 2)
         self.assertEqual(len(self.lines()), len(before) + 1)
         # the CLI's cmd_backlog_add, an agent item
         self.choice.return_value = picked("Phase 3")
@@ -312,6 +316,21 @@ class ReplyPhaseTest(PhaseBase):
         self.serve.queue_digest_item(self.root, "Digest: Stripe billing retries", "# spec\n")
         self.assertTrue(self.wait_line("Digest: Stripe billing retries").endswith(" {phase:4}"))
 
+    def test_spool_line_without_a_good_phase_is_picked_at_drain(self):
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 4")
+        for n, bad in enumerate(("bad", [2], ["2", ""], [True, ""], None)):
+            with self.subTest(bad=bad):
+                entry = {"text": f"Stripe billing {n}", "top": False, "id": f"sp{n:02d}"}
+                if bad is not None:
+                    entry["phase"] = bad
+                self.serve.spool_backlog_add(self.root, entry)
+                self.assertTrue(self.wait_line(f"Stripe billing {n}").endswith(" {phase:4}"))
+        self.assertEqual(self.choice.call_count, 5)
+        self.serve.spool_backlog_add(self.root, {"text": "Stripe billing kept", "top": False, "id": "sp99", "phase": [6, "a {why}"]})
+        self.assertTrue(self.wait_line("Stripe billing kept").endswith(" {phase:6 closest: a why}"))
+        self.assertEqual(self.choice.call_count, 5)
+
     def test_new_job_gets_phase(self):
         self.choice.side_effect = None
         self.choice.return_value = picked("Phase 2")
@@ -402,6 +421,18 @@ class PhaseTickTest(PhaseBase):
         out = self.serve.phase_tick("billmeez", self.repo, self.root)
         self.assertEqual([m["id"] for m in out], ["aa04"])
         self.assertEqual(self.lines()[1:], later[:3] + ["- [ ] Left alone {#aa04} {phase:2}"])
+
+    def test_tick_skips_a_line_whose_id_or_state_changed(self):
+        self.write_backlog("- [ ] Same text {#cc01}", "- [ ] Ticked meanwhile {#cc02}")
+        later = ["- [ ] Same text {#cc09}", "- [x] Ticked meanwhile {#cc02}"]
+
+        def edit(*a, **k):
+            if self.choice.call_count == 2:
+                self.write_backlog(*later)
+            return picked("Phase 2")
+        self.choice.side_effect = edit
+        self.assertEqual(self.serve.phase_tick("billmeez", self.repo, self.root), [])
+        self.assertEqual(self.lines()[1:], later)
 
     def test_tick_unphased_or_worker_writes_nothing(self):
         self.write_backlog("- [ ] Open thing {#bb01}")
