@@ -8644,8 +8644,9 @@ def shop_tunnel_port(root) -> int | None:
 
 
 def shop_tunnel_path(port: int, alias: str) -> Path:
-    """shop-tunnel-<port>-<alias>.json beside shop-room.json: serve.py shop_tunnel_tick's marker, rewritten each tick
-    its `ssh <alias> -R <port>` tunnel to that shop worker is still up (jobs 2275, 2278: one per worker)."""
+    """shop-tunnel-<port>-<alias>.json beside shop-room.json: serve.py shop_tunnel_tick's marker, written each tick
+    its `ssh <alias> -R <port>` tunnel to that shop worker is still up, and re-stamped every 60 s by shop_tunnel_stamp_loop
+    while that tunnel's process runs (jobs 2275, 2278: one per worker; job 3264: ticks outlast SHOP_ROOM_TTL)."""
     return registry_path().parent / f"shop-tunnel-{port}-{alias}.json"
 
 

@@ -7,8 +7,10 @@ limit by one on a failure serve.py sees (a shop session that ended unfinished, a
 other jobs ran there), under the same LOCK as update. Job 3138: update_mac steps this Mac's own heavy job limit with
 the same rules and this Mac's machine_ok thresholds; a lower there steps down from what runs. Job 3398: this Mac's
 sessions have no stepping limit, only a record of the most seen at once (peak_running, kept per shop worker too), which
-check-reached reads. See lanes/shop.md **Limit**."""
+check-reached reads. Job 3264: a still-running session far past its usual stage times (crawl_after) is reported too, once
+per session, by serve.py's shop_crawl_check. See lanes/shop.md **Limit**."""
 import json
+import statistics
 import sys
 import threading
 from pathlib import Path
@@ -34,6 +36,9 @@ LOWER_CPU_LOAD_PCT = 200  # too tight: CPU load over this, free RAM under board.
 LOWER_VM_PRESSURE = 2  # or vm pressure at least this
 OLD_SWAP_FREE_RAM_PCT = 50  # swap counts for neither band with this much RAM free and no growth: macOS keeps it long
 SWAP_GROW_PCT = 3  # growth: more than this many points over the baseline, the lowest swap seen in the last SETTLE_S or so
+CRAWL_FACTOR = 3  # job 3264: a shop session is crawling after this many times its lane's usual walk time,
+CRAWL_MIN_S = 3 * 3600  # but never before this (ordinary shop runs are not counted),
+CRAWL_MAX_S = 8 * 3600  # and never later than this (some projects' spec spans include queue waits)
 LOCK = threading.Lock()  # job 3137: update and report each hold it across load, decide and save, so neither overwrites the other
 KEYS = ("free_ram_pct", "cpu_load_pct", "swap_pct", "vm_pressure")  # one reading's values, beside its "at"
 SHOP_BANDS = (RAISE_CPU_LOAD_PCT, LOWER_CPU_LOAD_PCT)  # verdict's CPU load (raise at most, lower over) for a shop worker
@@ -248,6 +253,20 @@ def over_limit(state, now, ceiling, text):
     if new != state:
         new["at"] = now
     return new, why
+
+
+def crawl_after(medians: dict, lane: str) -> float:
+    """Job 3264: seconds a running shop session of `lane` may run before serve.py counts it as crawling: min(max(CRAWL_FACTOR
+    x usual, CRAWL_MIN_S), CRAWL_MAX_S). Usual is the sum, over board.SHOP_ETA_WALK, of the median of that stage's past
+    spans for the lane (`medians` is board.stage_medians' shape); a stage missing for the lane uses the standard lane's
+    spans, and one missing from both gives CRAWL_MAX_S."""
+    usual = 0.0
+    for stage in board.SHOP_ETA_WALK:
+        spans = medians.get((lane, stage)) or medians.get(("standard", stage))
+        if not spans:
+            return float(CRAWL_MAX_S)
+        usual += statistics.median(spans)
+    return float(min(max(CRAWL_FACTOR * usual, CRAWL_MIN_S), CRAWL_MAX_S))
 
 
 def report(path, alias, ceiling, text, now):

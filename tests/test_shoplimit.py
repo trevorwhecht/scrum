@@ -443,6 +443,36 @@ MAC_ROOM = {"free_ram_pct": 60.0, "cpu_load_pct": 80.0, "swap_pct": 5.0, "vm_pre
 MAC_TIGHT = {**MAC_ROOM, "free_ram_pct": 15.0}  # under board.MIN_FREE_RAM_PCT
 
 
+class CrawlAfterTest(unittest.TestCase):
+    """Job 3264: shoplimit.crawl_after, the seconds a shop session of a lane may run before it counts as crawling."""
+    H = 3600
+
+    def test_crawl_after_clamps_and_falls_back(self):
+        walk = board.SHOP_ETA_WALK
+        self.assertEqual(walk, ("spec", "build", "check", "review"))
+
+        def meds(lane, *hours):
+            return {(lane, st): [h * self.H] for st, h in zip(walk, hours)}
+        # 3 x (1+2+1+1 = 5 h) = 15 h clamps to 8 h
+        self.assertEqual(shoplimit.crawl_after(meds("fast", 1, 2, 1, 1), "fast"), 8 * self.H)
+        # 3 x (0.5+0.5+0.25+0.25 = 1.5 h) = 4.5 h: between the clamps, so itself
+        self.assertEqual(shoplimit.crawl_after(meds("fast", 0.5, 0.5, 0.25, 0.25), "fast"), 4.5 * self.H)
+        # 3 x 0.4 h = 1.2 h rises to 3 h
+        self.assertEqual(shoplimit.crawl_after(meds("fast", 0.1, 0.1, 0.1, 0.1), "fast"), 3 * self.H)
+        # the median of several spans, not the mean
+        one = {("fast", st): [0.5 * self.H, 0.5 * self.H, 100 * self.H] for st in walk}  # median 0.5 h x 4 stages x 3 = 6 h
+        self.assertEqual(shoplimit.crawl_after(one, "fast"), 6 * self.H)
+        # a stage missing for the lane uses the standard lane's spans
+        mixed = {("fast", "spec"): [0.5 * self.H], **{("standard", st): [0.5 * self.H] for st in walk}}
+        self.assertEqual(shoplimit.crawl_after(mixed, "fast"), 6 * self.H)
+        # a lane with no spans at all uses standard's
+        self.assertEqual(shoplimit.crawl_after(meds("standard", 0.5, 0.5, 0.5, 0.5), "debug"), 6 * self.H)
+        # a stage missing from both gives 8 h, even with a small total elsewhere
+        gap = {("fast", "spec"): [60], ("fast", "build"): [60], ("fast", "check"): [60]}
+        self.assertEqual(shoplimit.crawl_after(gap, "fast"), 8 * self.H)
+        self.assertEqual(shoplimit.crawl_after({}, "standard"), 8 * self.H)
+
+
 class MacLimitTest(unittest.TestCase):
     """Job 3138: this Mac's heavy job limit, stepped by next_limit (update_mac). Job 3398: the session limit no longer
     steps; only the most sessions seen is stored."""
