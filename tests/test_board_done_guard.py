@@ -8,7 +8,7 @@ os.environ["SCRUM_MUTE"] = "1"  # no test run makes a sound
 os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; cmd_set refuses lane=fast before B simple-fit (job 1400)
 import board  # noqa: E402
 
-BOARD_PY = ROOT / "skills" / "trevskills-scrum" / "board.py"
+DEFAULT_DONE_GH_TIMEOUT = board.DONE_GH_TIMEOUT  # read at import, before setUp raises it
 PR = "https://github.com/x/y/pull/35"
 
 
@@ -26,6 +26,10 @@ class DoneGuardTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"})
         env.start()
         self.addCleanup(env.stop)
+        # A fake gh that starts slowly on a loaded machine must not read as "timed out".
+        timeout = mock.patch.object(board, "DONE_GH_TIMEOUT", 600)
+        timeout.start()
+        self.addCleanup(timeout.stop)
 
     def fake_gh(self, body):
         gh = self.bin / "gh"
@@ -50,10 +54,9 @@ class DoneGuardTest(unittest.TestCase):
     def test_done_with_open_pr_refused(self):
         self.fake_gh("echo OPEN")
         job_id = self.job_with_pr()
-        r = subprocess.run([sys.executable, str(BOARD_PY), "--dir", str(self.root), "set", job_id, "stage=done"],
-                           capture_output=True, text=True)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn(f"not done: PR {PR} is OPEN, not merged", r.stderr)
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_set(self.root, job_id, ["stage=done"])
+        self.assertEqual(str(e.exception.code), f"not done: PR {PR} is OPEN, not merged")
         self.assertEqual(self.stage(job_id), "merging")
 
     def test_done_gh_failure_refused(self):
@@ -80,7 +83,8 @@ class DoneGuardTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as e:
                 board.cmd_set(self.root, job_id, ["stage=done"])
         self.assertEqual(str(e.exception.code), f"not done: could not confirm PR {PR} is merged: timed out")
-        self.assertEqual(run.call_args.kwargs.get("timeout"), 15)
+        self.assertEqual(run.call_args.kwargs.get("timeout"), board.DONE_GH_TIMEOUT)
+        self.assertEqual(DEFAULT_DONE_GH_TIMEOUT, 15)
         self.assertEqual(self.stage(job_id), "merging")
 
     def test_done_without_pr_refused_on_standard(self):

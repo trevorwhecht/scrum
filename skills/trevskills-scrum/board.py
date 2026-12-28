@@ -12666,6 +12666,7 @@ def no_pr_job(job: dict, root=None) -> bool:
 
 
 NO_PR_REFUSAL = "not done: no PR recorded"
+DONE_GH_TIMEOUT = 15  # seconds for merge_refusal's gh call
 
 
 def merge_refusal(job: dict) -> str | None:
@@ -12681,7 +12682,7 @@ def merge_refusal(job: dict) -> str | None:
     try:  # REST, not `gh pr view`: cloud sessions block GitHub GraphQL (SKILL.md Cloud lane)
         r = subprocess.run(["gh", "api", f"repos/{m[1]}/{m[2]}/pulls/{m[3]}", "--jq",
                             'if .merged then "MERGED" else (.state | ascii_upcase) end'],
-                           capture_output=True, text=True, timeout=15)
+                           capture_output=True, text=True, timeout=DONE_GH_TIMEOUT)
     except subprocess.TimeoutExpired:
         why = "timed out"
     except OSError as e:  # FileNotFoundError names the missing executable
