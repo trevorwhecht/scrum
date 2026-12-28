@@ -4449,7 +4449,9 @@ class Cross:
                 if command.endswith(" --requeue"):
                     self.assertEqual(label, "Put back on the backlog", span)
                 if command.startswith("rework ") and "--title MD_CONTRADICTION" not in span:
-                    self.assertEqual(label, "Send back with a note", span)
+                    # Job 3389: the quote question is answered, not sent back.
+                    quote_ask = "'Quote <number>, total <total>, not sent." in span
+                    self.assertEqual(label, "Answer with a note" if quote_ask else "Send back with a note", span)
                 if command.startswith("followup "):
                     self.assertEqual(label, "File the fix as a follow-up", span)
 
