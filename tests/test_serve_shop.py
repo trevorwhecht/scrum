@@ -1064,6 +1064,14 @@ class ShopTickTest(unittest.TestCase):
             self.assertNotIn("play_queued_manual", self.job(self.projects[self.OWA] / "scrum", "060-t"))
             self.assertEqual(self.board.shop_quick_by_worker(), {"shopmac": 1})  # sent, it still counts as quick
 
+    def test_held_onewitharts_now_task_stays_home_with_no_worker(self):
+        """Job 3407: no shop worker has room, so the held now task stays queued here."""
+        with self.room(SCRUM_FREE_RAM="5"):
+            self.running_builds(2)
+            self.owa_home(self.project(self.OWA, [self.owa_task()]))
+            self.serve.write_shop_room()
+            self.assertEqual(self.room_file()["workers"], [])
+
     def test_onewitharts_task_stays_home(self):
         """Job 3167: what stays queued on this Mac."""
         ps = self.base / "ps"
@@ -1096,10 +1104,6 @@ class ShopTickTest(unittest.TestCase):
                 root = self.project("mm", [self.owa_task()])
                 self.assertEqual(self.tick(), (False, "", ""))
                 self.assertEqual(self.job(root, "060-t")["stage"], "spec")
-            with self.subTest("no worker has room"):
-                self.running_builds(2)
-                self.owa_home(self.project(self.OWA, [self.owa_task()]))
-                del self.projects["aa"]
             with self.subTest("the shop is down"):
                 self.sh.ready.return_value = {**READY, "ready": False, "up": False}
                 self.owa_home(self.project(self.OWA, [self.owa_task()]))

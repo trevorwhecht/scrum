@@ -214,9 +214,12 @@
                                    files for the job's base, one per line (the jest fast-lane Test adds them to its
                                    related files)
   board.py guard-mutants <id>      for each changed non-test .py file, drop one added `and`/`or` operand or added `except`
-                                   at a time in a temp copy, run the job's related tests there (gh, git push, osascript
-                                   stubbed), and print each change no test failed on, one `file:line what` per line
-                                   (removed lines are not covered)
+                                   at a time in a temp copy, and for each changed non-test .ts/.tsx file one added `&&`/
+                                   `||` operand, `.filter(...)` call or `if (...) return` (parsed with the worktree's
+                                   typescript; node_modules linked, related jest files run; first 20 changes, then
+                                   `guard-mutants: N changes left out`); run the job's related tests there (gh, git push,
+                                   osascript stubbed), and print each change no test failed on, one `file:line what` per
+                                   line (removed lines are not covered)
   board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
                                    nothing printed for an .md-only diff (lanes/simple.md step 3)
@@ -6854,16 +6857,99 @@ def _stub_bin(d: Path, log: Path) -> None:
         f.chmod(0o755)
 
 
-def guard_mutants(wt, base: str, timeout: int = 600) -> list:
-    """Each added `and`/`or` operand or `except` in the diff base...HEAD's non-test .py files that no test caught,
-    as `file:line what`, sorted. Every mutation is written into a temp copy of wt and the job's `related_tests` run
-    there with gh, osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit
-    or a timeout means a test caught it. SystemExit when the unmutated copy's tests already fail."""
+# Reads {"file": [added lines]} on stdin, parses each file with the worktree's own typescript package and prints JSON
+# edits [{file, line, what, start, end, replacement}]: one per added `&&`/`||` operand, `.filter(...)` call and
+# `if (...) return` statement, as a text span of the file to replace.
+TS_MUTATOR = r"""
+const path = require('path'), fs = require('fs');
+const wt = process.argv[2];
+let ts;
+try { ts = require(require.resolve('typescript', { paths: [wt] })); } catch (e) { console.log('NO_TYPESCRIPT'); process.exit(0); }
+const added = JSON.parse(fs.readFileSync(0, 'utf8'));
+const edits = [];
+for (const file of Object.keys(added)) {
+  const lines = new Set(added[file]);
+  const text = fs.readFileSync(path.join(wt, file), 'utf8');
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const lineOf = (pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
+  const add = (pos, what, start, end, replacement) => { if (lines.has(lineOf(pos))) edits.push({ file, line: lineOf(pos), what, start, end, replacement }); };
+  const isRet = (st) => ts.isReturnStatement(st) || (ts.isBlock(st) && st.statements.length === 1 && ts.isReturnStatement(st.statements[0]));
+  const visit = (n) => {
+    if (ts.isBinaryExpression(n) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(n.operatorToken.kind)) {
+      const op = n.operatorToken.kind === ts.SyntaxKind.BarBarToken ? '||' : '&&';
+      const sameOp = (x) => ts.isBinaryExpression(x) && x.operatorToken.kind === n.operatorToken.kind;
+      if (!sameOp(n.left)) add(n.left.getStart(sf), 'dropped operand of `' + op + '`', n.left.getStart(sf), n.right.getStart(sf), '');
+      add(n.right.getStart(sf), 'dropped operand of `' + op + '`', n.left.end, n.right.end, '');
+    } else if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === 'filter') {
+      add(n.expression.name.getStart(sf), 'dropped `.filter(...)`', n.expression.expression.end, n.end, '');
+    } else if (ts.isIfStatement(n) && !n.elseStatement && isRet(n.thenStatement)) {
+      add(n.getStart(sf), 'dropped `if (...) return`', n.getStart(sf), n.end, ';');
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+}
+edits.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start || a.end - b.end);
+console.log(JSON.stringify(edits));
+"""
+TS_MUTANT_CAP = 20
+
+
+def ts_mutations(wt, base: str, names: list) -> list:
+    """[(file, line, what, mutated source)] for each added `&&`/`||` operand, `.filter(...)` call and `if (...) return`
+    in the changed non-test .ts/.tsx `names`, found with the worktree's own typescript package. [] when it has none."""
+    added = {f: sorted(_added_lines(wt, base, f)) for f in names}
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "mutate.cjs"
+        script.write_text(TS_MUTATOR, encoding="utf-8")
+        r = subprocess.run(["node", str(script), str(wt)], input=json.dumps(added), capture_output=True, text=True,
+                           timeout=120)
+    out = r.stdout.strip()
+    if out == "NO_TYPESCRIPT":
+        print(f"guard-mutants: no typescript package in {wt}/node_modules: {len(names)} .ts/.tsx files skipped",
+              file=sys.stderr)
+        return []
+    if r.returncode or not out:
+        raise SystemExit(f"guard-mutants: typescript mutator failed: {r.stderr.strip()[:300]}")
+    res, srcs = [], {}
+    for e in json.loads(out):
+        src = srcs.setdefault(e["file"], (Path(wt) / e["file"]).read_text(encoding="utf-8"))
+        # the script counts UTF-16 units, as JS strings do
+        u = src.encode("utf-16-le")
+        mutated = (u[:e["start"] * 2] + e["replacement"].encode("utf-16-le") + u[e["end"] * 2:]).decode("utf-16-le")
+        res.append((e["file"], e["line"], e["what"], mutated))
+    return res
+
+
+def _jest_tests(wt, files: list) -> list:
+    """The test files `jest --listTests --findRelatedTests files` prints for wt, as paths relative to wt, sorted."""
+    jest = Path(wt) / "node_modules" / ".bin" / "jest"
+    if not files or not jest.exists():
+        return []
+    r = subprocess.run([str(jest), "--listTests", "--findRelatedTests", *files], cwd=wt, capture_output=True,
+                       text=True, timeout=300)
+    if r.returncode:
+        return []
+    root = str(Path(wt).resolve())
+    return sorted({os.path.relpath(l.strip(), root) if l.strip().startswith("/") else l.strip()
+                   for l in r.stdout.splitlines() if l.strip()})
+
+
+def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
+    """(missed, left_out): each added `and`/`or` operand or `except` in the diff base...HEAD's non-test .py files, and
+    each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in its non-test .ts/.tsx files (the first 20
+    such TS changes; `left_out` counts the rest), that no test caught, as `file:line what`, sorted. Every mutation is
+    written into a temp copy of wt (node_modules linked, not copied) and the job's related tests (`related_tests` for
+    .py, jest `--findRelatedTests` for .ts/.tsx) run there with gh, osascript and `git push` stubbed (job 3162's
+    mutation run reached the real gh); a non-zero exit or a timeout means a test caught it. SystemExit when the
+    unmutated copy's tests already fail."""
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     wt = Path(wt)
-    names = sorted(f for f in (_names(wt, f"{base}...HEAD") or ())
-                   if f.endswith(".py") and not is_test_path(Path(f).name) and (wt / f).is_file())
+    changed = _names(wt, f"{base}...HEAD") or ()
+    names = sorted(f for f in changed if f.endswith(".py") and not is_test_path(Path(f).name) and (wt / f).is_file())
+    ts_names = sorted(f for f in changed if f.endswith((".ts", ".tsx")) and not f.endswith(".d.ts")
+                      and not is_test_path(f) and (wt / f).is_file())
     tests = [t for t in related_tests(wt, base) if t.endswith(".py")]
     work = []
     for f in names:
@@ -6873,45 +6959,64 @@ def guard_mutants(wt, base: str, timeout: int = 600) -> list:
             work += [(f, *m) for m in guard_mutations(src, added)]
         except SyntaxError:
             continue
-    if not work:
-        return []
-    if not tests:  # a guard with no related test at all is untested in every half
-        return sorted(f"{f}:{line} {what}" for f, line, what, _ in work)
+    ts_work = ts_mutations(wt, base, ts_names) if ts_names else []
+    left_out = max(0, len(ts_work) - TS_MUTANT_CAP)
+    ts_work = ts_work[:TS_MUTANT_CAP]
+    if not work and not ts_work:
+        return [], left_out
+    ts_tests = _jest_tests(wt, [f for f in changed if f.endswith((".ts", ".tsx")) and (wt / f).is_file()]) if ts_work else []
+    # a guard with no related test at all is untested in every half
+    missed = [f"{f}:{line} {what}" for f, line, what, _ in work] if not tests else []
+    missed += [f"{f}:{line} {what}" for f, line, what, _ in ts_work] if not ts_tests else []
+    work = work if tests else []
+    ts_work = ts_work if ts_tests else []
+    if not work and not ts_work:
+        return sorted(missed), left_out
     with tempfile.TemporaryDirectory() as tmp:
         copy, stubs = Path(tmp) / "copy", Path(tmp) / "bin"
         stubs.mkdir()
         log = Path(tmp) / "stub.log"
-        shutil.copytree(wt, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
+        shutil.copytree(wt, copy, symlinks=True,
+                        ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__", ".next"))
+        if ts_work and (wt / "node_modules").exists():
+            (copy / "node_modules").symlink_to((wt / "node_modules").resolve())
         _stub_bin(stubs, log)
         env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
                "PYTHONDONTWRITEBYTECODE": "1",  # a same-size mutant in the same second would reuse a stale .pyc
                # a test module may `import test_serve` by bare name, as CLAUDE.md says
                "PYTHONPATH": os.pathsep.join(filter(None, [str(copy / "tests"), os.environ.get("PYTHONPATH", "")]))}
 
-        def passes() -> bool:
+        def passes(cmd: list) -> bool:
             try:
-                return subprocess.run([sys.executable, "-m", "unittest", *tests], cwd=copy, env=env,
-                                      capture_output=True, timeout=timeout).returncode == 0
+                return subprocess.run(cmd, cwd=copy, env=env, capture_output=True, timeout=timeout).returncode == 0
             except subprocess.TimeoutExpired:
                 return False
-        if not passes():
-            raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-        missed = []
-        for f, line, what, mutated in work:
-            orig = (copy / f).read_text(encoding="utf-8")
-            (copy / f).write_text(mutated, encoding="utf-8")
-            try:
-                if passes():
-                    missed.append(f"{f}:{line} {what}")
-            finally:
-                (copy / f).write_text(orig, encoding="utf-8")
-    return sorted(missed)
+        py_cmd = [sys.executable, "-m", "unittest", *tests]
+        ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath", *ts_tests]
+        for items, cmd in ((work, py_cmd), (ts_work, ts_cmd)):
+            if items and not passes(cmd):
+                raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
+        for items, cmd in ((work, py_cmd), (ts_work, ts_cmd)):
+            for f, line, what, mutated in items:
+                orig = (copy / f).read_text(encoding="utf-8")
+                (copy / f).write_text(mutated, encoding="utf-8")
+                try:
+                    if passes(cmd):
+                        missed.append(f"{f}:{line} {what}")
+                finally:
+                    (copy / f).write_text(orig, encoding="utf-8")
+    return sorted(missed), left_out
 
 
-def cmd_guard_mutants(root, job_id) -> list:
-    """guard_mutants for the job's worktree and base."""
+def guard_mutants(wt, base: str, timeout: int = 600) -> list:
+    """The `missed` half of guard_mutants_report."""
+    return guard_mutants_report(wt, base, timeout)[0]
+
+
+def cmd_guard_mutants(root, job_id) -> tuple:
+    """guard_mutants_report for the job's worktree and base."""
     job = worktree_job(root, job_id)
-    return guard_mutants(job["worktree"], job["base"])
+    return guard_mutants_report(job["worktree"], job["base"])
 
 
 def simple_tests(wt, base: str) -> list:
@@ -17347,8 +17452,11 @@ def main(argv=None):
         if files := cmd_guard_tests(a.dir, a.id):
             print("\n".join(files))
     elif a.cmd == "guard-mutants":
-        if missed := cmd_guard_mutants(a.dir, a.id):
+        missed, left_out = cmd_guard_mutants(a.dir, a.id)
+        if missed:
             print("\n".join(missed))
+        if left_out:
+            print(f"guard-mutants: {left_out} changes left out")
     elif a.cmd == "simple-tests":
         if files := cmd_simple_tests(a.dir, a.id):
             print("\n".join(files))
