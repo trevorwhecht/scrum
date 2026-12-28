@@ -11077,19 +11077,30 @@ def cooldown_eta(jobs, medians, now):
     return max(ends, default=None)
 
 
+SHOP_SESSION_OVER = set()  # job 3254: (repo folder name, job id, shop pid) shop.ended reported over; memory only, a restart re-probes
+
+
+def shop_session_over(root, job) -> bool:
+    """True when shop.ended reported `job`'s shop session over (serve.shop_ended_probe): it no longer holds a worker slot,
+    though its board stage stays cloud until cmd_cloud_sync or _cloud_abort moves it."""
+    return (Path(root).parent.name, job.get("id"), str(job.get("shop"))) in SHOP_SESSION_OVER
+
+
 def shop_jobs_by_worker(clone=None):
     """Counter of the jobs in flight on the shop Macs per worker alias: every registered board's jobs in stage cloud
     with a `shop` field (no `worker` field: shopmac, the alias jobs ran under before workers.txt). `clone`: only the boards whose repo folder has that name, the jobs
     in the worker's ~/scrum-work/<clone>."""
     return Counter(j.get("worker") or "shopmac" for r in projects().values() if clone in (None, r.name)
-                               for j in read_board(r / "scrum")["jobs"] if j.get("stage") == "cloud" and j.get("shop"))
+                               for j in read_board(r / "scrum")["jobs"] if j.get("stage") == "cloud" and j.get("shop")
+                               and not shop_session_over(r / "scrum", j))
 
 
 def shop_quick_by_worker():
     """shop_jobs_by_worker's count of only the quick jobs (quick_job), so the rest of each worker's count is its builds
     against the reserved quick slot (serve.shop_slot_refusal)."""
     return Counter(j.get("worker") or "shopmac" for r in projects().values() for j in read_board(r / "scrum")["jobs"]
-                   if j.get("stage") == "cloud" and j.get("shop") and quick_job(r / "scrum", j))
+                   if j.get("stage") == "cloud" and j.get("shop") and not shop_session_over(r / "scrum", j)
+                   and quick_job(r / "scrum", j))
 
 
 def swap_grew(swap):
@@ -11551,7 +11562,8 @@ def shop_heavy_by_worker():
     SHOP_HEAVY_PER_WORKER."""
     return Counter(j.get("worker") or "shopmac" for r in projects().values()
                    for j in read_board(r / "scrum")["jobs"]
-                   if j.get("stage") == "cloud" and j.get("shop") and heavy_job(r / "scrum", j))
+                   if j.get("stage") == "cloud" and j.get("shop") and not shop_session_over(r / "scrum", j)
+                   and heavy_job(r / "scrum", j))
 
 
 def ram_share(light=False):

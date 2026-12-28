@@ -1028,6 +1028,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 live.pop("play_queued", None)
                 live.pop("play_queued_manual", None)
                 live.pop("queued_launch", None)
+                live.pop("answer_note", None)  # the started prompt carried it
                 live.pop("ram_hold", None)
                 live.pop("machine_hold", None)  # job 1540: started, so no machine_ok check holds it
                 if manual:  # Trevor's click: this session's cool-down checkpoints let it through
@@ -1405,6 +1406,7 @@ def resume_job(project, root, job, jobs, manual=False, note=None):
                 spawn(project, root, k, "resume", f"/trevskills-scrum resume {k}", manual=manual)
         start_ready(project, root, job_id, manual=manual)
         return True
+    note = " ".join(n for n in (job.get("answer_note"), note) if n)  # answer_note: a queued pick's typed words
     cmd = f"/trevskills-scrum resume {job_id}" + (f" {json.dumps(note)}" if note else "")
     return spawn(project, root, job_id, "resume", cmd, manual=manual)
 
@@ -1573,6 +1575,7 @@ def unqueue(root, job):
             live.pop("play_queued", None)
             live.pop("play_queued_manual", None)
             live.pop("queued_launch", None)
+            live.pop("answer_note", None)
             live.pop("ram_hold", None)
             live.pop("machine_hold", None)
 
@@ -2662,7 +2665,8 @@ PICK_STALE = "the files changed, pick again"
 def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False, by=None, pick=None):
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
-    A non-blank note replaces a rework option's preset text; other options ignore it.
+    A non-blank note replaces a rework option's preset text and goes into a resume or shell: option's command (kept as the job's
+    answer_note while that launch waits); other options ignore it.
     raise_window: Trevor's own click brings the job's Ghostty window to the front; watchdog opens stay in the background.
     auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true.
     cooldown_bypass: the body's {"cooldown_bypass": true} (job 2041): while this Mac cools down, a pick that starts work
@@ -2705,6 +2709,8 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     typed = {"note": n} if (n := board.clean(note or "", board.ITEM_MAX)) else {}  # the pick line keeps what he typed
     typed.update({"auto": True} if auto else {})
     typed.update({"by": by} if by else {})
+    said = f"Trevor's typed answer (add it to this job's feature.md before you re-run the step): {n}" if n else None
+    job.pop("answer_note", None)  # an earlier pick's words; this pick replaces them
     if option_command(opt.get("command"))[0] == "resume" and (refusal := resume_refusal(project, root, job, manual=True)):
         if not refusal.startswith(board.MACHINE_WAIT) and not getattr(refusal, "blocker", None):
             return refused(root, job_id, refusal)
@@ -2714,6 +2720,10 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
             if (live := board.find(b, job_id))["stage"] == "needs-human":
                 live.setdefault("play_queued", board.now())
                 live["play_queued_manual"] = True  # Trevor's pick: play_queue_tick gates it as his click
+                live.pop("queued_launch", None)  # an older launch lacks this pick's note; resume_job rebuilds it
+                live.pop("answer_note", None)
+                if said:
+                    live["answer_note"] = said
         return 202, {"id": job_id, "action": "answer", "command": "resume", "queued": True, "message": PLAY_QUEUED}
     if option_command(opt.get("command"))[0] == "apply":  # writes the global file itself, then records the pick
         return weekly_apply(project, root, job_id, key)
@@ -2742,10 +2752,19 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     elif verb == "rework":
         started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""))
     elif verb == "resume":
-        started = resume_job(project, root, job, jobs, manual=True)
+        prompt = f"/trevskills-scrum resume {job_id}" + (f" {json.dumps(said)}" if said else "")
+        started = resume_job(project, root, job, jobs, manual=True, note=said)
     else:
-        note = f'Trevor picked "{picked.get("label")}": run {arg}, then continue'
-        started = spawn(project, root, job_id, "resume", f"/trevskills-scrum resume {job_id} {json.dumps(note)}", manual=True)
+        note = f'Trevor picked "{picked.get("label")}": run {arg}, then continue' + (f" {said}" if said else "")
+        prompt = f"/trevskills-scrum resume {job_id} {json.dumps(note)}"
+        started = spawn(project, root, job_id, "resume", prompt, manual=True)
+    if verb in ("resume", "shell") and started is None:  # spawn's gate queued it: it kept an older launch and words
+        with board.locked_board(root) as b:
+            if (live := board.find(b, job_id)).get("queued_launch"):
+                live["queued_launch"] = {"action": "resume", "prompt": prompt, "stage": live["stage"]}
+                live.pop("answer_note", None)
+                if said:
+                    live["answer_note"] = said
     return 202, {"id": job_id, "action": "answer", "command": verb, **queued(started)}
 
 
@@ -4908,7 +4927,22 @@ def shop_parked(job) -> bool:
     return job.get("reason") == board.COOLDOWN_PARK or board.cooling_down(job.get("worker") or shop.ALIAS)
 
 
-def cloud_tick(project, root, jobs, now=None):
+def shop_ended_probe(project, root, jobs) -> dict:
+    """Job 3254: {job id: shop.ended answer} for each stage-cloud `shop` job of `jobs` that shop_parked does not name (a
+    parked job is never probed). A job whose answer is a str (its session is over) goes into board.SHOP_SESSION_OVER at
+    once, so it stops counting against its worker's slots before any cmd_cloud_sync; a None answer, or a raise, adds
+    nothing."""
+    out = {}
+    repo = Path(root).parent.name
+    for j in jobs:
+        if j.get("stage") == "cloud" and j.get("shop") and not shop_parked(j):
+            out[j["id"]] = shop.ended(repo, j["id"], int(j["shop"]), alias=j.get("worker") or shop.ALIAS)
+            if isinstance(out[j["id"]], str):
+                board.SHOP_SESSION_OVER.add((repo, j["id"], str(j["shop"])))
+    return out
+
+
+def cloud_tick(project, root, jobs, now=None, ended_probe=None):
     """While a job is in stage cloud or awaits its artifacts branch (artifactsPending), run board.py cloud-sync (plain
     Python, no LLM) at most every CLOUD_EVERY seconds, then start a headless `/trevskills-scrum cloud-home <id>` for
     each moved job with an artifacts branch or a schema / agent-rules hard stop, and each job whose artifacts arrived
@@ -4944,6 +4978,8 @@ def cloud_tick(project, root, jobs, now=None):
     so its pushed scrum/<id> comes home as a spec stall; one still in stage cloud after a sync with no error is aborted
     with API_ENDED (requeued unless a BigBoy child). An API job without apiCost is never ended; one with its artifacts
     branch is the sync's own (board._api_prs opens its PR).
+    `ended_probe`: the shop_ended_probe result cloud_tick_bg already took for this project (job 3254), used in place of
+    its own probe; None probes here.
     When the run passes SLOW_STEP_S, early returns and a raising call too, its slowest timed call (shop.ended, one call
     over all probed shop jobs; artifacts_pushed, one call over all candidate API jobs; cmd_cloud_sync, read_board,
     _cloud_abort, _cloud_retry, shop_pr_close, spawn) is logged as a Watchdog `slow step` with step=cloud_tick, its
@@ -4974,10 +5010,7 @@ def cloud_tick(project, root, jobs, now=None):
             COOL_HOMES.pop(project, None)
         ended, api_gone = {}, []
         if probe:
-            ended = timed("shop.ended", lambda: {
-                j["id"]: shop.ended(Path(root).parent.name, j["id"], int(j["shop"]), alias=j.get("worker") or shop.ALIAS)
-                for j in jobs if j.get("stage") == "cloud" and j.get("shop")
-                and not shop_parked(j)})  # read before the sync, so a PR wins
+            ended = ended_probe if ended_probe is not None else timed("shop.ended", shop_ended_probe, project, root, jobs)  # read before the sync, so a PR wins
             api_gone = timed("artifacts_pushed", lambda: [
                 j["id"] for j in jobs if j.get("stage") == "cloud" and j.get("runner") == "api"
                 and not j.get("shop") and "apiCost" in j
@@ -5446,7 +5479,8 @@ CLOUD_TICK_THREADS: list[threading.Thread] = []  # cloud_tick_bg's threads still
 
 def cloud_tick_bg(clouds) -> bool:
     """Run cloud_tick(project, root, jobs) for each tuple of `clouds`, in turn, on one daemon thread, so a slow
-    cmd_cloud_sync or shop.ended probe never holds the watchdog thread, as offload_tick_bg does (job 2307). One thread
+    cmd_cloud_sync or shop.ended probe never holds the watchdog thread, as offload_tick_bg does (job 2307). The thread
+    first probes shop.ended for every project (shop_ended_probe) and hands each result to its cloud_tick (job 3254). One thread
     at a time across every project (CLOUD_TICK_LOCK, non-blocking): while the last one runs this returns False and
     starts nothing, so no job is synced, spawned or aborted by two passes at once. A pass that fails prints
     `watchdog: <project>: cloud: <e>` and the next project still gets its pass. True when it started the thread."""
@@ -5456,9 +5490,21 @@ def cloud_tick_bg(clouds) -> bool:
 
     def run():
         try:
+            probed = {}
+            for project, root, jobs in clouds:  # job 3254: every project's shop.ended first, so a slow sync never delays another's
+                try:
+                    if not board.no_git(root) and any(j.get("stage") == "cloud" and j.get("shop") for j in jobs) \
+                            and (time.time() - CLOUD_LAST.get(project, 0) >= CLOUD_EVERY
+                                 or time.time() - SHOP_PROBE_LAST.get(project, 0) >= SHOP_ENDED_EVERY):
+                        probed[project] = shop_ended_probe(project, root, jobs)
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: cloud ended probe: {e}", file=sys.stderr, flush=True)
             for project, root, jobs in clouds:
                 try:
-                    tick(project, root, jobs)
+                    if project in probed:
+                        tick(project, root, jobs, ended_probe=probed[project])
+                    else:
+                        tick(project, root, jobs)
                 except (Exception, SystemExit) as e:
                     print(f"watchdog: {project}: cloud: {e}", file=sys.stderr, flush=True)
         finally:
@@ -5915,6 +5961,9 @@ def start_bg(lock, threads, name, run) -> bool:
     return True
 
 
+SHOP_RUN_ROUNDS = 20  # job 3254: most rounds one shop_tick_bg run makes over its projects
+
+
 def shop_tick_bg(shops) -> bool:
     """Job 1794: run shop_tick(project, repo, root) for each (project, repo, root) of `shops`, those holding customer
     work, then a quick job, first (shop_quick_first, jobs 3398 and 3106), else in turn, on one daemon thread, so its ssh calls (each up to a STEP_TIMEOUT on a swapping or hung worker) never hold the watchdog thread and
@@ -5925,7 +5974,9 @@ def shop_tick_bg(shops) -> bool:
     still gets its pass. Once a pass ends, after its last board mark, the job it took (SHOP_SENDING["job"]) goes into
     SHOP_SENT, so a watchdog tick whose board snapshot was read before that mark never starts it here (shop_may_send).
     The thread first runs shop_cool_sync, then for each project shop_park_ended and shop_resume_parked (job 1994), each
-    in its own guard, before that project's shop_tick.
+    in its own guard, before that project's shop_tick. Then it repeats rounds over the projects (job 3254): each round
+    ticks every project not yet failed, a project whose tick raised sits out the rest, and the run ends after a round that
+    sent nothing (at most SHOP_RUN_ROUNDS); each tick re-reads every gate, so the run fills each free slot.
     shop_tick, write_shop_room and those three are the ones in place at the call. True when it started the thread."""
     if not shops or not SHOP_TICK_LOCK.acquire(blocking=False):
         return False
@@ -5937,24 +5988,33 @@ def shop_tick_bg(shops) -> bool:
                 sync()
             except (Exception, SystemExit) as e:
                 print(f"watchdog: shop cool sync: {e}", file=sys.stderr, flush=True)
-            for project, repo, root in sorted(shops, key=lambda s: shop_quick_first(s[0], s[2])):  # job 3106
+            ordered = sorted(shops, key=lambda s: shop_quick_first(s[0], s[2]))  # job 3106
+            for project, repo, root in ordered:
                 for name, step in (("shop park", park), ("shop hard stop", shop_hard_stop), ("shop resume", resume)):  # job 1994: each in its own guard
                     try:
                         step(project, repo, root)
                     except (Exception, SystemExit) as e:
                         print(f"watchdog: {project}: {name}: {e}", file=sys.stderr, flush=True)
-                with SHOP_SENT_LOCK:
-                    SHOP_SENDING.update(project=project, job=None)
-                try:
-                    if tick(project, repo, root):
-                        room()  # a slot was just taken
-                except (Exception, SystemExit) as e:
-                    print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
-                finally:
-                    with SHOP_SENT_LOCK:  # one step: shop_may_send sees the running pass or the job it took, never a gap
-                        if SHOP_SENDING["job"]:
-                            SHOP_SENT.add((project, SHOP_SENDING["job"]))
-                        SHOP_SENDING.update(project=None, job=None)
+            live = list(ordered)
+            for _ in range(SHOP_RUN_ROUNDS):  # job 3254: repeat until a whole round sends nothing, so one run fills every free slot
+                sent_any = False
+                for project, repo, root in list(live):
+                    with SHOP_SENT_LOCK:
+                        SHOP_SENDING.update(project=project, job=None)
+                    try:
+                        if tick(project, repo, root):
+                            sent_any = True
+                            room()  # a slot was just taken
+                    except (Exception, SystemExit) as e:
+                        print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
+                        live.remove((project, repo, root))  # a failed project sits out the rest of the run
+                    finally:
+                        with SHOP_SENT_LOCK:  # one step: shop_may_send sees the running pass or the job it took, never a gap
+                            if SHOP_SENDING["job"]:
+                                SHOP_SENT.add((project, SHOP_SENDING["job"]))
+                            SHOP_SENDING.update(project=None, job=None)
+                if not sent_any:
+                    break
         finally:
             SHOP_TICK_LOCK.release()
     return start_bg(SHOP_TICK_LOCK, SHOP_TICK_THREADS, "shop-tick", run)
@@ -6137,7 +6197,10 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
     pool = shop_held_pool(project, root, jobs)
     # job 2114: heavy only for the pool, with each child's parent_lane from by_id (as board.heavy_ids does), so heavy_job never re-reads board.json per job
     def heavy_flags():
-        items = board.read_backlog(root)[1] if pool else None  # job 3326: one parse, not one per no-lane job
+        try:
+            items = board.read_backlog(root)[1] if pool else None  # job 3326: one parse, not one per no-lane job
+        except (SystemExit, OSError):  # unreadable backlog: heavy_job reads it itself
+            items = None
         return {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None, items=items) for j in pool}
     heavy = tm("heavy", heavy_flags)
     pool.sort(key=lambda j: (-1, *quick_order(j)) if j.get("customer_waiting") else  # job 3398: customer work before all else
