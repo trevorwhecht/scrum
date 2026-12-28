@@ -1991,7 +1991,7 @@ class BoardTest(unittest.TestCase):
         board.cmd_set(self.root, fast1, ["lane=fast"])
         self.write(f"{fast2}/spec.md", "# x\nLane: fast\n## Likely files\n- `src/c.py`: why\n")
         rooms = lambda std_room, light_room: mock.patch.object(
-            board, "ram_room", side_effect=lambda floor=1, light=False: light_room if light else std_room)
+            board, "ram_room", side_effect=lambda floor=1, light=False, **_: light_room if light else std_room)
         with rooms(0, 0):
             out = board.cmd_ready(self.root, parent)
         self.assertEqual((out["ready"], out["held"]), ([], "ram_room"))
@@ -2461,13 +2461,13 @@ class BoardTest(unittest.TestCase):
         p = self.root / "jobs" / job_id / "queue-gates.txt"
         return p.read_text().split() if p.exists() else []
 
-    @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
+    @mock.patch.object(board, "ram_room", lambda floor=1, light=False, **_: 5)
     def test_ready_fast_kids_share_board_py_when_functions_differ(self):
         parent, h, c1, c2 = self.board_py_kids(["cmd_hook"], ["slot_conflict"], ["likely_funcs", "cmd_next"])
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1, c2])
         self.assertEqual(self.gates_of(c2), [])
 
-    @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
+    @mock.patch.object(board, "ram_room", lambda floor=1, light=False, **_: 5)
     def test_ready_holds_board_py_kids_on_common_or_unnamed_functions(self):
         # c2 is held once both h and c1 count toward the 2-holder limit: each shares a function with c2 or names none
         for name, sets in (("one name common to all", (["cmd_hook", "cmd_ready"], ["slot_conflict", "cmd_ready"], ["cmd_ready"])),
@@ -2481,7 +2481,7 @@ class BoardTest(unittest.TestCase):
                 self.assertIn(f"overlap:{h}:{self.BOARD_PY}", self.gates_of(c2))
                 self.assertEqual(self.overlap_of(c2)["text"], f"sibling {h} shares {self.BOARD_PY}; sibling {c1} shares {self.BOARD_PY}")
 
-    @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
+    @mock.patch.object(board, "ram_room", lambda floor=1, light=False, **_: 5)
     def test_ready_non_fast_kid_ignores_functions(self):
         parent, h, c1, c2 = self.board_py_kids(["cmd_hook"], ["slot_conflict"], ["cmd_next"], lane="standard")
         self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [c1])
@@ -2797,7 +2797,7 @@ class BoardTest(unittest.TestCase):
         bp = "skills/trevskills-scrum/board.py"
         self.assertEqual(board.shared_files({bp, "scrum/a.md"}, {bp}), {bp})
 
-    @mock.patch.object(board, "ram_room", lambda floor=1, light=False: 5)
+    @mock.patch.object(board, "ram_room", lambda floor=1, light=False, **_: 5)
     def test_cmd_ready_project_shared_files(self):
         parent = self.plan(self.ticket(1), self.ticket(2), self.ticket(3),
                            self.ticket(4, deps="T1, T2, T3", exposure="yes"))
@@ -20601,14 +20601,14 @@ class ReadyUsageTest(unittest.TestCase):
     def test_ready_claims_nothing_without_ram_room(self):
         """ram_room(floor=0) == 0 with machine_ok passing: nothing claimed, no claimed-at.txt, parent left as it was."""
         before = self.parent_job()
-        with mock.patch.object(board, "ram_room", side_effect=lambda floor=1, light=False: 0 if floor == 0 else 1):
+        with mock.patch.object(board, "ram_room", side_effect=lambda floor=1, light=False, **_: 0 if floor == 0 else 1):
             self.assertEqual(board.cmd_ready(self.root, self.parent)["ready"], [])
         jobs = {j["id"]: j for j in json.loads((self.root / "board.json").read_text())["jobs"]}
         self.assertEqual({jobs[k]["stage"] for k in self.kids}, {"waiting"})
         self.assertFalse(any((self.root / "jobs" / k / "claimed-at.txt").exists() for k in self.kids))
         self.assertEqual((jobs[self.parent]["stage"], jobs[self.parent].get("reason")),
                          (before["stage"], before.get("reason")))
-        with mock.patch.object(board, "ram_room", side_effect=lambda floor=1, light=False: 1):
+        with mock.patch.object(board, "ram_room", side_effect=lambda floor=1, light=False, **_: 1):
             self.assertEqual(board.cmd_ready(self.root, self.parent)["ready"], self.kids[:1], "room back: one claim")
 
 
@@ -23637,7 +23637,8 @@ class HeavyCapReadyTest(HeavyCapBase):
 
 
 class MacLimitsTest(HeavyCapBase):
-    """Job 3138: this Mac's adaptive session and heavy job limits (mac-limit.json, written by serve.py mac_limit_tick)."""
+    """Job 3138: this Mac's adaptive heavy job limit (mac-limit.json, written by serve.py mac_limit_tick). Job 3398: the
+    session limit is the fixed MAX_SESSIONS."""
 
     def setUp(self):
         super().setUp()
@@ -23659,7 +23660,7 @@ class MacLimitsTest(HeavyCapBase):
             with self.subTest(text=text):
                 self.path.write_text(text)
                 self.assertEqual((board.session_limit(), board.heavy_limit()), (14, 2))
-        for stored, want in (((6, 3), (6, 3)), ((1, 9), (3, 4)), ((99, 1), (14, 1)), ((3, 4), (3, 4))):
+        for stored, want in (((6, 3), (14, 3)), ((1, 9), (14, 4)), ((99, 1), (14, 1)), ((3, 4), (14, 4))):
             with self.subTest(stored=stored):
                 self.store(*stored)
                 self.assertEqual((board.session_limit(), board.heavy_limit()), want)
@@ -23674,17 +23675,40 @@ class MacLimitsTest(HeavyCapBase):
                 self.assertEqual((board.mac_limits(), board.session_limit(), board.heavy_limit()), ({}, 14, 2),
                                  "under unittest with no SCRUM_REGISTRY no file is read")
 
+    def test_session_limit_ignores_stored_record(self):
+        """Job 3398: 8 live sessions, none young, 60% free RAM, load 150%, no swap or pressure: a stored session limit of
+        3 holds nothing. Each live guard still refuses in the same state, and so does the fixed ceiling at 14."""
+        self.store(3, 2)
+        self.assertEqual(board.session_limit(), 14)
+        ps = Path(self.tmp.name) / "ps8.txt"
+        ps.write_text("   02:01 claude -p /trevskills-scrum start 1-a\n" * 8)
+        self.live.side_effect = lambda: len(board.session_ages())
+        env = {"SCRUM_PS": str(ps), "SCRUM_FREE_RAM": "60", "SCRUM_CPU_LOAD_PCT": "150", "SCRUM_CPU_BUSY_PCT": "50",
+               "SCRUM_SWAP_PCT": "0", "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500",
+               "SCRUM_SWAP_LOG": str(Path(self.tmp.name) / "swap.json"), "SCRUM_IDLE_HOLD": str(Path(self.tmp.name) / "idle.json")}
+        with mock.patch.dict(os.environ, env):
+            self.assertIsNone(board.machine_ok(self.root))
+            self.assertIsNone(board.machine_ok(self.root, claim=True, cool=False))
+            self.assertGreaterEqual(board.ram_room(floor=0, light=True), 1)
+            for name, value, why in (("SCRUM_FREE_RAM", "19", "free RAM 19% (< 20%)"), ("SCRUM_CPU_LOAD_PCT", "301", "CPU load 301%"),
+                                     ("SCRUM_VM_PRESSURE", "4", "memory pressure critical"), ("SCRUM_FREE_DISK_GB", "9", "free disk 9.0 GB (< 10 GB)")):
+                with self.subTest(name), mock.patch.dict(os.environ, {name: value}):
+                    self.assertIn(why, board.machine_ok(self.root) or "")
+            with self.subTest("swap pressing"), mock.patch.dict(os.environ, SCRUM_SWAP_PCT="26", SCRUM_FREE_RAM="30"):
+                self.assertEqual(board.machine_ok(self.root), "swap used 26.0% of RAM (> 25%)")
+            ps.write_text("   02:01 claude -p /trevskills-scrum start 1-a\n" * 14)
+            self.assertEqual(board.machine_ok(self.root), "14 sessions running (ceiling 14)")
+            self.assertIsNone(board.machine_ok(self.root, ceiling=False), "customer work passes the ceiling only")
+            with mock.patch.dict(os.environ, SCRUM_FREE_RAM="19"):
+                self.assertEqual(board.machine_ok(self.root, ceiling=False), "free RAM 19% (< 20%)")
+
     def test_gates_use_adaptive_limits(self):
         self.store(5, 3)
-        self.live.return_value = 5
-        self.assertEqual(board.machine_ok(self.root), "5 sessions running (ceiling 5)")
-        self.live.return_value = 4
-        self.assertIsNone(board.machine_ok(self.root))
-        with mock.patch.object(board, "session_ages", return_value=[10 ** 6] * 4), \
+        with mock.patch.object(board, "session_ages", return_value=[10 ** 6] * 13), \
                 mock.patch.object(board, "MAX_YOUNG_SESSIONS", 28):
-            self.assertEqual(board.ram_room(floor=0), 1, "one under the session limit of 5")
+            self.assertEqual(board.ram_room(floor=0), 1, "one under the session limit of 14")
             self.assertEqual(board.ram_room(floor=0, light=True), 1)
-            self.assertTrue(board.ram_room_reason().endswith(",sessions=4/5)"), board.ram_room_reason())
+            self.assertTrue(board.ram_room_reason().endswith(",sessions=13/14)"), board.ram_room_reason())
         jobs = [{"id": f"00{i}-a", "stage": "build", "lane": "standard"} for i in (1, 2, 3)]
         self.jobs(*jobs[:2])
         self.assertIsNone(board.heavy_cap_reason(self.root), "2 heavy jobs under a heavy limit of 3")

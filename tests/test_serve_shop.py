@@ -624,19 +624,19 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(self.refresh(outs), ("", "watchdog: shop limit: disk full\n"))
             self.assertEqual([e["at"] for e in s.SHOP_STATS["value"]], [t0 + 400, t0 + 400])
             self.assertFalse(s.SHOP_STATS["busy"])
-        with self.subTest("a reachable worker in use with room for SETTLE_S, past its block, goes up one; the down shop holds"):
+        with self.subTest("a reachable worker in use with room for RAISE_SETTLE_S, past its block, goes up one; the down shop holds"):
             outs["mac2"] = (0, self.LOAD + "total = 2048.00M  used = 0.00M  free = 2048.00M  (encrypted)\n17179869184\n1\n"
                             "System-wide memory free percentage: 78%\n" + self.DF)
             on_mac2 = lambda n: [{"id": f"01{i}-x", "stage": "cloud", "shop": f"1{i}", "account": "main", "lane": "fast",
                                   "worker": "mac2"} for i in range(n)]
             self.project("aa", on_mac2(0))
-            for now in (t0 + 1300, t0 + 1900):  # the block on 3 ends at t0 + 1830
+            for now in (t0 + 640, t0 + 820):  # the block on 3 ends at t0 + 630
                 with mock.patch.object(s.time, "time", return_value=now):
                     self.assertEqual(self.refresh(outs), ("", ""), "0 running under a limit of 2: not in use, no raise")
             self.project("aa", on_mac2(1))  # job 3106: the quick slot empty still counts as in use
-            with mock.patch.object(s.time, "time", return_value=t0 + 1930):
+            with mock.patch.object(s.time, "time", return_value=t0 + 850):
                 self.assertEqual(self.refresh(outs), (
-                    "shop limit: mac2 2 -> 3: raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)\n", ""))
+                    "shop limit: mac2 2 -> 3: raised to 3: 3 min with room (RAM 78% free, CPU 25%, swap 0%)\n", ""))
             self.assertEqual(json.loads(path.read_text())["shopmac"], before)
         with self.subTest("under unittest with no SCRUM_REGISTRY the real shop-limit.json is never touched"), \
                 mock.patch.dict(os.environ), \
@@ -1317,6 +1317,32 @@ class ShopTickTest(unittest.TestCase):
                 self.assertTrue(self.serve.shop_tick_bg(shops))
                 self.join_shop_ticks()
             self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["090-q"])
+
+    def test_shop_sends_customer_work_first(self):
+        """Job 3398: a held job a customer waits on goes before an older quick job, in one project's pass and across
+        projects; it never takes the slot kept for a quick job. With limit 3 and 1 running a build has room."""
+        self.assertIsNone(self.serve.shop_slot_refusal(3, 1, 0, False))
+        quick = lambda: self.fast("060-q", urgent=True, play_queued=self.since(900))
+        cust = lambda: self.fast("070-c", customer_waiting=True, play_queued=self.since(60))
+        root = self.project("mm", [quick(), cust()])
+        with mock.patch.object(self.board, "quick_job", side_effect=lambda r, j: j["id"] == "060-q"):
+            self.assertEqual(self.tick(), self.started("070-c"))
+            self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+            with self.subTest("across projects"):
+                self.sh.reset_mock()
+                self.project("mm", [quick()])
+                self.project("nn", [cust()])
+                shops = [(n, self.projects[n], self.projects[n] / "scrum") for n in ("mm", "nn")]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertTrue(self.serve.shop_tick_bg(shops))
+                    self.join_shop_ticks()
+                self.assertEqual(self.sh.start.call_args_list[0].args[1], "070-c")
+            with self.subTest("only the reserved slot is free: the quick job takes it"):
+                self.running_builds(1)
+                self.project("nn", [])
+                root = self.project("mm", [quick(), cust()])
+                self.assertEqual(self.tick(), self.started("060-q"))
+                self.assertEqual(self.job(root, "070-c")["stage"], "spec")
 
     def test_main_tagged_quick_job_never_opens_the_reserved_slot(self):
         """A held quick job marked Runs on: main never makes shopmac's reserved slot the pick: the build goes to mac2."""

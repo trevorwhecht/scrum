@@ -307,7 +307,7 @@ def net_down():
 def cpu_exempt(root, job):
     """A fast or debug job (board.job_lane) whose Likely files (board.child_files) are all tests or exactly one file,
     or a fast job whose Likely files all end in board.DOC_SUFFIXES (job 1866), while board.live_sessions() is under
-    board.session_limit() (job 3138: this Mac's adaptive limit): small enough that spawn's CPU launch gate and
+    board.session_limit() (the fixed ceiling): small enough that spawn's CPU launch gate and
     cpu_queue wait let it through (idle_claim's machine_ok gate does not). The RAM gate still holds it."""
     lane = board.job_lane(root, job)
     if lane not in ("fast", "debug"):
@@ -350,12 +350,29 @@ def held_over(queued_at, secs=RAM_HOLD_SECS):
 
 
 def budget_gate(root, job):
-    """Why take_room refused `job` (job 2197): runs_alone:<SOLO_HOLDER> when a solo run zeroed the budget, the RAM token
-    when spawn's own RAM gate would hold it, else tick_budget (the tick's budget is spent)."""
+    """Why take_room refused `job` (job 2197): runs_alone:<SOLO_HOLDER> when a solo run zeroed the budget,
+    board.ram_hold_head (session_cap, start_gap or the RAM token, job 3398) when spawn's own ram_room gate would hold it,
+    else tick_budget (the tick's budget is spent)."""
     if SOLO_HOLDER:
         return f"runs_alone:{SOLO_HOLDER}"
-    light = board.light_job(root, job)
-    return board.ram_room_reason(light) if board.ram_room(floor=0, light=light) < 1 else "tick_budget"
+    kw = {"light": board.light_job(root, job), **past_ceiling_kw(job)}
+    return board.ram_hold_head(**kw) if board.ram_room(floor=0, **kw) < 1 else "tick_budget"
+
+
+def past_ceiling_kw(job) -> dict:
+    """{"ceiling": False} for a customer_waiting job (job 3398: the session ceiling never holds it, every other guard
+    does), else {}: board.ram_room's, ram_hold_head's and machine_ok's keyword."""
+    return {"ceiling": False} if job.get("customer_waiting") else {}
+
+
+def past_ceiling(root, job, manual=False) -> bool:
+    """True when the session ceiling alone emptied the tick's budget for this customer_waiting job (job 3398): the live
+    sessions are at board.session_limit(), no solo run holds the Mac, and board.machine_ok and board.ram_room pass
+    without the ceiling."""
+    return bool(job.get("customer_waiting")) and board.live_sessions() >= board.session_limit() \
+        and not SOLO_HOLDER and not solo_only(root, job.get("id")) \
+        and board.machine_ok(root, manual=manual, ceiling=False) is None \
+        and board.ram_room(floor=0, light=board.light_job(root, job), ceiling=False) >= 1
 
 
 def mark_ram_hold(project, root, jobs, skip=None, refused=False):
@@ -577,6 +594,44 @@ def cpu_first():
                     key = (0, *order[:3], rank, *order[3:]) if behind else (order[0], rank, *order[1:])
                 if best is None or key < best[0]:
                     best = (key, project, job["id"])
+    return best and best[1:]
+
+
+def customer_first():
+    """(project, job id, CPU-held) of the customer_waiting job (job 3398) whose held launch (queued_launch still in its
+    stage, a click's too) goes before every `start` no customer waits on, across every board; None when none could
+    start. The CPU-held one (cpu_held) leads, then board order, then held_order. One that cannot start is skipped: running,
+    paused, limit-held, a fresh CPU_BLIND_HEADS gate, a `start` tagged for the shop Mac, one a shop pass may be sending
+    (shop_may_send) or an automatic one cool-down holds, or one that solo_only, board.machine_ok (no CPU checks, no session
+    ceiling) or board.ram_room at its own share refuses."""
+    best = None
+    for rank, (project, repo) in enumerate(board.projects().items()):
+        root = repo / "scrum"
+        try:
+            jobs = cached_board(root).get("jobs", [])
+        except (SystemExit, OSError, ValueError, AttributeError):
+            continue
+        for job in jobs:
+            launch = job.get("queued_launch")
+            if not (job.get("customer_waiting") and job.get("play_queued") and isinstance(launch, dict)) \
+                    or job.get("stage") != launch.get("stage") or job.get("paused") or limit_held(job) \
+                    or running(project, job["id"]) or solo_only(root, job["id"]):
+                continue
+            manual = bool(job.get("play_queued_manual"))
+            if launch.get("action") == "start" and (
+                    board.stored_runs_on(root, job) == "shop" or shop_may_send(project, job)
+                    or not manual and not board.hand_queued(root, job) and board.cooling_down()):
+                continue
+            if any(g.startswith(CPU_BLIND_HEADS) and (not g.startswith("runs_alone") or board.solo_hold(waiting=False, read=cached_board))
+                   for g in gate_heads(root, job)):
+                continue
+            light = board.light_job(root, job)
+            if board.machine_ok(root, manual=True, ceiling=False) or board.ram_room(floor=0, light=light, ceiling=False) < 1:
+                continue
+            by_cpu = cpu_held(root, job)
+            key = (not by_cpu, rank, *held_order(root, job, light))
+            if best is None or key < best[0]:
+                best = (key, project, job["id"], by_cpu)
     return best and best[1:]
 
 
@@ -811,10 +866,16 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     digest, weekly) runs on `account` when given, else board.pick_account's account, kept as RUNS[key]["account"]
     (a board job's: the account board.spawn ran it on, proc.account).
     Cool down never parks a start (job 1346): it holds only new claims. `idle` (idle_claim, or play_queue_tick
-    for a launch held past RAM_HOLD_SECS while machine_ok(claim=True) passes) skips only the ram_room check. A RAM hold notes board.ram_room_reason (the readings), then ram_room:<id> per live run of the
-    project (live_ids). A launched non-manual `start` of a board job appends {project, job, cpu} (the gate's reading)
+    for a launch held past RAM_HOLD_SECS while machine_ok(claim=True) passes) skips only the ram_room check. A ram_room hold notes board.ram_hold_head (job 3398): session_cap(<live>/<limit>) at the
+    session ceiling, start_gap for the young-session limit, else ram_room(<readings>) and then ram_room:<id> per live run of the
+    project (live_ids); only that last one is a RAM hold. A customer_waiting job is judged with no session ceiling (past_ceiling_kw).
+    One automatic start at a time (job 3398): while any headless session is younger than board.START_GAP_SECS, a launch that
+    is not `manual`, or that drains from the queue (play_queued set), is queued with start_gap, noted only when nothing
+    else holds it; a first click, a now task and a print task are not held. A launched non-manual `start` of a board job appends {project, job, cpu} (the gate's reading)
     to PULSE_STARTS for pulse_tick. While the CPU gate is open, a non-manual `start` of any job other than cpu_first()
     (the longest-held CPU launch), unless cpu_exempt (job 1866), is queued too, noted cpu_queue(<project>/<job id>) naming that holder (job 1875), so that job starts ahead of new claims and other projects.
+    A non-manual `start` no customer waits on is queued the same way behind customer_first()'s job (job 3398), cpu_exempt
+    or not; a customer_waiting start waits only behind a CPU-held customer one.
     `pace_light` (idle_claim's behind-pace pick, job 3173) is exempt from the CPU gate and the cpu_queue wait as
     cpu_exempt is, and board.spawn gets it so its hand_hold skips CPU load; every other gate holds it.
     The heavy cap never holds a spec `start` (job 3172): it holds the build, through board.heavy_park and a resume.
@@ -866,19 +927,32 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             disk_why = board.print_disk_hold(root) if prints else None
             cpu = None if manual else timed("launch_queued.spawn.cpu_load_pct", board.cpu_load_pct)
             light = board.light_job(root, job)
-            ram_short = not idle and not prints and timed("launch_queued.spawn.ram_room", board.ram_room, floor=0, light=light) < 1
+            customer = past_ceiling_kw(job)  # job 3398: the session ceiling never holds customer work
+            ram_short = not idle and not prints and timed("launch_queued.spawn.ram_room", board.ram_room, floor=0, light=light, **customer) < 1
+            ram_head = board.ram_hold_head(light=light, **customer) if ram_short else ""
+            ram_low = ram_head.startswith("ram_room")  # job 3398: else the session ceiling or the young-session limit holds it
+            young = ram_head == "start_gap"  # the young-session limit is part of the gap: any other hold is named first
+            ram_short = ram_short and not young
             # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
             exempt = pace_light or (not manual and not now and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
                                                                  or action == "start")
                                     and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
             cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt and not now
             first = None if manual or now or exempt or cpu_short or action != "start" else timed("launch_queued.spawn.cpu_first", cpu_first_pass)
+            # job 3398: customer work goes before every other automatic start, an exempt one too; a customer start waits only for a CPU-held customer one
+            lead = None if manual or now or prints or cpu_short or action != "start" else timed("launch_queued.spawn.customer_first", customer_first)
+            waits_customer = lead is not None and lead[:2] != (project, job_id) and (not customer or lead[2] and not exempt)
+            if waits_customer or customer:
+                first = lead[:2] if waits_customer else None
             behind = first is not None and tuple(first) != (project, job_id)  # the longest-held CPU launch goes first
             holder = now_task_holder(job_id, project) if now and not prints else None
-            if disk_why or ram_short or cpu_short or behind or net_short or reinstall_short or holder:
+            # job 3398: read under LAUNCH_LOCK, so each automatic start is judged on readings the last one is already in
+            gap = young or not now and not prints and (not manual or bool(queued_at)) and any(a < board.START_GAP_SECS for a in board.session_ages())
+            if disk_why or ram_short or cpu_short or behind or net_short or reinstall_short or holder or gap:
                 proc = None
-                gates = (["disk"] if disk_why else ["reinstalling"] if reinstall_short else ["net_down"] if net_short else [board.ram_room_reason(light)] + [f"ram_room:{i}" for i in sorted(live_ids(project))]
-                         if ram_short else ["now_task"] if holder else [f"cpu_load({cpu:.0f}%)"] if cpu_short else [f"cpu_queue({first[0]}/{first[1]})"])
+                gates = (["disk"] if disk_why else ["reinstalling"] if reinstall_short else ["net_down"] if net_short else [ram_head] + ([f"ram_room:{i}" for i in sorted(live_ids(project))] if ram_low else [])
+                         if ram_short else ["now_task"] if holder else [f"cpu_load({cpu:.0f}%)"] if cpu_short
+                         else [f"cpu_queue({first[0]}/{first[1]})"] if behind else ["start_gap"])
                 for gate in gates:
                     timed("launch_queued.spawn.note_queue_gate", board.note_queue_gate, root, job_id, gate, reason=(
                         disk_why if gate == "disk"
@@ -886,12 +960,15 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                         else "net_down: api.anthropic.com does not resolve (the network is down)" if gate == "net_down"
                         else "reinstalling: npm install is running for the job's worktree" if gate == "reinstalling"
                         else f"now_task: waiting for the running now task {holder}" if gate == "now_task" else None))
-                if ram_short and not net_short and not reinstall_short:
+                if ram_low and not net_short and not reinstall_short:
                     note_ram_hold(root, job_id)
-                if ram_short and not net_short and not reinstall_short and held_over(queued_at):
+                if ram_low and not net_short and not reinstall_short and held_over(queued_at):
                     hold = ram_hold_text()
                 message_why = ("the network is down" if net_short else None if reinstall_short else
-                               "this Mac is low on memory" if ram_short else None if holder else "this Mac's CPU is busy")
+                               "this Mac is low on memory" if ram_low else
+                               "this Mac is at its session limit" if ram_head.startswith("session_cap") else
+                               None if ram_short or holder else "this Mac's CPU is busy" if cpu_short else
+                               "a customer's job goes first" if waits_customer else "this Mac's CPU is busy" if behind else None)
             else:
                 if action == "resume":  # a live-idle session ends first, once the gates let its replacement start
                     timed("launch_queued.spawn.stop_live_idle", stop_live_idle, project, job)
@@ -1227,7 +1304,8 @@ def wake_waiting(project, root):
         return
     room = board.ram_room(floor=0)  # spawn's own gate: a start it would queue stays waiting, never claimed
     if room < 1:
-        note_held(root, "ram_room", ready_waiting(root), board.ram_room_reason(False))
+        head = board.ram_hold_head()  # job 3398: the hold that applies, not always RAM
+        note_held(root, "ram_room" if head.startswith("ram_room") else head, ready_waiting(root), head)
         return
     live = board.live_sessions()
     allow = board.pick_account(time.time(), live)[1]
@@ -1543,10 +1621,10 @@ def launch_queued(project, root, job, jobs, timed=None) -> str:
     1356). A click Trevor made (play_queued_manual) is gated as his click: no CPU gate. A now task's start (board.now_task)
     gets no "stop" from a spent budget or solo_only while now_machine_hold is None and board.ram_room(floor=0, light=True) has
     room, and gives back only room it took; held, it is noted with the machine_ok refusal or ram_room, never tick_budget
-    or runs_alone. A "stop" while MACHINE_WHY names
+    or runs_alone. Nor does a customer_waiting job the session ceiling alone holds (past_ceiling, job 3398). A "stop" while MACHINE_WHY names
     this tick's machine_ok refusal (never a solo_only hold) writes it as machine_hold (note_machine_hold); once
     take_room passes, machine_hold is dropped (job 1540). A "stop" with no MACHINE_WHY and no solo_only hold notes
-    (jobs 1942, 2197) runs_alone:<SOLO_HOLDER> when a solo run zeroed the budget, else ram_room when
+    (jobs 1942, 2197) runs_alone:<SOLO_HOLDER> when a solo run zeroed the budget, else board.ram_hold_head when
     board.ram_room(floor=0) at the job's share is below 1, else tick_budget (the tick's budget is spent).
     timed is the caller's step_timer (play_queue_tick; default: untimed, as start_ready's): stored_runs_on, shop_may_send
     and reserve_launch here, and each call in launch_reserved, are timed as launch_queued.<call> so a slow one names
@@ -1592,7 +1670,8 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
     prints = print_launch(root, job, launch["action"], manual)  # job 3247: waits behind no budget, solo run or machine refusal
     took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"])
     machine = now_machine_hold(root) if now and not took else MACHINE_WHY
-    if not took and not prints and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
+    past = not took and not prints and past_ceiling(root, job, manual)  # job 3398: customer work, held by the session ceiling alone
+    if not took and not prints and not past and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
         noted = RESUME_ROOM is not None and (now or not solo_only(root, job["id"]))
         if machine and noted:
@@ -1600,7 +1679,7 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
             board.note_queue_gate(root, job["id"], held_gate(machine),  # job 1903: timing.md's Queue gate, as hand_queue_tick
                                   reason=machine)
         elif machine is None and noted:
-            board.note_queue_gate(root, job["id"], board.ram_room_reason(True) if now else budget_gate(root, job))  # job 1942: why the budget is 0; no machine_hold
+            board.note_queue_gate(root, job["id"], board.ram_hold_head(light=True) if now else budget_gate(root, job))  # job 1942: why the budget is 0; no machine_hold
         return "stop"
     if job.get("machine_hold"):  # job 1540: past the machine gate, so its reason no longer holds it
         with board.locked_board(root) as b:
@@ -1658,14 +1737,17 @@ def hand_queue_pass(calls, timers) -> set[str]:
             continue
         found += [(not board.now_task(root, j), j.get("play_queued") or "", project, j["id"], root, j, jobs)
                   for j in jobs if board.hand_queued(root, j)]
-    pending = set()
+    pending, stopped, behind = set(), None, []  # stopped: [why] of the refusal that ended the pass for all but customer work (job 3398)
     ordered = sorted(found, key=lambda f: (not board.print_task(f[4], f[5]), f[0], not f[5].get("customer_waiting"), *f[1:4]))  # job 3158: customer work first; job 3247: print tasks before every other start
     for n, (other, _, project, job_id, root, job, jobs) in enumerate(ordered):
         if other and solo_only(root, job_id):
             continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
+        if stopped and not job.get("customer_waiting"):
+            behind.append(ordered[n])
+            continue
         timed = timer(project)
         printing = board.print_task(root, job)  # job 3247: spawn holds it only on a full disk, HardStop or net_down
-        refused = None if printing else timed("machine_ok", board.machine_ok, root, **({} if other else {"manual": True}))
+        refused = None if printing else timed("machine_ok", board.machine_ok, root, **({} if other else {"manual": True}), **past_ceiling_kw(job))
         if refused and refused.startswith("free disk"):
             if not other:
                 timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused), reason=refused)
@@ -1677,8 +1759,11 @@ def hand_queue_pass(calls, timers) -> set[str]:
             timed("note_machine_hold", note_machine_hold, root, job_id, refused)
             timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
                   reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
-            note_hand_queued_behind(ordered[n + 1:], refused)
-            break
+            stopped = stopped or [refused]
+            if "sessions running" not in refused:  # any other refusal holds customer work too
+                behind += ordered[n + 1:]
+                break
+            continue
         result = launch_queued(project, root, job, jobs, timed)
         if result == "waits" and held_over(job.get("play_queued"), WAIT_CLAIM_SECS):
             pass  # job 1938: waited past WAIT_CLAIM_SECS, so other projects' claims run under their own gates
@@ -1686,18 +1771,19 @@ def hand_queue_pass(calls, timers) -> set[str]:
             pending.add(project)
             claim_cause(job_id, project)  # job 1640: the first one names this tick's claim_off
         if result == "stop":
-            note_hand_queued_behind(ordered[n + 1:], MACHINE_WHY)
-            break
+            stopped = stopped or [MACHINE_WHY]
+    if stopped:
+        note_hand_queued_behind(behind, stopped[0])
     return pending
 
 
 def note_hand_queued_behind(later, why):
     """Job 2464: hand_queue_pass breaks at a machine refusal or a launch_queued stop, so every later hand-queued entry
     (a solo_only one is skipped) gets its gate noted as note_left_queued does: held_gate(`why`) with `why` as the reason,
-    else budget_gate (a now task: ram_room, the one thing left that stops it)."""
+    else budget_gate (a now task: board.ram_hold_head, the one thing left that stops it)."""
     for other, _, _, job_id, root, job, _ in later:
         if not (other and solo_only(root, job_id)):
-            gate = held_gate(why) if why else budget_gate(root, job) if other else board.ram_room_reason(True)
+            gate = held_gate(why) if why else budget_gate(root, job) if other else board.ram_hold_head(light=True)
             board.note_queue_gate(root, job_id, gate, reason=why)
 
 
@@ -1774,23 +1860,24 @@ def note_left_queued(root, left, refusal=None):
     wait leaves behind, so timing.md's Queue gate is never blank: held_gate(`refusal`) with the refusal as its reason
     (a machine-guard break, or a "stop" while MACHINE_WHY names one), else the job's budget_gate. A hand-queued or
     solo_only job is skipped (hand_queue_tick and the solo holder own those). A now task's start gets now_machine_hold,
-    else ram_room: neither a CPU refusal, the budget nor a solo run holds it."""
+    else board.ram_hold_head: neither a CPU refusal, the budget nor a solo run holds it."""
     for job in left:
         if not job.get("queued_launch") or board.hand_queued(root, job) or solo_only(root, job["id"]):
             continue
         now = queued_now(root, job)
         why = refusal or (now_machine_hold(root) if now else MACHINE_WHY)
-        gate = held_gate(why) if why else board.ram_room_reason(True) if now else budget_gate(root, job)
+        gate = held_gate(why) if why else board.ram_hold_head(light=True) if now else budget_gate(root, job)
         board.note_queue_gate(root, job["id"], gate, reason=why)
 
 
 def play_queue_tick(project, root, jobs) -> bool:
     """Start the Play clicks the machine guard or a sibling queued, now tasks' starts (queued_now: a child Trevor clicked)
-    first, then CPU-held launches (cpu_held), then light jobs
+    first, then customer work (customer_waiting, job 3398), then CPU-held launches (cpu_held), then light jobs
     first then oldest (held_order), before any other start this tick. A
     job no longer resumable, limit-held (a sibling-blocked click) or answered, or already running, is dropped from the
     queue; another kind of refusal keeps it queued and moves on; a machine-guard refusal or a spent resume budget
-    (take_room) stops here and keeps it and every later one queued. A launch spawn's gate queued (queued_launch) goes
+    (take_room) stops here and keeps it and every later one queued, but the later customer launches, which the session
+    ceiling does not hold (past_ceiling), still get their turn. A launch spawn's gate queued (queued_launch) goes
     through launch_queued (dropped when its job is running or left that stage; a spent budget stops here; a gate
     hold waits and the next one is tried; a Runs on shop `start` is skipped and stays queued for shop_tick). A click
     Trevor made (play_queued_manual) is gated as his click: no CPU gate. A hand-queued start (board.hand_queued) is
@@ -1802,22 +1889,26 @@ def play_queue_tick(project, root, jobs) -> bool:
     step=play_queue_tick (log_slowest, job 2292), as idle_claim does."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     t0, timed = time.monotonic(), step_timer(calls, project)
-    started = waits = False
+    started = waits = stopped = False  # stopped: a refusal ended the pass for all but customer launches (job 3398)
+    left: list[dict] = []  # what it left queued, noted once the customer launches had their turn
     skip_starts = skip_heavy = False  # job 2405: a machine-wide hold or a heavy_cap hold ends the later `start` spawns
     readings = board.machine_readings()  # job 2309: held launches in one pass read the machine once
     readings.__enter__()
     PASS_CPU_FIRST[threading.get_ident()] = []
     try:
-        # now tasks first (they skip the CPU gates), then cpu_held, so the order agrees with cpu_first(): spawn holds every other start while it waits
+        # now tasks first (they skip the CPU gates), then cpu_held, so the order agrees with customer_first() and cpu_first(): spawn holds every other start while it waits
         behind = board.pace_behind(time.time())
         order = sorted((j for j in jobs if j.get("play_queued")),
-                       key=lambda j: (not board.print_task(root, j), not queued_now(root, j), not cpu_held(root, j), *held_order(root, j, **({"behind": True} if behind else {}))))
+                       key=lambda j: (not board.print_task(root, j), not queued_now(root, j), not j.get("customer_waiting"), not cpu_held(root, j), *held_order(root, j, **({"behind": True} if behind else {}))))
         for n, job in enumerate(order):
             beside_solo = solo_only(root, job["id"])
             if beside_solo and not queued_now(root, job):
                 continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
             if board.hand_queued(root, job):
                 continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
+            if stopped and not (job.get("customer_waiting") and job.get("queued_launch")):
+                left.append(job)
+                continue
             manual = bool(job.get("play_queued_manual"))
             if job.get("queued_launch"):
                 is_start = (job["queued_launch"] or {}).get("action") == "start" if isinstance(job["queued_launch"], dict) else False
@@ -1839,8 +1930,8 @@ def play_queue_tick(project, root, jobs) -> bool:
                     waits = True  # a now task RAM or the machine holds: the solo holder behind it still gets its turn
                     continue
                 if result == "stop":
-                    note_left_queued(root, order[n + 1:])  # job 2297
-                    return True
+                    stopped = waits = True
+                    continue
                 waits = waits or result == "waits"
                 started = started or result == "started"
                 continue
@@ -1853,18 +1944,24 @@ def play_queue_tick(project, root, jobs) -> bool:
                 if answered:  # job 2211: an answered pick the machine guard queues names its hold in timing.md's Queue gate
                     board.note_queue_gate(root, job["id"], held_gate(refusal), reason=refusal)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs)
-                note_left_queued(root, order[n + 1:], refusal)  # job 2297
-                break
+                if "sessions running" not in refusal:  # it holds customer work too
+                    note_left_queued(root, order[n + 1:], refusal)  # job 2297
+                    break
+                stopped = True
+                continue
             if refusal:
                 continue
-            room = take_room()
+            room = take_room() or past_ceiling(root, job, manual)
             if not room or not timed("resume_job", resume_job, project, root, job, jobs, manual=manual):
                 claim_cause(job["id"], project)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs, refused=not room)
-                return True
+                stopped = waits = True
+                continue
             timed("unqueue", unqueue, root, job)
             claim_cause(job["id"], project)
             started = True
+        if left:
+            note_left_queued(root, left)  # job 2297
         return started or waits
     finally:
         PASS_CPU_FIRST.pop(threading.get_ident(), None)
@@ -2020,9 +2117,9 @@ def log_slowest(step, calls, started):
 def idle_claim(project, root, jobs) -> bool:
     """Start one held job once the project has had held work (held_work) and a free slot for IDLE_CLAIM_SECS
     (IDLE_SINCE). A free slot: fewer than
-    board.session_limit() sessions (job 3138) and machine_ok(claim=True) passes. Either failing, or any launch of
+    board.session_limit() sessions and machine_ok(claim=True) passes. Either failing, or any launch of
     the project meanwhile (a RUNS start), restarts the timer. The claim takes one session of the tick's budget (take_room) and starts the
-    held job with the fewest Likely files (child_files; ties: lowest id) whose files share none with a running job (a
+    held job a customer waits on, else the one with the fewest Likely files (child_files; ties: lowest id) whose files share none with a running job (a
     live_ids run, a WATCHED leaf job whose session is alive, or a stage-cloud leaf job: a claude.ai or shop Mac
     session); a running job with unreadable files blocks all, and
     a held job with unreadable files goes only while nothing runs. A queued launch re-runs through spawn(idle=True);
@@ -2105,13 +2202,13 @@ def idle_claim(project, root, jobs) -> bool:
         if not ok:
             return False
         def order(j):
-            base = len(files[j["id"]]), j["id"]
+            base = not j.get("customer_waiting"), len(files[j["id"]]), j["id"]  # job 3398: customer work first
             if not behind:
                 return base
-            return (j["id"] not in light, not (j["id"] in light and board.job_complex(root, j["id"])), *base)
+            return (base[0], j["id"] not in light, not (j["id"] in light and board.job_complex(root, j["id"])), *base)
         pick = min(ok, key=order)
         head = timed("cpu_first", cpu_first_pass)  # job 2737: one scan per watchdog tick's idle pass; spawn holds every other start behind it, so it must be a job some path starts (job 1222)
-        if head and head[0] == project and (lead := next((j for j in ok if j["id"] == head[1]), None)):
+        if head and head[0] == project and not pick.get("customer_waiting") and (lead := next((j for j in ok if j["id"] == head[1]), None)):
             # behind pace a head that is not pace-light never takes a pace-light pick's place, unless Trevor queued it
             if not behind or lead["id"] in light or pick["id"] not in light or board.hand_queued(root, lead):
                 pick = lead
@@ -2119,7 +2216,7 @@ def idle_claim(project, root, jobs) -> bool:
         if pace and (past_cpu or CPU_ROOM):  # spawn(idle=True) skips its RAM check
             share = board.light_job(root, pick)
             if timed("ram_room", board.ram_room, floor=0, light=share) < 1:
-                timed("take_room_note", board.note_queue_gate, root, pick["id"], board.ram_room_reason(share))
+                timed("take_room_note", board.note_queue_gate, root, pick["id"], board.ram_hold_head(light=share))
                 return False
         if pick.get("queued_launch") and not timed("reserve_launch", reserve_launch, root, pick["id"]):
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
@@ -5819,8 +5916,8 @@ def start_bg(lock, threads, name, run) -> bool:
 
 
 def shop_tick_bg(shops) -> bool:
-    """Job 1794: run shop_tick(project, repo, root) for each (project, repo, root) of `shops`, those holding a quick
-    job first (shop_quick_first, job 3106), else in turn, on one daemon thread, so its ssh calls (each up to a STEP_TIMEOUT on a swapping or hung worker) never hold the watchdog thread and
+    """Job 1794: run shop_tick(project, repo, root) for each (project, repo, root) of `shops`, those holding customer
+    work, then a quick job, first (shop_quick_first, jobs 3398 and 3106), else in turn, on one daemon thread, so its ssh calls (each up to a STEP_TIMEOUT on a swapping or hung worker) never hold the watchdog thread and
     the steps after it. One thread at a time across every project (SHOP_TICK_LOCK, non-blocking): while the last one
     runs this returns False at once and starts nothing, so no job is claimed or sent twice and two projects' passes never
     both take one worker's last slot (shop_worker counts only jobs already marked stage cloud). After a pass that took a
@@ -5928,14 +6025,16 @@ def quick_order(job):
 
 def shop_quick_first(project, root) -> tuple:
     """shop_tick_bg's order of projects (job 3106): those holding a quick job (board.quick_job) the shop may take come
-    first, by their oldest one (quick_order); the rest keep their order. An unreadable board sorts with the rest."""
+    first, by their oldest one (quick_order); the rest keep their order. A project holding work a customer waits on
+    (customer_waiting, job 3398) goes before those. An unreadable board sorts with the rest."""
     try:
-        oldest = min((quick_order(j) for j in shop_held_pool(project, root, board.read_board(root)["jobs"])
-                      if board.quick_job(root, j) and board.stored_runs_on(root, j) != "main"), default=None)
+        pool = [j for j in shop_held_pool(project, root, board.read_board(root)["jobs"]) if board.stored_runs_on(root, j) != "main"]
+        customer = min((quick_order(j) for j in pool if j.get("customer_waiting")), default=None)
+        oldest = customer or min((quick_order(j) for j in pool if board.quick_job(root, j)), default=None)
     except (Exception, SystemExit) as e:
         print(f"watchdog: {project}: shop order: {e}", file=sys.stderr, flush=True)
         return (1,)
-    return (1,) if oldest is None else (0, *oldest)
+    return (1,) if oldest is None else (0 if customer is None else -1, *oldest)
 
 
 def shop_tick(project, repo, root) -> bool:
@@ -6041,7 +6140,8 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         items = board.read_backlog(root)[1] if pool else None  # job 3326: one parse, not one per no-lane job
         return {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None, items=items) for j in pool}
     heavy = tm("heavy", heavy_flags)
-    pool.sort(key=lambda j: (0, *quick_order(j)) if board.quick_job(root, j) else  # job 3106: quick jobs before all else
+    pool.sort(key=lambda j: (-1, *quick_order(j)) if j.get("customer_waiting") else  # job 3398: customer work before all else
+              (0, *quick_order(j)) if board.quick_job(root, j) else  # job 3106: then quick jobs
               (1, not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
     # new work, under auto_continue_tick's own rules (opted in, its run-all not running, a claimable line), without finish_first: it holds claims for work starved by this Mac's load,
     # and the shop has its own CPU and e2e.lock
@@ -12996,7 +13096,7 @@ def shop_limit_tick(value):
 
 
 MAC_LIMIT_AT = None  # job 3138: the time of mac_limit_tick's last step in this process (None: none since serve.py started)
-# job 3267: mac_limit_tick's last view of both limits, {name: {"limit", "ceiling", "running", "why", "since"}}, replaced
+# job 3267: mac_limit_tick's last view of the fixed session ceiling and the heavy limit, {name: {"limit", "ceiling", "running", "why", "since"}}, replaced
 # whole (never edited in place) for machine_status's poll; {} until the first tick of this process
 MAC_LIMIT_VIEW: dict = {}
 
@@ -13015,12 +13115,12 @@ def mac_limit_reading(now=None) -> dict:
 
 
 def mac_limit_tick():
-    """Job 3138: one shoplimit.update_mac step for this Mac's two limits from mac_limit_reading, the live sessions
-    (board.live_sessions) and the heavy jobs (board.heavy_counted over every registered board). The first step after
+    """Job 3138: one shoplimit.update_mac step for this Mac's heavy limit, and its record of the most sessions seen at
+    once (job 3398), from mac_limit_reading, the live sessions (board.live_sessions; None when ps failed) and the heavy jobs (board.heavy_counted over every registered board). The first step after
     serve.py starts, or after a gap over shoplimit.STALE_S (the Mac slept), restarts the room and tight runs. Writes
-    board.mac_limit_path() only on a change, leaves both limits in MAC_LIMIT_VIEW for machine_status and prints one
+    board.mac_limit_path() only on a change, leaves the heavy limit and the fixed session ceiling (board.session_limit, which never steps) in MAC_LIMIT_VIEW for machine_status and prints one
     `mac limit: <name> <old or -> -> <new>: <why>` line per start or move. A lower only refuses new starts
-    (board.session_limit, board.heavy_limit): nothing running is stopped. Under unittest it runs only with SCRUM_MAC_LIMIT set, so no test writes a file a later gate reads."""
+    (board.heavy_limit): nothing running is stopped. Under unittest it runs only with SCRUM_MAC_LIMIT set, so no test writes a file a later gate reads."""
     global MAC_LIMIT_AT, MAC_LIMIT_VIEW
     if "unittest" in sys.modules and not os.environ.get("SCRUM_MAC_LIMIT"):
         return
@@ -13028,12 +13128,16 @@ def mac_limit_tick():
     restart = MAC_LIMIT_AT is None or now - MAC_LIMIT_AT > shoplimit.STALE_S
     roots = list(board.projects().values())
     heavy = board.heavy_counted(roots[0] / "scrum")[1] if roots else 0
-    running = {"sessions": board.live_sessions(), "heavy": heavy}
+    live, unread = board.live_sessions(), board.session_ages() == [10 ** 9] * board.MAX_SESSIONS  # session_ages' failed ps
+    running = {"sessions": None if unread else live, "heavy": heavy}
     states, moves = shoplimit.update_mac(board.mac_limit_path(), mac_limit_reading(now), now, running, restart=restart)
     MAC_LIMIT_AT = now
-    MAC_LIMIT_VIEW = {name: {"limit": states[name]["limit"], "ceiling": spec["ceiling"], "running": running[name],
-                             "why": states[name].get("why"), "since": states[name].get("since")}
-                      for name, spec in shoplimit.mac_specs().items()}
+    ceiling = board.session_limit()
+    MAC_LIMIT_VIEW = {"sessions": {"limit": ceiling, "ceiling": ceiling, "running": live,
+                                   "why": "each start is checked against live RAM, CPU and swap", "since": None},
+                      **{name: {"limit": states[name]["limit"], "ceiling": spec["ceiling"], "running": running[name],
+                                "why": states[name].get("why"), "since": states[name].get("since")}
+                         for name, spec in shoplimit.mac_specs().items()}}
     for name, old, new, why in moves:
         print(f"mac limit: {name} {'-' if old is None else old} -> {new}: {why}", flush=True)
 
