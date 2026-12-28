@@ -121,11 +121,11 @@ class BoxLabelsTest(ink_tests.ShopCase):
             self.assertTrue(r.stdout.startswith(out) and bool(r.stdout) == bool(out), r.stdout)
 
 
-@unittest.skipUnless(NODE, "node is not installed")
 class RendererTest(unittest.TestCase):
     """The renderer's own functions, imported by node with a fake fetch and a fake browser."""
 
     def setUp(self):
+        self.assertTrue(NODE, "node is not on PATH; the label renderer needs it")
         tmp = tempfile.TemporaryDirectory(prefix="box-label-test-")
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
