@@ -376,6 +376,17 @@ def past_ceiling(root, job, manual=False) -> bool:
         and board.ram_room(floor=0, light=board.light_job(root, job), ceiling=False) >= 1
 
 
+def past_cpu_hold(root, job, manual=False) -> bool:
+    """True when only a CPU refusal (cpu_load or cpu_busy, which zeroed the tick's budget) holds this customer_waiting
+    job's launch Trevor queued (manual: play_queued_manual): no solo run holds the Mac, and board.machine_ok (as a
+    click, ceiling off) and board.ram_room pass. Automatic launches (manual False) stay held."""
+    return bool(job.get("customer_waiting")) and bool(manual) and RESUME_ROOM == 0 \
+        and bool(MACHINE_WHY) and held_gate(MACHINE_WHY) in CPU_GATES \
+        and not SOLO_HOLDER and not solo_only(root, job.get("id")) \
+        and board.machine_ok(root, manual=True, ceiling=False) is None \
+        and board.ram_room(floor=0, light=board.light_job(root, job), ceiling=False) >= 1
+
+
 def mark_ram_hold(project, root, jobs, skip=None, refused=False):
     """Write ram_hold (the reading) on every job in `jobs` still play_queued and held over RAM_HOLD_SECS, except `skip`
     (spawn already ruled on it) and any job cpu_held (the CPU gate holds it, not RAM). `refused` (take_room said no):
@@ -990,11 +1001,19 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                     if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                         memo.clear()  # job 2396: a job started, so who leads may have changed
                     claude_missing_clear()
-                except OSError:  # job 1497: no claude CLI; recorded for claude_missing_tick, raised as before
-                    claude_missing_note(time.time())
-                    if board.message_job(root, job):
-                        tell_message_queued(project, root, job_id, "the claude CLI is missing on this Mac")
-                    raise
+                except OSError as e:  # job 3237: a board job whose start fails is queued, never dropped with no session and no flag
+                    missing = isinstance(e, FileNotFoundError) or e.errno == errno.ENOENT
+                    why = "claude CLI missing" if missing else f"start failed: {e}"
+                    if missing:  # job 1497: recorded for claude_missing_tick
+                        claude_missing_note(time.time())
+                        if board.message_job(root, job):
+                            tell_message_queued(project, root, job_id, "the claude CLI is missing on this Mac")
+                    proc = None
+                    timed("launch_queued.spawn.note_queue_gate", board.note_queue_gate, root, job_id,
+                          "claude_missing" if missing else "start_failed", reason=why)
+                    _err(f"spawn failed: {project}/{job_id} {action}: {why}")
+                    if missing and (job.get("urgent") or now):  # job 3237: an urgent or now job never waits for CLAUDE_MISSING_S
+                        threading.Thread(target=urgent_missing_text, args=(project, root, job), daemon=True).start()  # the send never holds the watchdog tick
                 except board.LiveSession as e:  # job 1275: a second session would fight the live one
                     refused_live = e
                 except (board.HeldStart, board.HardStop) as e:  # job 1312: a hot Mac queued this start for the shop Mac
@@ -1714,7 +1733,7 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
     ahead = launch["action"] == "start" and bool(CPU_ROOM) and timed("launch_queued.cpu_ahead", board.cpu_ahead, root, job)
     took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"], **({"pace_light": True} if ahead else {}))
     machine = now_machine_hold(root) if now and not took else MACHINE_WHY
-    past = not took and not prints and past_ceiling(root, job, manual)  # job 3398: customer work, held by the session ceiling alone
+    past = not took and not prints and (past_ceiling(root, job, manual) or past_cpu_hold(root, job, manual))  # job 3398: customer work, held by the session ceiling alone; job 3438: or by a CPU refusal alone, when Trevor queued it
     if not took and not prints and not past and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
         noted = RESUME_ROOM is not None and (now or not solo_only(root, job["id"]))
@@ -2034,7 +2053,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                 continue
             if refusal:
                 continue
-            room = take_room() or past_ceiling(root, job, manual)
+            room = take_room() or past_ceiling(root, job, manual) or past_cpu_hold(root, job, manual)
             if not room or not timed("resume_job", resume_job, project, root, job, jobs, manual=manual):
                 claim_cause(job["id"], project)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs, refused=not room)
@@ -2487,13 +2506,14 @@ def approve_job(project, root, job_id, migrated=False, picked=None):
     return spawn(project, root, job_id, "approve", f"/trevskills-scrum approve {job_id}{note}")
 
 
-def rework_job(project, root, job_id, feedback):
-    """The Send back button, and a `rework` answer."""
+def rework_job(project, root, job_id, feedback, manual=False):
+    """The Send back button, and a `rework` answer. manual (Trevor's click or pick, job 3438) skips the CPU gates and
+    queues with play_queued_manual when the RAM gate holds it."""
     board.check_item_length(feedback or "")  # refuse, never cut
     feedback = board.clean(feedback or "", board.ITEM_MAX)
     if not feedback:
         raise SystemExit("feedback is empty")
-    return spawn(project, root, job_id, "rework", f"/trevskills-scrum rework {job_id} {json.dumps(feedback)}")
+    return spawn(project, root, job_id, "rework", f"/trevskills-scrum rework {job_id} {json.dumps(feedback)}", manual=manual)
 
 
 REPLACED_MSG = "job was replaced by a newer job and is on hold; click Play to release it first"
@@ -2975,7 +2995,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if verb == "approve":
         started = approve_job(project, root, job_id, migrated=arg == "migrated", picked=picked_file)
     elif verb == "rework":
-        started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""))
+        started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""), manual=not auto)
     elif verb == "resume":
         prompt = f"/trevskills-scrum resume {job_id}" + (f" {json.dumps(said)}" if said else "")
         started = resume_job(project, root, job, jobs, manual=True, note=said)
@@ -2983,7 +3003,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         note = f'Trevor picked "{picked.get("label")}": run {arg}, then continue' + (f" {said}" if said else "")
         prompt = f"/trevskills-scrum resume {job_id} {json.dumps(note)}"
         started = spawn(project, root, job_id, "resume", prompt, manual=True)
-    if verb in ("resume", "shell") and started is None:  # spawn's gate queued it: it kept an older launch and words
+    if verb in ("resume", "shell"):  # spawn's gate queued it: it kept an older launch and words
         with board.locked_board(root) as b:
             if (live := board.find(b, job_id)).get("queued_launch"):
                 live["queued_launch"] = {"action": "resume", "prompt": prompt, "stage": live["stage"]}
@@ -10135,7 +10155,7 @@ def pulse_loop():
                 busy = dict(PULSE_BUSY)
             pulse_tick(busy)
         except (Exception, SystemExit) as e:
-            print(f"watchdog: pulse: {e}", file=sys.stderr, flush=True)
+            _err(f"watchdog: pulse: {e}")  # job 3237: a full disk never ends the thread
         time.sleep(60)
 
 
@@ -11105,7 +11125,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     try:
         usage = claude_usage(now)  # this session's own account; its path is found through board.accounts()
     except (Exception, SystemExit) as e:
-        print(f"watchdog: pulse: usage: {e}", file=sys.stderr, flush=True)
+        _err(f"watchdog: pulse: usage: {e}")
         usage = {"5h": None, "weekly": None}
     for project, repo in names.items():
         root = repo / "scrum"
@@ -11120,7 +11140,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
                 "top": max((int(m.group(1)) for j in jobs if (m := re.match(r"(\d+)-", str(j.get("id"))))), default=None),
                 "auto": auto_continue(root) is not None}
         except (Exception, SystemExit) as e:
-            print(f"watchdog: pulse: {project}: {e}", file=sys.stderr, flush=True)
+            _err(f"watchdog: pulse: {project}: {e}")
             continue
         try:
             hits = [board.resume_blocker(root, j["id"]) for j in jobs
@@ -11134,7 +11154,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
             gates += [f"held:{r}" for r, t in holds.items() if now - t <= PULSE_HOLD_TTL_S]
             projects[project]["gates"] = list(dict.fromkeys(gates))
         except (Exception, SystemExit) as e:
-            print(f"watchdog: pulse: {project}: gates: {e}", file=sys.stderr, flush=True)
+            _err(f"watchdog: pulse: {project}: gates: {e}")
             projects[project]["gates"] = None
     TTD_LEFT.update(at=now, value=left)
     try:
@@ -11145,14 +11165,14 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
                 "items": st["items"], "points": st["points"], "pts_per_hour": st["pts_per_hour"],
                 "projects": {k: {"items": v[0], "points": v[1], "unpointed": v[2]} for k, v in left.items()}})
     except (Exception, SystemExit) as e:
-        print(f"watchdog: pulse: ttd history: {e}", file=sys.stderr, flush=True)
+        _err(f"watchdog: pulse: ttd history: {e}")
     try:
         gates = ["ram_room"] if board.ram_room(floor=0) < 1 else []
         why = board.machine_ok(next(iter(names.values())) / "scrum", claim=True) if names else None
         if why and why != board.COOLING:
             gates.append(next((tok for pre, tok in PULSE_GATES if pre in why), "other"))
     except (Exception, SystemExit) as e:
-        print(f"watchdog: pulse: gates: {e}", file=sys.stderr, flush=True)
+        _err(f"watchdog: pulse: gates: {e}")
         gates = None
     why = None  # machine_ok's refusal alone: stuck_alert never texts on a usage hold
     try:
@@ -11162,7 +11182,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
             acc, allow = board.pick_account(now, live)
             guard = allow.reason if acc is None or allow is not None and live >= allow else None
     except (Exception, SystemExit) as e:
-        print(f"watchdog: pulse: guard: {e}", file=sys.stderr, flush=True)
+        _err(f"watchdog: pulse: guard: {e}")
         guard = None
     sessions = board.live_sessions()
     global PULSE_SNAPSHOT
@@ -11170,18 +11190,18 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     try:
         stuck_alert(now, why, sessions)
     except (Exception, SystemExit) as e:
-        print(f"watchdog: pulse: stuck alert: {e}", file=sys.stderr, flush=True)
+        _err(f"watchdog: pulse: stuck alert: {e}")
     try:
         with PULSE_STARTS_LOCK:
             began = list(PULSE_STARTS)  # this interval's starts: pulse_tick clears them when it writes the line
         starved_alert(now, projects, began, board.cooling_down() or str(guard or '').startswith('no account has room'))  # a usage hold is like cool down
     except (Exception, SystemExit) as e:
-        print(f"watchdog: pulse: starved alert: {e}", file=sys.stderr, flush=True)
-    for step in (disk_alert_tick, claude_missing_tick, tailnet_down_tick, signin_alert_tick, free_reset_alert_tick):  # job 1652: tailscale stopped; job 1497: low disk on 2 pulses, a missing claude CLI; job 1527: a sign-in near its end
+        _err(f"watchdog: pulse: starved alert: {e}")
+    for step in (disk_alert_tick, claude_missing_tick, urgent_wait_tick, tailnet_down_tick, signin_alert_tick, free_reset_alert_tick):  # job 1652: tailscale stopped; job 1497: low disk on 2 pulses, a missing claude CLI; job 1527: a sign-in near its end
         try:
             step(now)
         except (Exception, SystemExit) as e:
-            print(f"watchdog: pulse: {step.__name__}: {e}", file=sys.stderr, flush=True)
+            _err(f"watchdog: pulse: {step.__name__}: {e}")
     try:
         accounts = {}
         for a in board.accounts():
@@ -11190,7 +11210,7 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
             accounts[a.name] = {"u7d": u["weekly"], "resets_at": resets, "as_of": u["as_of"],
                                 "elapsed": None if resets is None else board.elapsed_pct("seven_day", resets, now)}
     except (Exception, SystemExit) as e:
-        print(f"watchdog: pulse: accounts: {e}", file=sys.stderr, flush=True)
+        _err(f"watchdog: pulse: accounts: {e}")
         accounts = None
     line = {"t": int(now), "sessions": sessions, "cpu_load": board.cpu_load_pct(),
             "free_ram": board.free_ram_pct(), "swap": board.swap_used_pct(), "cooldown": board.cooling_down(),
@@ -12178,6 +12198,141 @@ def claude_missing_tick(now: float, probe=None, send=None, background=None) -> s
         return None
     text = f"The claude CLI is missing on this Mac, so no scrum session can start. Reinstall it with {CLAUDE_REINSTALL}"
     return alert_dispatch(claude_missing_path(), now, "claude CLI missing", text, "sent", send, background)
+
+
+URGENT_WAIT_S = 900  # urgent_wait_tick: an urgent or now job queued or stalled with no session this long texts once
+URGENT_SENDING: set = set()  # (path, project/job) with an urgent_missing_text send in flight
+URGENT_TEXTED: set = set()  # (urgent-wait.json path, project/job) texted by urgent_missing_text, kept when the file cannot be written
+URGENT_SEEN: dict = {}  # urgent-wait.json path -> urgent_wait_tick's last record, merged over the file so a full disk keeps it
+
+
+def urgent_path() -> Path:
+    """urgent-wait.json beside pulse.log: {"<project>/<job id>": {"since": epoch, "sent": epoch or null}}; it outlives a reload."""
+    return board.pulse_path().with_name("urgent-wait.json")
+
+
+def urgent_read() -> dict:
+    """The urgent-wait.json record, {} when it is missing or unreadable."""
+    try:
+        rec = json.loads(urgent_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return rec if isinstance(rec, dict) else {}
+
+
+def urgent_write(rec: dict) -> bool:
+    """Save the record (tmp + replace); False, one stderr line, on an OSError such as a full disk."""
+    try:
+        urgent_path().parent.mkdir(parents=True, exist_ok=True)
+        board._write_json(urgent_path(), rec, indent=None)
+        return True
+    except OSError as e:
+        _err(f"watchdog: urgent wait: {e}")
+        return False
+
+
+def urgent_job(root, job: dict) -> bool:
+    """An `urgent` job, or one board.now_task accepts."""
+    return bool(job.get("urgent")) or board.now_task(root, job)
+
+
+def urgent_fix(heads, stalled: bool) -> str:
+    """The one thing that frees a held urgent job, by its gate heads."""
+    heads = set(heads)
+    if "claude_missing" in heads:
+        return f"reinstall the claude CLI with {CLAUDE_REINSTALL}"
+    if "cool_down" in heads:
+        return "turn off Cool down"
+    if any(h.startswith(("ram_room", "session_cap", "start_gap")) for h in heads):
+        return "close a Claude session or app on the main Mac"
+    if "net_down" in heads:
+        return "reconnect the internet"
+    if stalled:
+        return "press Resume on it"
+    return "press Start now on it"
+
+
+def urgent_missing_text(project, root, job: dict, send=None) -> bool:
+    """Job 3237: an urgent or now job's start found the CLI missing: text at once, naming the job and the reinstall command,
+    once per job. A sent mark stands for claude_missing_tick's text (claude-missing.json `sent`) and urgent_wait_tick's
+    (urgent-wait.json). Retries find the mark and send nothing. Never raises."""
+    try:
+        key = f"{project}/{job['id']}"
+        rec = urgent_read()
+        tag = (str(urgent_path()), key)
+        if (rec.get(key) or {}).get("sent") is not None or tag in URGENT_TEXTED or tag in URGENT_SENDING:
+            return False
+        URGENT_SENDING.add(tag)
+        text = (f"{project} {job['id']} is urgent and did not start: the claude CLI is missing on this Mac. "
+                f"Reinstall it with {CLAUDE_REINSTALL}")
+        if not loop_text_send(text, send):
+            URGENT_SENDING.discard(tag)
+            return False
+        now = time.time()
+        URGENT_SENDING.discard(tag)
+        URGENT_TEXTED.add(tag)
+        urgent_write({**urgent_read(), key: {"since": (rec.get(key) or {}).get("since", now), "sent": now}})
+        if not claude_missing_skip():
+            with STUCK_LOCK:
+                cm = claude_missing_read()
+                if cm is not None:
+                    board._write_json(claude_missing_path(), {**cm, "sent": now}, indent=None)
+        return True
+    except Exception as e:  # noqa: BLE001
+        _err(f"watchdog: urgent text: {e}")
+        return False
+
+
+def urgent_wait_tick(now: float, send=None) -> list:
+    """Job 3237: text Trevor once per job when an `urgent` job or board.now_task has been queued (queued_launch) or stalled
+    (board.stalled) with no live session for URGENT_WAIT_S. The text names the project and job, what holds it (its gate_entries
+    texts, else its reason) and one fix (urgent_fix). Done, aborted, paused, running and needs-human jobs that are not stalled
+    are never texted. The first-seen time and the sent mark live in urgent-wait.json, so a reload keeps them; a failed send
+    is tried again next pulse. URGENT_SEEN holds the same record in memory and wins over the file, so a write that fails
+    (a full disk) neither restarts the wait nor loses the sent mark. Returns the keys texted."""
+    if claude_missing_skip() and send is None:
+        return []
+    path = str(urgent_path())
+    rec, seen, texted = {**urgent_read(), **URGENT_SEEN.get(path, {})}, {}, []
+    alive = None
+    for project, repo in board.projects().items():
+        root = repo / "scrum"
+        try:
+            jobs = board.read_board(root)["jobs"]
+        except (OSError, ValueError, SystemExit):
+            continue
+        for job in jobs:
+            stalled = board.stalled(job)
+            if job.get("paused") or job.get("stage") in ("done", "aborted") or not (stalled or job.get("queued_launch")):
+                continue
+            if job.get("stage") == "needs-human" and not stalled:
+                continue
+            try:
+                if not urgent_job(root, job):
+                    continue
+                if alive is None:
+                    alive = board.session_alive_fn()
+                if alive(job):
+                    continue
+            except (OSError, SystemExit):
+                continue
+            key = f"{project}/{job['id']}"
+            old = rec.get(key) or {}
+            seen[key] = {"since": old.get("since", now), "sent": old.get("sent")}
+            if (str(urgent_path()), key) in URGENT_TEXTED and seen[key]["sent"] is None:
+                seen[key]["sent"] = now  # urgent_missing_text texted it and its file write failed
+            if seen[key]["sent"] is None and now - seen[key]["since"] >= URGENT_WAIT_S:
+                ents = gate_entries(root, job)
+                holds = "; ".join(ents[g] for g in sorted(ents)) or str(job.get("reason") or "no hold recorded")
+                text = (f"{project} {job['id']} is urgent and has waited {URGENT_WAIT_S // 60} minutes with no session. "
+                        f"It is held by {holds}. To free it, {urgent_fix(ents, stalled)}.")
+                if loop_text_send(text, send):
+                    seen[key]["sent"] = now
+                    texted.append(key)
+    URGENT_SEEN[path] = seen
+    if seen != urgent_read():
+        urgent_write(seen)
+    return texted
 
 
 TAILNET_DOWN_TEXT = "Tailscale stopped on this Mac, so the phone dashboard link is down. Open Tailscale or run tailscale up."
@@ -14057,8 +14212,18 @@ restore_runs()
 restore_e2e_full()
 
 
-def reload_if_changed(execv=os.execv, check=subprocess.run) -> bool:
-    """Re-exec this server in place when serve.py, board.py or route.py changed on disk since it started and the new
+def _err(msg: str) -> None:
+    """Print msg to stderr; a failing write (a full disk, a closed log pipe: job 3237) is swallowed, so no handler or
+    loop that reports an error through it can end because of that report."""
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def reload_if_changed(execv=os.execv, check=subprocess.run, force: bool = False) -> bool:
+    """Re-exec this server in place when serve.py, board.py or route.py changed on disk since it started (or `force`,
+    the loop guard's repair, job 3237) and the new
     code imports (a --help pre-flight), whatever runs are live: RUNS goes to the new process in RELOAD_RUNS
     (restore_runs), so live sessions stay tracked and are never killed, and a full E2E run in flight (E2E_FULL pid,
     running and ctx set, no hot_stop) goes in RELOAD_E2E_FULL (restore_e2e_full, job 1397), never waited for or
@@ -14066,7 +14231,7 @@ def reload_if_changed(execv=os.execv, check=subprocess.run) -> bool:
     global RELOAD_REFUSED
     try:
         stamp = code_stamp()
-        if stamp == CODE_STAMP or stamp == RELOAD_REFUSED:
+        if not force and (stamp == CODE_STAMP or stamp == RELOAD_REFUSED):
             return False
         argv = [sys.executable, str(HERE / "serve.py")]
         err = ""
@@ -14079,9 +14244,12 @@ def reload_if_changed(execv=os.execv, check=subprocess.run) -> bool:
         if not ok:
             RELOAD_REFUSED = stamp
             last = (err.strip().splitlines() or ["(no stderr)"])[-1]
-            print(f"serve.py: new code fails to load, still running the old code: {last}", file=sys.stderr, flush=True)
+            _err(f"serve.py: new code fails to load, still running the old code: {last}")
             return False
-        print("serve.py: code changed on disk, reloading", flush=True)
+        try:
+            print("serve.py: code changed on disk, reloading", flush=True)
+        except (OSError, ValueError):
+            pass  # job 3237: a full disk never stops the reload
         with RUNS_LOCK:  # held through execv, so no spawn adds a run after the snapshot
             os.environ[RELOAD_RUNS] = json.dumps(
                 {key: {**{k: v for k, v in r.items() if k != "proc"}, "pid": r["proc"].pid, "exit": r["proc"].poll()}
@@ -14097,7 +14265,7 @@ def reload_if_changed(execv=os.execv, check=subprocess.run) -> bool:
                 os.environ.pop(RELOAD_E2E_FULL, None)
         return True  # only reached when execv is a test double
     except Exception as e:  # the watchdog loop must go on whatever happens here
-        print(f"serve.py: reload check: {e}", file=sys.stderr, flush=True)
+        _err(f"serve.py: reload check: {e}")
     return False
 
 
@@ -14111,7 +14279,8 @@ def slowest_steps(steps, n=3):
 
 def watchdog_loop(clock=None):
     """Run watchdog_tick every 60 s. A tick over SLOW_TICK_S logs a `slow tick` process line whose top field names
-    the tick's 3 slowest timed_step steps (TICK_STEPS, cleared before each tick; job 2393)."""
+    the tick's 3 slowest timed_step steps (TICK_STEPS, cleared before each tick; job 2393). Job 3237: nothing in the
+    body ends the thread, a failing stderr write included (_err), and the slow-tick log and reload check are guarded."""
     global WATCHDOG_THREAD
     clock = clock or time.monotonic
     WATCHDOG_THREAD = threading.get_ident()
@@ -14122,15 +14291,21 @@ def watchdog_loop(clock=None):
             try:
                 watchdog_tick()
             except Exception as e:  # one bad tick never ends the watchdog thread
-                print(f"watchdog: tick: {e}", file=sys.stderr, flush=True)
+                _err(f"watchdog: tick: {e}")
             try:
                 login_session_tick(LOGIN_PID)
             except Exception as e:  # a failed check never ends the loop (job 2692)
-                print(f"watchdog: login session: {e}", file=sys.stderr, flush=True)
-            took = clock() - start
-            if took > SLOW_TICK_S:
-                board.log_process("Watchdog", "slow tick", secs=round(took), top=slowest_steps(TICK_STEPS))
-            reload_if_changed()
+                _err(f"watchdog: login session: {e}")
+            try:
+                took = clock() - start
+                if took > SLOW_TICK_S:
+                    board.log_process("Watchdog", "slow tick", secs=round(took), top=slowest_steps(TICK_STEPS))
+            except Exception as e:
+                _err(f"watchdog: slow tick log: {e}")
+            try:
+                reload_if_changed()
+            except Exception as e:
+                _err(f"watchdog: reload: {e}")
             time.sleep(60)
     finally:
         WATCHDOG_THREAD = None
@@ -19136,6 +19311,8 @@ class Handler(BaseHTTPRequestHandler):
             code, obj = 400, {"error": "body must be JSON"}
         except SystemExit as e:
             code, obj = 400, {"error": str(e)}
+        except OSError as e:  # job 3237: a failed start or board write (a full disk) answers; it never drops the connection
+            code, obj = 500, {"error": f"did not start: {e}"}
         self.send_json(code, obj)
 
     def route_skill(self, name, skill):
@@ -19451,12 +19628,125 @@ class Handler(BaseHTTPRequestHandler):
             return code, {"id": job_id, **obj} if code == 200 else obj
         else:
             board.log_note(root, job_id, "rework", body.get("feedback"))
-            started = rework_job(project, root, job_id, body.get("feedback"))
+            started = rework_job(project, root, job_id, body.get("feedback"), manual=body.get("manual") is True)
         return 202, {"id": job_id, "action": action, **queued(started)}
 
 
+LOOP_LOOPS = {"watchdog": watchdog_loop, "pulse": pulse_loop}
+LOOP_THREADS: dict[str, threading.Thread] = {}  # loop name -> its thread, set by start_loop
+LOOP_STALE_S = 300  # loop_guard: pulse.log unchanged this long (time.monotonic, so a sleeping Mac never counts) is a dead pulse
+LOOP_TEXT_REPEAT_S = 3600  # loop_guard: a thread that keeps dying texts at most this often
+LOOP_GUARD_ENV = "SCRUM_LOOP_GUARD_M"  # the pulse.log mtime a guard re-exec was made for: the new process does not repeat it
+LOOP_STATE: dict = {}  # loop_guard's: m (pulse.log mtime last seen), at (its monotonic time), acted (the m a repair ran for), texted_at, sender
+LOOP_TEXT_JOIN_S = 5  # loop_guard: a re-exec waits at most this long for its text's thread before execv
+
+
+def start_loop(name: str) -> threading.Thread:
+    """Start watchdog_loop or pulse_loop on a daemon thread and record it in LOOP_THREADS for loop_guard."""
+    t = threading.Thread(target=LOOP_LOOPS[name], daemon=True)
+    LOOP_THREADS[name] = t
+    t.start()
+    return t
+
+
+def pulse_mtime() -> float | None:
+    """The mtime of pulse.log; None when it is missing or unreadable."""
+    try:
+        return board.pulse_path().stat().st_mtime
+    except OSError:
+        return None
+
+
+def loop_down_text(since: float | None) -> str:
+    """`scrum watchdog was down since <Pacific time>, restarted` (since: epoch seconds, None reads as now)."""
+    return f"scrum watchdog was down since {board.pacific_time(time.time() if since is None else since)}, restarted"
+
+
+def loop_text_send(text: str, send=None) -> bool:
+    """Text Trevor through alert_argv with no file write first (a full disk must not stop it). False on a missing piece,
+    a failed or timed-out run, or under unittest with no `send`. Never raises."""
+    if send is None and "unittest" in sys.modules:
+        return False
+    try:
+        argv = alert_argv(text)
+        if argv is None:
+            return False
+        res = send(argv) if send else subprocess.run(argv, capture_output=True, timeout=STUCK_ALERT_SEND_S, check=False)
+        return getattr(res, "returncode", 0) == 0
+    except Exception as e:  # noqa: BLE001
+        _err(f"watchdog: loop guard: text: {e}")
+        return False
+
+
+def loop_guard(clock=None, mtime=None, send=None, reload=None, start=None) -> str | None:
+    """Job 3237: run from the HTTP server's service_actions (the main thread, which survived the failure that ended the
+    watchdog and pulse threads). A loop thread in LOOP_THREADS that is no longer alive is started again in place; with
+    both alive, pulse.log unchanged for LOOP_STALE_S of `clock` (time.monotonic) re-execs serve.py through
+    reload_if_changed(force=True) (the RELOAD_RUNS handoff). Either repair texts once `scrum watchdog was down since
+    <Pacific time of the last pulse line>, restarted` (loop_text_send, on its own daemon thread started after the restart,
+    joined for at most LOOP_TEXT_JOIN_S before a re-exec) and acts once per pulse.log mtime: with no new line
+    there is no second text and no second re-exec; the re-exec's new process reads that mtime from LOOP_GUARD_ENV. A fresh
+    server starts its count at the first call. Nothing here writes a file or raises; returns "restart", "reexec" or None."""
+    try:
+        clock = clock or time.monotonic
+        if not LOOP_THREADS:
+            return None
+        now = clock()
+        m = (mtime or pulse_mtime)()
+        st = LOOP_STATE
+        if not st:
+            try:
+                st["acted"] = float(os.environ.get(LOOP_GUARD_ENV, ""))
+            except ValueError:
+                st["acted"] = None
+            st.update(m=m, at=now, texted_at=None)
+        if m != st["m"]:
+            st["m"], st["at"] = m, now
+        if m is not None and st.get("acted") == m:
+            return None
+        dead = [n for n, t in LOOP_THREADS.items() if not t.is_alive()]
+        stale = now - st["at"] >= LOOP_STALE_S
+        if not dead and not stale:
+            return None
+        st["acted"] = m
+        sender = None
+        busy = st.get("sender") is not None and st["sender"].is_alive()
+        if not busy and (st.get("texted_at") is None or now - st["texted_at"] >= LOOP_TEXT_REPEAT_S):
+            text = loop_down_text(m)
+
+            def deliver():
+                if loop_text_send(text, send):
+                    st["texted_at"] = now
+
+            sender = threading.Thread(target=deliver, daemon=True)  # a slow or hung send never holds the HTTP thread
+        if dead:
+            for n in dead:
+                (start or start_loop)(n)
+            if sender is not None:
+                st["sender"] = sender
+                sender.start()
+            return "restart"
+        if m is not None:
+            os.environ[LOOP_GUARD_ENV] = repr(m)
+        if sender is not None:
+            st["sender"] = sender
+            sender.start()
+            sender.join(LOOP_TEXT_JOIN_S)  # execv ends the thread: give the text a few seconds first
+        (reload or reload_if_changed)(force=True)
+        return "reexec"
+    except Exception as e:  # noqa: BLE001  # the guard never stops serve_forever
+        _err(f"watchdog: loop guard: {e}")
+        return None
+
+
+class ScrumServer(ThreadingHTTPServer):
+    def service_actions(self):
+        """serve_forever calls this about every 0.5 s on the main thread: loop_guard."""
+        loop_guard()
+
+
 def make_server(port):
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return ScrumServer(("127.0.0.1", port), Handler)
 
 
 def drop_malloc_logging():
@@ -19559,12 +19849,12 @@ def main():
     except (OSError, SystemExit) as e:
         print(f"focus migration: {e}", file=sys.stderr, flush=True)
     threading.Thread(target=drain_all_spools, daemon=True).start()  # async backlog adds a restart left in a spool
-    threading.Thread(target=watchdog_loop, daemon=True).start()
+    start_loop("watchdog")
     threading.Thread(target=shop_tunnel_stamp_loop, daemon=True).start()  # job 3264: tunnel markers stay fresh through a long tick
     restart_state_load()  # Restart when safe stays armed across a serve.py restart
     global LOGIN_PID
     LOGIN_PID = loginwindow_pid()  # job 2692: gone later means this session is dead
-    threading.Thread(target=pulse_loop, daemon=True).start()  # stuck_alert on its own timer (job 1429)
+    start_loop("pulse")  # stuck_alert on its own timer (job 1429)
     names = ", ".join(board.projects()) or "none yet (run /trevskills-scrum in a repo)"
     print(f"Trevskills Scrum: http://localhost:{a.port}  projects: {names}  claude: {CLAUDE}" + (f"  tailnet: {tn}" if tn else ""), flush=True)
     if fd_limit:

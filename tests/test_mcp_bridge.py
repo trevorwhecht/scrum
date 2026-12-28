@@ -3462,17 +3462,57 @@ class BridgeTest(unittest.TestCase):
 
     def test_status_gates_and_usage_from_pulse(self):
         pulse = Path(self.tmp.name) / "pulse1.log"
-        rows = [{"t": 1000, "gates": []}, {"t": 1100, "gates": ["cpu_busy"], "guard": "x"},
-                {"t": 1160, "gates": ["cpu_busy"], "guard": "y"},
-                {"t": 1400, "gates": ["cpu_busy"], "guard": "CPU busy 92% (> 90%)", "u5h": 61, "u7d": 22}]
+        now = int(time.time())  # job 3237: only lines at most 300 s old are a live reading
+        rows = [{"t": now - 400, "gates": []}, {"t": now - 280, "gates": ["cpu_busy"], "guard": "x"},
+                {"t": now - 240, "gates": ["cpu_busy"], "guard": "y"},
+                {"t": now, "gates": ["cpu_busy"], "guard": "CPU busy 92% (> 90%)", "u5h": 61, "u7d": 22}]
         pulse.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
         self.env(SCRUM_PULSE=str(pulse), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
         out = self.status()
         g = out["gates"][0]
-        self.assertEqual((g["gate"], g["held_for_min"], g["guard"]), ("cpu_busy", 5, "CPU busy 92% (> 90%)"))
+        self.assertEqual((g["gate"], g["held_for_min"], g["guard"]), ("cpu_busy", 4, "CPU busy 92% (> 90%)"))
         self.assertEqual((out["usage"]["u5h"], out["usage"]["u7d"]), (61, 22))
         self.assertIn({"gate": "claim_hold", "project": "alpha", "text": "cooling down"}, out["gates"])
         self.assertEqual(len(out["gates"]), 2)
+
+    def pulse_status(self, rows):
+        pulse = Path(self.tmp.name) / "pulse-fresh.log"
+        pulse.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        self.env(SCRUM_PULSE=str(pulse), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
+        return self.status()
+
+    def test_status_stale_pulse_says_watchdog_down(self):
+        """Job 3237: the newest pulse line over 300 s old is no live gate: the status says the watchdog is down since then."""
+        out = self.pulse_status([{"t": 1_700_000_000 - 60, "gates": ["cpu_busy"], "guard": "x"},
+                                 {"t": 1_700_000_000, "gates": ["cpu_busy"], "guard": "CPU busy", "u5h": 61, "u7d": 22}])
+        self.assertEqual(out["gates"], [{"gate": "watchdog", "text": "scrum watchdog down since 2023-11-14 2:13 pm PST"},
+                                        {"gate": "claim_hold", "project": "alpha", "text": "cooling down"}])
+        self.assertEqual((out["usage"]["u5h"], out["usage"]["u7d"]), (61, 22))
+
+    def test_status_fresh_pulse_keeps_a_gate_held_30_minutes(self):
+        """Job 3237: a fresh newest line reads the whole tail, so a gate held 30 minutes says 30, not 5."""
+        now = int(time.time())
+        rows = [{"t": now - 2400, "gates": []}] + [{"t": now - 1800 + 60 * i, "gates": ["cpu_busy"]} for i in range(30)]
+        out = self.pulse_status(rows + [{"t": now, "gates": ["cpu_busy"], "guard": "CPU busy"}])
+        g = out["gates"][0]
+        self.assertEqual((g["gate"], g["held_for_min"], g["guard"]), ("cpu_busy", 30, "CPU busy"))
+
+    def test_stalled_job_listed_as_stalled(self):
+        """Job 3237: a stalled job (either shape) is no running job; scrum_status lists it as stalled, scrum_waiting flags it."""
+        jobs = [{"id": "11", "title": "R", "stage": "build"},
+                {"id": "9", "title": "S", "stage": "build", "stalled": True, "reason": "no output"},
+                {"id": "10", "title": "L", "stage": "needs-human", "reason": "stalled in build: no output"},
+                {"id": "12", "title": "H", "stage": "needs-human", "reason": "approve?"},
+                {"id": "13", "title": "P", "stage": "build", "stalled": True, "paused": True}]
+        self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
+        with unittest.mock.patch.object(mcp_bridge, "board_of", return_value={"jobs": jobs}):
+            out = self.status(("alpha",))
+        self.assertEqual([r["id"] for r in out["running"]], ["11"])
+        self.assertEqual([(r["id"], r["stage"], r["reason"]) for r in out["stalled"]],
+                         [("9", "build", "no output"), ("10", "needs-human", "stalled in build: no output")])
+        with unittest.mock.patch.object(mcp_bridge, "jobs_of", return_value=jobs):
+            waiting = json.loads(self.call("scrum_waiting", {"project": "alpha"})["content"][0]["text"])
+        self.assertEqual([(j["id"], j.get("stalled")) for j in waiting], [("9", True), ("10", True), ("12", None)])
 
     def test_status_survives_missing_files_and_stale_room(self):
         d = Path(self.tmp.name) / "state"
