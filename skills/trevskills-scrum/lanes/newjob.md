@@ -1,19 +1,16 @@
 # New job
 
 1. `ID=$(B new "<title>")`. The title is the feature's first line, at most 60 characters.
-   1b. Write the full feature text to `$F/jobs/$ID/feature.md`. You may add `Lane: <lane> — <reason>` and `Complex: yes|no — <reason>` lines under its title.
-   1c. **Askme** (only for `askme` or `start <id> askme`; otherwise skip to step 1d). An interactive question round with Trevor, run like **discuss**. **Record your terminal** first. Read `feature.md`, `$F/project.md` and just enough of the repo to know what is unclear. The level sets how many questions; you pick the number within it:
-      - level 1 asks only what blocks the build;
-      - level 2 asks a moderate number;
-      - level 3 is thorough.
+   1b. Write the full feature text to `$F/jobs/$ID/feature.md`. You may add `Lane: <lane> — <reason>` and `Complex: yes|no — <reason>` lines under its title. A Now add arrives sorted: a registry command ran with no job, `Size: quick` is a task job, `Size: build` runs as here.
+   1c. **Askme** (only for `askme` or `start <id> askme`; otherwise skip to step 1d). An interactive question round with Trevor, run like **discuss**. **Record your terminal** first. Read `feature.md`, `$F/project.md` and just enough of the repo to know what is unclear. Level 1 asks only what blocks the build, 2 a moderate number, 3 is thorough.
 
-      Ask in rounds. When an answer is unclear or contradicts another, ask follow-up or different questions before going on. Until the questions are done, spawn no agent, create no worktree and edit no file except `feature.md`. Then append to `$F/jobs/$ID/feature.md` one pair per question asked, follow-ups included:
+      Ask in rounds. Follow up an unclear or contradicting answer before going on. Until the questions are done, spawn no agent, create no worktree and edit no file except `feature.md`. Then append to `$F/jobs/$ID/feature.md` one pair per question asked, follow-ups included:
       ```
       ## Q&A
       - Q: <question>
         A: <Trevor's answer>
       ```
-      If Trevor says to skip or stop, write the pairs answered so far and carry on. This session then runs step 1d onward.
+      If Trevor says skip or stop, write the pairs so far and carry on at step 1d.
    1d. **Ops route.** When `$F/jobs/$ID/feature.md` starts `Kind: ops-data ` followed by `run: <commands>` or `datafix: <text>` (on the next line as feature_text writes it, or the same), strip a trailing ` (from <id>)` first, then rewrite it into a line `Kind: ops-data` plus one `Run: <command>` line per `;`-separated command, or one `Datafix: <text>` line. Run `B ops-kind $ID`; on `ops-data` or `ops-content`, append the line `Kind: <kind>` to `$F/jobs/$ID/feature.md` when it has none, run `B set $ID lane=ops kind=<kind>`, follow `$HOME/.claude/skills/trevskills-scrum/lanes/ops.md` and stop New job.
 2. **Base:** first **record your terminal** (Setup). Then run `git fetch origin`. Read the optional base branch: `BB=$(sed -n 's/^- Base branch: *//p' "$F/project.md" | head -1 | sed 's/[[:space:]]*$//')`.
    - **`BB` empty (line missing or blank):** `DEFAULT=$(git symbolic-ref --short refs/remotes/origin/HEAD | sed 's#^origin/##')`. If `symbolic-ref` fails (no `origin/HEAD`), run `git remote set-head origin -a` and try `symbolic-ref` again.

@@ -123,7 +123,7 @@ class DashboardBacklogUrgencyBrowserTest(unittest.TestCase):
         self.assertEqual(text, "# Backlog\n- [ ] Jump the queue {p:5} {by:t}\n" + BACKLOG[len("# Backlog\n"):])
         job = json.loads((scrum / "board.json").read_text())["jobs"][-1]
         self.assertEqual((job["title"], job["stage"]), ("Start this now", "spec"), got)
-        self.assertEqual((scrum / "jobs" / job["id"] / "feature.md").read_text(), "Start this now\n")
+        self.assertEqual((scrum / "jobs" / job["id"] / "feature.md").read_text(), "Start this now\nSize: build\n")
         self.assertEqual(self.spawn.call_args.args[2:], (job["id"], "start", f"/trevskills-scrum start {job['id']}"))
         self.assertIn(self.repo.name, self.spawn.call_args.args[0])
         self.assertTrue(self.estimate.called)  # Next with no points still gets the estimate

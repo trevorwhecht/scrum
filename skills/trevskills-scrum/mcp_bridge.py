@@ -450,6 +450,13 @@ def added_summary(reply, urgency):
         reply, replaced = reply["items"], reply["replaced"]
     elif isinstance(reply, dict) and isinstance(reply.get("replaced"), dict):
         replaced = reply["replaced"]
+    if isinstance(reply, dict) and "direct" in reply:  # job 3168: a registry command ran; no job was added or started
+        out = {"direct": reply["direct"], "ok": reply.get("ok"), "say": str(reply.get("say") or "").strip()}
+        if isinstance(replaced, dict):
+            said = out["say"] if out["say"].endswith((".", "!", "?")) else out["say"] + "."
+            how = "was already aborted" if replaced.get("aborted") else "is on hold" if replaced.get("held") else "is paused"
+            out.update(replaced=replaced.get("id"), say=f"{said} Old job {replaced.get('id')} {how}.")
+        return out
     if isinstance(reply, list) and reply:  # serve.py puts a `next` item first and any other last
         item = reply[0] if urgency == "next" else reply[-1]
         item = {"id": item.get("id"), "text": item.get("text")} if isinstance(item, dict) else None
@@ -463,6 +470,8 @@ def added_summary(reply, urgency):
             out["started"], out["say"] = True, "Started."
         if "note" in reply:  # job 3106: only this Mac can run it
             out["note"] = reply["note"]
+        if "direct_failed" in reply:  # job 3168
+            out["say"] = f"The command failed, so a task session has it. {out['say']}"
     elif isinstance(reply, dict) and reply.get("queued"):
         item, out["say"] = {"id": reply.get("id")}, ON_BACKLOG
     for key in ("id", "text"):
@@ -884,6 +893,8 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                                              **({"approved_by_trevor": approval} if approval is not None else {}),
                                              **({"replaces": old or str(replaces).strip()} if replaces is not None else {})}))
         out = added_summary(reply, urgency)
+        if "direct" in out:
+            return out  # job 3168: nothing was filed, so the same ask may run again
         if isinstance(out, dict):
             if into:
                 out["say"] = f"{ON_BACKLOG.rstrip('.')} on the {into} list. " + OWA_BOUNCE.format(name=into)
