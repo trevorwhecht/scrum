@@ -2174,17 +2174,25 @@ class BridgeTest(unittest.TestCase):
 
     def test_message_send_timeout_kills_the_children(self):
         fake = self.helper()
-        draft = self.new_draft()
         tmp = Path(tempfile.mkdtemp(dir=self.tmp.name))
         pidfile = tmp / "child.pid"
         uv = tmp / "uv"
         uv.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {pidfile}\nexit 0\n")  # uv exits; its child keeps the pipes
         uv.chmod(0o755)
-        with unittest.mock.patch.object(mcp_bridge, "_run_helper", REAL_RUN_HELPER), \
-                unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda: str(uv)), \
-                unittest.mock.patch.object(mcp_bridge, "CONTACTS_DIR", tmp), \
-                unittest.mock.patch.object(mcp_bridge, "SEND_SECONDS", 8):  # long enough for a loaded Mac to start the fake uv
-            said = self.refused("message_send", self.send_args(draft))
+        deadline, seconds = time.monotonic() + 100, 8
+        while True:  # a loaded Mac may not start the fake uv in time: kill it, then try a new draft with twice as long
+            draft = self.new_draft()
+            with unittest.mock.patch.object(mcp_bridge, "_run_helper", REAL_RUN_HELPER), \
+                    unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda: str(uv)), \
+                    unittest.mock.patch.object(mcp_bridge, "CONTACTS_DIR", tmp), \
+                    unittest.mock.patch.object(mcp_bridge, "SEND_SECONDS", seconds), \
+                    unittest.mock.patch.dict(globals(), REPLY_DEADLINE=seconds + REPLY_DEADLINE):
+                said = self.refused("message_send", self.send_args(draft))
+            started = pidfile.exists() and pidfile.read_text().strip()
+            if started or time.monotonic() > deadline:
+                break
+            seconds *= 2
+        self.assertTrue(started, f"the fake uv never started: {said}")
         self.assertIn("TimeoutExpired", said)
         pid = int(pidfile.read_text())
         deadline = time.time() + 30
