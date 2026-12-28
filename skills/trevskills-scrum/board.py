@@ -13443,16 +13443,19 @@ def read_draft(draft_id):
     return record, ""
 
 
-def draft_check(draft_id, person, channel, message):
-    """(draft record, "") when Message Helper's draft draft_id is unsent, under an hour old and holds exactly this
-    person, channel and message; else (None, the reason)."""
+def draft_check(draft_id, person, channel, message, max_age=DRAFT_TTL_S):
+    """(draft record, "") when Message Helper's draft draft_id is unsent, not retired (revised as a newer draft, job
+    3251), under max_age seconds old (None: any age) and holds exactly this person, channel and message; else (None,
+    the reason)."""
     record, why = read_draft(draft_id)
     if record is None:
         return None, why
     if record.get("sent") is not None:
         return None, "that draft was already sent or replaced"
-    if not 0 <= time.time() - record["created"] < DRAFT_TTL_S:
-        return None, f"that draft is over {DRAFT_TTL_S // 60} minutes old"
+    if record.get("retired"):
+        return None, "that draft was retired: it was revised as a newer draft"
+    if max_age is not None and not 0 <= time.time() - record["created"] < max_age:
+        return None, f"that draft is over {max_age // 60} minutes old"
     if person != record["person"]:
         return None, "person differs from the draft's"
     if channel != record["channel"]:
@@ -13460,6 +13463,38 @@ def draft_check(draft_id, person, channel, message):
     if _same_words(message) != _same_words(record["text"]):
         return None, "message differs from the draft's words"
     return record, ""
+
+
+def edit_draft(draft_id, text):
+    """(a new Message Helper draft record, "") holding Trevor's edited `text`, or (None, why). The old draft keeps its
+    fields in a new file (new 16 hex id, mode 0600, `revises` = the old id, no `facts`, `sent` None, a fresh `created`);
+    the old one gets `retired: <new id>`, all under an flock on the old file as message_helper.py's `revise` does, so
+    a send and an edit of one draft never both win (job 3251). Nothing is sent."""
+    if not isinstance(text, str) or not text.strip():
+        return None, "the words are blank"
+    record, why = read_draft(draft_id)
+    if record is None:
+        return None, why
+    try:
+        with open(drafts_dir() / f"{draft_id}.json", "r+", encoding="utf-8") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            record = json.load(fh)
+            if record.get("sent") is not None:
+                return None, "that draft was already sent or replaced"
+            if record.get("retired"):
+                return None, "that draft was retired: it was revised as a newer draft"
+            new = {k: v for k, v in record.items() if k not in ("sent", "retired", "facts", "id", "text", "created", "revises")}
+            new.update(id=secrets.token_hex(8), text=text, created=time.time(), revises=draft_id, sent=None)
+            fd = os.open(drafts_dir() / f"{new['id']}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(new, out, ensure_ascii=False)
+            record["retired"] = new["id"]
+            fh.seek(0)
+            fh.truncate()
+            json.dump(record, fh, ensure_ascii=False)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, "the draft file is unreadable"
+    return new, ""
 
 
 def approval_record(raw):
@@ -13538,7 +13573,9 @@ def cmd_approval_check(root, job_id, recipient, message):
         return {"approved": False, "reason": "recipient differs from the approved one; ask Trevor"}
     if _same_words(message or "") != _same_words(stored["message"]):
         return {"approved": False, "reason": "message differs from the approved one; ask Trevor"}
-    record, why = draft_check(stored["draft_id"], stored["person"], stored["channel"], stored["message"])
+    # a dashboard Send (via "card") holds at any draft age: its queued resume may start hours later (job 3251)
+    record, why = draft_check(stored["draft_id"], stored["person"], stored["channel"], stored["message"],
+                              max_age=None if stored.get("via") == "card" else DRAFT_TTL_S)
     if record is None:
         return {"approved": False, "reason": f"{why}; draft it again and ask Trevor"}
     return {"approved": True, "reason": "matches the approval", "draft_id": stored["draft_id"],

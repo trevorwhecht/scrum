@@ -24765,6 +24765,53 @@ class ApprovalCheckTest(unittest.TestCase):
         self.assertEqual(board.cmd_approval_check(self.root, "..", *args), {"approved": False, "reason": "bad job id '..'"})
 
 
+class ApprovalCheckCardTest(unittest.TestCase):
+    """Job 3251: a `via: "card"` approval (the dashboard's Send) holds at any draft age, since a queued resume may
+    start hours later; every other approval keeps the hour limit; a retired draft never approves."""
+
+    DRAFT = ApprovalCheckTest.DRAFT
+    WORDS = ApprovalCheckTest.WORDS
+    setUp = ApprovalCheckTest.setUp
+    draft = ApprovalCheckTest.draft
+    approve = ApprovalCheckTest.approve
+    cli = ApprovalCheckTest.cli
+    store = ApprovalCheckTest.store
+
+    def test_card_approval_ignores_draft_age(self):
+        old = {"created": time.time() - 5 * 3600}
+        self.draft(**old)
+        self.approve(via="card")
+        out = self.cli("Nick Poma", self.WORDS)
+        self.assertEqual(out, {"approved": True, "reason": "matches the approval", "draft_id": self.DRAFT,
+                               "person": "Nick Poma", "channel": "text", "message": self.WORDS})
+        self.approve()  # no via: the 1 hour limit stays
+        self.assertIs(self.cli("Nick Poma", self.WORDS)["approved"], False)
+        self.approve(via="chat")
+        self.assertIn("60 minutes", self.cli("Nick Poma", self.WORDS)["reason"])
+
+    def test_retired_draft_never_approves(self):
+        for via in ("card", None):
+            with self.subTest(via=via):
+                self.draft(retired="fedcba9876543210")
+                self.approve(**({"via": via} if via else {}))
+                out = self.cli("Nick Poma", self.WORDS)
+                self.assertIs(out["approved"], False)
+                self.assertIn("retired", out["reason"])
+
+    def test_card_approval_still_needs_same_words_and_unsent(self):
+        self.draft(created=time.time() - 5 * 3600, sent=time.time())
+        self.approve(via="card")
+        self.assertIn("already sent", self.cli("Nick Poma", self.WORDS)["reason"])
+        self.draft(created=time.time() - 5 * 3600, text="Other words.")
+        self.assertIn("words", self.cli("Nick Poma", self.WORDS)["reason"])
+
+    def test_draft_check_max_age_none_skips_only_the_age_test(self):
+        self.draft(created=time.time() - 7200)
+        self.assertIsNone(board.draft_check(self.DRAFT, "Nick Poma", "text", self.WORDS)[0])
+        self.assertIsNotNone(board.draft_check(self.DRAFT, "Nick Poma", "text", self.WORDS, max_age=None)[0])
+        self.assertIsNone(board.draft_check(self.DRAFT, "Nick Poma", "text", "Different.", max_age=None)[0])
+
+
 class ForLaterSendsTest(unittest.TestCase):
     """Job 3143: a For later task job's Approve records the words its ask snapshotted from pending-send.json."""
 
