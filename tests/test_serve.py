@@ -24299,6 +24299,7 @@ class PulseTest(unittest.TestCase):
         (self.base / "cooldown").write_text("")
         (self.base / "projects.json").write_text(json.dumps([str(self.base / "app"), str(self.base / "lib")]))
         self.log = self.base / "pulse.log"
+        self.real_read_usage = serve.board.read_usage
         usage = {"rate_limits": {"five_hour": {"used_percentage": 30, "resets_at": self.NOW + 3600},
                                  "seven_day": {"used_percentage": 60, "resets_at": self.NOW + 86400}}, "written_at": self.NOW}
         for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.base / "projects.json"), SCRUM_PULSE=str(self.log),
@@ -24339,6 +24340,9 @@ class PulseTest(unittest.TestCase):
     def test_tick_appends_one_line(self):
         s = self.serve
         self.assertEqual(s.board.pulse_path(), self.log)
+        env = mock.patch.dict(os.environ, SCRUM_USAGE=str(self.base / "usage.json"))  # one account, never the real folders
+        env.start()
+        self.addCleanup(env.stop)
         s.pulse_tick({"app": True}, now=self.NOW)
         self.assertEqual(self.lines(), [{
             "t": 1_700_000_000, "sessions": 2, "cpu_load": 350.0, "free_ram": 40.0, "swap": 3.0, "cooldown": True,
@@ -24346,6 +24350,8 @@ class PulseTest(unittest.TestCase):
             "projects": {"app": {"claimable": 2, "waiting": 0, "busy": True, "top": 12, "auto": False, "gates": []},
                          "lib": {"claimable": 0, "waiting": 0, "busy": False, "top": None, "auto": False, "gates": []}},
             "gates": ["ram_room"], "guard": "CPU load 350% of " + f"{os.cpu_count()} cores (> 300%)",
+            "accounts": {"main": {"u7d": 60, "elapsed": 85.71428571428571, "resets_at": 1_700_086_400,
+                                  "as_of": 1_700_000_000}},
             "started": []}])  # 2 young sessions
         with mock.patch.dict(os.environ, SCRUM_FREE_RAM="", SCRUM_SWAP_PCT="", SCRUM_CPU_LOAD_PCT=""), \
                 mock.patch.object(s.board, "free_ram_pct", return_value=None), \
@@ -24382,6 +24388,52 @@ class PulseTest(unittest.TestCase):
         self.assertTrue(self.lines())
         for line in self.lines():
             self.assertEqual(sorted(line["projects"]), ["app", "lib"])
+
+    def account_dirs(self, **usages):
+        """SCRUM_ACCOUNTS rows for temp account dirs, each holding `usages[name]` as its usage.json (None: no file)."""
+        rows = []
+        for name, text in usages.items():
+            d = self.base / f"acct-{name}"
+            d.mkdir()
+            if text is not None:
+                (d / "usage.json").write_text(text)
+            rows.append([name, str(d), None])
+        return json.dumps(rows)
+
+    def weekly(self, used, resets_at, written_at):
+        return json.dumps({"written_at": written_at,
+                           "rate_limits": {"seven_day": {"used_percentage": used, "resets_at": resets_at}}})
+
+    def test_tick_logs_each_account(self):
+        """Job 3174: each line carries every account's own weekly reading, not only the server's own."""
+        accounts = self.account_dirs(main=self.weekly(100, 1_700_086_400, 1_699_999_000),
+                                     owa=self.weekly(18, 1_700_302_400, 1_699_999_900))
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=accounts,
+                             SCRUM_USAGE=str(self.base / "acct-main" / "usage.json")), \
+                mock.patch.object(self.serve.board, "read_usage", self.real_read_usage):
+            self.serve.pulse_tick({}, now=self.NOW)
+        line = self.lines()[-1]
+        self.assertEqual(line["accounts"], {
+            "main": {"u7d": 100, "elapsed": 85.71428571428571, "resets_at": 1_700_086_400, "as_of": 1_699_999_000},
+            "owa": {"u7d": 18, "elapsed": 50.0, "resets_at": 1_700_302_400, "as_of": 1_699_999_900}})
+        self.assertEqual([line["u5h"], line["u7d"]], [None, 100], "the top-level keys keep reading the server's own account")
+
+    def test_tick_accounts_unreadable(self):
+        """Job 3174: an account with nothing to read logs nulls; accounts that cannot be listed log null."""
+        nothing = {"u7d": None, "elapsed": None, "resets_at": None}
+        accounts = self.account_dirs(main=None, bad="{not json", past=self.weekly(40, 1_699_999_999, 1_699_999_000))
+        with mock.patch.object(self.serve.board, "read_usage", self.real_read_usage):
+            with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=accounts):
+                self.serve.pulse_tick({}, now=self.NOW)
+            self.assertEqual(self.lines()[-1]["accounts"], {
+                "main": {**nothing, "as_of": None}, "bad": {**nothing, "as_of": None},
+                "past": {**nothing, "as_of": 1_699_999_000}})
+            with mock.patch.dict(os.environ, SCRUM_ACCOUNTS="not json"), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.serve.pulse_tick({}, now=self.NOW + 60)
+        line = self.lines()[-1]
+        self.assertEqual([line["t"], line["accounts"], line["u5h"], line["u7d"]], [1_700_000_060, None, None, None])
+        self.assertIn("watchdog: pulse: accounts: bad SCRUM_ACCOUNTS", err.getvalue())
 
     HEALTHY = {"SCRUM_FREE_RAM": "80", "SCRUM_SWAP_PCT": "0", "SCRUM_FREE_DISK_GB": "500", "SCRUM_CPU_BUSY_PCT": "10",
                "SCRUM_CPU_LOAD_PCT": "10"}

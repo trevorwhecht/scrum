@@ -10574,7 +10574,8 @@ def ttd_status():
 
 def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     """Append one JSON line to board.pulse_path(): sessions, CPU load, free RAM, swap, cool-down, 5h/7d usage, the focus
-    project (rank 0) and per project its claimable backlog lines, parked waiting jobs, busy (watchdog_tick's), top
+    project (rank 0), accounts ({name: {u7d, elapsed, resets_at, as_of}}, one claude_usage weekly reading per
+    board.accounts() account with board.elapsed_pct of its week; null when the accounts cannot be read) and per project its claimable backlog lines, parked waiting jobs, busy (watchdog_tick's), top
     job number, auto (Auto continue is set) and gates (runs_alone / overlap:<id> from board.resume_blocker, only when it
     blocks every one of those waiting jobs), and top-level gates: ram_room when board.ram_room(floor=0) < 1, plus a PULSE_GATES token (other when
     unrecognised) for the first project's machine_ok(claim=True) refusal other than COOLING. A gates list that raised
@@ -10592,7 +10593,12 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
     if "unittest" in sys.modules and board.pulse_path() == Path.home() / ".claude" / "trevskills-scrum" / "pulse.log":
         return  # a test tick would add fixture projects to the live log the weekly digest reads
     now = time.time() if now is None else now
-    names, usage, projects, left = board.projects(), claude_usage(now), {}, {}
+    names, projects, left = board.projects(), {}, {}
+    try:
+        usage = claude_usage(now)  # this session's own account; its path is found through board.accounts()
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: pulse: usage: {e}", file=sys.stderr, flush=True)
+        usage = {"5h": None, "weekly": None}
     for project, repo in names.items():
         root = repo / "scrum"
         try:
@@ -10668,10 +10674,20 @@ def pulse_tick(busy: dict[str, bool], now: float | None = None) -> None:
             step(now)
         except (Exception, SystemExit) as e:
             print(f"watchdog: pulse: {step.__name__}: {e}", file=sys.stderr, flush=True)
+    try:
+        accounts = {}
+        for a in board.accounts():
+            u = claude_usage(now, a.name)
+            resets = u["weekly_resets_at"]
+            accounts[a.name] = {"u7d": u["weekly"], "resets_at": resets, "as_of": u["as_of"],
+                                "elapsed": None if resets is None else board.elapsed_pct("seven_day", resets, now)}
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: pulse: accounts: {e}", file=sys.stderr, flush=True)
+        accounts = None
     line = {"t": int(now), "sessions": sessions, "cpu_load": board.cpu_load_pct(),
             "free_ram": board.free_ram_pct(), "swap": board.swap_used_pct(), "cooldown": board.cooling_down(),
             "u5h": usage["5h"], "u7d": usage["weekly"], "focus": next(iter(names), None), "projects": projects,
-            "gates": gates, "guard": guard}
+            "gates": gates, "guard": guard, "accounts": accounts}
     with PULSE_STARTS_LOCK:
         line["started"], PULSE_STARTS[:] = list(PULSE_STARTS), []
     board._append_log(board.pulse_path(), line, "watchdog: pulse")
