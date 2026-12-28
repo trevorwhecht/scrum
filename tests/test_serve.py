@@ -11375,30 +11375,6 @@ class AutoResumeTest(unittest.TestCase):
             s.auto_resume("p", self.root, [job])
         return [c.args[2]["id"] for c in resume.call_args_list], s.AUTO_RESUME.get(f"p/{job['id']}", [0])[0]
 
-    def test_heavy_count_read_once_per_pass_and_after_a_resume(self):
-        """Job 3395: three jobs parked at the cap cost one heavy_counted call and stay held with the note; with one free
-        slot only one resumes."""
-        s = self.serve
-        s.RESUME_ROOM = 3
-        parked = [self.heavy_parked(f"300{n}-heavy", at=f"2026-12-10T21:1{n}:00+00:00") for n in range(3)]
-        self.put("onewitharts", *parked)
-        for j in parked:
-            (self.roots["onewitharts"] / "jobs" / j["id"]).mkdir(exist_ok=True)
-        base = (mock.patch.object(s.board, "cooling_down", return_value=False), mock.patch.object(s.board, "machine_ok", return_value=None),
-                mock.patch.object(s.board, "heavy_limit", return_value=2))
-        with base[0], base[1], base[2], mock.patch.object(s.board, "heavy_counted", return_value=(["a", "b"], 2)) as counted, \
-                mock.patch.object(s, "resume_job", return_value="log") as resume:
-            self.assertEqual(s.parked_resume_tick(), set())
-        self.assertEqual(counted.call_count, 1)
-        resume.assert_not_called()
-        for j in parked:
-            self.assertEqual((self.roots["onewitharts"] / "jobs" / j["id"] / "stall-holds.txt").read_text(), "heavy_cap\n")
-        counts = iter([(["a"], 1), (["a", "b"], 2)])  # one slot free, then full once a job resumed
-        with base[0], base[1], base[2], mock.patch.object(s.board, "heavy_counted", side_effect=lambda *a, **k: next(counts)), \
-                mock.patch.object(s, "resume_job", return_value="log") as resume:
-            self.assertEqual(s.parked_resume_tick(), {"onewitharts"})
-        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["3000-heavy"])
-
     def test_heavy_park_waits_for_a_heavy_slot(self):
         """Job 3172: a HEAVY_PARK stall is held (noted heavy_cap, no try spent) while the heavy cap gives a reason, resumed
         through the park branch (one try) once it is None; a COOLDOWN_PARK job at the heavy cap resumes as before."""
@@ -27981,6 +27957,30 @@ class ParkedResumeTickTest(unittest.TestCase):
     def heavy_parked(self, job_id, project="onewitharts", at="2026-12-10T21:18:00+00:00"):
         return dict(self.parked, id=job_id, stage="build", lane="standard", updatedAt=at,
                     reason="stalled: " + self.serve.board.HEAVY_PARK)
+
+    def test_heavy_count_read_once_per_pass_and_after_a_resume(self):
+        """Job 3395: three jobs parked at the cap cost one heavy_counted call and stay held with the note; with one free
+        slot only one resumes."""
+        s = self.serve
+        s.RESUME_ROOM = 3
+        parked = [self.heavy_parked(f"300{n}-heavy", at=f"2026-12-10T21:1{n}:00+00:00") for n in range(3)]
+        self.put("onewitharts", *parked)
+        for j in parked:
+            (self.roots["onewitharts"] / "jobs" / j["id"]).mkdir(exist_ok=True)
+        base = (mock.patch.object(s.board, "cooling_down", return_value=False), mock.patch.object(s.board, "machine_ok", return_value=None),
+                mock.patch.object(s.board, "heavy_limit", return_value=2))
+        with base[0], base[1], base[2], mock.patch.object(s.board, "heavy_counted", return_value=(["a", "b"], 2)) as counted, \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), set())
+        self.assertEqual(counted.call_count, 1)
+        resume.assert_not_called()
+        for j in parked:
+            self.assertEqual((self.roots["onewitharts"] / "jobs" / j["id"] / "stall-holds.txt").read_text(), "heavy_cap\n")
+        counts = iter([(["a"], 1), (["a", "b"], 2)])  # one slot free, then full once a job resumed
+        with base[0], base[1], base[2], mock.patch.object(s.board, "heavy_counted", side_effect=lambda *a, **k: next(counts)), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            self.assertEqual(s.parked_resume_tick(), {"onewitharts"})
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["3000-heavy"])
 
     def test_heavy_park_waits_for_a_heavy_slot(self):
         """Job 3172: a HEAVY_PARK job is held (noted heavy_cap, no try spent) while the cap gives a reason, and resumes
