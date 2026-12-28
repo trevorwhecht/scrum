@@ -351,5 +351,71 @@ class ReplyPhaseTest(PhaseBase):
         self.assertEqual(self.choice.call_count, 1)
 
 
+class PhaseTickTest(PhaseBase):
+    # criterion 4
+    def setUp(self):
+        super().setUp()
+        import serve
+        self.serve = serve
+
+    def test_tick_marks_only_unmarked_open_lines(self):
+        fixed = ["- [x] Old done thing → 001-old",
+                 "- [x] Claimed thing {#cl01} → 002-claimed",
+                 "- [x] Ticked by hand",
+                 "- [ ] Marked already {#mk01} {phase:5 closest: picked by matching words, Jev unavailable}"]
+        open_ = [f"- [ ] Open item {n} {{#o{n:03d}}}" for n in range(21)] + ["- [ ] No id line <!-- why -->"]
+        self.write_backlog(*fixed, *open_)
+        spec = board.spec_path(self.root, "Open item 3")
+        spec.parent.mkdir(exist_ok=True)
+        spec.write_text("# Pre-written\n")
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 1")
+        first = self.serve.phase_tick("billmeez", self.repo, self.root)
+        self.assertEqual(len(first), 20)
+        self.assertEqual(self.choice.call_count, 20)
+        self.assertEqual(self.lines()[1:5], fixed)  # ticked, claimed and marked lines are never touched
+        self.assertEqual(self.lines()[5], "- [ ] Open item 0 {#o000} {phase:1}")
+        self.assertEqual(self.lines()[-2:], ["- [ ] Open item 20 {#o020}", "- [ ] No id line <!-- why -->"])
+        second = self.serve.phase_tick("billmeez", self.repo, self.root)
+        self.assertEqual([(m["text"], m["phase"]) for m in second], [("Open item 20", 1), ("No id line", 1)])
+        self.assertEqual(self.lines()[-1], "- [ ] No id line {phase:1} <!-- why -->")
+        before, calls = (self.root / "backlog.md").read_text(), self.choice.call_count
+        self.assertEqual(self.serve.phase_tick("billmeez", self.repo, self.root), [])  # all marked: nothing written
+        self.assertEqual(((self.root / "backlog.md").read_text(), self.choice.call_count), (before, calls))
+        self.assertEqual(board.spec_path(self.root, board.read_backlog(self.root)[1][7]["text"]).read_text(), "# Pre-written\n")
+        items = board.read_backlog(self.root)[1]
+        self.assertEqual(items[7]["text"], "Open item 3")
+        self.assertTrue(all("phase" in i for i in items if not i["done"]))
+        self.assertNotIn("phase", items[0])  # the done line stays unmarked
+
+    def test_tick_keeps_concurrent_edit(self):
+        self.write_backlog("- [ ] Edited meanwhile {#aa01}", "- [ ] Marked meanwhile {#aa02}", "- [ ] Claimed meanwhile {#aa03}",
+                           "- [ ] Left alone {#aa04}")
+        later = ["- [ ] Edited by Trevor {#aa01}", "- [ ] Marked meanwhile {#aa02} {phase:4}",
+                 "- [x] Claimed meanwhile {#aa03} → 009-claimed", "- [ ] Left alone {#aa04}"]
+
+        def edit(*a, **k):
+            if self.choice.call_count == 4:  # every pick is made; the file changes before the write
+                self.write_backlog(*later)
+            return picked("Phase 2")
+        self.choice.side_effect = edit
+        out = self.serve.phase_tick("billmeez", self.repo, self.root)
+        self.assertEqual([m["id"] for m in out], ["aa04"])
+        self.assertEqual(self.lines()[1:], later[:3] + ["- [ ] Left alone {#aa04} {phase:2}"])
+
+    def test_tick_unphased_or_worker_writes_nothing(self):
+        self.write_backlog("- [ ] Open thing {#bb01}")
+        with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}):
+            self.assertEqual(self.serve.phase_tick("billmeez", self.repo, self.root), [])
+        (self.root / "project.md").write_text("# Project\n")
+        self.assertEqual(self.serve.phase_tick("billmeez", self.repo, self.root), [])
+        self.assertEqual(self.lines(), ["# Backlog", "- [ ] Open thing {#bb01}"])
+        self.choice.assert_not_called()
+
+    def test_tick_runs_on_the_slow_thread(self):
+        src = Path(self.serve.__file__).read_text()
+        self.assertTrue('("phase tick", lambda: phase_tick(project, repo, root))' in src, "slow_ticks_bg has no phase tick step")
+
+
 if __name__ == "__main__":
     unittest.main()

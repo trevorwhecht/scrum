@@ -10184,8 +10184,21 @@ SLOW_TICKS_LOCK = threading.Lock()  # job 2574: held while slow_ticks_bg's threa
 SLOW_TICKS_THREADS: list[threading.Thread] = []  # slow_ticks_bg's threads still alive at the last start (tests join them)
 
 
+def phase_tick(project, repo, root) -> list[dict]:
+    """Job 3391: board.assign_phases for one phased project: up to board.PHASE_TICK_LIMIT open backlog lines with no
+    {phase:N} marker get one (picked outside the board lock, written under it only to lines still unchanged). Nothing for
+    an unphased project or on a shop or cloud worker (its backlog never syncs home). Logs a "Backlog phases" run when it
+    marked something. Returns what it marked."""
+    if board.on_worker():
+        return []
+    marked = board.assign_phases(root, limit=board.PHASE_TICK_LIMIT)
+    if marked:
+        board.log_process("Backlog phases", "marked", repo=str(repo), items=len(marked))
+    return marked
+
+
 def slow_ticks_bg(slows) -> bool:
-    """Job 2574: for each (project, repo, root) of `slows`, in turn, run port_sweep_tick, project_notes_tick,
+    """Job 2574: for each (project, repo, root) of `slows`, in turn, run port_sweep_tick, phase_tick (job 3391), project_notes_tick,
     digest_retry_tick, main_ff_pull (job 2656) and the ACTIONS_ALERT refresh (actions_alert, at most every ACTIONS_ALERT_EVERY per repo) on one
     daemon thread called `slow-ticks`, so their git, gh and Jev calls (up to 28 min together) never hold the watchdog
     thread and its stall checks and resumes. One thread at a time (SLOW_TICKS_LOCK, non-blocking): while the last one runs
@@ -10204,6 +10217,7 @@ def slow_ticks_bg(slows) -> bool:
         try:
             for project, repo, root in slows:
                 for name, step in (("port sweep", lambda: port_sweep_tick(project, repo, root)),
+                                   ("phase tick", lambda: phase_tick(project, repo, root)),
                                    ("project notes", lambda: project_notes_tick(project, root, board.read_board(root)["jobs"])),
                                    ("digest retry", lambda: digest_retry_tick(project, repo, root)),
                                    ("main ff pull", lambda: main_ff_pull(project, repo, root)),
