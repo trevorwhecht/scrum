@@ -13222,6 +13222,157 @@ class AutoResumeTest(unittest.TestCase):
         self.assertEqual(self.serve.STALL_RESUMED, set())
 
 
+class ClaimOffRefusedResumeTest(unittest.TestCase):
+    """Job 3176: a resume that cannot start for its own reason does not turn claims off."""
+    RESET = 1_800_000_000
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        serve.AUTO_RESUME.clear(); serve.STALL_RESUMED.clear()
+        base = Path(tempfile.mkdtemp())
+        self.root = base / "repo" / "scrum"
+        (self.root / "runs").mkdir(parents=True)
+        for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(base / "projects.json"), SCRUM_MUTE="1"),
+                  mock.patch.object(serve.time, "time", return_value=self.RESET + 121),
+                  mock.patch.object(serve, "running", return_value=False),
+                  mock.patch.object(serve.board, "session_alive_fn", return_value=lambda job: True),
+                  mock.patch.object(serve.board, "resume_gate", return_value=None),
+                  mock.patch.object(serve.board, "pick_account", return_value=("main", None))):
+            p.start(); self.addCleanup(p.stop)
+
+    def write(self, *jobs):
+        (self.root / "board.json").write_text(json.dumps({"jobs": list(jobs)}))
+        for j in jobs:
+            (self.root / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+        return list(jobs)
+
+    def family(self, *held):
+        """A run-all whose live sibling 003 holds src/shared.py, the file each job in `held` names too."""
+        sibling = {"id": "003-sibling", "parent": "001-parent", "parallel": True, "stage": "build"}
+        parent = {"id": "001-parent", "lane": "runall", "stage": "running", "children": [j["id"] for j in held] + [sibling["id"]]}
+        jobs = self.write(parent, *[dict(j, parent="001-parent", parallel=True) for j in held], sibling)
+        for j in jobs[1:]:
+            (self.root / "jobs" / j["id"] / "spec.md").write_text("# x\n## Likely files\n- `src/shared.py`: why\n")
+        return jobs
+
+    def sweep(self, jobs):
+        with mock.patch.object(self.serve, "CLAIM_OFF_BY", []):
+            return self.serve.auto_resume("p", self.root, jobs), self.serve.CLAIM_OFF_BY
+
+    def limit_hit(self, job_id):
+        """A limit-hit job stalled in a stage that is not WATCHED: it reaches auto_resume's last branch."""
+        (self.root / "runs" / f"{job_id}.log").write_text("hit your limit")
+        return {"id": job_id, "stage": "needs-human", "reason": "stalled in plan: no live session", "runlog": f"runs/{job_id}.log"}
+
+    def test_auto_resume_overlap_refusal_leaves_claims_on(self):
+        jobs = self.family(self.limit_hit("002-stalled"))
+        with mock.patch.object(self.serve, "resume_job") as resume:
+            self.assertEqual(self.sweep(jobs), (False, []))
+        resume.assert_not_called()
+        self.assertNotIn("p/002-stalled", self.serve.AUTO_RESUME)
+        self.assertIn("overlap:003-sibling", (self.root / "jobs" / "002-stalled" / "stall-holds.txt").read_text())
+
+    def test_resume_held_overlap_refusal_leaves_claims_on(self):
+        held = {"id": "002-held", "stage": "build", "limitResetAt": self.RESET}
+        probe = {"id": "004-probe", "stage": "build", "limitResetAt": self.RESET, "billingHold": True}
+        for job, billing in ((held, {}), (probe, {"probe_at": 0})):
+            with self.subTest(job["id"]), mock.patch.object(self.serve, "BILLING", dict(billing)), \
+                    mock.patch.object(self.serve, "billing_release", return_value={}), \
+                    mock.patch.object(self.serve, "take_room") as room, mock.patch.object(self.serve, "resume_job") as resume:
+                jobs = self.family(job)
+                self.assertEqual(self.sweep(jobs), (False, []))
+                room.assert_not_called()
+                resume.assert_not_called()
+                self.assertEqual(jobs[1]["stage"], "build")
+                self.assertNotIn(f"p/{job['id']}", self.serve.AUTO_RESUME)
+
+    def queued(self, age, gates=(), **job):
+        """A job whose resume sits in the launch queue, `age` seconds after play_queued, held by `gates`."""
+        job = dict({"id": "010-queued", "stage": "build", "stalled": True, "reason": "stalled: session exited", "title": "Q"}, **job)
+        job["play_queued"] = (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat()
+        job["queued_launch"] = {"action": "resume", "stage": job["stage"], "prompt": "/x"}
+        self.write(job)
+        (self.root / "jobs" / job["id"] / "current-gates.json").unlink(missing_ok=True)
+        for g in gates:
+            self.serve.board.note_current_gate(self.root, job["id"], g)
+        return job
+
+    def queued_sweep(self, call):
+        """(result, claim_off cause, tick budget left) after `call` with a resume_job that only queues."""
+        s = self.serve
+        s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
+        with mock.patch.object(s, "CLAIM_OFF_BY", []), mock.patch.object(s, "RESUME_ROOM", 2), \
+                mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "resume_job", return_value=None), \
+                mock.patch.object(s, "net_down", return_value=False), mock.patch.object(s.board, "cooling_down", return_value=False):
+            return call(), s.CLAIM_OFF_BY, s.RESUME_ROOM
+
+    def test_auto_resume_old_queued_resume_leaves_claims_on(self):
+        s = self.serve
+        old, fresh = s.WAIT_CLAIM_SECS + 60, 60
+        cases = (("fresh", fresh, ["ram_room(1)"], True), ("over age", old, ["ram_room(1)"], False),
+                 ("heavy_cap only", fresh, ["heavy_cap(2/2)"], False),
+                 ("heavy_cap and another", fresh, ["heavy_cap(2/2)", "ram_room(1)"], True),
+                 ("network down", old, ["net_down"], True))
+        branches = {"stall once": {},
+                    "cool down park": {"reason": s.board.STALL + s.board.COOLDOWN_PARK},
+                    "load block": {"reason": s.board.STALL + s.board.LOAD_BLOCK_WAIT},
+                    "limit hit": dict(self.limit_hit("010-queued"), stalled=False),
+                    "limit held": {"stalled": False, "limitResetAt": self.RESET}}
+        for branch, extra in branches.items():
+            for name, age, gates, holds in cases:
+                with self.subTest(branch=branch, case=name):
+                    job = self.queued(age, gates, **extra)
+                    got = self.queued_sweep(lambda: s.auto_resume("p", self.root, [job]))
+                    self.assertEqual(got, (holds, ["010-queued"] if holds else [], 2))
+        probe = {"stalled": False, "limitResetAt": self.RESET, "billingHold": True}
+        for name, age, gates, holds in cases:
+            with self.subTest(branch="billing probe", case=name), mock.patch.object(s, "BILLING", {"probe_at": 0}), \
+                    mock.patch.object(s, "billing_release", return_value={}):
+                job = self.queued(age, gates, **probe)
+                self.assertEqual(self.queued_sweep(lambda: s.auto_resume("p", self.root, [job]))[0], holds)
+            with self.subTest(branch="parked_resume_tick", case=name), \
+                    mock.patch.object(s.board, "projects", return_value={"p": self.root.parent}):
+                self.queued(age, gates, reason=s.board.STALL + s.board.COOLDOWN_PARK)
+                got = self.queued_sweep(s.parked_resume_tick)
+                self.assertEqual(got, ({"p"} if holds else set(), ["010-queued"] if holds else [], 2))
+        for name, age, holds in (("fresh", fresh, True), ("over age", old, False)):
+            with self.subTest(branch="play_queue_tick", case=name), mock.patch.object(s, "launch_queued", return_value="waits"), \
+                    mock.patch.object(s.board, "hand_queued", return_value=False), mock.patch.object(s, "solo_only", return_value=False):
+                job = self.queued(age, ["ram_room(1)"])
+                got = self.queued_sweep(lambda: s.play_queue_tick("p", self.root, [job]))
+                self.assertEqual(got[:2], (holds, ["010-queued"] if holds else []))
+
+    def test_auto_resume_slot_and_solo_waits_still_hold_claims(self):
+        s = self.serve
+        alone = s.Refusal("can't resume yet: this job runs alone.")
+        alone.blocker = s.board.Blocker("this job runs alone", [])
+        machine = s.board.MACHINE_WAIT + "free RAM 5%"
+        limit = self.limit_hit("020-wait")
+        held = {"id": "020-wait", "stage": "build", "limitResetAt": self.RESET}
+        solo = {"id": "020-wait", "stage": "check", "stalled": True, "reason": s.board.STALL + s.board.LOAD_SOLO_WAIT}
+        net = {"id": "020-wait", "stage": "build", "stalled": True, "reason": "stalled: x", "runlog": "runs/net.log"}
+        (self.root / "runs" / "net.log").write_text("API Error: Unable to connect (ECONNRESET)")
+        for name, job, refusal, room, down in (
+                ("slot, held", held, None, False, False), ("slot, limit hit", limit, None, False, False),
+                ("machine, held", held, machine, True, False), ("machine, limit hit", limit, machine, True, False),
+                ("runs alone, held", held, alone, True, False), ("runs alone, limit hit", limit, alone, True, False),
+                ("solo wait", solo, machine, True, False), ("network down", net, None, True, True)):
+            s.AUTO_RESUME.clear()
+            with self.subTest(name), mock.patch.object(s, "resume_refusal", return_value=refusal), \
+                    mock.patch.object(s, "take_room", return_value=room), mock.patch.object(s, "net_down", return_value=down), \
+                    mock.patch.object(s.board, "live_sessions", return_value=2), mock.patch.object(s, "resume_job") as resume:
+                self.assertEqual(self.sweep(self.write(dict(job))), (True, ["020-wait"]))
+                resume.assert_not_called()
+
+    def test_claim_off_cause_skips_refused_resume(self):
+        jobs = self.family({"id": "002-refused", "stage": "build", "limitResetAt": self.RESET})
+        waiting = {"id": "030-waits", "stage": "build", "limitResetAt": self.RESET}
+        (self.root / "jobs" / "030-waits").mkdir(parents=True)
+        with mock.patch.object(self.serve, "take_room", return_value=False), mock.patch.object(self.serve, "resume_job"):
+            self.assertEqual(self.sweep(jobs + [waiting]), (True, ["030-waits"]))
+
+
 class QueueWaitResumeTest(unittest.TestCase):
     """A check job board.cmd_ask holds on the E2E or Check queue (reason `waiting: ...`, not stalled) starts as soon as
     that lock is free: no AUTO_RESUME try spent, never parked as spent, one E2E resume per tick."""
