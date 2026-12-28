@@ -91,6 +91,9 @@ class RegistryTest(Base):
                     re.compile(pattern)
                 self.assertTrue(0 < e["timeout"] <= 15)
                 self.assertTrue(all(isinstance(c, str) for c in e["command"]))
+                if e["name"] == "box-labels":  # a script of its own, not a connector tool
+                    self.assertEqual(e["command"][:2], ["{python}", "{here}/box_labels.py"])
+                    continue
                 if e["name"] == "open-film":  # a script of its own, not a connector tool
                     self.assertEqual(e["command"], ["{python}", "{here}/open_film.py", "--name={name}"])
                     continue
