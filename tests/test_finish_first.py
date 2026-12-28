@@ -90,6 +90,16 @@ class FinishFirst(unittest.TestCase):
         self.other_jobs({"id": "050-queued", "stage": "check", "reason": "waiting: Check queue (lock busy)"})
         self.assertEqual(board.cmd_ready(self.root, parent, manual=True)["ready"], [a, b])
 
+    @mock.patch.object(board, "MAX_YOUNG_SESSIONS", 4)
+    def test_fable_overnight_child_waits_for_night(self):
+        parent, (a, b) = self.runall()
+        (self.root / "jobs" / a / "feature.md").write_text("# a\nComplex: yes — Trevor: Fable overnight.\n")
+        with mock.patch.object(board, "fable_night", return_value=False):
+            self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [b], "by day only the unmarked child claims")
+            self.assertEqual(self.jobs()[a]["stage"], "waiting")
+        with mock.patch.object(board, "fable_night", return_value=True):
+            self.assertEqual(board.cmd_ready(self.root, parent)["ready"], [a], "at 22:00 it claims")
+
     def test_stalled_check_wait_holds_backlog_next_not_run_now(self):
         (self.root / "backlog.md").write_text("- [ ] Alpha\n- [ ] Beta\n")
         self.other_jobs({"id": "050-queued", "stage": "check", "stalled": True,

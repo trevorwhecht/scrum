@@ -4979,6 +4979,38 @@ def shop_ended_probe(project, root, jobs) -> dict:
     return out
 
 
+def shop_crawl_counted(root, job_id, pid) -> bool:
+    """Job 3264: True when jobs/<id>/shop-crawl.txt names shop pid `pid`: shop_crawl_check already counted that session."""
+    try:
+        return (Path(root) / "jobs" / job_id / "shop-crawl.txt").read_text(encoding="utf-8").strip() == str(pid)
+    except OSError:
+        return False
+
+
+def shop_crawl_check(project, root, job, now) -> None:
+    """Job 3264: a stage-cloud shop session that still runs (its worker is up and shop.ended gave None; cloud_tick calls this
+    only then) for longer than shoplimit.crawl_after(eta_medians(root), lane), measured from the later of shop-at.txt
+    and the job's updatedAt, lowers its worker's limit once through shop_over_limit (`<project> job <id> crawling <N>h`).
+    The shop pid goes into jobs/<id>/shop-crawl.txt first, so each session counts once, across probes and a serve.py
+    restart; a resumed session has a new pid. Nothing is counted for a shop_parked job, a worker that is down, no readable
+    shop-at.txt, a session inside its crawl time or a shop-crawl.txt that cannot be written."""
+    alias, pid = job.get("worker") or shop.ALIAS, str(job.get("shop"))
+    if shop_parked(job) or shop_crawl_counted(root, job["id"], pid) or not shop.probe(alias)["up"]:
+        return
+    at = shop_dispatched_at(root, job["id"])
+    if at is None:
+        return
+    since = max(at, board._epoch(job.get("updatedAt")) or 0)
+    lane = job.get("lane") or "standard"
+    if now - since <= shoplimit.crawl_after(eta_medians(root), lane):
+        return
+    try:
+        (Path(root) / "jobs" / job["id"] / "shop-crawl.txt").write_text(f"{pid}\n", encoding="utf-8")
+    except OSError:
+        return
+    shop_over_limit(alias, f"{project} job {job['id']} crawling {(now - since) / 3600:.0f}h")
+
+
 def cloud_tick(project, root, jobs, now=None, ended_probe=None):
     """While a job is in stage cloud or awaits its artifacts branch (artifactsPending), run board.py cloud-sync (plain
     Python, no LLM) at most every CLOUD_EVERY seconds, then start a headless `/trevskills-scrum cloud-home <id>` for
@@ -5015,6 +5047,7 @@ def cloud_tick(project, root, jobs, now=None, ended_probe=None):
     so its pushed scrum/<id> comes home as a spec stall; one still in stage cloud after a sync with no error is aborted
     with API_ENDED (requeued unless a BigBoy child). An API job without apiCost is never ended; one with its artifacts
     branch is the sync's own (board._api_prs opens its PR).
+    Job 3264: on each probe a stage-cloud shop job whose session still runs gets shop_crawl_check (a crawl lowers its worker's limit once).
     `ended_probe`: the shop_ended_probe result cloud_tick_bg already took for this project (job 3254), used in place of
     its own probe; None probes here.
     When the run passes SLOW_STEP_S, early returns and a raising call too, its slowest timed call (shop.ended, one call
@@ -5053,6 +5086,12 @@ def cloud_tick(project, root, jobs, now=None, ended_probe=None):
                 and not j.get("shop") and "apiCost" in j
                 and not board.artifacts_pushed(Path(root).parent, j["id"])])
             SHOP_PROBE_LAST[project] = now
+            for j in jobs:  # job 3264: a session still running far past its usual stage times lowers its worker's limit once
+                if j.get("stage") == "cloud" and j.get("shop") and j.get("id") in ended and ended[j["id"]] is None:
+                    try:
+                        shop_crawl_check(project, root, j, now)
+                    except (Exception, SystemExit) as e:
+                        print(f"cloud-sync: {project}: {j.get('id')}: crawl check: {e}", file=sys.stderr, flush=True)
         if not due and not api_gone and all(t is None for t in ended.values()):  # an ended session syncs at once
             return
         CLOUD_LAST[project] = now
@@ -5066,6 +5105,8 @@ def cloud_tick(project, root, jobs, now=None, ended_probe=None):
             print(f"cloud-sync: {project}: {out['error']}", file=sys.stderr, flush=True)
         elif ended or api_gone:
             live = {j["id"]: j for j in timed("read_board", board.read_board, root)["jobs"]}
+            pids = {j["id"]: j.get("shop") for j in jobs if j.get("shop")}
+            crawled = lambda job_id: shop_crawl_counted(root, job_id, pids.get(job_id))  # job 3264: already counted: no second lower
             for job_id in api_gone:
                 if (live.get(job_id) or {}).get("stage") != "cloud":  # its branch came home, or it moved meanwhile
                     continue
@@ -5083,7 +5124,7 @@ def cloud_tick(project, root, jobs, now=None, ended_probe=None):
                                      reset if reset and reset > now else now + AUTO_RESUME_EVERY)
                 unfinished = not (LIMIT_RE.search(tail) or billing_in(tail) or shop_parked(job) or shop_requeued(tail) or shop_closed(tail))
                 if job.get("stage") != "cloud":  # a PR or branch the sync just moved wins
-                    if unfinished and SHOP_HOME_LEFT in str(job.get("reason") or ""):  # job 3137: brought home, its session ended unfinished
+                    if unfinished and not crawled(job_id) and SHOP_HOME_LEFT in str(job.get("reason") or ""):  # job 3137: brought home, its session ended unfinished
                         shop_over_limit(job.get("worker") or shop.ALIAS, f"{project} job {job_id} ended unfinished")
                     continue
                 if board.shop_task(root, job):  # job 3167: it may have run some steps, so only the sync moves it, never a rerun
@@ -5097,7 +5138,7 @@ def cloud_tick(project, root, jobs, now=None, ended_probe=None):
                 except SystemExit as e:
                     print(f"cloud-sync: {project}: {job_id}: {e}", file=sys.stderr, flush=True)
                     continue
-                if unfinished and not closed:  # job 3137: aborted with SHOP_ENDED: its session ended unfinished
+                if unfinished and not closed and not crawled(job_id):  # job 3137: aborted with SHOP_ENDED: its session ended unfinished
                     shop_over_limit(job.get("worker") or shop.ALIAS, f"{project} job {job_id} ended unfinished")
                 if closed and closed.startswith("moved to "):  # its followups hold the move: bring the folder home
                     board.cloud_pending_mark(root, job_id)
@@ -5768,6 +5809,9 @@ def write_shop_room():
 SHOP_TUNNELS = {}  # jobs 2275, 2278: (port, worker alias) -> subprocess.Popen of shop_tunnel_tick's ssh -R tunnels; memory only
 SHOP_TUNNEL_DOWN = {}  # job 3121: port -> [time.time() the marker was first seen stale with held work, last whole hour printed]; memory only
 SHOP_TUNNEL_BLAME = {}  # job 2990: (port, worker alias) -> the shop_tunnel_blame thread; that tunnel's restart waits for it
+SHOP_TUNNEL_CONFIRMED = {}  # job 3264: (port, worker alias) -> the Popen shop_tunnel_tick last wrote a marker for; memory only
+SHOP_TUNNEL_LOCK = threading.Lock()  # job 3264: the stamp's check and write, the tick's marker write and the stop's removal of the confirmation
+SHOP_TUNNEL_STAMP_S = 60  # job 3264: seconds between two shop_tunnel_stamp passes (board.SHOP_ROOM_TTL is 180)
 
 
 def shop_tunnel_aliases(root, project=None) -> list:
@@ -5783,7 +5827,10 @@ def shop_tunnel_aliases(root, project=None) -> list:
 
 def shop_tunnel_stop(port, alias, proc):
     """Stop tunnel `proc` and drop board.shop_tunnel_path(port, alias), so shop dispatch stops counting that worker's
-    tunnel at once."""
+    tunnel at once. Job 3264: its confirmation (SHOP_TUNNEL_CONFIRMED) goes first, under SHOP_TUNNEL_LOCK, and the file after
+    it, so a concurrent shop_tunnel_stamp never recreates the marker; the lock is not held while ssh is waited for."""
+    with SHOP_TUNNEL_LOCK:
+        SHOP_TUNNEL_CONFIRMED.pop((port, alias), None)
     if proc.poll() is None:
         proc.terminate()
         try:
@@ -5865,7 +5912,8 @@ def shop_tunnel_tick():
     (job 2278: one per (port, alias)): each worker that holds one of its jobs, and each that has room for its next one.
     A tunnel still up from the last tick rewrites board.shop_tunnel_path(port, alias) ({"at", "alias", "pid", "port"}),
     which shop_tick reads as that worker having the database, and board.shop_project_excluded as the project being
-    shop-able, while it is under board.SHOP_ROOM_TTL seconds old; a tunnel started this tick writes none yet, since its
+    shop-able, while it is under board.SHOP_ROOM_TTL seconds old (job 3264: ticks run longer than that, so
+    shop_tunnel_stamp_loop re-stamps each marker this tick wrote, every SHOP_TUNNEL_STAMP_S, while its ssh runs); a tunnel started this tick writes none yet, since its
     forward may still fail. One that exited prints `watchdog: shop tunnel <port> to <alias> exited <code>; restarting`,
     loses its marker and starts again (job 2990: with its last stderr line; when that says `remote port forwarding
     failed`, shop_tunnel_blame runs on its own thread, one per (port, alias) in SHOP_TUNNEL_BLAME, and the restart waits
@@ -5901,8 +5949,10 @@ def shop_tunnel_tick():
         SHOP_TUNNEL_BLAME.pop((port, alias), None)
         proc = SHOP_TUNNELS.get((port, alias))
         if proc and proc.poll() is None:
-            board._write_json(board.shop_tunnel_path(port, alias), {"at": time.time(), "alias": alias, "pid": proc.pid,
-                                                                    "port": port}, indent=None)
+            with SHOP_TUNNEL_LOCK:
+                board._write_json(board.shop_tunnel_path(port, alias), {"at": time.time(), "alias": alias, "pid": proc.pid,
+                                                                        "port": port}, indent=None)
+                SHOP_TUNNEL_CONFIRMED[(port, alias)] = proc
             continue
         errpath = board.shop_tunnel_path(port, alias).with_suffix(".err")
         if proc:
@@ -5928,6 +5978,38 @@ def shop_tunnel_tick():
         with open(errpath, "w") as err:  # truncated at each start; the parent's copy closes after Popen
             SHOP_TUNNELS[(port, alias)] = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                                            stderr=err)
+
+
+def shop_tunnel_stamp() -> None:
+    """Job 3264: give each confirmed live tunnel's marker a new "at" (same alias, pid, port). A tunnel counts when
+    shop_tunnel_tick wrote its marker (SHOP_TUNNEL_CONFIRMED holds that Popen), SHOP_TUNNELS still holds the same Popen
+    (no replacement under the same (port, alias), none started since) and its process has not exited; one shop_tunnel_stop
+    stopped has no confirmation, so its marker stays absent. The check and the write hold SHOP_TUNNEL_LOCK. A failed
+    write prints one error line and the other tunnels are still stamped. Under unittest it runs only with SCRUM_REGISTRY set."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return
+    for key in list(SHOP_TUNNEL_CONFIRMED):
+        port, alias = key
+        try:
+            with SHOP_TUNNEL_LOCK:
+                proc = SHOP_TUNNEL_CONFIRMED.get(key)
+                if proc is None or SHOP_TUNNELS.get(key) is not proc or proc.poll() is not None:
+                    continue
+                board._write_json(board.shop_tunnel_path(port, alias), {"at": time.time(), "alias": alias, "pid": proc.pid,
+                                                                        "port": port}, indent=None)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: shop tunnel {port} to {alias}: stamp failed: {e}", file=sys.stderr, flush=True)
+
+
+def shop_tunnel_stamp_loop() -> None:
+    """Job 3264: shop_tunnel_stamp every SHOP_TUNNEL_STAMP_S, forever, on its own daemon thread (main starts it beside
+    watchdog_loop), so a tunnel's marker stays under board.SHOP_ROOM_TTL through a watchdog tick longer than it."""
+    while True:
+        time.sleep(SHOP_TUNNEL_STAMP_S)
+        try:
+            shop_tunnel_stamp()
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: shop tunnel stamp: {e}", file=sys.stderr, flush=True)
 
 
 def hold_start(root, job_id):
@@ -6083,17 +6165,6 @@ def shop_tracked_tests(root) -> list[str]:
     return [ln.rstrip() for ln in text.splitlines() if re.match(r"\s*- \[ \]", ln) and "tests/" in ln]
 
 
-def live_board_pool_job(root, job) -> bool:
-    """Job 3121: board.live_board_job over the job's feature.md plus spec.md: an ops job that reads or edits this Mac's live
-    board, which a shop clone's throwaway board is not."""
-    folder = Path(root) / "jobs" / job["id"]
-    try:
-        text = "\n\n".join(f.read_text(encoding="utf-8", errors="replace") for f in (folder / "feature.md", folder / "spec.md") if f.is_file())
-    except OSError:
-        return False
-    return board.live_board_job(text)
-
-
 def shop_task_held(project, job) -> bool:
     """True when this Mac holds the shop_task `job` for low free RAM, memory pressure, swap, no RAM room for one light
     session, or another running now task (now_task_holder): only then may a worker take it (job 3167). Cool-down, disk
@@ -6107,12 +6178,12 @@ def shop_task_held(project, job) -> bool:
 def shop_held_pool(project, root, jobs) -> list:
     """The held jobs shop_tick may send or gate: held_work's waiting children and queued `start` launches that are not
     paused, whose setup is not pending and that board.shop_excluded lets through (job 2936: one filter for both branches),
-    and that are not live-board ops jobs (job 3121: live_board_pool_job; they stay on this Mac). A board.shop_task is
+    (shop_excluded refuses an ops job, job 3276). A board.shop_task is
     in it only while shop_task_held."""
     return [j for j in held_work(project, jobs)
             if ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start")
             and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)
-            and not live_board_pool_job(root, j) and (not board.shop_task(root, j) or shop_task_held(project, j))]
+            and (not board.shop_task(root, j) or shop_task_held(project, j))]
 
 
 def quick_order(job):
@@ -6186,8 +6257,8 @@ def shop_tick(project, repo, root) -> bool:
     Once it has a job to send it names it in SHOP_SENDING["job"], which shop_tick_bg's thread moves to SHOP_SENT (job 1794).
     Job 3121: a pass over SLOW_STEP_S, early returns and a raise too, logs its slowest timed call (board.read_board, heavy,
     shop_worker, board.cmd_ready and its cmd_ready.* parts, board.tag_runs_on, board.cmd_next, md_sync, setup, clone, env_copy, profile_copy, start)
-    as a Watchdog `slow step` with step=shop_tick (log_slowest), as cloud_tick does. A held ops job naming the live board
-    (board.live_board_job) stays out of the pool and of cmd_next's fits. The stale-marker gate reads
+    as a Watchdog `slow step` with step=shop_tick (log_slowest), as cloud_tick does. An ops job or backlog item (board.ops_home, job 3276)
+    stays out of the pool and of cmd_next's fits. The stale-marker gate reads
     `shop_no_tunnel:<port> (<alias>: <last line of its .err file | not wanted | worker down>; ...)`.
     """
     calls: list[tuple[str, str, float]] = []
@@ -6336,7 +6407,7 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
                     or board.needs_live_chat(board.feature_text(item["text"])) \
                     or board.header_in(board.feature_text(item["text"]), "Runs on", board.RUNS_ON) == "main" \
                     or board.names_main_only(item["text"] + "\n" + (text or ""), terms) \
-                    or board.live_board_job(board.feature_text(item["text"]) + "\n" + (text or "")):  # job 3121: stays on this Mac
+                    or board.ops_home({}, board.feature_text(item["text"])):  # job 3276: ops items stay on this Mac
                 return False
             if full and board.heavy_job(root, item):  # job 1314: this worker already runs its heavy job
                 return False
@@ -19038,6 +19109,7 @@ def main():
         print(f"focus migration: {e}", file=sys.stderr, flush=True)
     threading.Thread(target=drain_all_spools, daemon=True).start()  # async backlog adds a restart left in a spool
     threading.Thread(target=watchdog_loop, daemon=True).start()
+    threading.Thread(target=shop_tunnel_stamp_loop, daemon=True).start()  # job 3264: tunnel markers stay fresh through a long tick
     restart_state_load()  # Restart when safe stays armed across a serve.py restart
     global LOGIN_PID
     LOGIN_PID = loginwindow_pid()  # job 2692: gone later means this session is dead

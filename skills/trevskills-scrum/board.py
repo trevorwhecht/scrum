@@ -1250,7 +1250,7 @@ def cmd_next(root, index=None, shop=None):
         capped = index is None and shop is None and (hold or heavy_cap_reason(root))
         if index is None:
             item = next((i for i in sorted(items, key=priority_key) if not i["done"] and not i["setup"] and not flag_item(i["text"])
-                         and auto_claim_ok(root, i["text"])
+                         and auto_claim_ok(root, i["text"]) and not fable_day_held(item_feature(i))
                          and not waiting_on(i, items, board) and not origin_open(i, board)
                          and (shop is None or shop(i)) and not (capped and heavy_job(root, i))), None)
             if item is None:
@@ -1321,11 +1321,13 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
                 continue
             if skip is not None and skip(item):
                 continue
+            if fable_day_held(item_feature(item)):
+                continue  # marked Fable overnight: waits for 22:00
             spec = spec_path(root, item["text"])
             text = spec.read_text(encoding="utf-8") if spec.is_file() else ""
             if (header_in(feature_text(item["text"]), "Lane", LANES) or header_in(text, "Lane", LANES)) in ("bigboy", "task"):
                 continue  # job 2486: no planner in the cloud; a local run claims it and splits it; job 2976: a task runs on the main Mac
-            if needs_live_chat(feature_text(item["text"])):  # job 3290: a cloud session has no chat
+            if needs_live_chat(feature_text(item["text"])) or ops_home({}, feature_text(item["text"])):  # job 3290: a cloud session has no chat; job 3276: ops items stay on this Mac
                 continue
             files = likely_files(text) if spec.is_file() else set()
             bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
@@ -8518,13 +8520,18 @@ def ops_kind(text: str) -> str | None:
     return _kind_match(OPS_KIND_RE, text)
 
 
-LIVE_BOARD_RE = re.compile(r"(?<![\w.-])(?:needs-human|board(?:\.json)?|jobs/?)(?![\w-])")
+OPS_HOME_RE = re.compile(r"^(?:Critical: )?Kind: ops(?:-data|-content)?(?![\w-])", re.M)  # `Kind: ops-movie` is no ops job
 
 
-def live_board_job(text: str) -> bool:
-    """Job 3121: True for a `Kind: ops-data|ops-content` text (ops_kind) that names `needs-human`, `board`, `board.json`,
-    `jobs` or `jobs/` as a whole word: it reads or edits this Mac's live board, which a shop clone's throwaway board is not."""
-    return ops_kind(text) is not None and LIVE_BOARD_RE.search(text) is not None
+def ops_home(job: dict, feature: str) -> bool:
+    """Job 3276: True when a job (or backlog item) stays on this Mac as an ops job: a `feature` line starting `Kind: ops`,
+    `Kind: ops-data` or `Kind: ops-content` (after an optional `Critical: `), or the board `kind` of `job` is ops-data or
+    ops-content; a backlog item passes `{}` and feature_text(item text). Never one tagged `Runs on: shop` (feature header or
+    board runs_on): no Mac would start it. Trevor's Decision of 2026-12-24 (docs/light-work-review.md): 17 of 20 ops jobs sent
+    to the shop came back with no PR."""
+    if header_in(feature, "Runs on", RUNS_ON) == "shop" or job.get("runs_on") == "shop":
+        return False
+    return job.get("kind") in OPS_KINDS.split("|") or OPS_HOME_RE.search(feature) is not None
 
 
 OPS_KIND_CUTOFF = 0.7  # jev-gate.py kind: a confident yes
@@ -8644,8 +8651,9 @@ def shop_tunnel_port(root) -> int | None:
 
 
 def shop_tunnel_path(port: int, alias: str) -> Path:
-    """shop-tunnel-<port>-<alias>.json beside shop-room.json: serve.py shop_tunnel_tick's marker, rewritten each tick
-    its `ssh <alias> -R <port>` tunnel to that shop worker is still up (jobs 2275, 2278: one per worker)."""
+    """shop-tunnel-<port>-<alias>.json beside shop-room.json: serve.py shop_tunnel_tick's marker, written each tick
+    its `ssh <alias> -R <port>` tunnel to that shop worker is still up, and re-stamped every 60 s by shop_tunnel_stamp_loop
+    while that tunnel's process runs (jobs 2275, 2278: one per worker; job 3264: ticks outlast SHOP_ROOM_TTL)."""
     return registry_path().parent / f"shop-tunnel-{port}-{alias}.json"
 
 
@@ -8717,9 +8725,10 @@ def shop_room(root) -> bool:
 
 DIGEST_PROPOSALS_RE = re.compile(r"digests/\d+/proposals\.json")  # cloud.md expands these; shop dispatch does not
 SHOP_SIMPLE_HELD_SECS = 900  # seconds this Mac's gates hold a simple job before the shop may take it (job 1246; 2 h until job 2246)
-SHOP_SIMPLE_MEM_HELD_SECS = 900  # the same for a swap or vm_pressure hold (job 1518)
+SHOP_SIMPLE_MEM_HELD_SECS = 180  # the same for a swap or vm_pressure hold: about 3 min (job 1518; Trevor 2026-12-24, job 3276)
 PULSE_FRESH_SECS = 600  # simple_item_held: a pulse.log newer than this still shows the guard now
 SHOP_MEM_GATES = frozenset({"swap", "vm_pressure"})  # gate heads SHOP_SIMPLE_MEM_HELD_SECS applies to
+SHOP_MEM_GUARDS = ("swap", "memory pressure")  # pulse.log guard words for the same hold (vm_pressure reads `memory pressure ...`)
 
 
 def simple_item_held(now=None) -> bool:
@@ -8727,7 +8736,7 @@ def simple_item_held(now=None) -> bool:
     ITEM, as shop_excluded does for a simple job. The newest pulse.log line (within PULSE_FRESH_SECS of now) must carry
     a non-empty `guard` (what item-status prints); the hold began at the first line of the unbroken run of guarded lines
     ending there, and counts once over SHOP_SIMPLE_HELD_SECS, or SHOP_SIMPLE_MEM_HELD_SECS when the newest guard names
-    a SHOP_MEM_GATES head (swap or vm_pressure). A missing, empty or stale log, or a clear newest line: False."""
+    a SHOP_MEM_GUARDS word (swap or memory pressure). A missing, empty or stale log, or a clear newest line: False."""
     now = time.time() if now is None else now
     since = last = None
     for d in reversed(_json_lines(pulse_path())):
@@ -8742,18 +8751,20 @@ def simple_item_held(now=None) -> bool:
         since = t
     if last is None or now - last["t"] > PULSE_FRESH_SECS:
         return False
-    mem = any(g in last["guard"] for g in SHOP_MEM_GATES)
+    mem = any(g in last["guard"] for g in SHOP_MEM_GUARDS)
     return now - since > (SHOP_SIMPLE_MEM_HELD_SECS if mem else SHOP_SIMPLE_HELD_SECS)
 
 
 def shop_never(root, job: dict, feature: str) -> str | None:
     """Why shop_excluded always refuses the job, with no hold that can end: its feature.md text `feature` names a
     digest's proposals.json, it needs_live_chat (job 3290), or it is a task job (job_lane task: the Lilguy lane, job
-    2976) other than a shop_task (job 3167). None for none of these."""
+    2976) other than a shop_task (job 3167), or an ops_home job (job 3276: ops jobs stay on this Mac). None for none of these."""
     if DIGEST_PROPOSALS_RE.search(feature):
         return "it expands a digest's proposals"
     if needs_live_chat(feature):
         return "it asks Trevor questions one at a time"
+    if ops_home(job, feature):
+        return "ops jobs run only here"
     return "task jobs run only here" if job_lane(root, job) == "task" and not shop_task(root, job) else None
 
 
@@ -8808,7 +8819,7 @@ def main_only_reason(root, job_id: str, jobs: list | None = None) -> str | None:
 
 def shop_excluded(root, job: dict, jobs: list) -> bool:
     """A job shop dispatch never takes: a feature.md naming a digest proposals.json or one that needs_live_chat, or
-    a task job (job_lane task: the Lilguy lane) other than a shop_task (job 3167), always; or, unless it is a
+    a task job (job_lane task: the Lilguy lane) other than a shop_task (job 3167) or an ops_home job (job 3276), always; or, unless it is a
     quick job (quick_job, job 3106), simple as the local
     simple route takes it (board lane, `Lane: simple` anywhere in feature.md, or simple-fit.json fit true with no parent
     or a Run-all parent) unless this Mac's gates have held it long enough: its queue-gates.txt names a gate and a gate
@@ -12353,6 +12364,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 feature = (jobs_dir / k["id"] / "feature.md").read_text(errors="replace")
             except OSError:
                 feature = ""
+            if not manual and fable_day_held(feature):  # marked Fable overnight: waits for 22:00 (Setup done or Play still claims)
+                note_queue_gate(root, k["id"], "fable_overnight")
+                continue
             if twin := e2e_full_duplicate(board, jobs_dir, feature, k["id"]):  # job 1301: never claimed, never ready
                 abort_job(root, k, False, f"duplicate of {twin}")
                 continue
@@ -17596,8 +17610,18 @@ def fable_marked_overnight(root: Path, job_id: str) -> bool:
         text = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    head = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+    return fable_marker_in(text)
+
+
+def fable_marker_in(text: str) -> bool:
+    """fable_marked_overnight's test on a feature text (a backlog item's too): the marker sits in the header block."""
+    head = re.split(r"^## ", text or "", maxsplit=1, flags=re.M)[0]
     return bool(re.search(r"Complex:\s*yes\s*[—–-][^\n]*\bFable overnight\b", head, re.I))
+
+
+def fable_day_held(text: str) -> bool:
+    """True when a job marked Fable overnight would start by day: an automatic claim waits for 22:00 (jobs 3382, 3415)."""
+    return fable_marker_in(text) and not fable_night(time.time())
 
 
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:

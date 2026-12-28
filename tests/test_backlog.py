@@ -504,6 +504,19 @@ class BacklogTest(unittest.TestCase):
         self.assertIn("- [ ] --priority 3 {p:5}\n", self.text())
         self.assertEqual([j["title"] for j in board.read_board(self.root)["jobs"]], ["Dark mode"])
 
+    def test_next_holds_fable_overnight_item_until_night(self):
+        marked = "Big refactor Complex: yes — Trevor 2026-12-22: Fable overnight."
+        (self.root / "backlog.md").write_text(f"# Backlog\n- [ ] {marked}\n- [ ] Dark mode\n")
+        with mock.patch.object(board, "fable_night", return_value=False), \
+                mock.patch.object(board, "cooling_down", return_value=False):
+            self.assertEqual(board.cmd_next(self.root)["feature"], "Dark mode")
+            self.assertEqual(board.cmd_next(self.root), {"id": None, "feature": None})
+            self.assertEqual(board.cmd_cloud_claim(self.root, 2), {"claimed": []})
+        self.assertIn(f"- [ ] {marked}\n", self.text())
+        with mock.patch.object(board, "fable_night", return_value=True), \
+                mock.patch.object(board, "cooling_down", return_value=False):
+            self.assertEqual(board.cmd_next(self.root)["feature"], marked)
+
     def test_next_index_refuses_flag_line(self):
         (self.root / "backlog.md").write_text("# Backlog\n- [ ] --priority 3\n- [ ] Dark mode\n")
         with self.assertRaisesRegex(SystemExit, "flags go before --"):
