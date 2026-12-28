@@ -31505,6 +31505,17 @@ class MachineAddTest(_OwnServer, unittest.TestCase):
                 self.assertNotIn("Runs on: main", self.feature(out["id"]))
                 self.assertEqual(self.spawn.call_count, had + 1)
 
+    def test_waiting_shop_job_shows_its_shop_hold(self):
+        """Job 3235: the board names why the shop passed a queued job over, for the phone's "Queued for" reply."""
+        code, out = self.add("Fix the header Lane: fast", machine="mac2")
+        self.assertEqual(code, 202, out)
+        (self.root / "jobs" / out["id"] / "current-gates.json").write_text(json.dumps(
+            {"shop_full:mac2": {"at": time.time(), "text": "shop_full:mac2"}, "swap": {"at": time.time(), "text": "swap"}}))
+        self.serve.BOARD_ACTIVITY_CACHE.clear()
+        code, data = self.call_json("GET", "/p/repo/board.json")
+        job = next(j for j in data["jobs"] if j["id"] == out["id"])
+        self.assertEqual((code, job["shopHold"]), (200, "shop_full:mac2"))
+
     def test_add_now_machine_refusals(self):
         code, run = self.add("Fix the old one Lane: fast", urgency="now")
         self.assertEqual(code, 202)
@@ -31526,6 +31537,12 @@ class MachineAddTest(_OwnServer, unittest.TestCase):
         with self.subTest("approved_by_trevor"), mock.patch.object(self.serve.board, "approval_record",
                                                                   return_value={"words": "yes"}):
             refused("Fix it Lane: fast", "approved_by_trevor", machine="mac2", approved_by_trevor="yes")
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] Old item\n")
+        before = (self.jobs(), (self.root / "backlog.md").read_text())
+        refused("Add the sizes. Ask Trevor about each one at a time Lane: fast", "one at a time", machine="mac2")
+        for size, args in (("direct", None), ("quick", None)):
+            with self.subTest(size=size), mock.patch.object(self.serve, "now_size", return_value=(size, None, args)):
+                refused("Do the small thing", "one-off task", machine="mac2")
         with self.subTest("a stale database tunnel alone does not refuse"):
             (self.root / "project.md").write_text("# Project\n- Test: x\n- Database: docker\n- Shop database: tunnel 5432\n")
             code, out = self.add("Fix the tunnel one Lane: fast", machine="mac2")

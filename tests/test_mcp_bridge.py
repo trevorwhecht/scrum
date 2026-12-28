@@ -2772,6 +2772,43 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual((r["isError"], r["content"][0]["text"]),
                          (True, "machine needs urgency now: a backlog line is not sent to a machine; nothing was filed"))
 
+    def test_add_machine_files_its_own_job(self):
+        """Job 3235: a machine send is never merged into an open backlog item or note job."""
+        note = {"id": "nn11", "text": mcp_bridge.KNOWLEDGE_SAVE + " earlier"}
+        FakeDashboard.seen.clear()
+        with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value=note):
+            self.call("scrum_add", {"project": "vanguard", "text": "add a rule to CLAUDE.md about tabs", "machine": "main"})
+        self.assertEqual([(x[3]["op"], x[3].get("machine")) for x in FakeDashboard.seen if x[0] == "POST"], [("add", "main")])
+        with self.subTest("an open backlog item of the same words is named, not edited"):
+            self.forget_adds()
+            FakeDashboard.seen.clear()
+            r = self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "machine": "main"})
+            out = json.loads(r["content"][0]["text"])
+            self.assertEqual((out["added"], [x for x in FakeDashboard.seen if x[0] == "POST"]), (False, []))
+
+    def test_add_machine_refuses_a_feature_routed_elsewhere(self):
+        self.owa_world("feature")
+        FakeDashboard.seen.clear()
+        r = self.call("scrum_add", {"project": "vanguard", "text": "add a csv export of the order list", "machine": "mac2"})
+        self.assertEqual((r["isError"], r["content"][0]["text"]),
+                         (True, "a new feature here goes to the billmeez list unstarted, so it cannot be sent to mac2; "
+                                "nothing was filed"))
+        self.assertEqual([x for x in FakeDashboard.seen if x[0] == "POST"], [])
+
+    def test_hold_words_names_each_shop_gate(self):
+        for held, words in (("shop_unready:mac2 (gh is not logged in)", "mac2 is not ready, gh is not logged in"),
+                            ("shop_unready:mac2", "shop_unready:mac2"),
+                            ("shop_full:mac2", "mac2 has no free slot"),
+                            ("shop_heavy:mac2", "the heavy job slot on mac2 is taken"),
+                            ("shop_busy_files:012-a", "job 012-a is changing the same files"),
+                            ("shop_behind:012-a", "job 012-a went first"),
+                            ("shop_no_tunnel:5432", "the database link to the shop is down"),
+                            ("shop_step_failed:mac2:env_copy", "the env_copy step failed on mac2"),
+                            ("shop_full:mac2; shop_heavy:mac2", "mac2 has no free slot, and the heavy job slot on mac2 is taken"),
+                            ("", "")):
+            with self.subTest(held=held):
+                self.assertEqual(mcp_bridge.hold_words(held), words)
+
     def test_phone_rules_numbers_are_unique_and_merged(self):
         lines = PHONE_RULES_FILE.read_text().splitlines()
         self.assertLess(len(lines), 150)
