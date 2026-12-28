@@ -167,13 +167,13 @@ def dashboard() -> str:
     return (os.environ.get("SCRUM_DASHBOARD_URL") or "http://127.0.0.1:8765").rstrip("/")
 
 
-def call_dashboard(method, path, body=None):
+def call_dashboard(method, path, body=None, timeout=30):
     """(status, parsed JSON or text) from serve.py. Host is localhost and there is no Origin, as serve.py requires."""
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(dashboard() + path, data=data, method=method,
                                  headers={"Host": "localhost:8765", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             status, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read()
@@ -446,6 +446,44 @@ def held_say(held, heads):
     return "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
 
 
+MACHINE_WAIT_S, MACHINE_POLL_S = 45, 3  # job 3235: a worker send's board re-reads, short enough for one phone tool call
+HOLD_WORDS = (  # job 3235: serve.py's shop gate texts as words a voice chat can say
+    (r"shop_unready:([^ ;]+) \((.*)\)", r"\1 is not ready, \2"),
+    (r"shop_full:([^ ;]+).*", r"\1 has no free slot"),
+    (r"shop_heavy:([^ ;]+)", r"the heavy job slot on \1 is taken"),
+    (r"shop_busy_files:(.+)", r"job \1 is changing the same files"),
+    (r"shop_behind:(.+)", r"job \1 went first"),
+    (r"shop_no_tunnel:.*", "the database link to the shop is down"),
+    (r"shop_step_failed:([^:]+):(.+)", r"the \2 step failed on \1"))
+
+
+def hold_words(held):
+    """The `; `-joined shop gate texts `held` in HOLD_WORDS' words; one with no row reads as it is."""
+    parts = []
+    for part in filter(None, held.split("; ")):
+        parts.append(next((m.expand(words) for gate, words in HOLD_WORDS if (m := re.fullmatch(gate, part))), part))
+    return ", and ".join(parts)
+
+
+def await_worker(project, job_id):
+    """Job 3235: (worker alias, "") once the board shows job `job_id` in stage cloud with a `worker`, else (None, the
+    holding reason in words, "" when none is recorded) after at most MACHINE_WAIT_S."""
+    end, held = time.monotonic() + MACHINE_WAIT_S, ""
+    while True:
+        try:
+            status, data = call_dashboard("GET", f"/p/{p(project)}/board.json", timeout=max(1, end - time.monotonic()))
+        except ToolError:
+            status, data = 0, None
+        jobs = data.get("jobs", []) if status == 200 and isinstance(data, dict) else []
+        job = next((j for j in jobs if j.get("id") == job_id), {})
+        if job.get("stage") == "cloud" and job.get("worker"):
+            return job["worker"], ""
+        held = job.get("shopHold") or held
+        if time.monotonic() + MACHINE_POLL_S >= end:
+            return None, hold_words(held)
+        time.sleep(MACHINE_POLL_S)
+
+
 def added_summary(reply, urgency):
     """Reduce the dashboard's add reply (the whole item list for a backlog line) to the one new item, with `say`: the
     words the chat may use (job 3100: a start serve.py queued is held, never started)."""
@@ -468,11 +506,22 @@ def added_summary(reply, urgency):
         out["say"] = ON_BACKLOG
     elif isinstance(reply, dict) and reply.get("feature") is not None:  # urgency now: a job made, started unless held
         item = {"id": reply.get("id"), "text": reply.get("feature")}
-        if "held" in reply:
+        machine = reply.get("machine")  # job 3235: where a `machine` send landed
+        if machine:
+            out["machine"] = machine
+        if machine not in (None, "main"):
+            if worker := reply.get("worker"):
+                out.update(started=True, machine=worker, say=f"Started on {worker}.")
+            else:
+                who, why = "a shop worker" if machine == "shop" else machine, reply.get("why")
+                out["say"] = f"Queued for {who}, not started" + (f": {why}." if why else ".")
+        elif "held" in reply:
             out["held"] = held = str(reply["held"])
             out["say"] = held_say(held, reply.get("heads") if isinstance(reply.get("heads"), list) else [])
         else:
-            out["started"], out["say"] = True, "Started."
+            out["started"], out["say"] = True, "Started on the main Mac." if machine else "Started."
+        if machine == "main" and "held" in reply:
+            out["say"] = f"On the main Mac. {out['say']}"
         if "note" in reply:  # job 3106: only this Mac can run it
             out["note"] = reply["note"]
         if "direct_failed" in reply:  # job 3168
@@ -490,7 +539,7 @@ def added_summary(reply, urgency):
         else:
             how = "on hold" if replaced.get("held") else "paused"
             out["say"] = f"{out.get('say', '')} Old job {old} is {how} and replaced by {new}.".strip()
-    return {key: out[key] for key in ("added", "id", "text", "started", "held", "replaced", "say", "note")
+    return {key: out[key] for key in ("added", "id", "text", "started", "machine", "held", "replaced", "say", "note")
             if key in out}
 
 
@@ -811,6 +860,10 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
     customer = customer is True
     if replaces is not None and (isinstance(replaces, bool) or not isinstance(replaces, (str, int)) or not str(replaces).strip()):
         raise ToolError("replaces must be a job id")
+    machine = (a.get("machine") or "").strip() or None  # job 3235: serve.py holds it to best, main or a workers.txt alias
+    away = machine not in (None, "best", "main")
+    if away and send_only(a["text"]):
+        raise ToolError(f"a message is sent from the main Mac, so it cannot go to {machine}; nothing was filed")
     send = False  # job 3134: a send-only text is a Message Helper task, not a scrum job with nothing to build
     if not a.get("for_later") and send_only(a["text"]) and (replaces is None or project == MESSAGE_HELPER_PROJECT):
         import board  # beside this file
@@ -822,9 +875,11 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
         import board  # beside this file
         routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
     lane = "lilguy" if send or routed or a.get("for_later") or task_like(a["text"]) else "scrum"  # job 3157: unsure is scrum
-    urgency = a.get("urgency") or ("now" if lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
+    urgency = a.get("urgency") or ("now" if machine or lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
     if urgency not in ("now", "next", "later"):
         raise ToolError("urgency must be now, next or later")
+    if machine and urgency != "now":
+        raise ToolError("machine needs urgency now: a backlog line is not sent to a machine; nothing was filed")
     if customer and urgency == "later":  # job 3158: a waiting customer files it urgent, at the top
         urgency = "next"
     approval = a.get("approved_by_trevor")  # job 2983: serve.py keeps it in jobs/<id>/approval.json for the send step
@@ -839,6 +894,9 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             raise ToolError("approved_by_trevor needs urgency now: only a job started now keeps the approval")
     old = replaced_id(project, replaces) if replaces is not None else None  # left out of the duplicate check
     target, owa_now = owa_route(project, a["text"], replaces) if lane == "scrum" and not send else (None, False)
+    if target and away:
+        raise ToolError(f"a new feature here goes to the {target[0]} list unstarted, so it cannot be sent to {machine}; "
+                        "nothing was filed")
     kind = kind_lead(project, a["text"]) if lane == "scrum" and not target else ""
     if routed and kindless_edit_board(project, a["text"]):
         kind = KNOWLEDGE_LEAD  # a note edit needs no Jev pick
@@ -864,7 +922,7 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
         if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
             job = next((d for d in dupes if d["kind"] == "job"), None) or next((d for d in dupes if d.get("job")), None)
             item = next((d for d in dupes if d["kind"] == "backlog" and d.get("id") and not d.get("job")), None)
-            if job is None and item and approval is None:  # open and not started: his words join it
+            if job is None and item and approval is None and not machine:  # open and not started: his words join it
                 path = f"/api/p/{p(project)}/backlog"
                 lead = kind
                 if re.search(r"\bKind: \S", item["text"]) or item["text"].startswith("Lane: task."):
@@ -883,7 +941,7 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             text = f"{kind}{KNOWLEDGE_SAVE} {a['text']}{PHONE_TAG}"
         else:
             text = f"Lane: task. {marker}{a['text']}{PHONE_TAG}" if lane == "lilguy" else f"{kind}{a['text']}{' OWA now.' if owa_now else ''}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
-        if routed and replaces is None and (merged := merge_note(a, urgency, approval, kind, customer)):  # job 3084: one note job per project until it starts; a replace is its own item
+        if routed and replaces is None and not machine and (merged := merge_note(a, urgency, approval, kind, customer)):  # job 3084: one note job per project until it starts; a replace is its own item
             if merged.get("id"):
                 self_record(project, words_now, merged["id"], file, day)
             return merged
@@ -896,7 +954,8 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                                             {"op": "add", "text": text, "urgency": urgency,
                                              **({"customer_waiting": True} if customer else {}),
                                              **({"approved_by_trevor": approval} if approval is not None else {}),
-                                             **({"replaces": old or str(replaces).strip()} if replaces is not None else {})}))
+                                             **({"replaces": old or str(replaces).strip()} if replaces is not None else {}),
+                                             **({"machine": machine} if machine and not target else {})}))
         out = added_summary(reply, urgency)
         if "direct" in out:
             return out  # job 3168: nothing was filed, so the same ask may run again
@@ -906,6 +965,9 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             elif customer and out.get("say") == ON_BACKLOG:
                 out["say"] = f"{ON_BACKLOG} {RAISED}"
             self_record(project, words_now, out.get("id"), file, day)
+    if isinstance(out, dict) and out.get("machine") not in (None, "main"):  # job 3235: outside ADD_LOCK, so no other add waits
+        worker, why = await_worker(path_project, out.get("id"))
+        out = added_summary({**reply, "worker": worker, "why": why}, urgency)
     if routed and isinstance(out, dict):
         return {**out, "routed": "docs-only scrum job"}
     return {**out, "routed": MESSAGE_HELPER_TASK} if send and isinstance(out, dict) else out
@@ -915,6 +977,38 @@ def self_record(project, words_now, item_id, file, day):
     """Job 3157: remember a filed add (after the dashboard took it) for the same-words and one-file-one-day checks."""
     with recent_adds() as recent:
         recent.setdefault(project, []).append({"words": sorted(words_now), "t": _now(), "id": item_id, "file": file, "day": day})
+
+
+ROUTING_MAX = 1500  # characters of the routing block (job 3235)
+
+
+def routing_block() -> str:
+    """Job 3235: the phone rules note's routing guide, built on each read from workers.txt (shop.workers), each worker's
+    `## Cannot run` list (board.main_only_terms) and shop-room.json (board.shop_room_workers). At most ROUTING_MAX
+    characters: the main-only list is cut to `+<n> more`, never a machine line."""
+    head = ["Routing guide (the machine input of scrum_add):", "- main: the main Mac; it runs every job."]
+    terms = []
+    try:
+        import board  # beside this file
+        import shop
+        room = set(board.shop_room_workers())
+        head += [f"- {w.alias}: up to {w.max} jobs, accounts {', '.join(w.accounts)}, "
+                 f"{'has room now' if w.alias in room else 'no room now'}." for w in shop.workers()]
+        terms = board.main_only_terms()
+    except Exception as e:  # noqa: BLE001 - the rules and orders still go out
+        head.append(f"- The worker list could not be read ({e.__class__.__name__}).")
+    tail = ("best picks a worker with room when the job can run there, else the main Mac. shop means shopmac. One-off "
+            "tasks, edit jobs and approved sends stay on main.")
+
+    def block(kept):
+        more = f" +{len(terms) - kept} more" if kept < len(terms) else ""
+        only = [f"Only the main Mac can run: {', '.join(terms[:kept])}{more}"] if terms else []
+        return "\n".join([*head, *only, tail])
+
+    kept = len(terms)
+    while kept and len(block(kept)) > ROUTING_MAX:
+        kept -= 1
+    return block(kept)
 
 
 PHONE_RULES = Path(__file__).resolve().parent / "phone-chat-rules.md"  # served as scrum_map note "phone rules"
@@ -974,12 +1068,12 @@ RULES_POINTER = 'Read action scrum_map note "phone rules" now: newer rules and t
 
 
 def opening_rules():
-    """The numbered lines of phone-chat-rules.md, or one line saying the rules could not be read."""
+    """Rules 1 to 27 of phone-chat-rules.md (a later one comes with the note only: job 3235, no room here), or one line saying the rules could not be read."""
     try:
         lines = PHONE_RULES.read_text(errors="replace").splitlines()
     except OSError:
         lines = []
-    return ("\n".join(ln for ln in lines if re.match(r"\d+\. ", ln))
+    return ("\n".join(ln for ln in lines if (n := re.match(r"(\d+)\. ", ln)) and int(n[1]) <= 27)
             or "The phone chat rules could not be read: tell Trevor before anything else.")
 
 
@@ -1129,7 +1223,7 @@ def map_note(note):
     if " ".join(note.lower().split()) in PHONE_RULES_NOTES:  # the phone chat's rule file, one home beside this file
         try:
             rules = PHONE_RULES.read_text(errors="replace")
-            return "\n\n".join([rules, *([sheet] if (sheet := cheat_sheet()) else []), orders_block()])
+            return "\n\n".join([rules, routing_block(), *([sheet] if (sheet := cheat_sheet()) else []), orders_block()])
         except OSError as e:
             raise ToolError(f"could not read the phone chat rules at {PHONE_RULES} ({e.__class__.__name__})")
     try:
@@ -2260,6 +2354,8 @@ TOOLS = {
                                "description": "Leave out: the picked lane sets it (now for a task, later otherwise)"},
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"], "description": "Never pass it: ignored"},
                    "force": {"type": "boolean"},
+                   "machine": {"type": "string", "description": "Which Mac does it, started now: best, main or a worker "
+                               "name from the routing guide in scrum_map note \"phone rules\""},
                    "customer_waiting": {"type": "boolean", "description": "true when he says a customer is waiting on "
                                         "it: filed urgent (first on the backlog as critical; a job started now goes "
                                         "first once the Mac has room), and work already open is raised the same way"},
