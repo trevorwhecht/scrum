@@ -1,6 +1,6 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
-import contextlib, http.client, io, json, os, re, shutil, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
+import contextlib, http.client, io, json, os, re, shutil, signal, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -3428,13 +3428,30 @@ class BridgeTest(unittest.TestCase):
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
             "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\ntime.sleep(120)")
         pidfile = folder / "pid"
-        started = time.monotonic()
+        seen = {}  # job 3365: the limit counts from when the stand-in worker is up (its pid file), never from Popen, so a slow start on a loaded machine cannot kill it first
+        real_popen = subprocess.Popen
+
+        class Worker(real_popen):
+            def communicate(self, input=None, timeout=None):
+                wait = time.monotonic() + 60  # shorter than the worker's own 120 s sleeps
+                while not pidfile.exists() and time.monotonic() < wait:
+                    time.sleep(0.05)
+                if not pidfile.exists():
+                    seen["never"] = True
+                    os.killpg(self.pid, signal.SIGKILL)
+                    return super().communicate()
+                seen.setdefault("up", time.monotonic())  # _photos calls communicate again in its finally block after a timeout
+                return super().communicate(input, timeout)
+
         with unittest.mock.patch.dict(os.environ, PIDFILE=str(pidfile)), \
-                unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 10):  # job 3397: a loaded run starts the reader late, so the limit is generous; the child wait has its own deadline
+                unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 3), \
+                unittest.mock.patch.object(mcp_bridge.subprocess, "Popen", Worker):
             r = mcp_bridge.call_tool("read", {"action": "photos_search", "params": {}})
+        if seen.get("never"):
+            self.fail("the photo worker never wrote its pid file within 60 s, so the time limit was never tested")
         self.assertTrue(r["isError"])
         self.assertIn("took too long", r["content"][0]["text"])
-        self.assertLess(time.monotonic() - started, 100)  # not the child's 120 s
+        self.assertLess(time.monotonic() - seen["up"], 30)  # not the child's 120 s
         self.assertFalse(Path((folder / "seen").read_text()).exists())
         deadline = time.monotonic() + 60
         while not pidfile.exists() and time.monotonic() < deadline:

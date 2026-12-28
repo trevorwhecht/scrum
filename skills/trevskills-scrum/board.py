@@ -51,7 +51,7 @@
   board.py stuck-start <id>        serve.py stuck_tick: on a needs-human job under 2 unblocks and never unblocked for
                                    `stuck`, count a `stuck` unblock, set `stuck` (needs-human column, marked Stuck),
                                    print {"unblock": true, "n": N}; else escalate as stuck-escalate and print
-                                   {"unblock": false} (not needs-human: no write; edit lane: refused)
+                                   {"unblock": false} (not needs-human, or play_queued/queued_launch held: no write; edit lane: refused)
   board.py stuck-escalate <id>     the stuck pass failed (lanes/unblock.md Stuck stops): keep the job needs-human with
                                    `stuck` set and add one --top backlog item "Fix at its source: stop <TITLE> on job <id>
                                    parked as stuck (...)" to trevskills-scrum (none while that one is open), print
@@ -347,7 +347,8 @@ FABLE_BUILDER_RESET_H = 12  # a complex job's builder gets Fable only this close
 STAGES = ("plan", "running", "waiting", "spec", "build", "check", "review", "approve", "merging", "deploying", "done",
           "needs-human", "aborted", "cloud")  # cloud: running in a claude.ai/code session (SKILL.md Cloud lane); never WATCHED
 FIELDS = ("stage", "round", "limit", "pr", "reason", "worktree", "builder", "base", "tty", "runlog", "lane", "setup",
-          "waiting", "specwriter", "cloud", "outcome", "account", "reset", "shop", "worker", "kind", "host", "band")  # the `waiting` field (paused on Trevor) is unrelated to the bigboy "waiting" stage
+          "waiting", "specwriter", "cloud", "outcome", "account", "reset", "shop", "worker", "kind", "host", "band",
+          "cpu_ahead")  # the `waiting` field (paused on Trevor) is unrelated to the bigboy "waiting" stage
 ACTIVE = ("spec", "build", "check", "review", "approve", "merging", "deploying")  # stages an interactive session can pause in
 # Where the job's terminal and run log are: both are matched or read by path, so they're strict.
 SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-]+\.log$"),
@@ -358,6 +359,7 @@ SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-
           "reset": re.compile(r"^[0-9]{0,12}$"),  # the account's seven_day resets_at when board.spawn recorded it: fallback_account favours the recorded account only until then
           "cloud": re.compile(r"^https://claude\.ai/code/session_[A-Za-z0-9_-]+$"),  # the dashboard links it
           "band": re.compile(r"^(?:true)?$"),  # board.spawn: the session ran at medium effort because its account read BAND_PCT+ weekly
+          "cpu_ahead": re.compile(r"^(?:true)?$"),  # board.spawn, job 3343: a heavy spec started past the CPU gates behind pace (cpu_park)
           "shop": re.compile(r"^[0-9]{1,10}$"),  # the shop Mac pid of a stage-cloud job's session (serve.py shop_tick)
           "host": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$"),  # this_host(): the machine a session started on
           "worker": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")}  # the workers.txt ssh alias that session runs on
@@ -2618,20 +2620,20 @@ def early_window(root) -> str | None:
     """The first (by name) bad windows/<window>-<resets_at>.json no digests/*/windows.txt lists, written after the
     newest NNN digest folder was created (st_birthtime, else st_mtime); None when there is none. Junk is skipped."""
     root = Path(root)
-    listed, newest = set(), None
+    newest = None
     d = root / "digests"
-    for p in d.iterdir() if d.is_dir() else []:
+    entries = list(d.iterdir()) if d.is_dir() else []
+    for p in entries:
         try:
             if DIGEST_RE.fullmatch(p.name):
                 st = p.stat()
                 newest = max(newest or 0, getattr(st, "st_birthtime", st.st_mtime))
-            if (p / "windows.txt").is_file():
-                listed |= {x.strip() for x in (p / "windows.txt").read_text().splitlines() if x.strip()}
-        except (OSError, UnicodeDecodeError):
+        except OSError:
             pass
+    bad = []  # bad window files written after the newest digest, by name; windows.txt is read only if one is left
     w = root / "windows"
     for p in sorted(w.iterdir()) if w.is_dir() else []:
-        if not WINDOW_FILE_RE.fullmatch(p.name) or p.name in listed:
+        if not WINDOW_FILE_RE.fullmatch(p.name):
             continue
         try:
             card = json.loads(p.read_text())
@@ -2639,8 +2641,17 @@ def early_window(root) -> str | None:
             continue
         at = _epoch(card.get("written_at")) if isinstance(card, dict) else None
         if at is not None and (newest is None or at > newest) and bad_window(card):
-            return p.name
-    return None
+            bad.append(p.name)
+    if not bad:
+        return None
+    listed = set()
+    for p in entries:
+        try:
+            if (p / "windows.txt").is_file():
+                listed |= {x.strip() for x in (p / "windows.txt").read_text().splitlines() if x.strip()}
+        except (OSError, UnicodeDecodeError):
+            pass
+    return next((n for n in bad if n not in listed), None)
 
 
 def digests_last_day(root, now=None) -> int:
@@ -3891,6 +3902,69 @@ def _real_review(p):
 FIT_PR_CACHE = {}  # PR url -> _fit_diff result of a merged PR, which never changes (job 2510)
 
 
+def fit_cache_path() -> Path:
+    """fit-pr-cache.json beside registry_path(): the disk copy of FIT_PR_CACHE (job 3348), so a restart keeps it."""
+    return registry_path().with_name("fit-pr-cache.json")
+
+
+def _fit_cache_real() -> bool:
+    """True under unittest when fit_cache_path() is the real ~/.claude/trevskills-scrum file: no test reads or writes it."""
+    return "unittest" in sys.modules and fit_cache_path() == Path.home() / ".claude" / "trevskills-scrum" / "fit-pr-cache.json"
+
+
+def _fit_cache_entry(v):
+    """A FIT_PR_CACHE value (added, deleted, files, paths) from one JSON entry, None when malformed."""
+    isint = lambda x: type(x) is int  # noqa: E731
+    if not (isinstance(v, list) and len(v) == 4 and all(isint(x) for x in v[:3])):
+        return None
+    if v[3] is None:
+        return (*v[:3], None)
+    if not (isinstance(v[3], list) and len(v[3]) == 2 and all(isinstance(x, list) for x in v[3])):
+        return None
+    rows, names = v[3]
+    if not all(isinstance(r, list) and len(r) == 3 and isint(r[0]) and isint(r[1]) and isinstance(r[2], str)
+               for r in rows) or not all(isinstance(n, str) for n in names):
+        return None
+    return (*v[:3], ([tuple(r) for r in rows], list(names)))
+
+
+def fit_cache_load() -> dict:
+    """url -> FIT_PR_CACHE value from fit_cache_path(). A missing or unreadable file, invalid JSON, a non-object top level
+    or a malformed entry is a miss (never raises)."""
+    if _fit_cache_real():
+        return {}
+    try:
+        data = json.loads(fit_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for url, v in data.items():
+        entry = _fit_cache_entry(v)
+        if entry is not None:
+            out[url] = entry
+    return out
+
+
+def fit_cache_save() -> None:
+    """Merge FIT_PR_CACHE into fit_cache_path(): under an flock on fit-pr-cache.json.lock, re-read the file (another
+    process may have added entries), add ours and write it with _write_json. A failure prints one `fit cache: <error>`
+    stderr line and never raises; the entries stay in FIT_PR_CACHE for the next save."""
+    if _fit_cache_real():
+        return
+    path = fit_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_name(path.name + ".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            merged = {**fit_cache_load(), **FIT_PR_CACHE}
+            _write_json(path, {u: [a, d, f, p and [[list(r) for r in p[0]], list(p[1])]]
+                               for u, (a, d, f, p) in merged.items()})
+    except (OSError, ValueError, TypeError) as e:
+        print(f"fit cache: {e}", file=sys.stderr)
+
+
 def _fit_diff(root, job):
     """(added, deleted, files, paths) from the worktree, else the PR's REST totals; paths is the (rows, names) pair
     _promote_trigger takes, None when unreadable. (None, None, None, None) when the diff is unreadable. A merged PR's
@@ -3909,6 +3983,10 @@ def _fit_diff(root, job):
     if url in FIT_PR_CACHE:
         added, deleted, files, paths = FIT_PR_CACHE[url]
         return added, deleted, files, paths and (list(paths[0]), list(paths[1]))
+    if url in (disk := fit_cache_load()):
+        FIT_PR_CACHE[url] = disk[url]
+        added, deleted, files, paths = disk[url]
+        return added, deleted, files, paths and (list(paths[0]), list(paths[1]))
     try:
         pr = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}")
         out = tuple(pr[k] for k in ("additions", "deletions", "changed_files"))
@@ -3920,6 +3998,7 @@ def _fit_diff(root, job):
     if out[0] + out[1] > FAST_MAX_LINES or out[2] > FAST_MAX_FILES:
         if merged:
             FIT_PR_CACHE[url] = (*out, None)
+            fit_cache_save()
         return *out, None  # too big to be over-routed: no files call
     try:  # one page is enough: at most FAST_MAX_FILES files
         listed = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}/files")
@@ -3931,6 +4010,7 @@ def _fit_diff(root, job):
         and all(type(n) is str for n in names)
     if ok and merged:
         FIT_PR_CACHE[url] = (*out, (list(rows), list(names)))
+        fit_cache_save()
     return *out, ((rows, names) if ok else None)
 
 
@@ -5859,10 +5939,21 @@ def _band_split(fits, jobs) -> dict:
     return {"band": band, "rest": rest, "worse": worse}
 
 
+SCORECARD_SLOW_S = 30  # _scorecard logs its slowest part as a Watchdog `slow step` when one call takes longer (job 3348)
+
+
 def _scorecard(root, e, t, board, questions, acc=None):
     """The scorecard dict for one remembered window entry `e` (resets_at <= t) of account `acc` (default: the first).
     Only that account's jobs (a job with no `account` is the first account's) and transcripts are counted."""
     root = Path(root)
+    began = last = time.monotonic()
+    parts = {}
+
+    def mark(part):  # the seconds since the last mark go to `part`, so the parts cover the whole call
+        nonlocal last
+        now = time.monotonic()
+        parts[part] = now - last
+        last = now
     first = accounts()[0]
     acc = acc or first
     end = e["resets_at"]
@@ -5885,8 +5976,10 @@ def _scorecard(root, e, t, board, questions, acc=None):
         pts = [it["points"] for it in items if it["job"] == i and it["points"] is not None]
         done_jobs.append({"id": i, "points": sum(pts) if pts else None})
     points_done = sum(d["points"] or 0 for d in done_jobs)
+    mark("done_jobs")
     globs = ui_globs(root)
     fits = [_fit_job(root, i, jobs[i], globs) for i in done if jobs[i].get("lane") not in ("bigboy", "runall")]
+    mark("fit_jobs")
     # tokens: only this project's rows
     me = root.resolve().parent
     name = next((n for n, p in projects().items() if p.resolve() == me), None)
@@ -5928,6 +6021,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
             wasted.add(q["job"])
     wasted = sorted(wasted)
     over = [f["id"] for f in fits if f["over_routed"]]
+    mark("transcripts")
     # reviewer yield
     findings = 0
     for p in root.glob("jobs/*/round-*/review-*.md"):
@@ -5939,9 +6033,11 @@ def _scorecard(root, e, t, board, questions, acc=None):
             continue
         findings += len(re.findall(r"^\d+\. \[", body, re.M))
     review_tokens = rows and sum(tok(r) for r in rows if str(r["agent"]).startswith("scrum-review"))
+    mark("review_yield")
     # local routing
     routed = [d for p in root.glob("jobs/*/routing.log")
               if p.parent.name in jobs for d in _json_lines(p) if within(_epoch(d.get("ts")))]
+    mark("routing")
     # escapes: merged-with-gaps bigboy parents, and done jobs a later debug-lane job names
     escaped, escapes = set(), 0
     for i in done:  # one per parent from board.json; step 7 files the gaps, so no questions.log line
@@ -5963,6 +6059,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
         if named:
             escapes += 1
             escaped.update(named)
+    mark("escapes")
     # needs-human time: each ask line's span until the job's next questions.log line, clipped to the window; a Discuss
     # note leaves the job waiting, so it ends no span
     needs_human = 0
@@ -5977,7 +6074,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
             nxt = end
         needs_human += max(0, min(nxt, end) - max(q["_ts"], start))
     label = dict(WINDOWS)[e["window"]]
-    return {
+    result = {
         "account": acc.name, "window": e["window"], "label": label, "resets_at": end, "start": start, "end": end,
         "written_at": datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds"),
         "budget": budget, "headline": round(points_done / used, 3) if is_num(used) and used else None,
@@ -5995,6 +6092,13 @@ def _scorecard(root, e, t, board, questions, acc=None):
         "escapes": escapes, "escaped_jobs": sorted(x for x in escaped if isinstance(x, str)),
         "idle": {"ready_idle_secs": e.get("idle_secs") or 0, "needs_human_secs": round(needs_human)},
     }
+    mark("needs_human")
+    total_s = time.monotonic() - began
+    if total_s > SCORECARD_SLOW_S:
+        slowest = max(parts, key=parts.get)
+        log_process("Watchdog", "slow step", step="window_tick", call=f"_scorecard.{slowest}",
+                    project=name or root.resolve().parent.name, secs=round(parts[slowest]), total=round(total_s))
+    return result
 
 
 def _write_text(path, text):
@@ -11401,14 +11505,22 @@ def machine_ok(path, manual=False, claim=False, own_load=False, cool=True, pace_
     disk = free_disk_gb(path)
     if disk is not None and disk < MIN_FREE_DISK_GB:
         return f"free disk {disk:.1f} GB (< {MIN_FREE_DISK_GB} GB)"
-    cpu = None if manual or pace_light else cpu_busy_pct()
-    if cpu is not None and cpu > MAX_CPU_BUSY_PCT:
-        return f"CPU busy {cpu:.0f}% (> {MAX_CPU_BUSY_PCT}%)"
-    load = None if manual or own_load or pace_light else cpu_load_pct()
-    if load is not None and load > MAX_CPU_LOAD_PCT:
-        return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
+    if not (manual or pace_light) and (cpu := cpu_refusal(own_load=own_load)):
+        return cpu
     if ceiling and (live := live_sessions()) >= session_limit():
         return f"{live} sessions running (ceiling {session_limit()})"
+    return None
+
+
+def cpu_refusal(own_load=False) -> str | None:
+    """machine_ok's two CPU checks (job 3343): CPU busy over MAX_CPU_BUSY_PCT, then the CPU load over MAX_CPU_LOAD_PCT
+    (skipped with own_load), as the refusal text; None when both are under or unread."""
+    cpu = cpu_busy_pct()
+    if cpu is not None and cpu > MAX_CPU_BUSY_PCT:
+        return f"CPU busy {cpu:.0f}% (> {MAX_CPU_BUSY_PCT}%)"
+    load = None if own_load else cpu_load_pct()
+    if load is not None and load > MAX_CPU_LOAD_PCT:
+        return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
     return None
 
 
@@ -11617,6 +11729,9 @@ def pace_light(root, job: dict) -> bool:
         return low_cpu_answer(root, str(job["id"])) is True
     except (OSError, ValueError, SystemExit):
         return False
+
+
+is_pace_light = pace_light  # job 3343: cmd_ready's `pace_light` parameter hides the function there
 
 
 HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac.
@@ -12169,7 +12284,7 @@ def untimed(_name, fn, *args, **kw):
 
 
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,
-              specs_done=False, timed=None, pace_light=False, reads: dict | None = None):
+              specs_done=False, timed=None, pace_light=False, reads: dict | None = None, light_only=False):
     """Claim (stage -> spec) every waiting child that may start now, under the lock, so no child starts twice.
     While child_specs_pending(parent) (BigBoy step 2 writing the child specs, job 1275) it claims nothing and leaves
     the parent, as for a paused one; `specs_done` (step 3's `ready --specs-done`, never serve.py) first drops the mark.
@@ -12208,7 +12323,10 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     The backlog is read once per call and goes to heavy_job as `items` (billmeez's 1882-item backlog.md was parsed once per lane-less child).
     `reads` (one dict per serve.py shop_pass, job 3355; default: this call's own) keeps each job's child_files, spec_funcs
     and holder_files and the big_shared paths across calls, so a claim loop reads them once; the board is still read
-    fresh under the lock on every call."""
+    fresh under the lock on every call.
+    `light_only` (serve.py start_ready behind pace while only the CPU holds it, job 3343) runs machine_ok without its CPU
+    checks and claims only board.pace_light children; every other rule (overlap, finish_first, usage cap, RAM room)
+    holds, and a call that claims nothing leaves the parent as it was."""
     timed = timed or untimed
     reads = {} if reads is None else reads
 
@@ -12255,7 +12373,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         go = not held and (parent["stage"] == "running" or legacy)
         # checked once: a machine-wide state, so it gates the whole call
         machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True,
-                                                    **({"pace_light": True} if pace_light and only else {}))  # a shop claim runs off this Mac
+                                                    **({"pace_light": True} if pace_light and (only or light_only) else {}))  # a shop claim runs off this Mac
         light_hold, lights = None, set()  # job 3171: a finish_first hold that only these light children pass
         if go and not shop and not manual and not machine:  # job 971: work in flight finishes before new claims
             machine = timed("cmd_ready.finish_first", finish_first, root, board["jobs"]) or False
@@ -12325,6 +12443,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                     or only and k["id"] != only or shop and k["id"] != shop:  # a held (replaced) child is never claimed
                 continue
             if light_hold and k["id"] not in lights:
+                continue
+            if light_only and not timed("cmd_ready.pace_light", is_pace_light, root, k):  # job 3343: the parameter hides pace_light()
                 continue
             if hold := k.get("overlap_hold"):  # a pass that skips the overlap check below (no room, heavy cap) must not keep finished holders
                 live = [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]
@@ -12429,7 +12549,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         merged = sum(k["stage"] == "done" for k in kids)
         finished = sum(k["stage"] in ("done", "aborted") for k in kids)  # an aborted child never runs again
         new = parent["stage"], parent.get("reason")
-        if (only or shop or ram_full) and not ready:  # an idle or shop claim that claimed nothing leaves the parent as it was
+        if (only or shop or ram_full or light_only) and not ready:  # an idle, shop or light-only claim that claimed nothing leaves the parent as it was
             pass
         elif machine or light_hold and not ready:  # wait for RAM, disk or usage; never needs-human, and a legacy parent keeps its reason to re-evaluate
             if parent["stage"] == "running" and finished < len(kids):
@@ -12688,7 +12808,9 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     headless session makes (park_caller) also writes `stalled` and reason STALL + COOLDOWN_PARK in the same locked
     write, keeping the new stage, then SIGTERMs that session; serve.py auto_resume restarts it once cool down ends.
     Not cooling down, a job leaving `spec` while the heavy cap is full for it (heavy_park, job 3172) is parked the same
-    way with reason STALL + HEAVY_PARK; serve.py auto_resume and parked_resume_tick restart it once a heavy slot frees."""
+    way with reason STALL + HEAVY_PARK; serve.py auto_resume and parked_resume_tick restart it once a heavy slot frees.
+    Else a `cpu_ahead` job leaving `spec` while a CPU limit is over (cpu_park, job 3343) is parked with STALL + CPU_PARK,
+    resumed the same way once CPU and the heavy cap let it. `cpu_ahead` is dropped whenever the stage is not `spec`."""
     if "stage=needs-human" in pairs and not internal:
         raise SystemExit(f'use board.py ask {job_id} "<question>" --a "Label=command" --b "Label=command" --title TITLE: '
                          "set never parks a job at needs-human")
@@ -12699,7 +12821,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     pid = (caller_claude_pid() if given["tty"] else None) if "tty" in given else None  # ps before the lock, never under it
     if "stage" in given:
         hoist_feature(d)  # a Lane:/Complex: line below the first `## ` heading moves above it before a gate reads it (job 2338)
-    park_pid = feature_at = heavy_why = None
+    park_pid = feature_at = heavy_why = cpu_why = None
     if park and "stage" in given and cooling_down():
         park_pid = headless_caller_pid()  # ps before the lock, never under it
         try:
@@ -12714,6 +12836,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if before.get("stage") == "spec" and given["stage"] in WATCHED and given["stage"] != "spec":
             park_pid = headless_caller_pid()  # ps before the lock, never under it
             heavy_why = park_pid is not None and heavy_park(root, before, given["stage"], park_pid)
+            cpu_why = park_pid is not None and not heavy_why and cpu_park(  # job 3343: a lane= in the same write counts
+                root, {**before, **({"lane": given["lane"]} if given.get("lane") else {})}, given["stage"], park_pid)
     if isinstance(spawn_pid, int) and "tty" in given and not given["tty"]:  # int: a mock Popen has a MagicMock pid
         pid = spawn_pid  # job 1274: spawn passes its child's pid (a keyword, not a set key), so a short-id prompt reads alive
     if given.get("stage") == "done":
@@ -12754,6 +12878,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             pairs = ["lane=fast" if p == "lane=standard" else p for p in pairs]
         parks = park_caller(job, given["stage"], park_pid, feature_at) if park_pid is not None and not heavy_why else False
         heavy_parks = bool(heavy_why) and was == "spec" and job.get("pid") in (None, park_pid)
+        cpu_parks = bool(cpu_why) and not parks and job.get("pid") in (None, park_pid)  # a cool-down park that began meanwhile wins
         for pair in pairs:
             key, sep, value = pair.partition("=")
             if not sep or key not in FIELDS:
@@ -12766,7 +12891,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                 value = clean(value, 200)
             if key == "outcome":
                 value = clean(value, 300)
-            job[key] = int(value) if key in ("round", "limit") else (value == "true" or None) if key == "band" else (value or None)
+            job[key] = int(value) if key in ("round", "limit") else (value == "true" or None) if key in ("band", "cpu_ahead") else (value or None)
         if unpause and "stage" in given:
             job.pop("holdPause", None)  # Trevor's Play: a later overload pause may be auto-played again
             job.pop("paused", None)  # resume and rework re-enter a stage; spawn bookkeeping keeps the pause
@@ -12786,9 +12911,13 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             job["stalled"], job["reason"] = True, STALL + COOLDOWN_PARK
         if heavy_parks:  # job 3172: specced, and this Mac's heavy slots are full: the build waits for one
             job["stalled"], job["reason"] = True, STALL + HEAVY_PARK
+        if cpu_parks:  # job 3343: specced ahead of a hot CPU: the build waits for CPU room
+            job["stalled"], job["reason"] = True, STALL + CPU_PARK
+        if job["stage"] != "spec" or not job.get("cpu_ahead"):
+            job.pop("cpu_ahead", None)  # job 3343: only a spec start past the CPU gates carries it; no null key
         job["files"], job["diverged"] = files, div
         job["updatedAt"] = now()
-    if parks or heavy_parks:
+    if parks or heavy_parks or cpu_parks:
         try:
             os.kill(park_pid, signal.SIGTERM)  # after the lock: the session ends having written its new column
         except OSError:
@@ -13914,12 +14043,14 @@ def cmd_stuck_start(root, job_id, expect=None):
     unblocks are under UNBLOCK_MAX and `stuck` is not in its unblockKinds, count the unblock, set `stuck` (the job stays
     in the dashboard's needs-human column, marked Stuck), log it to questions.log and return {"unblock": True, "n": N}; the job stays parked,
     question and all. Already unblocked for `stuck`, or at UNBLOCK_MAX: cmd_stuck_escalate at once and {"unblock": False}.
-    A job not at needs-human, or (given `expect`) whose updatedAt changed since the caller read it, gets {"unblock": False}
+    A job not at needs-human, holding play_queued or queued_launch (an answer already queued: job 3427, never wiped or
+    escalated), or (given `expect`) whose updatedAt changed since the caller read it, gets {"unblock": False}
     and no write. An edit-lane job is refused (SystemExit)."""
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
         _stuck_refusal(job, job_id, "stuck-start")
-        if job["stage"] != "needs-human" or (expect is not None and job.get("updatedAt") != expect):
+        if job["stage"] != "needs-human" or (expect is not None and job.get("updatedAt") != expect) \
+                or job.get("play_queued") or job.get("queued_launch"):
             return {"unblock": False}
         kinds = job.get("unblockKinds", [])
         if job.get("unblocks", 0) < UNBLOCK_MAX and STUCK_KIND not in kinds:
@@ -15601,11 +15732,12 @@ FLIGHT_HOLD_SECS = 600  # job 3171: a queue or resume wait older than this no lo
 
 def resume_waits(job: dict, by_id: dict, root=None) -> bool:
     """A stalled job serve.py auto_resume restarts once the machine lets it: stalled in its own WATCHED stage (never
-    needs-human, never paused: job 751), not simple-in-checkout, not parked for cool down, a heavy slot (job 3172) or GitHub billing, with no
+    needs-human, never paused: job 751), not simple-in-checkout, not parked for cool down, a heavy slot (job 3172), CPU
+    room (job 3343) or GitHub billing, with no
     parent or a running, unpaused Run-all/BigBoy parent."""
     reason = str(job.get("reason") or "")
     if not stalled(job) or job.get("stage") == "needs-human" or simple_in_checkout(job) or no_pr_job(job, root) \
-            or reason.startswith((STALL + COOLDOWN_PARK, STALL + HEAVY_PARK, STALL + CI_BILLING_WAIT)):
+            or reason.startswith((STALL + COOLDOWN_PARK, STALL + HEAVY_PARK, STALL + CPU_PARK, STALL + CI_BILLING_WAIT)):
         return False
     p = by_id.get(job.get("parent")) if job.get("parent") else None
     return not job.get("parent") or bool(p) and p.get("stage") == "running" and not p.get("paused") \
@@ -15734,18 +15866,19 @@ def finish_first(root=None, jobs=None, light=False) -> str | None:
     return None
 
 
-def resume_gate(root, job: dict, manual=False, memo: dict | None = None) -> str | None:
+def resume_gate(root, job: dict, manual=False, memo: dict | None = None, pace_light=False) -> str | None:
     """machine_ok for resuming `job`. A stalled job whose own session is still alive and idle (cmd_watchdog's LIVE_IDLE
     stall, and session_alive_fn still sees it) skips the CPU load gate: that session is already counted in the load.
     So does a stalled job at review or later whose decision.md says APPROVE (approved_stall): only its light merge is
     left, so it never waits behind new work's CPU hold (job 2480). RAM and disk still hold it.
-    `memo`, one dict per board build, keeps each machine_ok result by its (manual, own_load) arguments, so a board of
-    many resumable jobs reads the machine once, not once per job."""
+    pace_light (serve.py auto_resume's behind-pace pace-light job, job 3343) skips the CPU busy and load checks only.
+    `memo`, one dict per board build, keeps each machine_ok result by its (manual, own_load) arguments, plus True for
+    pace_light, so a board of many resumable jobs reads the machine once, not once per job."""
     def gate(**kw):
-        key = (manual, bool(kw))
+        key = (manual, bool(kw)) + ((True,) if pace_light else ())  # serve.py's shared board memo reads 2-tuple keys
         if memo is not None and key in memo:
             return memo[key]
-        why = machine_ok(root, manual=manual, **kw)
+        why = machine_ok(root, manual=manual, **kw, **({"pace_light": True} if pace_light else {}))
         if memo is not None:
             memo[key] = why
         return why
@@ -15780,6 +15913,7 @@ LEGACY_STALL_RE = re.compile(rf"^{STALLED}(\w+): (.*)$", re.S)
 # --- cool down drains fast: lock waiters are served by progress, and far-off jobs park at their next checkpoint ---
 COOLDOWN_PARK = "parked for cool down; resumes when cool down ends"  # serve.py auto_resume resumes it after cool down
 HEAVY_PARK = "parked for a heavy slot; resumes when a heavy slot frees"  # job 3172: serve.py auto_resume / parked_resume_tick resume it
+CPU_PARK = "parked for CPU room; resumes when CPU load and busy are under the limits"  # job 3343: a cpu_ahead job after its spec
 PARK_STAGES = ("spec", "build")  # a job that has not reached its first Check gate (board round 0)
 
 
@@ -15809,6 +15943,26 @@ def heavy_park(root, job: dict, new_stage: str, caller_pid: int | None) -> str |
             or job.get("pid") not in (None, caller_pid) or job.get("manual_run"):
         return None
     return heavy_cap_reason(root, {**job, "stage": new_stage})
+
+
+def cpu_ahead(root, job: dict) -> bool:
+    """True when a `start` of this board job may write its spec past the CPU gates (job 3343): stage `spec`, no `shop`
+    field, the primary account behind pace (pace_behind), a heavy_job and not pace_light (pace-light work has its own
+    bypass). serve.spawn and board.spawn let it past CPU load and busy only; board.spawn marks it `cpu_ahead` when CPU
+    was over a limit (cpu_refusal), so cmd_set parks it at its spec exit (cpu_park)."""
+    return job.get("stage") == "spec" and not job.get("shop") and pace_behind(time.time()) and heavy_job(root, job) \
+        and not pace_light(root, job)
+
+
+def cpu_park(root, job: dict, new_stage: str, caller_pid: int | None) -> bool:
+    """True when cmd_set must park this job for CPU room at its spec exit (job 3343): heavy_park's conditions (it leaves
+    `spec` for another WATCHED stage, from its own headless session, with no `manual_run`), the job carries `cpu_ahead`,
+    it is still heavy past spec (heavy_job with its new stage: a fast or simple job is not) and cpu_refusal() names a
+    CPU limit. Reads ps, the spec and the CPU: never under a lock."""
+    if job.get("stage") != "spec" or new_stage not in WATCHED or new_stage == "spec" or caller_pid is None \
+            or job.get("pid") not in (None, caller_pid) or job.get("manual_run") or not job.get("cpu_ahead"):
+        return False
+    return heavy_job(root, {**job, "stage": new_stage}) and cpu_refusal() is not None
 
 
 def lock_rank(cwd) -> int:
@@ -18048,7 +18202,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     and hard_stop; HardStop only when every account is used up. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
     reason (with `now_task`, serve.spawn's now task, no CPU load reason; for a customer_waiting job no session ceiling, job
-    3398): queue_start queues it (job 3172: the heavy cap
+    3398; for a cpu_ahead job, job 3343, no CPU load reason either, and it is marked `cpu_ahead` when cpu_refusal() names a
+    CPU limit, while any other `start` or `rework` drops the mark): queue_start queues it (job 3172: the heavy cap
     never holds a spec start, heavy_cap_reason gives None at stage spec; it holds the build, see heavy_park),
     note_queue_gate names it (hot_mac, job 1780) and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
     root = Path(root)  # a chat hand-off passes a str
@@ -18085,8 +18240,10 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         why = f"job {job_id} queued, not started on this Mac: {why}"
         note_queue_gate(root, job_id, "disk", reason=why)
         raise HeldStart(why)
+    # job 3343: behind pace a heavy, not pace-light spec start skips CPU load as a now task does (cpu_ahead)
+    ahead = action == "start" and not now_task and cpu_ahead(root, job)  # never a now task: it would park after its spec
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") and not printing \
-            and (why := hand_hold(root, now_task=now_task or pace_light, ceiling=not job.get("customer_waiting"))) and queue_start(root, job_id, prompt):
+            and (why := hand_hold(root, now_task=now_task or pace_light or ahead, ceiling=not job.get("customer_waiting"))) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
         then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else
                 "the shop Mac takes it when a worker has room, else it starts here once this Mac's guard clears")
@@ -18150,7 +18307,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         pass
     proc.account = acc.name  # the account the session really runs on; serve.spawn records it in RUNS
     try:  # the run log link reads this; a job that isn't on the board (run-all, digest) has no row to set
-        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}", f"band={'true' if band else ''}"], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
+        ahead_pair = [f"cpu_ahead={'true' if ahead and cpu_refusal() else ''}"] if action in ("start", "rework") else []  # job 3343: a calm start or rework drops it
+        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}", f"band={'true' if band else ''}", *ahead_pair], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
     except SystemExit:
         pass
     return proc, f"runs/{log.name}"

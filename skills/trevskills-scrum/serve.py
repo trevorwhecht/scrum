@@ -880,6 +880,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     `pace_light` (idle_claim's behind-pace pick, job 3173) is exempt from the CPU gate and the cpu_queue wait as
     cpu_exempt is, and board.spawn gets it so its hand_hold skips CPU load; every other gate holds it.
     The heavy cap never holds a spec `start` (job 3172): it holds the build, through board.heavy_park and a resume.
+    Over the launch limit, a non-manual `start` board.cpu_ahead allows (behind pace, a heavy, not pace-light spec start, job
+    3343) is exempt the same way; board.spawn then skips CPU load for it and marks it cpu_ahead, so it parks after its spec.
     A now task's `start` (board.now_task) skips the CPU gate and the cpu_queue wait, and board.spawn gets now_task=True so
     its hand_hold skips CPU load too; RAM, swap, disk, net_down, reinstalling and HardStop still hold it. Only one now task
     runs at a time: while now_task_holder names another it is queued, noted now_task. The check, the launch, the RUNS entry
@@ -892,7 +894,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch of a board job first runs reinstall_pruned, before LAUNCH_LOCK is taken (job 2562).
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675), and with the `reinstalling` gate while reinstall_async runs its npm install on a daemon thread (a dashboard click installs inline; a manual launch on the watchdog thread queues too).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
-    reinstall_pruned, net_down, cpu_load_pct, ram_room, launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first,
+    reinstall_pruned, net_down, cpu_load_pct, ram_room, launch_lock (the LAUNCH_LOCK wait), cpu_ahead, cpu_exempt, cpu_first,
     stop_live_idle, slim_prompt, board.spawn, note_queue_gate and locked_board; untimed by default."""
     timed = timed or board.untimed
     reason, on_board, queued_at, hold, refused_live, held = None, False, None, None, None, None
@@ -935,8 +937,10 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             ram_low = ram_head.startswith("ram_room")  # job 3398: else the session ceiling or the young-session limit holds it
             young = ram_head == "start_gap"  # the young-session limit is part of the gap: any other hold is named first
             ram_short = ram_short and not young
+            # job 3343: behind pace a heavy, not pace-light spec start over the launch limit writes its spec anyway
             # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
-            exempt = pace_light or (not manual and not now and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
+            exempt = pace_light or (action == "start" and cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
+                                    and timed("launch_queued.spawn.cpu_ahead", board.cpu_ahead, root, job)) or (not manual and not now and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
                                                                  or action == "start")
                                     and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
             cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt and not now
@@ -1266,12 +1270,19 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     refusal, usage_allowance for the rest (the usage cap; held_gate knows every machine_ok reason).
     timed is the caller's step_timer (sweep_parents; default: untimed): cpu_hot, board.cmd_ready, each note_held and
     each spawn are timed as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and start_ready.spawn,
-    so a slow one names itself in the caller's slow step (job 2248)."""
+    so a slow one names itself in the caller's slow step (job 2248).
+    Behind pace (board.pace_behind, job 3343) a non-manual call the CPU holds (cpu_hot, or a cpu_load / cpu_busy `held`)
+    runs light_ready instead: the pace-light waiting children still claim and start, past the CPU gates only."""
     timed = timed or board.untimed
     if timed("start_ready.cpu_hot", cpu_hot, manual):
+        if timed("start_ready.pace_behind", board.pace_behind, time.time()):  # cpu_hot is never True for a manual call
+            return light_ready(project, root, parent_id, cpu_token(), cpu_text(), timed)
         timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text(), timed=timed)
         return {"ready": []}
     out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual, timed=timed)
+    if (held := out.get("held")) and held_gate(held) in CPU_GATES \
+            and timed("start_ready.pace_behind", board.pace_behind, time.time()):  # a manual call skips the CPU checks
+        return light_ready(project, root, parent_id, held_token(held), held, timed)
     if held := out.get("held"):
         timed("start_ready.note_held", note_held, root, held_token(held), ready_waiting(root, parent_id), held, timed=timed)
     elif out.get("left"):  # `any` children kept for the shop Mac (cmd_ready's shop-first wait), noted beside a claim too
@@ -1281,6 +1292,23 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     for child in out["ready"]:
         timed("start_ready.spawn", spawn, project, root, child, "start", f"/trevskills-scrum start {child}", manual=manual)
     return out
+
+
+def light_ready(project, root, parent_id, token, why, timed):
+    """start_ready behind pace once the CPU alone held it (job 3343): board.cmd_ready(pace_light=True, light_only=True)
+    claims the parent's pace-light waiting children under every other cmd_ready rule (overlap, finish_first, usage cap,
+    RAM room), each is spawned with pace_light=True, and the children left waiting get the CPU gate `token` with `why`
+    (or the light call's own hold). Returns that output with `held` naming the CPU hold, so _sweep_parents sees it."""
+    out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), timed=timed,
+                pace_light=True, light_only=True)
+    left = ready_waiting(root, parent_id)
+    if other := out.get("held"):
+        timed("start_ready.note_held", note_held, root, held_token(other), left, other, timed=timed)
+    elif left:
+        timed("start_ready.note_held", note_held, root, token, left, why, timed=timed)
+    for child in out["ready"]:
+        timed("start_ready.spawn", spawn, project, root, child, "start", f"/trevskills-scrum start {child}", pace_light=True)
+    return {**out, "held": other or why}
 
 
 def wake_waiting(project, root):
@@ -1375,7 +1403,7 @@ def queue_ready_waiting(project, root):
     return queued
 
 
-def resume_job(project, root, job, jobs, manual=False, note=None):
+def resume_job(project, root, job, jobs, manual=False, note=None, pace_light=False):
     """Restart a watchdog-flagged or paused job (the Resume and Play buttons, and the auto-resume sweep). Play on a
     paused parent resumes its paused children that resume_refusal lets through and starts whatever is ready instead. A
     refused child is unpaused and flagged stalled, so the auto-resume sweep starts it once a slot frees. A refused simple
@@ -1383,7 +1411,8 @@ def resume_job(project, root, job, jobs, manual=False, note=None):
     claim again (nothing resumes a simple job, so a stalled flag would park it for good). Cool-down never holds the
     paused children (work in flight); the parent's new child claims after them (Run-all or BigBoy) wait while cooling
     down unless `manual` (Trevor's Play). A single job paused at spec before its spec session ever ran (no runlog, no
-    shop field) is unpaused and launched as a `start` (job 1327), so a hot Mac queues it as Run now does."""
+    shop field) is unpaused and launched as a `start` (job 1327), so a hot Mac queues it as Run now does. pace_light
+    (auto_resume's behind-pace pace-light job, job 3343) goes to the `resume` spawn, past its CPU gate."""
     job_id = job["id"]
     if (job.get("paused") and job["stage"] == "spec" and not job.get("children") and not job.get("runlog")
             and not job.get("shop")):
@@ -1410,7 +1439,7 @@ def resume_job(project, root, job, jobs, manual=False, note=None):
         return True
     note = " ".join(n for n in (job.get("answer_note"), note) if n)  # answer_note: a queued pick's typed words
     cmd = f"/trevskills-scrum resume {job_id}" + (f" {json.dumps(note)}" if note else "")
-    return spawn(project, root, job_id, "resume", cmd, manual=manual)
+    return spawn(project, root, job_id, "resume", cmd, manual=manual, **({"pace_light": True} if pace_light else {}))
 
 
 def resumable(job):
@@ -1669,11 +1698,14 @@ def queued_now(root, job) -> bool:
 
 
 def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str:
-    """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's."""
+    """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's.
+    A `start` board.cpu_ahead allows (behind pace, a heavy spec start, job 3343) may spend the budget a CPU
+    refusal saved (take_room(pace_light=True), read only while CPU_ROOM has some)."""
     timed = timed or board.untimed
     now = launch["action"] == "start" and board.now_task(root, job, manual)
     prints = print_launch(root, job, launch["action"], manual)  # job 3247: waits behind no budget, solo run or machine refusal
-    took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"])
+    ahead = launch["action"] == "start" and bool(CPU_ROOM) and timed("launch_queued.cpu_ahead", board.cpu_ahead, root, job)
+    took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"], **({"pace_light": True} if ahead else {}))
     machine = now_machine_hold(root) if now and not took else MACHINE_WHY
     past = not took and not prints and past_ceiling(root, job, manual)  # job 3398: customer work, held by the session ceiling alone
     if not took and not prints and not past and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
@@ -1792,8 +1824,8 @@ def note_hand_queued_behind(later, why):
             board.note_queue_gate(root, job_id, gate, reason=why)
 
 
-# A cool-down park, a park for a heavy slot (board.HEAVY_PARK, job 3172), or a shop-built job with an open PR that _cloud_home_plan left as a spec stall (job 2564).
-PARKED_RESUME_REASONS = (board.STALL + board.COOLDOWN_PARK, board.STALL + board.HEAVY_PARK,
+# A cool-down park, a park for a heavy slot (board.HEAVY_PARK, job 3172) or CPU room (board.CPU_PARK, job 3343), or a shop-built job with an open PR that _cloud_home_plan left as a spec stall (job 2564).
+PARKED_RESUME_REASONS = (board.STALL + board.COOLDOWN_PARK, board.STALL + board.HEAVY_PARK, board.STALL + board.CPU_PARK,
                          board.STALL + "shop session ended leaving PR")
 
 
@@ -1831,9 +1863,10 @@ def parked_resume_tick() -> set[str]:
     job) and one take_room per resume (none left: noted resume_room, the pass ends). Each resume spends one try, as the
     park branch does. A HEAVY_PARK job (job 3172) is held, noted `heavy_cap` and spending no try, while
     the cap holds (board.heavy_cap_reason's test on one board.heavy_counted read, job 3395: read once per pass and again
-    only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). Returns
-    the projects where it resumed one or a queued one still holds claims (queued_holds_claims), so watchdog_tick claims
-    nothing new there this tick."""
+    only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). A
+    CPU_PARK job (job 3343) is held the same way, noted with its CPU gate, while board.cpu_refusal() names a limit, and
+    then on the heavy cap as a HEAVY_PARK job. Returns the projects where it resumed one or a queued one still holds
+    claims (queued_holds_claims), so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
         return set()
@@ -1841,7 +1874,7 @@ def parked_resume_tick() -> set[str]:
     for project, repo in board.projects().items():
         root = repo / "scrum"
         try:
-            jobs = board.read_board(root)["jobs"]
+            jobs = cached_board(root)["jobs"]  # job 3435: parsed again only when board.json changed
         except (SystemExit, OSError, ValueError, KeyError):
             continue
         found += [(j.get("updatedAt") or "", project, j["id"], root, j, jobs) for j in jobs
@@ -1856,8 +1889,11 @@ def parked_resume_tick() -> set[str]:
         if solo_only(root, job_id) or running(project, job_id) or tries >= AUTO_RESUME_MAX \
                 or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
             continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
-        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and job.get("stage") != "spec" \
-                and board.heavy_job(root, job):
+        if str(job.get("reason") or "").startswith(board.STALL + board.CPU_PARK) and (cpu := board.cpu_refusal()):
+            note_stall_hold(root, job_id, cpu_token() if held_gate(cpu) == "cpu_load" else held_gate(cpu))
+            continue  # job 3343: waits for CPU room, no try spent
+        if str(job.get("reason") or "").startswith((board.STALL + board.HEAVY_PARK, board.STALL + board.CPU_PARK)) \
+                and job.get("stage") != "spec" and board.heavy_job(root, job):
             if at_cap is None:
                 at_cap = board.heavy_counted(root, skip=job_id)[1] >= board.heavy_limit()
             if at_cap:
@@ -2328,7 +2364,7 @@ def task_resume_pick(job):
         isinstance(o, dict) and (option_command(o.get("command")) or (None,))[0] == "resume" for o in job.get("options") or [])
 
 
-def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
+def resume_refusal(project, root, job, manual=False, memo=None, timed=None, pace_light=False):
     """Why the Resume button / auto-resume must not restart this stalled job, or None. A simple job in the main
     checkout has no worktree or builder to resume; no job resumes while free RAM or disk is low
     (board.resume_gate: machine_ok, past the CPU load for a stall whose own session is alive and idle; cool-down holds
@@ -2339,7 +2375,8 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     `timed` (the board.json build's step_timer; default: untimed, as start_ready's) times resume_gate, pick_account and
     resume_blocker as resume_refusal.<call>, so a slow one names itself in the slow line (job 2595).
     A Lilguy lane (lane task) job at needs-human with an open `resume` option (lanes/task.md's Mac permission stop) passes
-    to the gates below, so answering that option resumes it (job 3122); any other task job gets TASK_RESUME."""
+    to the gates below, so answering that option resumes it (job 3122); any other task job gets TASK_RESUME.
+    pace_light (auto_resume's behind-pace pace-light job, job 3343) lets resume_gate skip the CPU busy and load checks."""
     timed = timed or board.untimed
     if board.simple_in_checkout(job):
         return SIMPLE_RESUME
@@ -2349,7 +2386,8 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None):
     if manual and board.print_task(root, job, True):  # job 3247: Trevor's click on a print task passes the machine gate; only a full disk holds it
         machine = board.print_disk_hold(root)
     else:
-        machine = timed("resume_refusal.resume_gate", board.resume_gate, root, job, manual=manual, memo=memo)  # its own live idle session skips the CPU load gate
+        machine = timed("resume_refusal.resume_gate", board.resume_gate, root, job, manual=manual, memo=memo,  # its own live idle session skips the CPU load gate
+                        **({"pace_light": True} if pace_light else {}))
     if machine and RESUME_ROOM is not None:
         zero_room(machine)  # inside watchdog_tick's resume pass: no later project resumes this tick
         MACHINE_WHY = machine  # job 2206: later queued launches this tick note this refusal, not tick_budget
@@ -4521,6 +4559,11 @@ def main_fetch_bg(root):
     return True
 
 
+# job 3343: the waits that keep every limit behind pace too (auto_resume_pass's pace-light bypass never reaches them)
+NO_PACE_BYPASS = (board.STALL + E2E_WAIT, board.STALL + CHECK_WAIT, board.STALL + board.QUIET_CHECK_WAIT,
+                  board.STALL + board.LOAD_BLOCK_WAIT, board.STALL + board.LOAD_SOLO_WAIT, board.STALL + board.CPU_PARK)
+
+
 def auto_resume(project, root, jobs):
     """Resume a stalled job only when its session died on the account's usage limit: right after the reset time
     that line names, else every 30 min; at most 12 tries per job. A job whose log ends on a network error resumes
@@ -4543,7 +4586,9 @@ def auto_resume(project, root, jobs):
     next column for cool down (board.COOLDOWN_PARK, board.cmd_set) is held while board.cooling_down(), spending no try
     and not busy (noted cool_down), and resumed on the first pass after the flag is gone, whatever its parent, with no
     per-stage limit (job 1994). A job parked for a heavy slot (board.HEAVY_PARK, job 3172) is held while
-    board.heavy_cap_reason(root, job) gives a reason (noted heavy_cap, no try, not busy) and resumed like a cool-down park once it is None. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
+    board.heavy_cap_reason(root, job) gives a reason (noted heavy_cap, no try, not busy) and resumed like a cool-down park once it is None.
+    A job parked for CPU room (board.CPU_PARK, job 3343) is held the same way while board.cpu_refusal() names a limit
+    (noted with its CPU gate) or the heavy cap holds it, and never gets the pace-light bypass below. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
     per call, once a check.lock slot is free and nobody waits on it. A spec stall with no spec.md (a claim whose
     launch never started) is resumed whatever its parent, with no per-stage limit, once board.ram_room(floor=0) >= 1;
     it waits, spending no try and not busy, until then. A GitHub billing stall (board.CI_BILLING_WAIT) is resumed
@@ -4565,7 +4610,10 @@ def auto_resume(project, root, jobs):
     job at review or later whose decision.md says APPROVE (board.approved_stall) is tried first and skips the CPU load
     hold (board.resume_gate), so its light merge never waits behind a heavier resume (job 2480). Its inner calls
     (auto_resume_pass) are timed, and a pass past SLOW_STEP_S logs the slowest as a Watchdog `slow step` with
-    step=auto_resume (log_slowest, job 3270), as shop_tick does."""
+    step=auto_resume (log_slowest, job 3270), as shop_tick does. Behind pace (board.pace_behind, read at most once a pass,
+    job 3343) a stalled or limit-held board.pace_light job resumes past CPU load and busy only (resume_refusal,
+    take_room, resume_held and resume_job get pace_light=True, so it may spend CPU_ROOM); a needs-human retry, a queue
+    wait and the NO_PACE_BYPASS waits keep every limit."""
     calls: list[tuple[str, str, float]] = []
     started = time.monotonic()
     try:
@@ -4593,12 +4641,24 @@ def auto_resume_pass(project, root, jobs, timed):
             heavy_read[:] = [launches, timed("heavy_counted", board.heavy_counted, root)]
         return board.heavy_cap_reason(root, job, counted=heavy_read[1])
 
+    behind, lights = [], {}  # job 3343: pace_behind read once a pass, at the first job that may take the bypass
+
+    def light(job):  # {"pace_light": True} for a behind-pace pace-light stall, which resumes past CPU load and busy
+        reason = str(job.get("reason") or "")
+        if job.get("stage") == "needs-human" or board.queue_waiting(job) or reason.startswith(NO_PACE_BYPASS):
+            return {}
+        if job["id"] not in lights:
+            if not behind:
+                behind.append(timed("pace_behind", board.pace_behind, now))
+            lights[job["id"]] = bool(behind[0]) and timed("pace_light", board.pace_light, root, job)
+        return {"pace_light": True} if lights[job["id"]] else {}
+
     def check_job(j):
         return j.get("stage") == "check" and not j.get("paused") and not board.stalled(j) and not limit_held(j) \
             and not board.queue_waiting(j)
 
     def refused(job):  # resume_refusal, noting the hold (note_stall_hold) it passes the job over for
-        refusal = timed("resume_refusal", resume_refusal, project, root, job)
+        refusal = timed("resume_refusal", resume_refusal, project, root, job, **light(job))
         if refusal and getattr(refusal, "blocker", None):
             note_stall_hold(root, job["id"], "overlap:" + ",".join(refusal.blocker.ids))
         elif refusal and refusal.startswith(board.MACHINE_WAIT):
@@ -4616,7 +4676,7 @@ def auto_resume_pass(project, root, jobs, timed):
         if solo_run:
             note_stall_hold(root, job["id"], "solo_run")
             return False
-        if timed("take_room", take_room):
+        if timed("take_room", take_room, **light(job)):  # a pace-light job may spend CPU_ROOM (job 3343)
             return True
         note_stall_hold(root, job["id"], "resume_room")
         return False
@@ -4651,7 +4711,7 @@ def auto_resume_pass(project, root, jobs, timed):
         if job.get("paused") or board.no_pr_job(job, root):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
             continue
         if job.get("limitResetAt") and job["stage"] in board.WATCHED:
-            busy = timed("resume_held", resume_held, project, root, job, jobs, now) or busy
+            busy = timed("resume_held", resume_held, project, root, job, jobs, now, **light(job)) or busy
             continue
         if job.get("stage") == "needs-human" and not board.stalled(job) \
                 and str(job.get("reason") or "").startswith(BUILD_CHECK_STOP) \
@@ -4693,7 +4753,7 @@ def auto_resume_pass(project, root, jobs, timed):
                     build_resumed = True
                 else:
                     check_resumed = True
-                relaunch(job)
+                relaunch(job, **light(job))
             continue
         if not board.stalled(job) or board.simple_in_checkout(job) or board.no_pr_job(job, root) or running(project, job["id"]):
             continue
@@ -4701,7 +4761,10 @@ def auto_resume_pass(project, root, jobs, timed):
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
             note_stall_hold(root, job["id"], "cool_down")  # job 1994: held at its column while the flag is on, no try spent
             continue
-        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and heavy_cap(job):
+        if str(job.get("reason") or "").startswith(board.STALL + board.CPU_PARK) and (cpu := board.cpu_refusal()):
+            note_stall_hold(root, job["id"], cpu_token() if held_gate(cpu) == "cpu_load" else held_gate(cpu))
+            continue  # job 3343: waits for CPU room, no try spent, never parked as spent
+        if str(job.get("reason") or "").startswith((board.STALL + board.HEAVY_PARK, board.STALL + board.CPU_PARK)) and heavy_cap(job):
             note_stall_hold(root, job["id"], "heavy_cap")  # job 3172: waits for a heavy slot, no try spent, never parked as spent
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.CI_BILLING_WAIT):  # no try spent, never spent
@@ -4710,13 +4773,13 @@ def auto_resume_pass(project, root, jobs, timed):
             if (now >= at if first else bool(hit) and hit[0] > at and "refused to start runs" not in (hit[1] or "")) \
                     and refused(job) is None and room(job):
                 CI_BILLING[key] = (False, now)
-                relaunch(job)
+                relaunch(job, **light(job))
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.MAIN_WAIT):  # no try spent: waits for a new main commit
             timed("main_fetch_bg", main_fetch_bg, root)  # a daemon thread refreshes the local ref; this tick reads it without waiting
             head = board.main_head(root, job)
             if head and head != job.get("mainHead") and refused(job) is None and room(job):
-                relaunch(job)
+                relaunch(job, **light(job))
             else:
                 note_stall_hold(root, job["id"], "main_wait")
             continue
@@ -4728,13 +4791,13 @@ def auto_resume_pass(project, root, jobs, timed):
             elif refused(job) is None and room(job):
                 busy = True
                 board.mark_solo_run(root, job["id"])  # before the launch: new claims wait while the checks re-run (SOLO_RUN_MAX_S caps it)
-                timed("resume_job", resume_job, project, root, job, jobs, note=LOAD_WAIT_NOTE)
+                timed("resume_job", resume_job, project, root, job, jobs, **light(job), note=LOAD_WAIT_NOTE)
                 solo_run = True
                 zero_room()  # inside a tick: no later project resumes either
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.LOAD_BLOCK_WAIT):  # no try spent, never spent
             if refused(job) is None and room(job):
-                relaunch(job, note=LOAD_BLOCK_NOTE if job.get("lane") == "debug" and job["stage"] == "build" else LOAD_WAIT_NOTE)
+                relaunch(job, **light(job), note=LOAD_BLOCK_NOTE if job.get("lane") == "debug" and job["stage"] == "build" else LOAD_WAIT_NOTE)
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.LOAD_SOLO_WAIT):  # no try spent, never spent
             since = board._epoch(job.get("soloSince"))
@@ -4742,7 +4805,7 @@ def auto_resume_pass(project, root, jobs, timed):
             if board.live_sessions() <= others and not E2E_FULL["running"] and refused(job) is None and room(job):
                 busy = True
                 board.mark_solo_run(root, job["id"])  # before the launch, so every claim path already sees the hold
-                timed("resume_job", resume_job, project, root, job, jobs, note=LOAD_BLOCK_NOTE if job.get("lane") == "debug" and job["stage"] == "build" else LOAD_WAIT_NOTE)
+                timed("resume_job", resume_job, project, root, job, jobs, **light(job), note=LOAD_BLOCK_NOTE if job.get("lane") == "debug" and job["stage"] == "build" else LOAD_WAIT_NOTE)
                 solo_run = True
                 zero_room()  # inside a tick: no later project resumes either
             else:
@@ -4751,7 +4814,7 @@ def auto_resume_pass(project, root, jobs, timed):
             continue
         if str(job.get("reason") or "").startswith(board.STALL + BILLING_RELEASED.split(":")[0]):  # job 1541: no try spent
             if refused(job) is None and room(job):
-                relaunch(job)
+                relaunch(job, **light(job))
             continue
         stage = board.stall_stage(job)
         if stage in board.WATCHED and billing_in(timed("run_log_tail", run_log_tail, root, job)[0]):  # job 1541: held, no try spent
@@ -4762,10 +4825,10 @@ def auto_resume_pass(project, root, jobs, timed):
         if tries >= AUTO_RESUME_MAX:
             timed("park_spent", park_spent, root, job, board.stall_stage(job), AUTO_RESUME_MAX, project=project)
             continue
-        if str(job.get("reason") or "").startswith((board.STALL + board.COOLDOWN_PARK, board.STALL + board.HEAVY_PARK)):  # cool down over or a heavy slot free: resumes here
+        if str(job.get("reason") or "").startswith(PARKED_RESUME_REASONS[:3]):  # cool down over, a heavy slot free or CPU room (job 3343): resumes here
             if refused(job) is None and room(job):
                 AUTO_RESUME[key] = [tries + 1, now]
-                relaunch(job)
+                relaunch(job, **light(job))
             continue
         if str(job.get("reason") or "").startswith(board.STALL + E2E_WAIT):  # a capacity wait: one per tick, lock free
             if checking or e2e_resumed or not timed("e2e_queue_free", e2e_queue_free):
@@ -4776,7 +4839,7 @@ def auto_resume_pass(project, root, jobs, timed):
                 if E2E_RESUMED is not None:
                     E2E_RESUMED = True
                 AUTO_RESUME[key] = [tries + 1, now]
-                relaunch(job)
+                relaunch(job, **light(job))
             continue
         if str(job.get("reason") or "").startswith(board.STALL + CHECK_WAIT):  # like E2E_WAIT, on check.lock
             if check_resumed or not timed("queue_free", queue_free, "check.lock"):
@@ -4785,7 +4848,7 @@ def auto_resume_pass(project, root, jobs, timed):
             elif refused(job) is None and room(job):
                 check_resumed = True
                 AUTO_RESUME[key] = [tries + 1, now]
-                relaunch(job)
+                relaunch(job, **light(job))
             continue
         # job 3171: an exited session does not wait out a retry timer, unless its log still names an outage or the usage limit
         if now < due and not (str(job.get("reason") or "").startswith(board.STALL + EXITED.split("{")[0])
@@ -4804,14 +4867,14 @@ def auto_resume_pass(project, root, jobs, timed):
                         note_stall_hold(root, job["id"], "net_down")
                     elif not room(job):
                         busy = True
-                    elif relaunch(job):  # a queued launch spends no try
+                    elif relaunch(job, **light(job)):  # a queued launch spends no try
                         AUTO_RESUME[key] = [tries + 1, now + NET_RETRY_EVERY]
                 continue
             m = board.stall_stage(job)
             if m == "spec" and not (Path(root) / "jobs" / job["id"] / "spec.md").exists():  # no spec work done yet
                 if board.ram_room(floor=0) >= 1 and refused(job) is None and room(job):
                     AUTO_RESUME[key] = [tries + 1, now]
-                    relaunch(job)
+                    relaunch(job, **light(job))
                 continue
             parent = next((j for j in jobs if j["id"] == job.get("parent")), None)
             run_child = parent and parent.get("stage") == "running" and not parent.get("paused") \
@@ -4821,7 +4884,7 @@ def auto_resume_pass(project, root, jobs, timed):
             elif m and (run_child or not job.get("parent")) and refused(job) is None:
                 if not room(job):
                     busy = True
-                elif relaunch(job):  # a launch that raised (CLI missing) or was queued spends no retry
+                elif relaunch(job, **light(job)):  # a launch that raised (CLI missing) or was queued spends no retry
                     stall_mark(key, m)
             continue
         stage = board.stall_stage(job)
@@ -4840,7 +4903,7 @@ def auto_resume_pass(project, root, jobs, timed):
             busy = True
             continue
         AUTO_RESUME[key] = [tries + 1, now + AUTO_RESUME_EVERY]
-        relaunch(job)
+        relaunch(job, **light(job))
     if busy and not caused:
         claim_cause(prev_id, project)
     return busy
@@ -4953,14 +5016,16 @@ def port_sweep_tick(project, repo, root) -> list[str]:
     return filed
 
 
-def resume_held(project, root, job, jobs, now):
+def resume_held(project, root, job, jobs, now, pace_light=False):
     """auto_resume for a limit-held job: wait for reset + 120 s and a free slot, then resume it in its stage; at AUTO_RESUME_MAX
     tries it is parked for Trevor (park_spent). Before the reset it resumes at once when board.pick_account offers an
     account other than the one the job ran on (board.spawn records the new one). True when it resumed the job
     or waits for a slot; waiting for the reset is not busy (job 1219), nor is a refusal of the job's own (holds_claims)
     or a queued launch past queued_holds_claims' limits (job 3176). A billingHold job while BILLING holds (job 1541)
     is the probe instead: one job resumes once BILLING's probe_at and its own reset pass and no probe is out, spending no
-    try, and the next probe is due BILLING_RETRY_EVERY later; with no BILLING (a serve.py restart) it is an ordinary hold."""
+    try, and the next probe is due BILLING_RETRY_EVERY later; with no BILLING (a serve.py restart) it is an ordinary hold.
+    pace_light (auto_resume's behind-pace pace-light job, job 3343) goes to resume_refusal, take_room and resume_job."""
+    light = {"pace_light": True} if pace_light else {}
     key = f"{project}/{job['id']}"
     tries = AUTO_RESUME.get(key, [0, 0.0])[0]
     if running(project, job["id"]):
@@ -4968,11 +5033,11 @@ def resume_held(project, root, job, jobs, now):
     if job.get("billingHold") and BILLING:  # job 1541: one probe per BILLING_RETRY_EVERY, no try spent
         if now < max(BILLING["probe_at"], job["limitResetAt"]) or BILLING.get("probe"):
             return False  # waits for the probe: holds no claim
-        if refusal := resume_refusal(project, root, job):
+        if refusal := resume_refusal(project, root, job, **light):
             return holds_claims(refusal)
-        if not take_room():
+        if not take_room(**light):
             return True
-        if not resume_job(project, root, job, jobs):  # a queued launch is no probe
+        if not resume_job(project, root, job, jobs, **light):  # a queued launch is no probe
             return queued_holds_claims(root, job["id"])
         BILLING.update(probe=(project, root, job["id"], now), probe_at=now + BILLING_RETRY_EVERY)
         return True
@@ -4983,9 +5048,9 @@ def resume_held(project, root, job, jobs, now):
     if tries >= AUTO_RESUME_MAX:
         park_spent(root, job, job["stage"], AUTO_RESUME_MAX, project=project)
         return False
-    if refusal := resume_refusal(project, root, job):
+    if refusal := resume_refusal(project, root, job, **light):
         return holds_claims(refusal)  # no try spent
-    if not take_room():
+    if not take_room(**light):
         return True  # the tick's budget holds its slot: no try spent
     if now < job["limitResetAt"] + 120:  # failing over early: the resumed session must not see a future hold and decline
         with board.locked_board(root) as b:
@@ -4993,7 +5058,7 @@ def resume_held(project, root, job, jobs, now):
                 if j["id"] == job["id"]:
                     j.pop("limitResetAt", None)
                     j["stalled"] = True  # commands.md resume accepts a stalled job; with no hold it refused this one
-    if not resume_job(project, root, job, jobs):  # a queued launch spends no try
+    if not resume_job(project, root, job, jobs, **light):  # a queued launch spends no try
         return queued_holds_claims(root, job["id"])
     AUTO_RESUME[key] = [tries + 1, now + AUTO_RESUME_EVERY]
     return True
@@ -7217,7 +7282,10 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     the fresh text as its reason when that differs. A usage hold, which machine_ok cannot re-check, still calls start_ready.
     start_ready runs for at most SWEEP_TURN_MAX parents a pass (job 2289: 19 parents took 31 to 44 s a tick); the rest
     note sweep_turn on their ready waiting children, and the next pass starts after the last parent this one ran
-    start_ready for (SWEEP_TURN, per project; cleared by a pass that skipped none), so every parent gets a turn."""
+    start_ready for (SWEEP_TURN, per project; cleared by a pass that skipped none), so every parent gets a turn.
+    Behind pace (board.pace_behind, read once a pass, job 3343) a CPU hold (cpu_load or cpu_busy, the fresh gate's or
+    the pass's `held`) that machine_ok(pace_light=True) does not repeat still calls start_ready for a parent with a
+    board.pace_light waiting child, whose light_ready claims it."""
     claim_all = claim
     by_id = {j["id"]: j for j in jobs}
     after = SWEEP_TURN.get(project)
@@ -7233,6 +7301,14 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             pass_jobs[0] = timed("ready_waiting", lambda: board.read_board(root)["jobs"])
         return timed("ready_waiting", ready_waiting, root, pid, pass_jobs[0])
 
+    behind = once(lambda: timed("pace_behind", board.pace_behind, time.time()))
+    past_cpu = once(lambda: not timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True))
+
+    def cpu_light(p, held):  # job 3343: only the CPU holds, behind pace, and p has a pace-light waiting child
+        return held_gate(held) in CPU_GATES and behind() and past_cpu() and any(
+            by_id[k].get("stage") == "waiting" and timed("pace_light", board.pace_light, root, by_id[k])
+            for k in p["children"] if k in by_id)
+
     def light_waiting(p):  # job 3171: a waiting child a finish_first hold on heavy work may still let through
         return any(by_id[k].get("stage") == "waiting" and timed("light_job", board.light_job, root, by_id[k])
                    for k in p["children"] if k in by_id)
@@ -7245,11 +7321,12 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
         A parent with no waiting child whose depends_on are all done (read from by_id) skips start_ready; once one
         start_ready returns `held`, the pass's remaining parents note that hold on their ready waiting children instead. Job 3171: a finish_first
         hold still calls start_ready for a parent with a light child, unless gate() holds."""
-        if not fresh:
+        if not fresh or cpu_light(p, fresh):
             if not any(by_id[k].get("stage") == "waiting" and all(by_id.get(d, {}).get("stage") == "done" for d in by_id[k].get("depends_on") or [])
                        for k in p["children"] if k in by_id):
                 return None
-            if pass_held and not (pass_held[0].startswith(board.FINISH_FIRST) and light_waiting(p) and not gate()):
+            if pass_held and not (pass_held[0].startswith(board.FINISH_FIRST) and light_waiting(p) and not gate()) \
+                    and not cpu_light(p, pass_held[0]):
                 timed("note_held", note_held, root, held_token(pass_held[0]), waiting(p["id"]), pass_held[0], timed=timed)
                 return {"ready": [], "held": pass_held[0]}
             if len(turns) >= SWEEP_TURN_MAX:
@@ -7630,9 +7707,58 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
     in place. Both also lose every `.next-e2e-*` folder in the worktree root (the per-shard dev builds a killed
     `next dev` E2E run leaves behind, GiBs each), never following a symlink. Job 3255: with `enough` (a callable) it
     stops once enough() is true, re-reading it before each folder, skips a folder a process has open (files_open), skips
-    a delete that raises, and appends each folder it removed to `removed`."""
+    a delete that raises, and appends each folder it removed to `removed`.
+    Job 3348: without `enough`, node_modules and .next are only renamed into their own subfolder of
+    repo/.claude/worktrees/.trash/ while REINSTALL_LOCK is held, and the trash is deleted (empty_trash) after the lock
+    is released, so a launch never waits behind a delete; every pass also empties what an earlier pass left there."""
     base = (repo / ".claude" / "worktrees").resolve()
     alive = alive or once(lambda: board.session_alive_fn())
+    try:
+        _prune_worktrees(repo, jobs, project, alive, enough, removed, base)
+    finally:
+        if enough is None:
+            empty_trash(base / ".trash")
+
+
+def _trash_folder(folder: Path, trash: Path) -> None:
+    """Rename `folder` into a new subfolder of `trash`: never a symlink or a missing folder. A symlinked trash, one that
+    cannot be made or a rename that fails leaves the folder where it is and prints one `prune: <path>: <error>` line."""
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    sub = None
+    try:
+        if trash.is_symlink():
+            raise OSError("trash is a symlink")
+        trash.mkdir(exist_ok=True)
+        sub = Path(tempfile.mkdtemp(dir=trash, prefix=folder.parent.name + "-"))
+        os.rename(folder, sub / folder.name)
+    except OSError as e:
+        print(f"prune: {folder}: {e}", file=sys.stderr, flush=True)
+        if sub is not None:
+            with contextlib.suppress(OSError):
+                sub.rmdir()
+
+
+def empty_trash(trash: Path) -> None:
+    """Delete everything in `trash` (job 3348): a symlink is unlinked, never followed; a symlinked trash is left alone.
+    Errors are ignored: what stays is deleted by the next pass."""
+    if trash.is_symlink() or not trash.is_dir():
+        return
+    try:
+        entries = list(trash.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            else:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _prune_worktrees(repo, jobs, project, alive, enough, removed, base) -> None:
     for job in jobs:
         if not job.get("worktree"):
             continue
@@ -7659,7 +7785,7 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
                 continue
             if enough is None:
                 for name in names:
-                    shutil.rmtree(wt / name, ignore_errors=True)
+                    _trash_folder(wt / name, base / ".trash")
         if enough is not None:
             live = False
             for name in names:  # job 3255: files_open's lsof scan runs outside the lock; the checks are re-read before the delete
