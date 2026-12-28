@@ -91,3 +91,45 @@ limit that covers the 13-session burst of finding 7 (job 3138), slow `shop_tick`
 - "Percent needed by now" is the share of the 7-day window already gone, the number the existing pace hold compares
   against. After a free reset in the middle of a week it still counts the whole week, so owa read 94% needed at 18%
   used.
+
+## Cause of finding 4 (job 3176, read from the code on 2026-12-28)
+
+The logs were not read again. Which of the paths below produced the 19.6 hours of `claim_off` is unconfirmed.
+
+### Memory warn and swap
+
+Both holds follow the written rules in `board.py`; job 3176 changed neither.
+
+- The condition that held is in `machine_ok`: `if not idle_hold_release(held): if held: return held`.
+- `IDLE_HOLD_SECS` did not release them because `idle_hold_release` returns False and deletes its timer whenever
+  `live_sessions() > 0`. It only ever releases with no session live.
+- `WARN_SESSIONS` did not release the swap hold because only `vm_pressure_reason` reads it, for kernel level 2 with free
+  RAM at `SWAP_FREE_RAM_PCT` or more and swap flat (`swap_grew`). It never applies to the swap reason.
+- For the warn hold, `machine_ok` passes `new=1`, so a new claim or resume gets past a warn only with at most 2 sessions
+  already live, not 3.
+- The swap hold is `swap_pressing`: swap over `MAX_SWAP_PCT` and either free RAM under `SWAP_FREE_RAM_PCT` or swap
+  growing.
+
+### Which launches call `claim_cause`, and whether a held launch that cannot start reaches it
+
+All are in `serve.py`.
+
+- `hand_queue_pass`: a launch that `waits` is age-limited (`WAIT_CLAIM_SECS`) and `capped` is excluded. A `stop` has no
+  age limit (spent budget or solo run), left as is.
+- `parked_resume_tick`: yes before job 3176, since a resume that came back queued still claimed. Now limited by
+  `queued_holds_claims`.
+- `play_queue_tick`, queued launch: `waits` is age-limited and `capped` excluded; `stop` has no age limit.
+- `play_queue_tick`, unqueued click: with no room it claims again on every tick while the budget stays spent, with no age
+  limit, since nothing writes `queued_launch`. A spawn that queues claims for that tick, then takes the queued path above.
+- `play_queue_tick`, real start: not a held launch.
+- `claim_picked` (two calls): only when `spawn` started. No.
+- `auto_resume_pass` (two calls): yes before job 3176, for a limit-held or limit-hit job refused by a sibling's files
+  (`resume_held` and the last branch) and for a queued resume of any age. Now limited by `holds_claims` and
+  `queued_holds_claims`.
+- `main_ff_tick`: only after `resume_refusal` and `take_room` pass, once per `updatedAt`. A queued result claims for one
+  tick.
+- `auto_play`: only after the refusal check passes, on a paused job. A queued result claims for one tick.
+
+A resume still keeps claims off when it waits for the tick's budget (which another job's solo run also spends), a machine
+or usage refusal or the network, or when `resume_refusal` says "this job runs alone": the job itself is parallel=no or has
+no readable Likely files, and waits for its busy siblings.
