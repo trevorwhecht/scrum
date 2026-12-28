@@ -337,6 +337,9 @@ class QuoteTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{ok}{os.pathsep}{missing}{os.pathsep}{self.tmp / 'file'}"}):
             self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
                              f"More than one art file is named logo: {ok}/logo.jpg, {ok}/logo.png. Give the full path. Nothing was saved.")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": os.pathsep}):  # no folders at all: none is unlistable
+            self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                             "No art file named logo is in . Nothing was saved.")
         self.assertEqual(self.stub.log, [])
 
     def test_only_a_bare_name_that_is_not_here_is_looked_up(self):
