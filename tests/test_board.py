@@ -439,6 +439,94 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((self.root / "board.json").read_text(), before)
 
     # --- ask / answer ---
+    # --- job 3258: a Lilguy ask about missing vector art asks the customer for it ---
+    VQ1 = "blocked: no vector art for Callie's quote, only the cropped PNG from her email. Build it with the cropped PNG art?"
+    VQ1_OPTS = ["Build with the PNG=rework {id} \"Build the quote with the cropped PNG art\"", "Remove this job=abort {id} --requeue"]
+    VQ2 = ("blocked: which size should the quote use? Callie was already emailed for vectors Dec 22, no reply. "
+           "Its art is vector from her mockup PDF, so the size is the only open point.")
+    VQ_SAVE = ('rework {id} "Save the quote with the art left pending, with no cropped or raster art. Make a Message Helper draft asking '
+               "the customer for the vector art files and stop for Trevor's send approval with the full draft. Send nothing.\"")
+    VQ_Q = "blocked: no vector art for this quote. Save it with the art pending and draft a note asking the customer for the vector, or remove the job?"
+
+    def task_job(self, lane="task"):
+        job_id = board.cmd_new(self.root, "Lilguy quote")
+        board.cmd_set(self.root, job_id, [f"lane={lane}"])
+        return job_id
+
+    def vask(self, job_id, question, opts, **kw):
+        out = board.cmd_ask(self.root, job_id, question, [o.format(id=job_id) for o in opts], title="BUILDER_BLOCKED", **kw)
+        return out, next(j for j in self.jobs() if j["id"] == job_id)
+
+    def test_ask_no_vector_replaces_options(self):
+        job_id = self.task_job()
+        out, job = self.vask(job_id, self.VQ1, self.VQ1_OPTS, kind="check-fail", recommend=("a", "the PNG is all we have"))
+        want = [{"key": "a", "label": "Save quote, ask for vector", "command": self.VQ_SAVE.format(id=job_id)},
+                {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
+        self.assertEqual(out, want)
+        self.assertEqual((job["stage"], job["question"], job["options"], job["recommend"]["key"], job["stopTitle"]),
+                         ("needs-human", self.VQ_Q, want, "a", "BUILDER_BLOCKED"))
+        self.assertNotIn("unblocks", job)  # --kind never started an unblocker
+
+    def test_ask_no_vector_leaves_other_asks(self):
+        opts2 = ["Use size M=rework {id} \"Use size M\"", "Remove this job=abort {id} --cascade"]
+        job_id = self.task_job()
+        _, job = self.vask(job_id, self.VQ2, opts2)
+        self.assertEqual((job["question"], [o["label"] for o in job["options"]]), (self.VQ2, ["Use size M", "Remove this job"]))
+        other = self.task_job("fast")  # not a task job
+        _, job = self.vask(other, self.VQ1, self.VQ1_OPTS)
+        self.assertEqual((job["question"], job["options"][0]["label"]), (self.VQ1, "Build with the PNG"))
+        send = self.task_job()  # a send approval quoting a draft that says "no vector"
+        board.cmd_set(self.root, send, ["stage=build"])
+        draft = "Send this to Callie? Draft: Hi Callie, we have no vector for the logo yet, can you send one?"
+        out, job = self.vask(send, draft, ["Send these words=resume {id}", "Remove this job=abort {id} --cascade"])
+        self.assertEqual((job["question"], out[0]["label"]), (draft, "Send these words"))
+        for text in ("Which cropped PNG do you want?", "the vector logo is missing", "without a vector file", "vector art is missing"):
+            again = self.task_job()
+            self.assertEqual(self.vask(again, text, opts2)[1]["options"][0]["label"], "Save quote, ask for vector", text)
+        for text in ("no reply yet from the printer", "cropping the art to fit", "a raster is not what the printer wants for this large job art"):
+            again = self.task_job()
+            self.assertEqual(self.vask(again, text, opts2)[1]["question"], text)
+
+    def test_ask_no_vector_png_only_when_customer_said(self):
+        for name, text, kept in (("stop.md", "Customer has no vector: she only has a PNG\n", True),
+                                 ("feature.md", "Quote it.\nCustomer has no vector:  \n", False),
+                                 ("report.md", "The customer has no vector: no vector exists\n", False),
+                                 ("rework.md", "## 2026-12-01\nCustomer has no vector: logo is a photo\n", True)):
+            job_id = self.task_job()
+            self.write(f"{job_id}/{name}", text)
+            _, job = self.vask(job_id, self.VQ1, self.VQ1_OPTS)
+            self.assertEqual(job["question"] == self.VQ1, kept, name)
+
+    def test_ask_no_vector_already_asked(self):
+        job_id = self.task_job()
+        self.write(f"{job_id}/report.md", "Quote saved.\nSENT to Callie: please send the vector files\n")
+        out, job = self.vask(job_id, self.VQ1, self.VQ1_OPTS)
+        self.assertEqual(job["question"], "blocked: no vector art yet, and the customer was already asked for it. Keep the art pending and close, or remove the job?")
+        self.assertEqual(out[0], {"key": "a", "label": "Keep art pending and close", "command":
+                                  f'rework {job_id} "The customer was already asked for the vector art. Save the quote with the art pending if it is not saved, send nothing, and mark the job done."'})
+        self.assertEqual((len(out), out[1]["command"], job["recommend"]["key"]), (2, f"abort {job_id} --cascade", "a"))
+        other = self.task_job()  # a SENT line that is not about the vector leaves the draft option
+        self.write(f"{other}/report.md", "SENT to Callie: the quote total\n")
+        self.assertEqual(self.vask(other, self.VQ1, self.VQ1_OPTS)[0][0]["label"], "Save quote, ask for vector")
+
+    def test_pick_note_latest_only(self):
+        job_id, other = "101-a", "102-b"
+        self.root.mkdir(parents=True, exist_ok=True)
+        log = self.root / "questions.log"
+        self.assertEqual(board.cmd_pick_note(self.root, job_id), None)
+        lines = [{"job": job_id, "pick": "Answer", "note": "first"}, {"job": other, "pick": "Answer", "note": "other"}]
+        log.write_text("".join(json.dumps(l) + "\n" for l in lines))
+        self.assertEqual(board.cmd_pick_note(self.root, job_id), "first")
+        with open(log, "a") as f:
+            f.write(json.dumps({"job": job_id, "pick": "Answer"}) + "\n" + json.dumps({"job": other, "pick": "Answer", "note": "later"}) + "\n")
+        self.assertIsNone(board.cmd_pick_note(self.root, job_id))
+        with open(log, "a") as f:
+            f.write(json.dumps({"job": job_id, "pick": "Answer", "note": "newest"}) + "\n" + json.dumps({"job": job_id, "kind": "ask", "question": "PICK: x"}) + "\n")
+        self.assertEqual(board.cmd_pick_note(self.root, job_id), "newest")
+        out = run_board("--dir", str(self.root), "pick-note", job_id)
+        self.assertEqual(json.loads(out.stdout), {"note": "newest"})
+        self.assertEqual(json.loads(run_board("--dir", str(self.root), "pick-note", "103-c").stdout), {"note": None})
+
     def test_guard_ask_logged_auto(self):
         job_id = board.cmd_new(self.root, "x")
         opts = [f"Carry on=resume {job_id}", f"Remove=abort {job_id}"]
@@ -12267,6 +12355,39 @@ class CloudSyncTest(unittest.TestCase):
         self.assertEqual([o["command"] for o in job["options"]], [f"approve {self.job}", f"abort {self.job}"])
         self.assertNotIn("homeFallback", job)
         self.assertFalse(board.cmd_home_options(self.root, self.job))
+
+    def test_home_options_pick(self):
+        folder = self.root / "jobs" / self.job
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "stop.md").write_text(f"## For Trevor\nApprove it anyway=approve {self.job}\n")
+        with board.locked_board(self.root) as b:
+            j = board.live(b, self.job)
+            j.update(stage="needs-human", reason="PICK: 1) red 2) blue", question="PICK: 1) red 2) blue", stopTitle="REVIEW_ESCALATED")
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        job = self.get()
+        want = [{"key": "a", "label": "Answer", "command": f"resume {self.job}"},
+                {"key": "b", "label": "Remove this job", "command": f"abort {self.job} --cascade"}]
+        self.assertEqual((job["options"], job["stopTitle"], job["recommend"]["key"]), (want, "PICK", "a"))
+        self.assertNotIn("homeFallback", job)
+        self.assertFalse(board.cmd_home_options(self.root, self.job))
+        with board.locked_board(self.root) as b:  # a card already on Try again
+            j = board.live(b, self.job)
+            j.update(homeFallback=1, stopTitle="REVIEW_ESCALATED", options=[{"key": "a", "label": "Try again", "command": f"resume {self.job}"}])
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        job = self.get()
+        self.assertEqual((job["options"], job["stopTitle"]), (want, "PICK"))
+        self.assertNotIn("homeFallback", job)
+        before = (self.root / "board.json").read_text()
+        self.assertFalse(board.cmd_home_options(self.root, self.job))
+        self.assertEqual((self.root / "board.json").read_text(), before)
+
+    def test_cloud_sync_homed_pick_keeps_answer_option(self):
+        self.needs_human([{"user": self.TREV, "body": "PICK: 1) red 2) blue" + self.MARK}], None)
+        job = self.get()
+        self.assertEqual([(o["label"], o["command"]) for o in job["options"]],
+                         [("Answer", f"resume {self.job}"), ("Remove this job", f"abort {self.job} --cascade")])
+        self.assertEqual(job["stopTitle"], "PICK")
+        self.assertNotIn("homeFallback", job)
 
     def test_cloud_sync_guard_ask_titles(self):
         for reason, title in (("Unpushed commits in repo: its main copy has commits not on GitHub.", "MERGE_BLOCKED"),
