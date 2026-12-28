@@ -2094,6 +2094,14 @@ function prioTag(it) {
     ? `<span class="${it.priority >= 4 ? "badge" : "lanechip"}">P${it.priority}</span>` : "";
 }
 
+// Master plan phase chip (job 3391's {phase:N} marker, phaseLabel and phaseWhy from the backlog read): muted, "Ph N". Its title
+// gives the label and a closest-pick reason. Nothing for an item with no phase (an unphased project).
+function phaseTag(it) {
+  if (!Number.isInteger(it.phase)) return "";
+  const tip = [it.phaseLabel || `Phase ${it.phase}`, it.phaseWhy && `closest: ${it.phaseWhy}`].filter(Boolean).join(" · ");
+  return `<span class="lanechip" title="${esc(tip)}">Ph ${it.phase}</span>`;
+}
+
 // A Human setup item (" {setup: …}" in backlog.md): its checklist under the row. next and Run all skip it until Setup done.
 function setupTag(it) {
   if (!it.setup?.length) return "";
@@ -2118,7 +2126,7 @@ function renderBacklog() {
   $("blList").innerHTML = open.map((it, n) => `<li data-i="${it.index}"${it.setup?.length ? ' class="setup"' : ""}>
       <span class="grip" draggable="true" aria-hidden="true" data-agent-hint="Drag to reorder.">⋮⋮</span>
       <select class="pts p${it.points ?? "x"}" aria-label="Difficulty points" title="${esc(it.why || "Not estimated yet")}">
-        ${ptsOptions(it.points)}</select>${prioTag(it)}
+        ${ptsOptions(it.points)}</select>${prioTag(it)}${phaseTag(it)}
       <textarea rows="1" aria-label="Item text">${esc(blDrafts.get(blDraftKey(it)) ?? it.text)}</textarea>${needsTag(it, all)}
       <button class="btn icon" type="button" data-do="up" aria-label="Move to top"${n === 0 ? " disabled" : ""}>↑</button>
       <button class="btn icon" type="button" data-do="down" aria-label="Move to bottom"${n === open.length - 1 ? " disabled" : ""}>↓</button>
