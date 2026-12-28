@@ -1,5 +1,5 @@
 """Closed chats (job 1832): serve.py stores unresolved idle chats the closer reports, lists them, resumes or dismisses
-them; dashboard.html's Chats button opens the 4 Jev ranks highest (job 2412)."""
+them; the Chats dialog's Open top 4 opens the 4 Jev ranks highest among the chats left for Trevor (jobs 2412, 3259)."""
 import json, os, shlex, subprocess, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 from pathlib import Path
 from unittest import mock
@@ -26,6 +26,12 @@ class Base(unittest.TestCase):
         self.addCleanup(home.stop)
         self.addCleanup(play.stop)
         self.store = self.home / ".claude" / "trevskills-scrum" / "closed-chats.json"
+
+    def leave(self, *sessions, reason="Needs you: spends money"):
+        """Give the stored rows (all, or the named sessions) a triage reason, as closed_triage leaves a chat for Trevor."""
+        rows = serve.read_closed_chats()
+        serve.write_closed_chats([{**r, "reason": reason, "sorted": True} if not sessions or r["session"] in sessions else r
+                                  for r in rows])
 
     def body(self, **kw):
         return {"session": S1, "configDir": str(self.home / ".claude"), "cwd": str(self.cwd), "status": "question",
@@ -121,6 +127,7 @@ class GridBase(Base):
             serve.add_closed_chat(self.body(session=session, cwd=str(cwd), idleSince=1000 - i, first=f"ask {i}", end=f"end {i}",
                                             configDir=config or str(self.home / ".claude")))
             out.append((cwd, session, config))
+        self.leave()
         return out
 
 
@@ -258,12 +265,26 @@ class ResumeTop(GridBase):
         rt.assert_not_called()
         rank.assert_not_called()
         serve.add_closed_chat(self.body())
+        with mock.patch.object(serve, "run_terminal") as rt:  # stored but not triaged yet: no reason, never opened
+            self.assertEqual(post_route(server, "/api/closed-chats/resume-top"), (404, {"error": "no closed chats"}))
+        rt.assert_not_called()
+        self.leave()
         patch, calls = self.grid(["ok 1"])
         with patch:
             self.assertEqual(post_route(server, "/api/closed-chats/resume-top"),
                              (200, {"message": "1 chat reopened in 1 Ghostty window."}))
         self.assertEqual(len(calls), 1)
         self.assertEqual(serve.read_closed_chats(), [])
+
+    def test_rows_without_a_reason_are_never_ranked_or_opened(self):
+        chats = self.five(3)
+        serve.add_closed_chat(self.body(idleSince=5000))  # newest, not triaged yet
+        patch, calls = self.grid(["ok 1\nok 2\nok 3"])
+        with patch, mock.patch.object(serve.jev, "rank", return_value=[0.1, 0.2, 0.3]) as rank:
+            self.assertEqual(serve.resume_top_closed_chats()[0], 200)
+        self.assertEqual(len(rank.call_args[0][1]), 3)
+        self.assert_grid(calls[0], [chats[2], chats[1], chats[0]], 1)
+        self.assertEqual([r["session"] for r in serve.read_closed_chats()], [S1])
 
     def test_resume_all_removed(self):
         self.assertFalse(hasattr(serve, "resume_all_closed_chats"))

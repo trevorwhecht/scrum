@@ -338,6 +338,16 @@ class BridgeTest(unittest.TestCase):
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
         self.assertIn("sonos_play", init)
 
+    def test_sonos_link_described(self):
+        self.assertIn("a Spotify playlist link as name, whatever kind says", mcp_bridge.TOOLS["sonos_play"][1])
+        resume = mcp_bridge.TOOLS["sonos_resume"][1]
+        self.assertIn("starts the speaker's queue or the last playlist link", resume)
+        self.assertIn("fails when nothing is heard", resume)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        rule = ('"Play music" with nothing named is sonos_resume, and a Spotify playlist link goes to sonos_play.')
+        self.assertIn(rule, init)
+        self.assertNotIn(rule, init[init.index("Know this already."):].split("\n\n", 1)[0])
+
     def test_print_ink_label_listed_with_schema(self):
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         tool = tools["print_ink_label"]
