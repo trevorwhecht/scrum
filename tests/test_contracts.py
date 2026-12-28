@@ -6023,6 +6023,53 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("`unblock <id> <N>` runs its **Stuck stops**", pointer)
         self.assertIn("**`/trevskills-scrum unblock <id> <N>`**", self.lane("commands"))
 
+    def test_merge_refused_push_joins_branch(self):
+        """Job 3401: a push of scrum/$ID refused over commits on GitHub's copy joins them with B join-branch."""
+        merge = self.section(skill_text(), "## Merge", "## Routing")
+        step2 = merge[merge.index("2. Run `B set $ID stage=merging`"):]
+        self.assertIn('push -u origin "scrum/$ID"`; refused: **Refused push**.', step2)
+        path = ROOT / "skills" / "trevskills-scrum" / "lanes" / "merge.md"
+        self.assertLessEqual(len(path.read_bytes()), 25000)  # prompt_growth_refusal refuses B set stage=merging past it
+        text = path.read_text()
+        para = self.section(text, "**Refused push**", "\n\n")
+        self.assertLess(text.index(para), text.index("3. **PR.**"))
+        for phrase in ("(any push of `scrum/$ID`: step 2 or steps 4 to 6)", "run `B join-branch $ID`",
+                       "`none`, or after 2 joins in this Merge run: handle the refusal as before, with no new ask",
+                       "`joined` or `review` with `prisma` true: re-run step 1's **Schema guard** (the Cloud lane asks",
+                       "`joined`: push again and go on; in steps 4 to 6, re-run step 4's **Checks** loop on the new head "
+                       "before `gh pr merge`",
+                       "`review`: no ask, no push; run Conflicts sub-step 3, then **Check gate** and a review round, then "
+                       "**Approve**, then Merge from step 1",
+                       "an earlier decision.md or human-approval.md does not cover the joined code",
+                       "`conflict`: a step 5 **Conflicts** attempt (same limit of 2): resume the builder with `The job "
+                       "branch on GitHub was merged into your branch and has conflicts: resolve them, commit, update "
+                       "build.md.`, then sub-step 3, then always a new Check gate and review round (never sub-step 4's "
+                       "no-round shortcut)"):
+            self.assertIn(phrase, para, phrase)
+
+    def test_unblocker_join_branch_rule(self):
+        """Job 3401: an approved job whose push GitHub refused over the branch's own new commits goes back to Merge."""
+        text = (ROOT / "agents" / "scrum-unblocker.md").read_text()
+        rule = next(l for l in text.splitlines() if l.startswith("- **Job branch moved on GitHub:**"))
+        for phrase in ("GitHub's copy has commits the worktree lacks", "already approved", "`ESCALATE`",
+                       "the first `## For Trevor` line is `Join the branch and merge=approve <id>`", "no option is `shell:`",
+                       "you never merge or push"):
+            self.assertIn(phrase, rule, phrase)
+        self.assertLess(text.index(rule), text.index("**unblock-N.md.**"))
+
+    def test_unblock_stuck_join_reenters_merge(self):
+        """Job 3401: the stuck pass re-enters Merge for Join the branch and merge, never parking it again."""
+        text = self.lane("unblock")
+        stuck = text[text.index("## Stuck stops"):]
+        rule = next(l for l in stuck.splitlines() if "**ESCALATE to join the branch**" in l)
+        for phrase in ("`Join the branch and merge=approve <id>`", "run `B set $ID stage=merging reason=`",
+                       "run **Merge** from step 1", "no `B stuck-escalate`, no `B ask` and no `human-approval.md`",
+                       "when that `B set` refuses (no review or approval file), run `B stuck-escalate $ID`"):
+            self.assertIn(phrase, rule, phrase)
+        other = next(l for l in stuck.splitlines() if "**ESCALATE or INVALID:**" in l)
+        self.assertIn("every other ESCALATE", other)
+        self.assertLess(stuck.index(rule), stuck.index(other))
+
     def test_skill_md_size_budget(self):
         self.assertLess(len((ROOT / "skills" / "trevskills-scrum" / "SKILL.md").read_bytes()), 81000)
 

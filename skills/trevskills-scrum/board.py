@@ -33,6 +33,10 @@
                                    scrum/<gone>:prisma/migrations/<folder>/down.sql when that branch has one (else null);
                                    "waits_on_me" is true when that job's depends_on chain reaches <id> (wait-on would refuse it);
                                    any error prints [] and exits non-zero (lanes/migrate.md Migrate step 2).
+  board.py join-branch <id>        after a refused push of scrum/<id>: fetch origin's default branch and scrum/<id>, join it
+                                   (git merge --no-edit --ff, never a push, reset or rebase) and print {"outcome":
+                                   none|joined|review|conflict, "why", "files", "prisma"}; review sets stage=check and
+                                   conflict stage=build (lanes/merge.md Refused push)
   board.py migration-order <id> [--fix]
                                    fetch origin; print {"ok": true}, or {"ok": false, "why", "stale", "newest"} and exit 1
                                    when a prisma/migrations folder the branch adds does not sort after the newest one on
@@ -13900,6 +13904,169 @@ def cmd_migration_order(root, job_id, fix=False) -> dict:
     return {"ok": True, "renamed": renamed}
 
 
+PRISMA_PATH_RE = re.compile(r"(^|/)prisma/")  # join-branch's `prisma` flag: Merge step 1's Schema guard runs again
+JOIN_STAGES = {"review": "check", "conflict": "build"}  # join-branch outcome -> the stage it sends the job back to
+JOIN_KEYS = ("stage", "limit", "outcome", "limitResetAt", "stalled", "soloRun", "soloAt", "updatedAt")
+
+
+def _git_run(cwd, *args, timeout=120):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, timeout=timeout)
+
+
+def _is_ancestor(wt, older, newer) -> bool:
+    """True when commit older is an ancestor of newer; ValueError when git cannot tell."""
+    r = _git_run(wt, "merge-base", "--is-ancestor", older, newer)
+    if r.returncode not in (0, 1):
+        raise ValueError(f"git merge-base failed: {r.stderr.decode(errors='replace').strip()[:200]}")
+    return r.returncode == 0
+
+
+def _merged_tree(wt, ours, theirs) -> str | None:
+    """The tree git's own merge of commits ours and theirs gives (`git merge-tree --write-tree`), or None when they do
+    not merge cleanly. Git before 2.38 has no --write-tree: there the merge runs in a throwaway detached worktree,
+    removed after. ValueError when git cannot tell."""
+    r = _git_run(wt, "merge-tree", "--write-tree", "--no-messages", ours, theirs)
+    if r.returncode in (0, 1) and re.fullmatch(rb"[0-9a-f]{40,64}", r.stdout.split(b"\n", 1)[0]):
+        return r.stdout.split(b"\n", 1)[0].decode() if r.returncode == 0 else None
+    tmp = tempfile.mkdtemp(prefix="scrum-join-")
+    quiet = ("-c", "core.hooksPath=/dev/null", "-c", "user.name=scrum", "-c", "user.email=scrum@localhost")
+    try:
+        r = _git_run(wt, *quiet, "worktree", "add", "-q", "--detach", tmp, ours)
+        if r.returncode:
+            raise ValueError(f"git worktree add failed: {r.stderr.decode(errors='replace').strip()[:200]}")
+        r = _git_run(tmp, *quiet, "merge", "-q", "--no-edit", theirs)
+        if r.returncode:
+            if _git_run(tmp, "diff", "--name-only", "--diff-filter=U").stdout.strip():
+                return None
+            raise ValueError(f"git merge failed: {r.stderr.decode(errors='replace').strip()[:200]}")
+        return _git(tmp, "rev-parse", "HEAD^{tree}").decode().strip()
+    finally:
+        _git_run(wt, "worktree", "remove", "--force", tmp)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _join_board(root, job_id, stage, restore=None) -> dict:
+    """join-branch's board write under the lock: stage and limit at least round + 1, or with restore (what an earlier
+    call returned) those fields put back while the job still sits at stage. Returns the fields it replaced."""
+    with locked_board(root) as board:
+        job = live(board, job_id)
+        before = {k: job[k] for k in JOIN_KEYS if k in job}
+        if restore is None:
+            if job["stage"] != stage:
+                for k in ("outcome", "limitResetAt", "stalled", "soloRun", "soloAt"):
+                    job.pop(k, None)  # as cmd_set does when a job leaves its stage
+            job["stage"] = stage
+            job["limit"] = max(int(job.get("limit") or 0), int(job.get("round") or 0) + 1)
+            job["updatedAt"] = now()
+        elif job["stage"] == stage:
+            for k in JOIN_KEYS:
+                job.pop(k, None)
+            job.update(restore)
+    return before
+
+
+def _join_names(wt, *args) -> set:
+    return {p for p in _git(wt, *args).decode(errors="replace").split("\0") if p}
+
+
+def _join_diff(wt, a, b) -> set:
+    return _join_names(wt, "diff", "--name-only", "-z", "--no-renames", a, b)
+
+
+def _join_rev(wt, ref) -> str | None:
+    r = _git_run(wt, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}")
+    return r.stdout.decode().strip() if r.returncode == 0 else None
+
+
+def _join_out(outcome, why, files=(), prisma=False) -> dict:
+    return {"outcome": outcome, "why": why, "files": sorted(files), "prisma": prisma}
+
+
+def cmd_join_branch(root, job_id) -> dict:
+    """Join GitHub's copy of the job branch into the worktree after a refused push (job 3401; lanes/merge.md
+    **Refused push**). Fetches origin's DEFAULT (project.md `Base branch:`, else default_head) and scrum/<id>, then
+    `git merge --no-edit --ff`; never pushes, resets or rebases. Returns {"outcome", "why", "files", "prisma"}:
+    none: nothing joined, board and worktree untouched (the remote holds nothing HEAD lacks, the fetch failed, the
+      worktree has uncommitted files, or the merge failed with no unmerged path);
+    joined: every remote commit outside HEAD and origin/DEFAULT is a two-parent merge with a parent on origin/DEFAULT
+      and git's own clean merge tree, and no reviewed file (origin/DEFAULT...HEAD) changed;
+    review: a clean join that changes a reviewed file (`files`) or brings any other commit: stage=check;
+    conflict: the merge is left in progress (`files`: unmerged paths): stage=build. A re-run while it is unresolved
+      says conflict again and starts no merge.
+    review and conflict write stage and limit (at least round + 1) before the merge. `prisma`: a path under a prisma/
+    folder differs between HEAD before and after (for conflict, HEAD and the fetched branch)."""
+    live(read_board(root), check_id(job_id))
+    wt = Path(worktree_job(root, job_id)["worktree"])
+    remote = f"origin/scrum/{job_id}"
+    try:
+        merge_head = _join_rev(wt, "MERGE_HEAD")
+        if merge_head:
+            unmerged = _join_names(wt, "diff", "--name-only", "-z", "--diff-filter=U")
+            if unmerged:
+                return _join_out("conflict", "the join's merge is still unresolved: resolve it and commit", unmerged,
+                                 _join_prisma(wt, "HEAD", merge_head))
+            return _join_out("none", "a merge is in progress with no unmerged path: commit it first")
+        if _git(wt, "status", "--porcelain", "--untracked-files=no").strip():
+            return _join_out("none", "the worktree has uncommitted files")
+        default = base_branch(root)
+        if not default:
+            try:
+                ref = default_head(wt)[0]
+            except ValueError:
+                ref = ""
+            default = ref.removeprefix("origin/") if ref.startswith("origin/") else None
+        if not default or default.startswith("-"):
+            return _join_out("none", "no default branch at origin")
+        _git(wt, "fetch", "-q", "origin", f"+refs/heads/{default}:refs/remotes/origin/{default}",
+             f"+refs/heads/scrum/{job_id}:refs/remotes/{remote}")  # a failure is none, below
+        head, theirs, base = (_git(wt, "rev-parse", "--verify", f"{r}^{{commit}}").decode().strip()
+                              for r in ("HEAD", remote, f"origin/{default}"))
+        if _is_ancestor(wt, theirs, head):
+            return _join_out("none", f"{remote} holds nothing HEAD lacks: the push was refused for another reason")
+        foreign = [c for c in _git(wt, "rev-list", theirs, "--not", head, base).decode().split()
+                   if not _base_merge(wt, c, base)]
+        reviewed = _join_names(wt, "diff", "--name-only", "-z", "--no-renames", f"{base}...{head}")
+        tree = _merged_tree(wt, head, theirs)
+    except (ValueError, OSError, subprocess.SubprocessError) as e:
+        return _join_out("none", f"git failed before the join: {e}")
+    predicted = "conflict" if tree is None else "review" if foreign or reviewed & _join_diff(wt, head, tree) \
+        else "joined"
+    saved = _join_board(root, job_id, JOIN_STAGES[predicted]) if predicted in JOIN_STAGES else None
+    try:
+        _git(wt, "merge", "--no-edit", "--ff", "-q", remote)
+        failed = None
+    except (ValueError, subprocess.SubprocessError) as e:
+        failed = e
+    if failed:
+        unmerged = _join_names(wt, "diff", "--name-only", "-z", "--diff-filter=U")
+        if unmerged:
+            return _join_out("conflict", f"joining {remote} conflicts: the builder resolves it", unmerged,
+                             _join_prisma(wt, head, theirs))
+        if saved is not None:
+            _join_board(root, job_id, JOIN_STAGES[predicted], restore=saved)
+        return _join_out("none", f"git merge failed: {failed}")
+    changed = reviewed & _join_diff(wt, head, "HEAD")  # the same merge merge-tree predicted, so predicted holds
+    if foreign:
+        why = f"{remote} brings {len(foreign)} commit(s) that are not a clean merge of origin/{default}: " \
+              + ", ".join(c[:10] for c in foreign[:5])
+    elif changed:
+        why = f"the merge of origin/{default} on {remote} changes reviewed files"
+    else:
+        why = f"joined {remote}: only clean merges of origin/{default}, no reviewed file changed"
+    return _join_out(predicted, why, changed, _join_prisma(wt, head, "HEAD"))
+
+
+def _join_prisma(wt, a, b) -> bool:
+    return any(PRISMA_PATH_RE.search(p) for p in _join_diff(wt, a, b))
+
+
+def _base_merge(wt, c, base) -> bool:
+    """True when commit c is a two-parent merge with a parent on base whose tree is git's own merge of its parents."""
+    parents = _git(wt, "rev-list", "--parents", "-n", "1", c).decode().split()[1:]
+    return len(parents) == 2 and any(_is_ancestor(wt, p, base) for p in parents) \
+        and _merged_tree(wt, *parents) == _git(wt, "rev-parse", f"{c}^{{tree}}").decode().strip()
+
+
 def cmd_wait_until(root, job_id, when) -> dict:
     """Park a job at stage waiting until an outside limit resets at `when` (UTC ISO time): wake_at is its epoch and
     `wake` is "approve <job_id>", so the worktree stays and wake_waiting retries it once that time passes."""
@@ -17576,6 +17743,7 @@ def main(argv=None):
     wo.add_argument("blocker", nargs="+")
     wo.add_argument("--then")
     sub.add_parser("dev-orphans").add_argument("id")
+    sub.add_parser("join-branch").add_argument("id")
     mo = sub.add_parser("migration-order")
     mo.add_argument("id")
     mo.add_argument("--fix", action="store_true")
@@ -17815,6 +17983,8 @@ def main(argv=None):
         print(json.dumps(cmd_wait_until(a.dir, a.id, a.when)))
     elif a.cmd == "wait-on":
         print(json.dumps(cmd_wait_on(a.dir, a.id, a.blocker if len(a.blocker) > 1 else a.blocker[0], a.then)))
+    elif a.cmd == "join-branch":
+        print(json.dumps(cmd_join_branch(a.dir, a.id)))
     elif a.cmd == "migration-order":
         out = cmd_migration_order(a.dir, a.id, a.fix)
         print(json.dumps(out))
