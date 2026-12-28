@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Sonos (S1) control for the phone connector (mcp_bridge.py), through SoCo over the local network.
 
-rooms() lists every room with its play state, volume and group coordinator; play(room, kind, name, shuffle) plays a
-Sonos favorite, Sonos playlist or radio station on the room's group coordinator (a missed name points to spotify_play);
-shuffle(room, on) turns shuffle on or off there, keeping repeat; transport(room, action) pauses, resumes or
-skips on the coordinator; set_volume(room, level) sets the room's own volume. SoCo is imported only inside functions,
+rooms() lists every room with its play state, volume, group coordinator, mute and whether its group is really playing;
+play(room, kind, name, shuffle) plays a Sonos favorite, Sonos playlist, radio station (a missed name points to
+spotify_play) or Spotify playlist link on the room's group coordinator; shuffle(room, on) turns shuffle on or off there,
+keeping repeat; transport(room, action) pauses, resumes or skips on the coordinator; set_volume(room, level) sets the
+room's own volume. Play and resume unmute the group and succeed only when sound is really coming out; resume falls back
+to the speaker's queue, then the last link that played. SoCo is imported only inside functions,
 so the bridge starts, and every other tool works, when SoCo is missing. Errors are mcp_bridge.ToolError.
 """
 import contextlib
