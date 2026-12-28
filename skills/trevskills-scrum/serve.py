@@ -7765,7 +7765,7 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
     the last sweep's (job 1132: 129 sweeps in 5 h while swap, CPU and memory gates flickered, nothing new to claim).
     At this Mac's heavy cap (board.heavy_cap_reason, job 1314) a project whose claimable lines are all heavy
     (board.heavy_job) starts no sweep once the spec-ahead room is full too (board.heavy_claim_reason, job 3368: while
-    fewer than board.heavy_limit() heavy jobs wait ahead of the build, the sweep starts and their specs run ahead):
+    fewer than board.heavy_limit() heavy jobs stand ahead of the build, the sweep starts and their specs run ahead):
     noted heavy_cap, the shop takes them.
     A project missing from busy (its sweep failed this tick) is never a target.
     When the tick runs past SLOW_STEP_S (early returns too), its slowest timed call (claimable, machine_ok,

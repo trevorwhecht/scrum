@@ -1246,7 +1246,7 @@ def cmd_next(root, index=None, shop=None):
     and still claims. `shop` (serve.py's shop_tick, a claim for the shop Mac) is a predicate the automatic pick must
     also pass; neither cool-down nor finish_first refuses it (the shop runs on its own CPU and e2e.lock), and the job is started_by shop.
     Without `shop` and index, while heavy_claim_reason(root) holds, a heavy line (heavy_job) is skipped for the shop Mac (job 1314):
-    at the heavy cap a heavy line still claims while fewer than heavy_limit() heavy jobs wait ahead of the build (job 3368)."""
+    at the heavy cap a heavy line still claims while fewer than heavy_limit() heavy jobs stand ahead of the build (job 3368)."""
     if index is None and shop is None and cooling_down():
         raise SystemExit(COOLING_CLAIM)
     hold = index is None and shop is None and finish_first(root)
@@ -12067,7 +12067,7 @@ def heavy_ahead_count(root) -> int:
 
 def heavy_claim_reason(root, job: dict | None = None, claimed: int = 0) -> str | None:
     """None, or why this Mac claims no more heavy work now (job 3368): heavy_cap_reason(root, job), unless fewer than
-    heavy_limit() heavy jobs wait ahead of the build (heavy_ahead_count(root) plus `claimed`, the heavy claims the caller
+    heavy_limit() heavy jobs stand ahead of the build (heavy_ahead_count(root) plus `claimed`, the heavy claims the caller
     already made in this call and has not written yet), so a heavy spec starts ahead of the cap."""
     why = heavy_cap_reason(root, job)
     if why is None or heavy_ahead_count(root) + claimed < heavy_limit():
