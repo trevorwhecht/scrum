@@ -1880,7 +1880,7 @@ def trash_reply(code, out, err):
         body.append((err.strip() or out.strip())[-600:])
     total = re.match(r"(\d+) item\(s\) removed, ([\d.]+ GB)", result or "")
     if removed or (total and total[1] != "0"):
-        body += [f"Removed in this run: {total[1]} item(s), {total[2]}" if total else "Removed before it stopped:",
+        body += [f"Removed in this run: {total[1]} item(s), {total[2]}" if total else "Removed in this run before it stopped:",
                  *capped(removed)]
     return ToolError("\n".join([f"Not done: {why}", *body]))
 
@@ -1888,8 +1888,11 @@ def trash_reply(code, out, err):
 def t_empty_trash(_a):
     """The mac cleanup script's own `empty-trash --apply`; this connector removes nothing itself."""
     # MAC_CLEANUP_VOLUMES stands in for /Volumes in the script: /dev/null lists no drive, so their Trash is left alone.
-    done = subprocess.run([str(TRASH_SCRIPT), "empty-trash", "--apply"], stdin=subprocess.DEVNULL, capture_output=True,
-                          env={**os.environ, "MAC_CLEANUP_VOLUMES": os.devnull})
+    try:
+        done = subprocess.run([str(TRASH_SCRIPT), "empty-trash", "--apply"], stdin=subprocess.DEVNULL, capture_output=True,
+                              env={**os.environ, "MAC_CLEANUP_VOLUMES": os.devnull})
+    except OSError as e:
+        raise ToolError(f"Not done: nothing was removed. Could not run {TRASH_SCRIPT} ({e.strerror}).")
     reply = trash_reply(done.returncode, done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace"))
     if isinstance(reply, ToolError):
         raise reply

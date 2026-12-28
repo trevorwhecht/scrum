@@ -4652,6 +4652,15 @@ class EmptyTrashTest(unittest.TestCase):
                 for part in parts:
                     self.assertIn(part, text)
 
+    def test_empty_trash_script_missing(self):
+        self.script.write_text("#!/bin/sh\n")  # there, but not executable
+        for name, path in (("not executable", self.script), ("missing", self.folder / "nowhere.sh")):
+            with self.subTest(name), unittest.mock.patch.object(mcp_bridge, "TRASH_SCRIPT", path):
+                error, text = self.empty()
+                self.assertTrue(error, text)
+                self.assertTrue(text.startswith("Not done: nothing was removed."), text)
+                self.assertIn(str(path), text)
+
     def test_empty_trash_reports_removed_and_gb(self):
         self.fake("print('   note: /t/.Trash is a symlink; skipped')\n" + self.DONE)
         error, text = self.empty()
