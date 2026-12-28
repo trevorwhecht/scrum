@@ -238,7 +238,7 @@ class MessageJobLaneTest(unittest.TestCase):
                        "Single-quote every value in these commands", r"write each `'` inside a value as `'\''`",
                        "never shortened", "'Send to <person> by <channel>: <the whole draft>'",
                        "--title BUILDER_BLOCKED --recommend a '<why>'",
-                       "When `approval-check` does not approve a send that is not a vendor email reply, the session stops at once", "the recipient, the channel and the draft's FULL text",
+                       "A vendor email reply (**Send approval.**) never covers Mike Flores or anything that buys, orders or commits money: those need his yes. When `approval-check` does not approve a send that is not a vendor email reply, the session stops at once", "the recipient, the channel and the draft's FULL text",
                        "never only that it is in stop.md", '--a "Send these words=resume $ID"',
                        '--b "Remove this job=abort $ID --cascade"', "sends exactly the draft the question showed, once",
                        "a draft report.md already lists as `SENT ` is not sent again",
