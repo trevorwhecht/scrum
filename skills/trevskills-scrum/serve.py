@@ -2655,16 +2655,19 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     elif verb == "rework":
         started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""))
     elif verb == "resume":
-        prompt = f"/trevskills-scrum resume {job_id} {json.dumps(said)}"
+        prompt = f"/trevskills-scrum resume {job_id}" + (f" {json.dumps(said)}" if said else "")
         started = resume_job(project, root, job, jobs, manual=True, note=said)
     else:
         note = f'Trevor picked "{picked.get("label")}": run {arg}, then continue' + (f" {said}" if said else "")
         prompt = f"/trevskills-scrum resume {job_id} {json.dumps(note)}"
         started = spawn(project, root, job_id, "resume", prompt, manual=True)
-    if verb in ("resume", "shell") and started is None and said:  # spawn's gate queued it: replace an older queued prompt
+    if verb in ("resume", "shell") and started is None:  # spawn's gate queued it: it kept an older launch and words
         with board.locked_board(root) as b:
             if (live := board.find(b, job_id)).get("queued_launch"):
-                live["queued_launch"]["prompt"] = prompt
+                live["queued_launch"] = {"action": "resume", "prompt": prompt, "stage": live["stage"]}
+                live.pop("answer_note", None)
+                if said:
+                    live["answer_note"] = said
     return 202, {"id": job_id, "action": "answer", "command": verb, **queued(started)}
 
 

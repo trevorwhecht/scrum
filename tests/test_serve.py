@@ -3015,6 +3015,46 @@ class ServeTest(unittest.TestCase):
                     self.assertEqual([c.args[4] for c in spawn.call_args_list],
                                      [f"/trevskills-scrum resume {job_id}{said}"])
 
+    def gated_pick(self, job_id, body):
+        """POST an answer through the real spawn with no RAM room, so spawn's gate queues the launch itself."""
+        s, b = self.serve, self.serve.board
+        self.calm_machine()
+        with mock.patch.object(b, "resume_gate", return_value=None), \
+                mock.patch.object(b, "cooling_down", return_value=False), \
+                mock.patch.object(b, "ram_room", return_value=0), \
+                mock.patch.object(b, "ram_room_reason", return_value="ram_room"), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(b, "spawn") as launch:
+            code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a", **body})
+        self.assertEqual((code, out.get("queued")), (202, True), out)
+        launch.assert_not_called()
+
+    def test_answer_later_pick_replaces_a_gate_queued_launch(self):
+        """Job 3380: a pick spawn's gate queues again replaces the earlier pick's prompt and words, blank or not."""
+        shell = 'Trevor picked "Answer": run ls, then continue'
+        cases = (("resume {id}", "", ""), ("resume {id}", "B", f" {json.dumps(self.SAID + 'B')}"),
+                 ("shell: ls", "", f" {json.dumps(shell)}"),
+                 ("shell: ls", "B", f" {json.dumps(shell + ' ' + self.SAID + 'B')}"))
+        for command, note, tail in cases:
+            with self.subTest(command=command, note=note):
+                job_id = self.picked_job(command)
+                self.gated_pick(job_id, {"note": "A"})
+                self.gated_pick(job_id, {"note": note})
+                job = self.stage_of(job_id)
+                self.assertEqual(job["queued_launch"]["prompt"], f"/trevskills-scrum resume {job_id}{tail}")
+                self.assertEqual(job.get("answer_note"), self.SAID + note if note else None)
+
+    def test_answer_pick_replaces_a_queued_launch_of_another_action(self):
+        for action in ("approve", "rework"):
+            with self.subTest(action):
+                job_id = self.picked_job("resume {id}")
+                old = {"action": action, "prompt": f"/trevskills-scrum {action} {job_id}", "stage": "needs-human"}
+                self.edit_job(job_id, play_queued="2020-01-01T00:00:00+00:00", queued_launch=old)
+                self.gated_pick(job_id, {})
+                self.assertEqual(self.stage_of(job_id)["queued_launch"],
+                                 {"action": "resume", "prompt": f"/trevskills-scrum resume {job_id}",
+                                  "stage": "needs-human"})
+
     def test_answer_note_dropped_once_launch_starts_or_is_unqueued(self):
         s, b = self.serve, self.serve.board
         for how in ("starts", "unqueued"):
