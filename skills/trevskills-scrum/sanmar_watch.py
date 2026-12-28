@@ -17,6 +17,9 @@ GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 THREADS_API = GMAIL_API.replace("/messages", "/threads/")
 NOTHING_AFTER = 600  # seconds after its job was made before he is told that nothing has gone out
+CHAT_OPEN = 600  # a connector call this recent means a voice chat is open
+CHAT_WAIT = 300  # seconds an open chat has to carry a notice before it is texted
+TEXT_STALE = 300  # a "texting" mark older than this was left by a process that died
 
 
 def reply_fetch(url, data=None, token=None) -> dict:
@@ -248,8 +251,6 @@ def alert_handle() -> str:
 
 
 def imessage(text: str, to: str) -> bool:
-    if "unittest" in sys.modules:  # a test never sends a real text
-        return False
     script = [x for line in mcp_bridge.SEND_SCRIPT for x in ("-e", line)]
     try:
         return subprocess.run(["osascript", *script, "--", text, to], capture_output=True, timeout=60).returncode == 0
@@ -257,23 +258,80 @@ def imessage(text: str, to: str) -> bool:
         return False
 
 
+def chat_open(now: float) -> bool:
+    """True when mcp-actions.log shows a connector call in the last CHAT_OPEN seconds."""
+    try:
+        with open(mcp_bridge.actions_log_path(), "rb") as fh:
+            fh.seek(max(0, fh.seek(0, 2) - 65536))
+            lines = fh.read().decode(errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines):
+        try:
+            if json.loads(line)["t"] >= now - CHAT_OPEN:
+                return True
+        except (ValueError, KeyError, TypeError):
+            continue
+    return False
+
+
+def parts(text: str) -> list:
+    """text as texts of at most mcp_bridge.TEXT_MAX characters, never cut: the bodies join back to text."""
+    if len(text) <= mcp_bridge.TEXT_MAX:
+        return [text]
+    size = mcp_bridge.TEXT_MAX - 40  # room for the part line
+    chunks, rest = [], text
+    while len(rest) > size:
+        cut = max(rest.rfind("\n", size // 2, size), rest.rfind(" ", size // 2, size)) + 1 or size
+        chunks.append(rest[:cut])
+        rest = rest[cut:]
+    chunks.append(rest)
+    return [f"\U0001F916 SanMar reply, part {i} of {len(chunks)}\n{c}" for i, c in enumerate(chunks, 1)]
+
+
+def waiting(notice: dict, now: float) -> bool:
+    return not notice["delivered"] or (notice["delivered"] == "texting" and now - notice.get("texting_at", 0) > TEXT_STALE)
+
+
 def deliver(now: float, send_text, kinds=("sent", "nothing", "reminder")) -> None:
-    """Text each notice of `kinds` still waiting. One that no longer holds is dropped."""
+    """Text each notice of `kinds` still waiting, once no open chat can carry it. One that no longer holds is dropped;
+    a failed part goes again on the next pass."""
     to = alert_handle()
     if not to:
         return
+    chatting = chat_open(now)
     with locked_state() as state:
-        state["notices"] = [n for n in state["notices"] if n["delivered"] or not stale(state, n)]
-        due = [dict(n) for n in state["notices"] if not n["delivered"] and n["kind"] in kinds]
-        for notice in state["notices"]:
-            if not notice["delivered"] and notice["kind"] in kinds:
-                notice["delivered"] = "texting"
+        state["notices"] = [n for n in state["notices"] if not (waiting(n, now) and stale(state, n))]
+        due = [n for n in state["notices"] if n["kind"] in kinds and waiting(n, now)
+               and (not chatting or n.get("done", 0) or now - n["created"] >= CHAT_WAIT)]
+        for notice in due:
+            notice.update(delivered="texting", texting_at=now)
+        due = [dict(n) for n in due]
     for notice in due:
-        ok = send_text(notice["text"], to)
+        done = notice.get("done", 0)
+        for part in parts(notice["text"])[done:]:
+            if not send_text(part, to):
+                break
+            done += 1
         with locked_state() as state:
             for n in state["notices"]:
                 if (n["msg"], n["kind"]) == (notice["msg"], notice["kind"]):
-                    n["delivered"] = "text" if ok else None
+                    n.update(done=done, delivered="text" if done == len(parts(n["text"])) else None)
+
+
+def notice(now=None) -> str:
+    """The notices a connector reply carries, "" when none waits; each is carried once and then never texted."""
+    now = time.time() if now is None else now
+    if not any(waiting(n, now) for n in read_state()["notices"]):
+        return ""
+    repo = watched_repo()
+    with locked_state() as state:
+        if repo:
+            note_sends(state, repo / "scrum", now)
+        due = [n for n in state["notices"] if waiting(n, now) and not n.get("done") and not stale(state, n)]
+        for n in due:
+            n["delivered"] = "chat"
+    return "\n".join(f"SanMar notice for Trevor, say it first.\n{n['text']}" for n in due)
 
 
 def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bool:
@@ -283,7 +341,7 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
         return False
     fetch = fetch or reply_fetch
     now = time.time() if now is None else now
-    send_text = send_text or imessage
+    send_text = send_text or (imessage if "unittest" not in sys.modules else lambda text, to: False)  # no real text from a test
     with locked_state() as state:
         note_sends(state, root, now)
         open_threads = [e["thread"] for e in state["messages"].values()

@@ -3753,6 +3753,26 @@ class BridgeTest(unittest.TestCase):
         self.draft_board([task_job(1, stage="done")], {"101-job/draft-1.md": DRAFT})
         self.assertEqual(self.call("scrum_drafts")["content"], [{"type": "text", "text": "No draft is waiting."}])
 
+    def test_reply_carries_sanmar_notice(self):
+        """Job 3245: a waiting SanMar notice rides the next successful reply once, as its own block."""
+        state = Path(os.environ["HOME"]) / "sanmar"
+        state.mkdir()
+        (state / "sanmar-watch.json").write_text(json.dumps({"messages": {}, "notices": [
+            {"msg": "m1", "kind": "sent", "text": "\U0001F916 I replied: all good.", "created": time.time(),
+             "delivered": None}]}))
+        before = [t["name"] for t in self.post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[1]["result"]["tools"]]
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(state / "projects.json")}):
+            bad = self.call("scrum_job", {"project": "nope", "job": "1"})
+            self.assertTrue(bad["isError"])
+            first = self.call("scrum_status", {})
+            second = self.call("scrum_status", {})
+            after = [t["name"] for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]]
+        self.assertEqual(first["content"][-1]["text"],
+                         "SanMar notice for Trevor, say it first.\n\U0001F916 I replied: all good.")
+        self.assertGreaterEqual(len(first["content"]), 2)
+        self.assertEqual(len(second["content"]), len(first["content"]) - 1)
+        self.assertEqual(before, after)
+
     def test_reply_carries_draft_notice_only_while_waiting(self):
         plain = self.call("scrum_projects")["content"]
         self.assertEqual(len(plain), 1)

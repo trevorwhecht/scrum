@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -304,6 +305,107 @@ class Watch(unittest.TestCase):
         self.threads["a1"].append(mine("a12", at=NOW + 100))
         self.tick(now=NOW + 600)
         self.assertEqual(self.texts, [])
+
+
+    def chat_call(self, at):
+        with open(self.tmp / "state" / "mcp-actions.log", "a") as fh:
+            fh.write(json.dumps({"t": at, "tool": "scrum_status"}) + "\n")
+
+    def told_job(self, words="Thanks, it works now.", at=NOW + 30):
+        self.handle()
+        job = self.started_job()
+        self.draft(job, text=words, sent=at)
+        self.threads["a1"].append(mine("a12", at=at))
+        return job
+
+    def test_chat_first_then_text(self):
+        self.told_job()
+        self.chat_call(NOW + 20)
+        self.tick(now=NOW + 40)
+        self.assertEqual(self.texts, [])
+        carried = sanmar_watch.notice(now=NOW + 50)
+        self.assertTrue(carried.startswith("SanMar notice for Trevor, say it first."), carried)
+        self.assertIn("What went out:\nThanks, it works now.", carried)
+        self.assertEqual(sanmar_watch.notice(now=NOW + 60), "")
+        self.chat_call(NOW + 600)
+        self.tick(now=NOW + 700)
+        self.assertEqual(self.texts, [])
+
+    def test_chat_that_never_carries_it_gets_a_text_after_five_minutes(self):
+        self.told_job()
+        self.chat_call(NOW + 20)
+        self.tick(now=NOW + 40)
+        self.chat_call(NOW + 300)
+        self.tick(now=NOW + 339)
+        self.assertEqual(self.texts, [])
+        self.tick(now=NOW + 340)
+        self.assertEqual(len(self.texts), 1)
+        self.assertEqual(sanmar_watch.notice(now=NOW + 350), "")
+
+    def test_old_chat_call_does_not_hold_the_text(self):
+        self.told_job(at=NOW + 700)
+        self.chat_call(NOW + 99)
+        self.tick(now=NOW + 700)
+        self.assertEqual(len(self.texts), 1)
+
+    def test_chat_drops_a_nothing_notice_once_sent(self):
+        self.handle()
+        job = self.started_job()
+        self.chat_call(NOW + 600)
+        self.tick(now=NOW + 600)
+        self.draft(job, sent=NOW + 610)
+        carried = sanmar_watch.notice(now=NOW + 620)
+        self.assertNotIn("nothing has gone out", carried)
+        self.assertIn("What went out:\nThanks, it works now.", carried)
+
+    def test_failed_text_retried(self):
+        self.told_job()
+        self.tick(now=NOW + 40, send_ok=False)
+        self.tick(now=NOW + 100)
+        self.tick(now=NOW + 160)
+        self.assertEqual(len(self.texts), 2)
+        self.assertEqual(self.texts[0], self.texts[1])
+
+    def test_long_text_split(self):
+        words = "".join(f"line {i}: caf\u00e9 \u2713\n\n" for i in range(300)) + "x" * 2000
+        self.told_job(words=words)
+        results = iter([True, False])
+        sends = []
+
+        def send(text, to):
+            sends.append(text)
+            return next(results, True)
+
+        for now in (NOW + 40, NOW + 100, NOW + 160):
+            sanmar_watch.tick(self.repo, self.root, now=now, fetch=self.fetch, send_text=send,
+                              start_job=self.started.append)
+        self.assertGreater(len(sends), 3)
+        self.assertEqual(sends[1], sends[2])  # the failed part goes again, the one before it does not
+        parts = sends[:1] + sends[2:]
+        total = len(parts)
+        body = ""
+        for i, part in enumerate(parts, 1):
+            head = f"\U0001F916 SanMar reply, part {i} of {total}\n"
+            self.assertTrue(part.startswith(head), part[:40])
+            self.assertLessEqual(len(part), 1500)
+            self.assertIsNone(re.match(r"\w+:", part))
+            body += part[len(head):]
+        self.assertEqual(body, "\U0001F916 I replied to SanMar's integration team (\"Re: API access\"). "
+                               "What went out:\n" + words)
+
+    def test_text_goes_as_argv(self):
+        ran = []
+
+        def run(argv, **kwargs):
+            ran.append(argv)
+            return mock.Mock(returncode=0 if len(ran) == 1 else 1)
+
+        with mock.patch.object(sanmar_watch.subprocess, "run", run):
+            self.assertTrue(sanmar_watch.imessage('say "hi"\nnow', "+15550001111"))
+            self.assertFalse(sanmar_watch.imessage("x", "+15550001111"))
+        self.assertEqual(ran[0][0], "osascript")
+        self.assertEqual(ran[0][-3:], ["--", 'say "hi"\nnow', "+15550001111"])
+        self.assertIn(sanmar_watch.mcp_bridge.SEND_SCRIPT[0], ran[0])
 
 
 if __name__ == "__main__":
