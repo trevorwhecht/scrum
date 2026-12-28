@@ -612,6 +612,18 @@ class SlowWindowTickTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no processes log", out)
 
+    def test_unset_since_reads_the_last_48_hours(self):
+        del os.environ["LIVE_CHECK_SINCE"]  # setUp's patch.dict restores it
+        now = self.SINCE + 3 * self.DAY + 0.5
+        self.write({"t": now - 2 * self.DAY + 60, "step": "window_tick", "secs": 301},
+                   {"t": now - 60, "step": "window_tick", "secs": 302},
+                   {"t": now - 2 * self.DAY - 60, "step": "window_tick", "secs": 303})
+        code, out = self.main(now)
+        self.assertEqual(code, 1, out)
+        self.assertIn("'secs': 301", out)
+        self.assertIn("'secs': 302", out)
+        self.assertNotIn("'secs': 303", out)
+
 
 
 if __name__ == "__main__":
