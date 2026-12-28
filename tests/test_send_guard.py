@@ -31,6 +31,11 @@ class SendGuardTest(unittest.TestCase):
         self.assertEqual((hook["hookEventName"], hook["permissionDecision"]), ("PreToolUse", "deny"))
         return hook["permissionDecisionReason"]
 
+    def test_reason_names_vendor_reply(self):
+        """Job 3394: the deny message says a reply to a vendor's email needs no yes; the deny itself stays."""
+        reason = self.run_guard(f"{IMSG} +16195550199 hi")
+        self.assertTrue(reason.endswith("only after Trevor said yes to those exact words (a reply to a vendor's email needs no yes)."))
+
     def test_denies_sends_to_others(self):
         for command in (
             f"{IMSG} +16195550199 hi", f"{IMSG} --file +16195550199 /tmp/a.pdf", f"{IMSG} --link bob@x.com https://a.b",
