@@ -159,6 +159,7 @@ header{flex-wrap:wrap}header .btn,#filter,#laneFilter{min-height:44px}  /* every
 .stop p a{color:inherit;text-decoration:underline;overflow-wrap:anywhere}
 .stop .acts .badge{margin:0 0 0 2px;vertical-align:middle}.stop .acts .note{margin:-4px 0 0}
 .stop .sendback{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.stop .draftbox{display:grid;gap:8px;margin-top:8px}.stop .draftbox textarea{width:100%;box-sizing:border-box;min-height:96px;font-size:16px;overflow-wrap:anywhere}.stop .draftbox .note{margin:0}.stop .draftbox .btn{min-height:44px}
 details.more summary{display:flex;align-items:center;min-height:44px;min-width:44px;width:max-content;cursor:pointer;color:var(--muted);font-size:13px}
 details.more form{margin-top:4px}
 #actions:empty{display:none}
@@ -1641,11 +1642,15 @@ const answerState = {}, actionError = {}, merging = {}, viewing = {};  // viewin
 // feedbackDraft: the Send back to builder text per job key, kept across re-renders while the job waits. attaching: note image
 // uploads in flight per job key. sending: job keys whose Send back to builder or Discuss first POST is in flight.
 const feedbackDraft = {}, attaching = {}, sending = {};
+// draftState: a send-approval card's (job 3251) typed words and redraft note per job key, kept across re-renders and a refused POST;
+// `id` is the draft they belong to, so a newer draft starts from its own words. `pending` is "send" or "back" while that POST is in flight.
+const draftState = {};
 const NOTE_HINT = 'data-agent-hint="Drop or paste images here: each uploads to scrum/attachments/ and adds a [screenshot: path] token to the text."';
 // A job that left needs-human got its answer some way (this form, a Discuss session, a chat): its draft must not come back next round.
 const pruneDrafts = list => {
   const waits = new Set(list.filter(j => j.stage === "needs-human").map(j => j.key));
   for (const key of Object.keys(feedbackDraft)) if (!waits.has(key)) delete feedbackDraft[key];
+  for (const key of Object.keys(draftState)) if (!waits.has(key)) delete draftState[key];
 };
 const setActionError = (key, stage, msg) => {
   actionError[key] = {msg, stage};
@@ -1689,6 +1694,32 @@ function linkify(text) {
     return `<a href="${url}" target="_blank" rel="noopener">${url}</a>${t}`;
   });
 }
+// A send-approval card (job 3251, serve.py draft_card): who gets the message and how, the order link, then the whole words
+// in an editable box with Send, and an empty note box with Send back. The question, "Send these words" and its recommend
+// line are left out; the other options (Remove this job) stay.
+function draftState_(job) {
+  const st = draftState[job.key];
+  return st && st.id === job.draftCard.draft_id ? st : (draftState[job.key] = {id: job.draftCard.draft_id});
+}
+function draftBox(job) {
+  const c = job.draftCard, st = draftState_(job), run = runs[job.key], off = st.pending || (run?.alive && run.action !== "discuss"), dis = off ? " disabled" : "";
+  const facts = [["Subject", c.subject], ["Cc", (c.cc || []).join(", ")], ["Attachments", (c.attach || []).join(", ")]]
+    .filter(([, v]) => v).map(([k, v]) => `<p class="note">${k}: ${esc(v)}</p>`).join("");
+  const order = c.orderUrl ? `<p><a href="${esc(c.orderUrl)}" target="_blank" rel="noopener">${esc(c.orderUrl)}</a></p>` : "";
+  const others = stopOptions(job).filter(o => !/^resume\b/.test(o.command || "")).map(o => {
+    const armed = answerState[job.key]?.armed === o.key;
+    return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${dis}>${armed ? "Confirm: " : ""}${esc(o.label)}</button>`;
+  }).join("");
+  return `<div class="stop" role="status"
+    data-agent-hint="A Message Helper draft waits for Trevor's yes. The words box holds the whole draft: Send approves exactly what it holds (an edit is saved as a new draft first); Send back asks for a redraft from the note.">
+    <b>${esc(stopTitleText(job) || "Waiting on you")}</b>
+    <p>${esc(c.person)} by ${esc(c.channel)}${c.to ? ` (${esc(c.to)})` : ""}</p>${order}${facts}
+    <div class="draftbox"><textarea name="draft" data-draft-field="text" aria-label="Words to send" spellcheck="true"${dis}>${esc(st.text ?? c.text)}</textarea>
+    <button class="btn primary tall" type="button" data-draft="send"${dis}>${st.pending === "send" ? "Sending…" : "Send"}</button>
+    <textarea name="redraft" data-draft-field="note" maxlength="2000" placeholder="Not right? Say what should change" aria-label="Note for the redraft"${dis}>${esc(st.note || "")}</textarea>
+    <button class="btn tall" type="button" data-draft="back"${dis}>${st.pending === "back" ? "Sending…" : "Send back"}</button></div>
+    ${others ? `<div class="acts">${others}</div>` : ""}</div>`;
+}
 function stopBox(job) {
   if (paused(job)) return `<div class="stop" role="status"
     data-agent-hint="This job's interactive session is paused on a permission prompt, a question or a reply. The first line is what it is waiting for.">
@@ -1697,6 +1728,7 @@ function stopBox(job) {
   if (isStuck(job)) return `<div class="stop" role="status"
     data-agent-hint="Claude's stuck pass owns this stop (job 2761): no answer is needed from Trevor.">
     <b>${esc(COL_LABELS.stuck)}</b><p>${linkify(job.question || stopIssue(job.reason))}</p></div>`;
+  if (job.draftCard) return draftBox(job);
   const st = answerState[job.key] || {}, run = runs[job.key], off = st.pending || (run?.alive && run.action !== "discuss");
   const rec = job.recommend, dis = off ? " disabled" : "";
   // An EDIT_APPROVE edit job with a View line (serve.py `view`) opens its file in the right app: View sits first in the box, beside Approve.
@@ -1717,7 +1749,7 @@ function stopBox(job) {
     <button class="btn primary tall" type="button" data-send="${esc(st.noteOpen)}"${off || attaching[job.key] ? " disabled" : ""}>${st.pending ? "Sending…" : asks ? "Send answer" : "Send back"}</button></div>`;
   return `<div class="stop${approveStop(job) ? " approve" : ""}" role="status"
     data-agent-hint="This job stopped and needs Trevor. The first line is the agent's question in full, or what went wrong; then either the exact fix or the buttons for the ways forward, the recommended one first.">
-    <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${linkify(job.question || stopIssue(job.reason))}</p>${confirmPlaces(job)}${pageLink}${fix ? `<p>${linkify(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
+    <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${linkify(job.question || stopIssue(job.reason))}</p>${job.draftCardNote ? `<p class="note">${esc(job.draftCardNote)}</p>` : ""}${confirmPlaces(job)}${pageLink}${fix ? `<p>${linkify(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
 }
 
 function renderActions(job) {
@@ -1831,6 +1863,34 @@ async function answer(key, k, note) {
   } catch (err) { answerState[key] = keep; redrawAnswer(key, k); setActionError(key, job.stage, err.message); }
 }
 // answer() end
+// A send-approval card's Send (job 3251: POST send-draft with the box's whole text and the card's draft id) or Send back (the
+// existing rework action with the note). The typed text stays in draftState across the poll and a refused POST; the modal's
+// error line shows a refusal. One POST per card at a time.
+async function draftSend(key, kind) {
+  const job = jobs.find(j => j.key === key);
+  if (!job?.draftCard) return;
+  const st = draftState_(job);
+  if (st.pending) return;
+  const area = $("actions").querySelector?.(`.stop textarea[data-draft-field="${kind === "send" ? "text" : "note"}"]`);
+  const field = kind === "send" ? "text" : "note", value = area ? area.value : (st[field] ?? (kind === "send" ? job.draftCard.text : ""));
+  st[field] = value;
+  if (kind === "back" && !value.trim()) return setActionError(key, job.stage, "Type what should change first.");
+  st.pending = kind; redrawAnswer(key, "");
+  const url = `api/p/${enc(job.project)}/jobs/${enc(job.id)}/`;
+  try {
+    await (kind === "send" ? post(`${url}send-draft`, {draft_id: job.draftCard.draft_id, text: value, manual: true, cooldown_bypass: true})
+      : post(`${url}rework`, {feedback: value, manual: true, cooldown_bypass: true}));
+    delete draftState[key];
+    delete actionError[key];
+    await poll();
+    const back = jobs.find(j => j.key === key);
+    if ($("viewer").open && $("viewer").dataset.key === key && back) renderActions(back);
+  } catch (err) {
+    st.pending = "";
+    redrawAnswer(key, "");
+    setActionError(key, job.stage, err.message);
+  }
+}
 // The View click: one POST per click (disabled while it is pending); a refusal shows in the modal's error line.
 async function view(key) {
   const job = jobs.find(j => j.key === key);
@@ -1855,14 +1915,18 @@ $("actions").addEventListener("click", e => {
     $("actions").querySelector("[data-kids-more]")?.focus();
     return;
   }
-  const b = e.target.closest("button[data-answer], button[data-send], button[data-view]"), key = $("viewer").dataset.key;
-  if (b && "view" in b.dataset) view(key);
+  const b = e.target.closest("button[data-answer], button[data-send], button[data-view], button[data-draft]"), key = $("viewer").dataset.key;
+  if (b?.dataset.draft) draftSend(key, b.dataset.draft);
+  else if (b && "view" in b.dataset) view(key);
   else if (b?.dataset.answer) answer(key, b.dataset.answer);
   else if (b) answer(key, b.dataset.send, $("actions").querySelector('.stop textarea[name="note"]')?.value ?? "");
 });
 const STOP_NOTE = '.stop textarea[name="note"]', REWORK_NOTE = 'form[data-act="rework"] textarea[name="feedback"]';
-$("actions").addEventListener("input", e => {  // the note drafts live in answerState and feedbackDraft, so a re-render keeps them
-  const key = $("viewer").dataset.key, st = e.target.matches(STOP_NOTE) && answerState[key];
+$("actions").addEventListener("input", e => {  // the note drafts live in answerState, draftState and feedbackDraft, so a re-render keeps them
+  const key = $("viewer").dataset.key, field = e.target.matches?.(".stop textarea[data-draft-field]") && e.target.dataset.draftField,
+    job = field && jobs.find(j => j.key === key);
+  if (job?.draftCard) { draftState_(job)[field] = e.target.value; return; }
+  const st = e.target.matches(STOP_NOTE) && answerState[key];
   if (st) st.note = e.target.value;
   else if (e.target.matches(REWORK_NOTE)) feedbackDraft[key] = e.target.value;
 });
