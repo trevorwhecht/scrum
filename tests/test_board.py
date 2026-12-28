@@ -17270,6 +17270,16 @@ class ClaudeBatchTest(unittest.TestCase):
             m = board.cmd_process_health(self.root, "001")["metrics"]
         self.assertEqual((m["stops_per_job"]["value"], m["stops_per_job"]["jobs"]), (0, []))
 
+    def test_criterion_naming_a_home_script_is_quoted_without_claude_edits(self):
+        self.spec.write_text("# Edit a script\n## Acceptance criteria\n1. `src/a.py` returns 2 (verify: test_a)\n"
+                             "2. `~/.claude/scripts/a.sh` prints done (verify: run it)\n## Likely files\n"
+                             "- `src/a.py`\n- `~/.claude/scripts/a.sh`\n## Assumptions\n- none\n")
+        with mock.patch.object(board, "play"):
+            bid = self.batch()["batch"]
+        feature = self.feature(bid)
+        self.assertIn("Criteria that name them:\n2. `~/.claude/scripts/a.sh` prints done (verify: run it)\n", feature)
+        self.assertNotIn("returns 2", feature)
+
     def test_appends_to_open_batch(self):
         bid = self.batch()["batch"]
         other = board.cmd_new(self.root, "Another skill edit")
@@ -18876,6 +18886,16 @@ class ProcessHealthTest(unittest.TestCase):
         self.lines("questions.log", [ask("101-a") | {"date": "2020-01-01T00:00:00+00:00"},
                                      ask("101-a") | {"date": "2099-01-01T00:00:00+00:00"}])
         self.assertEqual(self.run_health("002")["metrics"]["stops_per_job"]["value"], 0)
+
+    def test_confirm_pick_lines_are_not_stops(self):
+        self.board(("101-a", "done", "fast", "", "merged"))
+        self.digest("001", "101-a")
+        self.lines("questions.log", [
+            {"job": "101-a", "pick": "yes", "stopTitle": "CONFIRM", "question": "Ship it?"},
+            {"job": "101-a", "kind": "ask", "question": "Digest?", "stopTitle": "DIGEST",
+             "options": [{"command": "resume 101-a"}, {"command": "abort 101-a"}]}])
+        m = self.run_health("001")["metrics"]["stops_per_job"]
+        self.assertEqual((m["value"], m["jobs"]), (0, []))
 
     def test_process_health_auto_stalls_own_line(self):
         self.board(("101-a", "done", "fast", "", "merged"), ("102-b", "done", "fast", "", "merged"))
@@ -23099,6 +23119,136 @@ class PhoneAuditTest(unittest.TestCase):
         (self.other / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
         board.write_phone(self.root, "002")
         self.assertTrue(self.phone().endswith("## Jobs\nNone\n"))
+
+
+class RefusedRunCheckTest(unittest.TestCase):
+    """Job 3298: a plugin-refused test or mutation run in build.md or a review files one manual check at done."""
+
+    PREFIX = "Refused test run in 101-alpha:"
+    B523 = ("STATUS: READY_WITH_CONCERNS\n## Summary\nBuilt.\n"
+            "Concern: the last focused run of `tests/core/test_message_helper.py` and `tests/handlers/test_instagram.py` "
+            "was refused by a permission plugin (see Rulings), so those two files were not re-run\n## Rulings\n"
+            "- Ruling: the `cc-plugin-privacy` plugin refused two Bash calls (an edit combined with a test run, then a "
+            "run of `test_message_helper.py` and `test_instagram.py`)\n")
+    DENIED = "Permission to use Bash denied by plugin cc-plugin-privacy: This call was refused: it holds the email address"
+    B524 = ("STATUS: READY_WITH_CONCERNS\n## Summary\nBuilt.\n## Acceptance criteria\n"
+            "1. Helper - verified by `uv run pytest tests/core/test_message_helper.py` - PASS\n"
+            "- Concern 1: no RED line exists for any criterion or for the round 1 tests. The privacy plugin refused the "
+            "RED run in the first build and the first mutation run in round 1.\n## Refused calls\n  " + DENIED + "\n")
+    REVIEW = ("VERDICT: PASS\n- A privacy plugin (cc-plugin-privacy) refused one of my Bash calls. It held an in-memory "
+              "mutation run of `tests/core/test_message_helper.py` and so on\n")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        self.job = board.cmd_new(self.root, "Alpha")
+        self.assertEqual(self.job, "001-alpha")
+        self.id = "001-alpha"
+        self.prefix = f"Refused test run in {self.id}:"
+        for p in (mock.patch.object(board, "merge_refusal", return_value=None), mock.patch.object(board, "play"),
+                  mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json")})):
+            p.start()
+            self.addCleanup(p.stop)
+        no_claude_pid(self)
+
+    def put(self, rel, text):
+        p = self.root / "jobs" / self.id / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    def done(self, pr="https://github.com/o/r/pull/5"):
+        board.cmd_set(self.root, self.id, ["stage=done"] + ([f"pr={pr}"] if pr else []))
+
+    def items(self):
+        path = self.root / "manual-checks.md"
+        return [l for l in path.read_text().splitlines() if self.prefix in l] if path.exists() else []
+
+    def test_job_523_wording_adds_one_manual_check(self):
+        self.put("build.md", self.B523)
+        self.done()
+        quote = ("Concern: the last focused run of `tests/core/test_message_helper.py` and `tests/handlers/test_instagram.py` "
+                 "was refused by a permission plugin (see Rulings), so those two files were not re-run")
+        self.assertEqual(self.items(), [
+            f"- [ ] {self.prefix} a plugin refused a test or mutation run before merge. Run "
+            "tests/core/test_message_helper.py, tests/handlers/test_instagram.py by hand, or decide about the plugin. "
+            f'Refusal: "{quote}" (from {self.id})'])
+
+    def test_job_524_wording_quotes_the_refusal(self):
+        self.put("build.md", self.B524)
+        self.done()
+        self.assertEqual(self.items(), [
+            f"- [ ] {self.prefix} a plugin refused a test or mutation run before merge. Run "
+            "tests/core/test_message_helper.py by hand, or decide about the plugin. "
+            f'Refusal: "{self.DENIED}" (from {self.id})'])
+
+    def test_refusal_only_in_a_round_review_adds_a_check(self):
+        self.put("build.md", "STATUS: READY\n## Summary\nBuilt.\n")
+        self.put("round-1/review-code.md", self.REVIEW)
+        self.done()
+        [item] = self.items()
+        self.assertIn("Run tests/core/test_message_helper.py by hand", item)
+        self.assertIn('Refusal: "A privacy plugin (cc-plugin-privacy) refused one of my Bash calls.', item)
+
+    def test_no_refusal_adds_no_check(self):
+        cases = {
+            "none": "STATUS: READY\n## Summary\nBuilt, ran `tests/test_a.py`.\n",
+            "no plugin refusal": "- The privacy plugin refused no call this round, so every test ran.\n",
+            "no call refused": "- No Bash call of mine was refused by a plugin this round, every test ran.\n",
+            "hook": "The heredoc-guard hook rejected one notes-writing call\nran tests\n",
+            "commit": "Summary of work\nBuilt it.\n\nThe privacy plugin refused a git commit\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.put("build.md", text)
+                self.done()
+                self.assertEqual(self.items(), [])
+                board.cmd_set(self.root, self.id, ["stage=build"])
+        self.put("build.md", self.B523)  # a done job with no pr
+        board.cmd_set(self.root, self.id, ["pr="])
+        self.done(pr=None)
+        self.assertEqual(self.items(), [])
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["stage"], "done")
+        (self.root / "jobs" / self.id / "build.md").unlink()  # no build.md, no reviews
+        board.cmd_set(self.root, self.id, ["stage=build"])
+        self.done(pr="https://github.com/o/r/pull/5")
+        self.assertEqual(self.items(), [])
+
+    def test_sync_adds_a_late_check_once(self):
+        self.done()
+        board.cmd_sync(self.root, self.id)
+        self.assertEqual(self.items(), [])
+        self.put("build.md", self.B523)
+        board.cmd_set(self.root, self.id, ["stage=build"])
+        board.cmd_sync(self.root, self.id)  # not done: adds none
+        self.assertEqual(self.items(), [])
+        board.cmd_set(self.root, self.id, ["pr="])
+        board.cmd_set(self.root, self.id, ["pr=https://github.com/o/r/pull/5"])
+        board.cmd_set(self.root, self.id, ["stage=done"])  # filed at the done write
+        self.assertEqual(len(self.items()), 1)
+        (self.root / "manual-checks.md").write_text("")
+        self.assertEqual(self.items(), [])
+        board.cmd_sync(self.root, self.id)  # the board was already done with a pr: sync files it
+        self.assertEqual(len(self.items()), 1)
+        path = self.root / "manual-checks.md"
+        path.write_text(path.read_text().replace("- [ ]", "- [x]"))
+        board.cmd_sync(self.root, self.id)
+        board.cmd_sync(self.root, self.id)
+        self.assertEqual(path.read_text().count(self.prefix), 1)
+
+    def test_quote_is_cut_and_never_routes_to_the_terminal_batch(self):
+        long = "x" * 400
+        self.put("build.md", f"## Claude edits\n- `.claude/hooks/a.md`: add\n## Summary\n"
+                             f"A plugin refused the test run of `.claude/tests/test_a.py` {long}\n")
+        self.done()
+        [item] = self.items()
+        self.assertTrue(item.endswith(f"(from {self.id})"), item)
+        self.assertIn("Run claude/tests/test_a.py by hand", item)
+        self.assertNotIn(".claude/", item)
+        self.assertEqual(len(item.split('Refusal: "')[1].split('" (from')[0]), 300)
+        self.assertFalse([j for j in board.read_board(self.root)["jobs"] if j["id"] != self.id])
+        self.assertNotIn("Moved to Terminal batch", (self.root / "jobs" / self.id / "spec.md").read_text()
+                         if (self.root / "jobs" / self.id / "spec.md").exists() else "")
 
 
 if __name__ == "__main__":
