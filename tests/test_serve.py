@@ -30690,6 +30690,15 @@ class AutoAnswerTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertTrue(self.candidate(self.ask(command=command)))
 
+    def test_placeholder_rework_note_is_not_a_candidate(self):
+        """Job 3179: a rework note that is only a `<...>` placeholder is never auto-picked."""
+        for command in ('rework {id} "<file name or width in inches>"', 'rework {id} "  <file name or width in inches>  "'):
+            with self.subTest(command=command):
+                self.assertFalse(self.candidate(self.ask(command=command)))
+        for command in ('rework {id} "use the second file, 11 inches wide"', "resume {id}"):
+            with self.subTest(command=command):
+                self.assertTrue(self.candidate(self.ask(command=command)))
+
     def test_plain_label_is_still_a_candidate(self):
         for label in ("Try again", "Retry in dev", "Continue Is fine"):
             with self.subTest(label=label):
