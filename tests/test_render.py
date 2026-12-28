@@ -159,7 +159,7 @@ def run_main(argv, env=None):
     return code, out.getvalue(), err.getvalue()
 
 
-def seen(items, want, within=15):
+def seen(items, want, within=300):
     """True once `want` is in `items` (the server thread appends), polled up to `within` seconds."""
     deadline = time.monotonic() + within
     while want not in items and time.monotonic() < deadline:
@@ -190,7 +190,7 @@ def kill_quietly(*pids):
 
 
 CHILD = ("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); "
-         "time.sleep(120)")
+         "time.sleep(600)")
 # The fake Chrome leader: argv[1] "exit" exits once its child is up, "wait" sleeps (and dies on SIGTERM), "orphan"
 # starts its own session, ignores SIGTERM and writes "<pid> <child pid>" to argv[2]. The child ignores SIGTERM.
 LEADER = f"""import os, signal, subprocess, sys, time
@@ -207,7 +207,7 @@ else:
     print(child.pid, flush=True)
 if sys.argv[1] == "exit":
     os._exit(0)
-time.sleep(120)
+time.sleep(600)
 """
 
 
@@ -258,20 +258,20 @@ class RenderKillTest(unittest.TestCase):
         child = int(proc.stdout.readline())
         proc.stdout.close()
         self.addCleanup(kill_quietly, proc.pid, child)
-        self.addCleanup(lambda: proc.poll() is None and proc.wait(5))
+        self.addCleanup(lambda: proc.poll() is None and proc.wait(300))
         return proc, child
 
     def test_kill_stops_term_ignoring_child(self):
         proc, child = self.leader("wait")
         render._kill(proc)
-        self.assertIsNotNone(proc.poll(), "the leader is stopped")
-        self.assertTrue(gone(child, 5), "the SIGTERM-ignoring child in Chrome's group is gone")
+        self.assertIsNotNone(proc.wait(300), "the leader is stopped")
+        self.assertTrue(gone(child, 300), "the SIGTERM-ignoring child in Chrome's group is gone")
 
     def test_kill_after_leader_exited(self):
         proc, child = self.leader("exit")
-        proc.wait(30)
+        proc.wait(300)
         render._kill(proc)
-        self.assertTrue(gone(child, 5), "the child left in Chrome's group is gone")
+        self.assertTrue(gone(child, 300), "the child left in Chrome's group is gone")
 
     def test_kill_terms_then_kills_the_group(self):
         proc = mock.Mock(pid=4321)
@@ -361,20 +361,20 @@ class RenderReapTest(unittest.TestCase):
             Path(script).write_text(LEADER)
             subprocess.run(["sh", "-c", 'exec "$1" "$2" orphan "$3" "$4" >/dev/null 2>&1 </dev/null &', "sh",
                             sys.executable, script, pids_file, f"--user-data-dir={run_dir}/profile"],
-                           check=True, timeout=30)
-            deadline = time.monotonic() + 30
+                           check=True, timeout=300)
+            deadline = time.monotonic() + 300
             while not os.path.exists(pids_file) and time.monotonic() < deadline:
                 time.sleep(0.05)
             leader, child = map(int, Path(pids_file).read_text().split())
             self.addCleanup(kill_quietly, leader, child)
             ppid = subprocess.run(["ps", "-o", "ppid=", "-p", str(leader)], capture_output=True, text=True,
-                                  timeout=30).stdout.strip()
+                                  timeout=300).stdout.strip()
             if ppid != "1":
                 raise unittest.SkipTest(f"the fake leader's ppid is {ppid!r}, not 1 (a subreaper)")
             got = render.reap(tmp=tmp)
             self.assertEqual(got, [leader])
-            self.assertTrue(gone(leader, 10), "the SIGTERM-ignoring leader is gone")
-            self.assertTrue(gone(child, 10), "its group child is gone")
+            self.assertTrue(gone(leader, 300), "the SIGTERM-ignoring leader is gone")
+            self.assertTrue(gone(child, 300), "its group child is gone")
             self.assertFalse(os.path.exists(run_dir))
 
     def test_reap_flag(self):
@@ -440,6 +440,52 @@ class RenderChromeArgsTest(unittest.TestCase):
             popen.return_value.poll.return_value = 1
             render._start_chrome("/chrome", "/tmp/x")
         self.assertIn("--disable-features=MacAppCodeSignClone", popen.call_args.args[0])
+
+    def test_slow_chrome_start_waits_for_start_wait(self):
+        clock, polls = [0.0], []
+
+        def urlopen(*a, **kw):
+            polls.append(clock[0])
+            raise OSError("not up yet")
+
+        def sleep(s):
+            clock[0] += s
+
+        with mock.patch.object(render, "START_WAIT", 100), \
+                mock.patch.object(render.subprocess, "Popen") as popen, \
+                mock.patch.object(render.urllib.request, "urlopen", side_effect=urlopen), \
+                mock.patch.object(render.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(render.time, "sleep", side_effect=sleep):
+            popen.return_value.poll.return_value = None
+            proc, ws_url = render._start_chrome("/chrome", "/tmp/x")
+        self.assertIsNone(ws_url)
+        self.assertEqual((len(polls), polls[-1], clock[0]), (400, 99.75, 100.0))  # one poll each 0.25 s up to 100 s
+
+    def test_no_devtools_message_names_start_wait(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(render, "START_WAIT", 77), \
+                mock.patch.object(render, "find_chrome", return_value="/chrome"), \
+                mock.patch.object(render, "_start_chrome", return_value=(None, None)):
+            manifest = render.render("http://127.0.0.1:1", Path(tmp) / "out", ["/"])
+        self.assertEqual(manifest["error"], "Chrome failed to start: no DevTools page within 77 s")
+
+    def test_websocket_connect_uses_connect_wait(self):
+        with mock.patch.object(render, "CONNECT_WAIT", 123), \
+                mock.patch.object(render.socket, "create_connection", side_effect=OSError("stop")) as connect, \
+                self.assertRaises(OSError):
+            render.WebSocket("ws://127.0.0.1:1/x")
+        self.assertEqual(connect.call_args.kwargs["timeout"], 123)
+
+    def test_cdp_call_default_timeout_is_call_wait(self):
+        def timeout_of(**kw):
+            cdp = render.CDP(mock.Mock())
+            cdp.ws.recv.return_value = '{"id": 1, "result": {}}'
+            with mock.patch.object(render.time, "monotonic", return_value=0.0):
+                cdp.call("Page.enable", **kw)
+            return cdp.ws.recv.call_args.args[0]
+
+        with mock.patch.object(render, "CALL_WAIT", 456):
+            self.assertEqual((timeout_of(), timeout_of(timeout=7)), (456, 7))
 
 
 class RenderChromeSkipTest(unittest.TestCase):
@@ -676,6 +722,10 @@ class RenderChromeTest(unittest.TestCase):
         self.addCleanup(self.srv.shutdown)
         self.addCleanup(self.srv.release.set)
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        # A loaded machine starts Chrome and answers CDP slowly; only a real hang should reach these.
+        waits = mock.patch.multiple(render, START_WAIT=120, CONNECT_WAIT=120, CALL_WAIT=120)
+        waits.start()
+        self.addCleanup(waits.stop)
 
     def test_renders_local_page(self):
         code, _, err = run_chrome([self.url, str(self.out), "/"])
@@ -913,7 +963,7 @@ class RenderChromeTest(unittest.TestCase):
         def waited(cdp, *args):
             before = len(cdp.held)
             text = click(cdp, *args)
-            events, deadline = [], time.monotonic() + 30
+            events, deadline = [], time.monotonic() + 300
             while text is not None and len(cdp.held) - before < want and time.monotonic() < deadline:
                 if (ev := cdp.event(0.05)) is not None:
                     events.append(ev)

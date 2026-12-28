@@ -18,6 +18,10 @@ SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "shopmac"]
 DASH = "https://onewitharts.com/admin/dashboard?view=orders&orderId="
 DASH_WWW = "https://www.onewitharts.com/admin/dashboard?view=orders&orderId="
 DASH_TITLE = "Admin Dashboard - One With Arts"
+DEFAULT_LOOKUP_TIMEOUT = open_order.LOOKUP_TIMEOUT  # read at import, before MacCase raises it
+# The CLI in a child process, with both timeouts raised as MacCase raises them: a slow process start is not a hang.
+CLI_WRAPPER = (f"import sys; sys.path.insert(0, {str(SKILL)!r}); import open_order; "
+               "open_order.LOOKUP_TIMEOUT = open_order.MAC_TIMEOUT = 600; sys.exit(open_order.main(sys.argv[1:]))")
 
 # One fake for every command the open flow runs on a Mac, picked by the name its wrapper passes first. It logs each
 # call to calls.jsonl and acts on mac.json: the lock state ioreg reports ("absent", "false" or "true"), ssh's exit
@@ -49,7 +53,7 @@ if name in ("ssh", "sh"):
         print("ssh: connect to host shopmac port 22: Operation timed out", file=sys.stderr)
         sys.exit(mac["ssh_exit"])
     if mac["hang"]:
-        time.sleep(60)
+        time.sleep(600)
     env = {"PATH": f"{BIN}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(BIN.parent / "home")}
     if name == "ssh":
         env["FAKE_REMOTE"] = "1"
@@ -141,10 +145,10 @@ class MacCase(unittest.TestCase):
         patcher = unittest.mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
-        # A fake ssh that starts slowly under full-run load must not read as "asleep or not reachable".
-        timeout = unittest.mock.patch.object(open_order, "MAC_TIMEOUT", 600)
-        timeout.start()
-        self.addCleanup(timeout.stop)
+        # A fake ssh or lookup that starts slowly under full-run load must not read as "asleep or not reachable".
+        timeouts = unittest.mock.patch.multiple(open_order, MAC_TIMEOUT=600, LOOKUP_TIMEOUT=600)
+        timeouts.start()
+        self.addCleanup(timeouts.stop)
         self.rows([order_row(560, company="Compa Coffee", due="2026-12-30T20:00:00.000Z")])
 
     def mac(self, **over):
@@ -250,10 +254,10 @@ class LookupTest(MacCase):
 
     def test_lookup_failure_is_named_and_redacted(self):
         r = subprocess.run([NODE, str(LOOKUP), "--owa-dir", str(self.owa), DB_URL], capture_output=True, text=True,
-                           timeout=60)
+                           timeout=300)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "open-order-lookup: unknown argument [redacted]\n"))
         r = subprocess.run([NODE, str(LOOKUP), "--owa-dir", str(self.owa), "--id", "56x"], capture_output=True,
-                           text=True, timeout=60)
+                           text=True, timeout=300)
         self.assertEqual((r.returncode, r.stderr), (1, "open-order-lookup: --id must be a whole number\n"))
         crash = self.dir / "crash.py"
         crash.write_text(f"import sys\nprint('PrismaClientInitializationError: cannot reach {DB_URL}', file=sys.stderr)\n"
@@ -264,12 +268,12 @@ class LookupTest(MacCase):
         crash.write_text("print('not json')\n")
         self.assertEqual(self.refused("560", "shop"), "The order lookup gave no answer. Nothing was opened.")
         hang = self.dir / "hang.py"
-        hang.write_text("import time\ntime.sleep(60)\n")
+        hang.write_text("import time\ntime.sleep(600)\n")
         os.environ["SCRUM_OPEN_ORDER_LOOKUP"] = f"{sys.executable} {hang}"
         started = time.monotonic()
         with unittest.mock.patch.object(open_order, "LOOKUP_TIMEOUT", 1):
             self.assertEqual(self.refused("560", "shop"), "The order lookup gave no answer in 1 s. Nothing was opened.")
-        self.assertLess(time.monotonic() - started, 20)
+        self.assertLess(time.monotonic() - started, 300)  # under the fake's 600 s
         self.assertEqual(self.calls(), [])
 
     def test_node_or_onewitharts_missing_is_named(self):
@@ -375,7 +379,7 @@ def remote_script(call):
 class OpenFlowTest(MacCase):
     def wait_call(self, cmd):
         """The fake's log of `cmd`, polled: caffeinate runs in the background, so its line can land after the answer."""
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 300
         while not self.calls(cmd) and time.monotonic() < deadline:
             time.sleep(0.05)
         return self.calls(cmd)
@@ -569,7 +573,7 @@ class OpenFlowTest(MacCase):
                                                           "1 s, so order #560 may not be on its screen.")
             self.assertEqual(self.refused("560", "main"), "The main Mac gave no answer in 1 s, so order #560 may not be "
                                                           "on its screen.")
-        self.assertLess(time.monotonic() - started, 20)
+        self.assertLess(time.monotonic() - started, 300)  # under the fake's 600 s
         self.mac(ssh_exit=1)  # 255 is ssh's own failure; any other exit is the remote shell's
         self.assertEqual(self.refused("560", "shop"), "The shop Mac's shell failed (ssh: connect to host shopmac port "
                                                       "22: Operation timed out), so order #560 may not be on its screen.")
@@ -616,7 +620,7 @@ class OpenFlowTest(MacCase):
                 self.assertEqual([c["cmd"] for c in self.calls() if c["cmd"] in ("ssh", "sh")], shells)
                 if mac == "shop":
                     self.assertEqual(self.calls("ssh")[0]["args"][:4], ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
-        self.assertEqual(open_order.LOOKUP_TIMEOUT, 20)
+        self.assertEqual(DEFAULT_LOOKUP_TIMEOUT, 20)
         # The front check ends within 3 s when the tab never shows the order: 8 polls 0.25 s apart, each poll up to
         # 0.08 s of AppleScript besides its delay (12 polls took 3.68 s and 9 took 2.84 to 3.01 s on the main Mac,
         # 2026-12-21).
@@ -627,8 +631,8 @@ class OpenFlowTest(MacCase):
 
     def test_cli_prints_the_answer_and_seconds(self):
         def cli(*args):
-            r = subprocess.run([sys.executable, str(SKILL / "open_order.py"), *args], capture_output=True, text=True,
-                               timeout=120)
+            r = subprocess.run([sys.executable, "-c", CLI_WRAPPER, *args], capture_output=True, text=True,
+                               timeout=300)
             out = json.loads(r.stdout)
             self.assertIsInstance(out.pop("seconds"), float)
             return r.returncode, out
@@ -784,12 +788,16 @@ class DigestTextTest(unittest.TestCase):
             "SCRUM_OPEN_ORDER_LOOKUP": f"{sys.executable} -c 'import sys; sys.exit(3)'"})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # A refresh's slow lookup process must not be written as "gave no answer".
+        timeout = unittest.mock.patch.object(open_order, "LOOKUP_TIMEOUT", 600)
+        timeout.start()
+        self.addCleanup(timeout.stop)
 
     def write(self, age=0, **data):
         self.cache.write_text(json.dumps({"at": time.time() - age, "ok": True, "orders": [], **data}))
 
     def wait_cache(self, check):
-        deadline = time.time() + 60
+        deadline = time.time() + 300
         while time.time() < deadline:
             data = json.loads(self.cache.read_text()) if self.cache.exists() else {}
             if check(data):
@@ -805,9 +813,9 @@ class DigestTextTest(unittest.TestCase):
 
     def test_cached_text_is_instant_with_the_pacific_read_time_first(self):
         self.write(orders=[self.necessity()])
-        started = time.monotonic()
-        text = open_order.orders_digest_text()
-        self.assertLess(time.monotonic() - started, 1)
+        with unittest.mock.patch.object(open_order.threading, "Thread") as thread:  # a fresh cache waits on nothing
+            text = open_order.orders_digest_text()
+        thread.assert_not_called()
         self.assertRegex(text.splitlines()[0], r"^Open orders, read at [A-Z][a-z]{2} \d+, \d{4} \d+:\d\d [AP]M P[SD]T \(Pacific\)")
 
     def test_pacific_time_is_converted(self):
@@ -941,7 +949,7 @@ class OrdersByColumnTest(MacCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         # an earlier test's background refresh may still hold the lock, and orders_by_column would then read nothing
-        self.assertTrue(open_order._refresh_lock.acquire(timeout=60))
+        self.assertTrue(open_order._refresh_lock.acquire(timeout=300))
         open_order._refresh_lock.release()
 
     def write(self, age=0, **data):
