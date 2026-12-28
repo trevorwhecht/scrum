@@ -20893,6 +20893,35 @@ class FableTest(unittest.TestCase):
             self.usage_file.write_text(json.dumps(data))
             self.assertEqual(self.cli("001-std", "planner").stdout.strip(), want, (five, seven))
 
+    def test_fable_night_hours(self):
+        for hour, want in ((22, True), (23, True), (0, True), (6, True), (7, False), (15, False), (21, False)):
+            at = time.mktime((2026, 12, 27, hour, 30, 0, 0, 0, -1))
+            self.assertEqual(board.fable_night(at), want, hour)
+
+    def test_fable_overnight_job_gets_no_fable_by_day(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        marked = "Complex: yes \u2014 Trevor 2026-12-22: Fable overnight. Keep screens.\n"
+        folder = self.root / "jobs" / "001-std"
+        for text in (f"# Item\n{marked}", f"# Item\nTicket T1 of BigBoy 9: {marked}Complex: yes\n"):
+            (folder / "feature.md").write_text(text)
+            with mock.patch.object(board, "fable_night", return_value=False):
+                self.assertEqual(board.cmd_fable_ok(self.root, "001-std", "planner"), "none", text)
+                self.assertEqual(board.cmd_fable_ok(self.root, "002-empty", "planner"), "fable", "unmarked job")
+            with mock.patch.object(board, "fable_night", return_value=True):
+                self.assertEqual(board.cmd_fable_ok(self.root, "001-std", "planner"), "fable", text)
+        self.assertIn("\topus\t5h 10%\t7d 10%\tday\n", (folder / "fable.log").read_text())
+
+    def test_fable_hold_file_stops_fable_until_its_time(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        hold = self.usage_file.with_name("fable-hold")
+        for text, want in (("2999-01-01T00:00:00Z", "none"), ("2999-01-01T00:00:00", "none"),
+                           ("2000-01-01T00:00:00Z", "fable"), ("junk", "fable")):
+            hold.write_text(text + "\n")
+            self.assertEqual(self.cli("001-std", "planner").stdout.strip(), want, text)
+        self.assertIn("\theld\n", (self.root / "jobs" / "001-std" / "fable.log").read_text())
+
     def test_fable_ok_logs_decision(self):
         self.setup_jobs()
         log = self.root / "jobs" / "008-bigboy" / "fable.log"

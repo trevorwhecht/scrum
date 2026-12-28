@@ -17282,6 +17282,30 @@ def _spec_model_score(root: Path, job_id: str) -> float:
     return 1.0
 
 
+def fable_night(now) -> bool:
+    """True from 22:00 to 07:00 local: the only hours a job marked `Fable overnight` gets Fable."""
+    return not 7 <= time.localtime(now).tm_hour < 22
+
+
+def fable_held(now) -> bool:
+    """True while the account's fable-hold file (beside its usage.json, one UTC ISO time) names a time after now."""
+    try:
+        until = datetime.fromisoformat(usage_path().with_name("fable-hold").read_text().strip())
+    except (OSError, ValueError):
+        return False
+    return now < (until if until.tzinfo else until.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def fable_marked_overnight(root: Path, job_id: str) -> bool:
+    """True when feature.md's header block carries `Complex: yes ... Fable overnight` (a BigBoy child's ticket line too)."""
+    try:
+        text = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    head = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+    return bool(re.search(r"Complex:\s*yes\b[^\n]*\bFable overnight\b", head, re.I))
+
+
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     """fable-ok: FABLE_AGENT or "none" for a new planner, spec-writer or builder spawn (the builder on any lane, only
     within FABLE_BUILDER_RESET_H of a known 7-day reset). Only a job on the board is eligible: for
@@ -17289,7 +17313,8 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     header says `Complex: yes` (spec.md is the file it is about to rewrite), and only when the board lane is missing, empty
     or standard and jev.log's spec-model score is not under 0.5 (fully specified). An eligible call gets Fable
     only while fable_state is ok, and appends a tab-separated line to jobs/<id>/fable.log (skipped when that dir is
-    missing); an ineligible one writes nothing."""
+    missing); an ineligible one writes nothing. A live fable_held, or a fable_marked_overnight job outside fable_night,
+    answers none and logs `held` or `day` as its state."""
     if role not in ("planner", "spec-writer", "builder"):
         raise SystemExit(f"fable-ok: role must be planner, spec-writer or builder, not {role!r}")
     check_id(job_id)
@@ -17320,6 +17345,10 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
             left = 0
         if not 0 < left <= FABLE_BUILDER_RESET_H * 3600:
             return "none"
+    if fable_held(now):
+        state = "held"
+    elif fable_marked_overnight(root, job_id) and not fable_night(now):
+        state = "day"
     model = FABLE_AGENT if state == "ok" else "none"
     job = Path(root) / "jobs" / job_id
     if job.is_dir():
