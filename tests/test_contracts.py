@@ -191,7 +191,7 @@ class Cross:
                        "send it the way rules 6 and 7 say, never also approve the waiting job",
                        "first call `message_draft` with the file's `Draft id` alone",
                        "If its words differ, read them and get his yes again",
-                       "expired, or the file has no id, start a new draft (query, channel and about, never the old id)",
+                       "If the file has no id, start a new draft (query, channel and about, never the old id)",
                        "ask once whether to remove that job"):
             self.assertIn(phrase, rule, phrase)
 

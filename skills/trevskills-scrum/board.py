@@ -14561,7 +14561,6 @@ APPROVAL_FILE = "approval.json"  # jobs/<id>/approval.json, never feature.md: jo
 
 
 DRAFT_ID_RE = re.compile(r"[0-9a-f]{16}")  # message_helper.py DRAFT_ID; also keeps a path out of the drafts folder
-DRAFT_TTL_S = 3600  # message_helper.py DRAFT_TTL_S: it never sends an older draft
 NEED_DRAFT = ("approved_by_trevor takes only Message Helper's own draft: ask Message Helper for a draft "
               "(message_draft), read it to him and pass its id as draft_id")
 
@@ -14587,9 +14586,9 @@ def read_draft(draft_id):
     return record, ""
 
 
-def draft_check(draft_id, person, channel, message, max_age=DRAFT_TTL_S):
+def draft_check(draft_id, person, channel, message):
     """(draft record, "") when Message Helper's draft draft_id is unsent, not retired (revised as a newer draft, job
-    3251), under max_age seconds old (None: any age) and holds exactly this person, channel and message; else (None,
+    3251), of any age (messageManager's send takes a draft at any age) and holds exactly this person, channel and message; else (None,
     the reason)."""
     record, why = read_draft(draft_id)
     if record is None:
@@ -14598,8 +14597,6 @@ def draft_check(draft_id, person, channel, message, max_age=DRAFT_TTL_S):
         return None, "that draft was already sent or replaced"
     if record.get("retired"):
         return None, "that draft was retired: it was revised as a newer draft"
-    if max_age is not None and not 0 <= time.time() - record["created"] < max_age:
-        return None, f"that draft is over {max_age // 60} minutes old"
     if person != record["person"]:
         return None, "person differs from the draft's"
     if channel != record["channel"]:
@@ -14717,9 +14714,7 @@ def cmd_approval_check(root, job_id, recipient, message):
         return {"approved": False, "reason": "recipient differs from the approved one; ask Trevor"}
     if _same_words(message or "") != _same_words(stored["message"]):
         return {"approved": False, "reason": "message differs from the approved one; ask Trevor"}
-    # a dashboard Send (via "card") holds at any draft age: its queued resume may start hours later (job 3251)
-    record, why = draft_check(stored["draft_id"], stored["person"], stored["channel"], stored["message"],
-                              max_age=None if stored.get("via") == "card" else DRAFT_TTL_S)
+    record, why = draft_check(stored["draft_id"], stored["person"], stored["channel"], stored["message"])
     if record is None:
         return {"approved": False, "reason": f"{why}; draft it again and ask Trevor"}
     return {"approved": True, "reason": "matches the approval", "draft_id": stored["draft_id"],
@@ -14728,8 +14723,8 @@ def cmd_approval_check(root, job_id, recipient, message):
 
 def cmd_approval_audit(since):
     """(exit code, lines) for every registered project's jobs/*/approval.json dated on or after `since` (YYYY-MM-DD):
-    1 with a line per job whose approval has no draft_id or differs from its draft file (sent or expired drafts still
-    count), 75 when there are none yet, else 0. An approve-sends file (a `sends` list) is left out. Reads only."""
+    1 with a line per job whose approval has no draft_id or differs from its draft file (a sent draft still
+    counts), 75 when there are none yet, else 0. An approve-sends file (a `sends` list) is left out. Reads only."""
     checked, bad = 0, []
     for name, repo in projects().items():
         for path in sorted((repo / "scrum" / "jobs").glob(f"*/{APPROVAL_FILE}")):

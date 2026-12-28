@@ -66,6 +66,7 @@ APPROVAL = {"draft_id": DRAFT_ID, "person": "Nick Poma", "channel": "text", "mes
 
 
 TAG = mcp_bridge.PHONE_TAG
+REAL_RUN_HELPER = mcp_bridge._run_helper  # the tests below patch it with FakeHelper
 
 
 class FakeHelper:
@@ -75,8 +76,11 @@ class FakeHelper:
         self.drafts, self.calls, self.made = drafts, [], 0
         self.reply = None  # a dict to answer instead, or an exception to raise
         self.on_draft = None
+        self.timeouts, self.groups = [], []
 
-    def __call__(self, argv, **kw):
+    def __call__(self, argv, timeout=None, group=False):
+        self.timeouts.append(timeout)
+        self.groups.append(group)
         args = argv[argv.index("message_manager.core.message_helper") + 1:]
         self.calls.append(args)
         if isinstance(self.reply, Exception):
@@ -991,7 +995,7 @@ class BridgeTest(unittest.TestCase):
                 'before you read him any.',
                 'every point he asked for.',
                 'A yes to the idea is not one.',
-                'It never carries to the next.',
+                'One yes, one send.',
                 'only when he asks for that one by email.',
                 'before checking the actions.',
                 'tell him if it has not started.',
@@ -1591,7 +1595,6 @@ class BridgeTest(unittest.TestCase):
         before = posts()
         drafts = write_draft(self)
         write_draft(self, "1111111111111111", sent=time.time())
-        write_draft(self, "2222222222222222", created=time.time() - 3700)
         (drafts / "3333333333333333.json").write_text("{not json")
         cases = {"chat wrote the words": {**APPROVAL, "message": "Hey Nick, come grab your order."},
                  "old shape": {"recipient": "Nick Poma", "message": "Your order is ready for pickup."},
@@ -1599,7 +1602,6 @@ class BridgeTest(unittest.TestCase):
                  "upper case id": {**APPROVAL, "draft_id": DRAFT_ID.upper()},
                  "no such draft": {**APPROVAL, "draft_id": "4444444444444444"},
                  "sent": {**APPROVAL, "draft_id": "1111111111111111"},
-                 "expired": {**APPROVAL, "draft_id": "2222222222222222"},
                  "unreadable": {**APPROVAL, "draft_id": "3333333333333333"},
                  "other person": {**APPROVAL, "person": "Mike"},
                  "other channel": {**APPROVAL, "channel": "gmail"}}
@@ -1915,7 +1917,7 @@ class BridgeTest(unittest.TestCase):
         fake = FakeHelper(drafts)
         for patch in (unittest.mock.patch.dict(os.environ, {"MESSAGE_HELPER_DRAFTS": str(drafts),
                                                             "SCRUM_REGISTRY": str(Path(tmp.name) / "projects.json")}),
-                      unittest.mock.patch.object(mcp_bridge.subprocess, "run", fake),
+                      unittest.mock.patch.object(mcp_bridge, "_run_helper", fake),
                       unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda: "/x/uv")):
             patch.start()
             self.addCleanup(patch.stop)
@@ -1939,7 +1941,7 @@ class BridgeTest(unittest.TestCase):
 
     def send_args(self, draft, **over):
         return {"draft_id": draft["draft_id"], "person": draft["person"], "channel": draft["channel"],
-                "message": draft["message"], **over}
+                "message": draft["message"], "his_yes": "Yes, send it", **over}
 
     def job_draft(self, fake, draft_id="abcdefabcdefabcd"):
         record = {"id": draft_id, "person": "Nick Poma", "channel": "text", "to": "+1555",
@@ -1955,7 +1957,7 @@ class BridgeTest(unittest.TestCase):
         shown = self.ok("message_draft", {"draft_id": out["draft_id"]})
         self.assertEqual((shown["person"], shown["channel"], shown["message"]), ("Nick Poma", "text", "Draft number 1"))
         self.assertNotIn("note", shown)
-        for over, word in (({"sent": time.time()}, "sent"), ({"sent": None, "created": time.time() - 3700}, "expired")):
+        for over, word in (({"sent": time.time()}, "sent"), ({"replaced": 1, "superseded": "ffffffffffffffff"}, "replaced")):
             with self.subTest(word):
                 path = fake.drafts / f"{out['draft_id']}.json"
                 path.write_text(json.dumps({**self.stored(fake, out["draft_id"]), **over}))
@@ -2057,25 +2059,134 @@ class BridgeTest(unittest.TestCase):
                                                                                "about": "x", **bad}))
         self.assertEqual(len(fake.calls), calls)
 
-    def test_message_send_needs_read_or_right_away(self):
+    def test_message_send_never_skips_the_read_back(self):
         fake = self.helper()
         self.job_draft(fake)  # the connector never showed it
         args = {"draft_id": "abcdefabcdefabcd", "person": "Nick Poma", "channel": "text",
                 "message": "Your order is ready for pickup."}
-        for words in (None, "", "send it", "yes"):
-            with self.subTest(words=words):
-                said = self.refused("message_send", {**args, **({"send_right_away": words} if words is not None else {})})
-                self.assertIn("message_draft", said)
+        for words in ("just send it", "send it right away", "Yes"):
+            for extra in ({}, {"send_right_away": "just send it"}):
+                with self.subTest(words=words, extra=extra):
+                    self.assertIn("these words were not shown here",
+                                  self.refused("message_send", {**args, "his_yes": words, **extra}))
         self.assertEqual(fake.calls, [])
-        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as log:
-            out = self.ok("message_send", {**args, "send_right_away": "Just SEND it to him"})
-        self.assertIn("Just SEND it to him", log.getvalue())
-        self.assertEqual(out["message"], "Your order is ready for pickup.")
         other = self.new_draft()
         path = fake.drafts / f"{other['draft_id']}.json"
         path.write_text(json.dumps({**json.loads(path.read_text()), "text": "Changed after he heard it"}))
         self.assertIn("message_draft", self.refused("message_send", self.send_args(other, message="Changed after he heard it")))
-        self.ok("message_send", self.send_args(self.new_draft(), send_right_away="send it right away"))
+        self.assertEqual([c for c in fake.calls if c[0] == "send"], [])
+
+    def test_message_send_needs_his_yes(self):
+        fake = self.helper()
+        draft = self.new_draft()
+        for bad in ({"his_yes": None}, {"his_yes": ""}, {"his_yes": " \n\t "}):
+            with self.subTest(bad=bad):
+                args = self.send_args(draft, **bad)
+                if bad["his_yes"] is None:
+                    del args["his_yes"]
+                self.assertIn("message_send needs his_yes", self.refused("message_send", args))
+        self.assertEqual([c for c in fake.calls if c[0] == "send"], [])
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            out = self.ok("message_send", self.send_args(draft, his_yes="Yes, go ahead"))
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(len([c for c in fake.calls if c[0] == "send"]), 1)
+        lines = [ln for ln in log.getvalue().splitlines() if ln.startswith("message_send ")]
+        self.assertEqual(lines, [f"message_send {draft['draft_id']} his yes: 'Yes, go ahead', words: 'Draft number 1'"])
+
+    def test_message_send_text_requires_a_yes_after_hearing(self):
+        description, props = mcp_bridge.TOOLS["message_send"][1], mcp_bridge.TOOLS["message_send"][2]
+        self.assertNotIn("send_right_away", props)
+        self.assertIn("his_yes", mcp_bridge.TOOLS["message_send"][3])
+        for phrase in ("his reply after he heard these exact words and who they go to",
+                       "A request to hear them, or a send said before them, is not a yes",
+                       "just send it still gets the words read first"):
+            self.assertIn(phrase, description)
+        for phrase in ("said after he heard these exact words and who they go to", "not a request to hear them",
+                       "not a send said before them"):
+            self.assertIn(phrase, props["his_yes"]["description"])
+        self.assertIn('7. "Just send it" still gets read first: name who it goes to and wait for his yes. One yes, one send.',
+                      PHONE_RULES_FILE.read_text().splitlines())
+
+    def test_message_helper_error_keeps_the_last_lines(self):
+        fake = self.helper()
+        draft = self.new_draft()
+        trace = "\n".join(f"  File line {n}" for n in range(30)) + "\nValueError: the real cause"
+        for stderr, stdout, want in ((trace, "ignored out", "ValueError: the real cause"), ("", "only stdout end", "only stdout end"),
+                                     ("", "", "exit 3")):
+            with self.subTest(want=want):
+                fake.reply = subprocess.CompletedProcess([], 3, stdout, stderr)
+                said = self.refused("message_send", self.send_args(draft))
+                self.assertIn(f"message_send failed: ", said)
+                self.assertIn(want, said)
+                self.assertIn("may have gone out", said)
+                self.assertNotIn("File line 0", said)
+        self.assertNotIn("ignored out", said)
+        fake.reply = subprocess.CompletedProcess([], 1, "", "\n".join(f"line{n}" for n in range(1, 9)))
+        said = self.refused("message_send", self.send_args(draft))
+        self.assertNotIn("line3", said)
+        self.assertIn("line4\nline5\nline6\nline7\nline8", said)
+        fake.reply = subprocess.CompletedProcess([], 1, "", "x" * 900 + "END")
+        said = self.refused("message_send", self.send_args(draft))
+        self.assertIn("x" * 597 + "END", said)
+        self.assertNotIn("x" * 598 + "END", said)
+
+    def test_message_send_timeout_says_what_to_do_per_channel(self):
+        fake = self.helper()
+        again = ("could not run message_send (TimeoutExpired); it may have gone out: check the thread. The same draft "
+                 "can be sent again, which sends only what is missing; Message Helper may ask to wait 5 minutes")
+        thread = ("could not run message_send (TimeoutExpired); it may have gone out: check the thread before "
+                  "drafting it again")
+        for channel, want in (("text", again), ("gmail", thread), ("instagram", thread)):
+            with self.subTest(channel):
+                draft = self.ok("message_draft", {"query": "nick", "channel": channel, "about": "hi"})
+                fake.reply = subprocess.TimeoutExpired("uv", 600)
+                before = self.stored(fake, draft["draft_id"])
+                self.assertEqual(self.refused("message_send", self.send_args(draft)), want)
+                self.assertEqual(self.stored(fake, draft["draft_id"]), before)
+                fake.reply = None
+                self.assertEqual(self.ok("message_send", self.send_args(draft))["status"], "sent")  # a retry reaches send again
+        self.assertEqual(fake.timeouts.count(mcp_bridge.SEND_SECONDS), 6)
+        self.assertEqual(mcp_bridge.SEND_SECONDS, 600)
+        self.assertEqual(set(fake.timeouts) - {600}, {120})  # drafts keep 120 s
+        self.assertEqual(fake.groups.count(True), 6)  # only send gets the process group
+
+    def test_message_send_timeout_kills_the_children(self):
+        fake = self.helper()
+        draft = self.new_draft()
+        tmp = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        pidfile = tmp / "child.pid"
+        uv = tmp / "uv"
+        uv.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {pidfile}\nexit 0\n")  # uv exits; its child keeps the pipes
+        uv.chmod(0o755)
+        with unittest.mock.patch.object(mcp_bridge, "_run_helper", REAL_RUN_HELPER), \
+                unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda: str(uv)), \
+                unittest.mock.patch.object(mcp_bridge, "CONTACTS_DIR", tmp), \
+                unittest.mock.patch.object(mcp_bridge, "SEND_SECONDS", 1):
+            said = self.refused("message_send", self.send_args(draft))
+        self.assertIn("TimeoutExpired", said)
+        pid = int(pidfile.read_text())
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_old_draft_is_shown_and_sent(self):
+        fake = self.helper()
+        out = self.new_draft()
+        path = fake.drafts / f"{out['draft_id']}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "created": time.time() - 5 * 3600}))
+        shown = self.ok("message_draft", {"draft_id": out["draft_id"]})
+        self.assertNotIn("note", shown)
+        self.assertEqual(self.ok("message_send", self.send_args(shown))["status"], "sent")
+        old = self.new_draft()
+        path = fake.drafts / f"{old['draft_id']}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "created": time.time() - 5 * 3600}))
+        self.assertIn("message_draft", self.refused("message_send", self.send_args(old, message="Other words")))
 
     def test_approved_draft_goes_out(self):
         fake = self.helper()
@@ -2705,7 +2816,7 @@ class BridgeTest(unittest.TestCase):
         for phrase in ("`message_draft`", "`message_send`", "`{draft_id, person, channel, message}`", "--to <person>"):
             self.assertIn(phrase, line)
         self.assertNotIn("{recipient, message}", line)
-        self.assertIn("sends that draft after his yes, or when he said right away; a reply to a vendor's email needs no yes", line)
+        self.assertIn("sends that draft after his yes, quoted as `his_yes`; a reply to a vendor's email needs no yes", line)
 
     def routing_env(self, workers, room=None, notes=None, root=None):
         """A registry folder with workers.txt, shop-room.json and machine notes, patched into the bridge."""
@@ -4251,7 +4362,7 @@ class PhoneStateBase(unittest.TestCase):
 
     def helper(self):
         fake = FakeHelper(self.tmp / "drafts")
-        for patch in (unittest.mock.patch.object(mcp_bridge.subprocess, "run", fake),
+        for patch in (unittest.mock.patch.object(mcp_bridge, "_run_helper", fake),
                       unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda: "/x/uv")):
             patch.start()
             self.addCleanup(patch.stop)
@@ -4294,7 +4405,7 @@ class PrintingModeTest(PhoneStateBase):
         (self.tmp / "drafts" / "abcdefabcdefabcd.json").write_text(json.dumps(record))
         self.notes.printing_flag(True)
         args = {"draft_id": "abcdefabcdefabcd", "person": "Trevor", "channel": "gmail", "message": "Reorder the 305 mesh",
-                "send_right_away": "just send it"}
+                "his_yes": "yes"}
         with unittest.mock.patch.object(board, "draft_check", wraps=board.draft_check) as check:
             out = self.reply(self.act("message_send", **args))
         check.assert_called_once()  # draft_check still runs first
@@ -4351,8 +4462,9 @@ class PrintingModeTest(PhoneStateBase):
         record = {"id": "abcdefabcdefabcd", "person": "Trevor", "channel": "text", "to": "+15555550100",
                   "text": "Reorder the 305 mesh", "created": time.time(), "sent": None}
         (self.tmp / "drafts" / "abcdefabcdefabcd.json").write_text(json.dumps(record))
+        self.reply(self.act("message_draft", draft_id="abcdefabcdefabcd"))  # shown first: no read back bypass
         out = self.reply(self.act("message_send", draft_id="abcdefabcdefabcd", person="Trevor", channel="text",
-                                  message="Reorder the 305 mesh", send_right_away="just send it"))
+                                  message="Reorder the 305 mesh", his_yes="yes"))
         self.assertEqual(out["status"], "sent")
         self.assertEqual([c[0] for c in fake.calls], ["draft", "send"])
         self.assertEqual(self.notes.parked_items(), [])
