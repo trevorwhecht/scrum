@@ -2359,8 +2359,8 @@ SIMPLE_RESUME = ("simple job: there is no pipeline to resume. Fix: finish the ch
 
 
 def task_resume_pick(job):
-    """True for a Lilguy lane (lane task) job at needs-human with an open option whose command is `resume`."""
-    return job.get("lane") == "task" and job.get("stage") == "needs-human" and any(
+    """True for a Lilguy lane (lane task) job at needs-human, not paused, with an open option whose command is `resume`."""
+    return job.get("lane") == "task" and job.get("stage") == "needs-human" and not job.get("paused") and any(
         isinstance(o, dict) and (option_command(o.get("command")) or (None,))[0] == "resume" for o in job.get("options") or [])
 
 
@@ -2375,13 +2375,16 @@ def resume_refusal(project, root, job, manual=False, memo=None, timed=None, pace
     `timed` (the board.json build's step_timer; default: untimed, as start_ready's) times resume_gate, pick_account and
     resume_blocker as resume_refusal.<call>, so a slow one names itself in the slow line (job 2595).
     A Lilguy lane (lane task) job at needs-human with an open `resume` option (lanes/task.md's Mac permission stop) passes
-    to the gates below, so answering that option resumes it (job 3122); any other task job gets TASK_RESUME.
+    to the gates below, so answering that option resumes it (job 3122). So does a paused or stalled task job on Trevor's
+    own click (`manual`, job 3179); any other task job gets TASK_RESUME.
     pace_light (auto_resume's behind-pace pace-light job, job 3343) lets resume_gate skip the CPU busy and load checks."""
     timed = timed or board.untimed
     if board.simple_in_checkout(job):
         return SIMPLE_RESUME
     if board.no_pr_job(job, root) and not task_resume_pick(job):
-        return TASK_RESUME if board.job_lane(root, job) == "task" else OPS_RESUME
+        task = board.job_lane(root, job) == "task"
+        if not (task and manual and (job.get("paused") or board.stalled(job))):
+            return TASK_RESUME if task else OPS_RESUME
     global RESUME_ROOM, MACHINE_WHY
     if manual and board.print_task(root, job, True):  # job 3247: Trevor's click on a print task passes the machine gate; only a full disk holds it
         machine = board.print_disk_hold(root)

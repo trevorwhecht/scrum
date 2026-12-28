@@ -11733,6 +11733,31 @@ class AutoResumeTest(unittest.TestCase):
         ops = s.resume_refusal("p", self.root, {"id": "o", "lane": "ops", "stage": "needs-human", "options": resume}, manual=True)
         self.assertIn("ops job", ops)
 
+    def test_task_resume_refusal_paused_or_stalled(self):
+        """Job 3179: only Trevor's click (manual) takes a paused or stalled task job to the gates; automatic callers and
+        ops jobs are refused."""
+        s = self.serve
+        (self.root / "jobs" / "h").mkdir(parents=True)
+        (self.root / "jobs" / "h" / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick\n")
+        resume = [{"key": "a", "label": "Go", "command": "resume t"}]
+        held = {"paused": {"id": "t", "lane": "task", "stage": "build", "paused": True},
+                "paused with a resume option": {"id": "t", "lane": "task", "stage": "needs-human", "paused": True, "options": resume},
+                "header only": {"id": "h", "stage": "build", "paused": True},
+                "stalled flag": {"id": "t", "lane": "task", "stage": "build", "stalled": True},
+                "legacy stall": {"id": "t", "lane": "task", "stage": "needs-human", "reason": "stalled in build: no live session"}}
+        for name, job in held.items():
+            with self.subTest(name):
+                with mock.patch.object(s.board, "resume_gate", return_value=None):
+                    self.assertIsNone(s.resume_refusal("p", self.root, job, manual=True))
+                    self.assertTrue(s.resume_refusal("p", self.root, job, manual=False)
+                                    .startswith("task job: a Lilguy lane task has no worktree"))
+                with mock.patch.object(s.board, "resume_gate", return_value="free RAM 5% (< 20%)"):
+                    self.assertTrue(s.resume_refusal("p", self.root, job, manual=True).startswith("waiting: free RAM 5%"))
+        for name, fields in (("paused", {"paused": True}), ("stalled", {"stalled": True})):
+            with self.subTest("ops " + name):
+                self.assertIn("ops job", s.resume_refusal("p", self.root, {"id": "o", "lane": "ops", "stage": "build", **fields},
+                                                          manual=True))
+
     def test_ops_resume_refusal(self):
         s = self.serve
         self.assertIn("ops job", s.resume_refusal("p", self.root, {"id": "o", "lane": "ops", "stage": "build"}))
