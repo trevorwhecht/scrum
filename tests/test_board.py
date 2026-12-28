@@ -4070,6 +4070,12 @@ class BoardTest(unittest.TestCase):
                 job, killed = self.park_set(job_id, ["reason=still writing"])
             self.assertEqual((job.get("cpu_ahead"), job.get("stalled"), killed), (True, None, None))
 
+    def test_resume_waits_skips_cpu_park(self):
+        """Job 3343: a CPU_PARK stall waits for CPU room on its own, so it holds no new claim; a plain stall still does."""
+        parked = {"id": "001-a", "stage": "build", "stalled": True, "reason": board.STALL + board.CPU_PARK}
+        self.assertIs(board.resume_waits(parked, {}), False)
+        self.assertIs(board.resume_waits(dict(parked, reason=board.STALL + "no live session"), {}), True)
+
     def test_headless_caller_pid_reads_print_flag(self):
         """Job 1994: the caller's claude pid only when its argv holds -p or --print; None for an interactive chat,
         no claude ancestor, or a failed ps (no park on a guess)."""

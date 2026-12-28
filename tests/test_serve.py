@@ -11810,6 +11810,28 @@ class AutoResumeTest(unittest.TestCase):
         cool = dict(job, id="cp", reason=b.STALL + b.COOLDOWN_PARK)
         self.assertEqual(self.heavy_park_pass(cool, "heavy_cap(2/2): 2 heavy jobs on this Mac (a, b)"), (["cp"], 1))
 
+    def test_auto_resume_cpu_park_waits_for_cpu_room(self):
+        """Job 3343: a CPU_PARK stall is held, spending no try, while CPU load or busy is over its limit (noted with the
+        CPU gate) or the heavy cap holds it (noted heavy_cap), even behind pace as pace-light work; once both pass it
+        resumes through the park branch with one try and no pace-light bypass."""
+        s, b = self.serve, self.serve.board
+        job = {"id": "cp3", "stage": "build", "stalled": True, "reason": b.STALL + b.CPU_PARK, "lane": "standard"}
+        stalls = self.root / "jobs" / "cp3" / "stall-holds.txt"
+        rows = (("CPU load over", {"SCRUM_CPU_LOAD_PCT": "400", "SCRUM_CPU_BUSY_PCT": "10"}, None, ([], 0), "cpu_load(400%)\n"),
+                ("CPU busy over", {"SCRUM_CPU_LOAD_PCT": "100", "SCRUM_CPU_BUSY_PCT": "95"}, None, ([], 0), "cpu_busy\n"),
+                ("heavy cap", {"SCRUM_CPU_LOAD_PCT": "100", "SCRUM_CPU_BUSY_PCT": "10"}, "heavy_cap(2/2): 2 heavy jobs on this Mac (a, b)",
+                 ([], 0), "heavy_cap\n"),
+                ("both pass", {"SCRUM_CPU_LOAD_PCT": "100", "SCRUM_CPU_BUSY_PCT": "10"}, None, (["cp3"], 1), ""))
+        for name, env, cap, want, noted in rows:
+            with self.subTest(name), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(b, "pace_behind", return_value=True), mock.patch.object(b, "pace_light", return_value=True), \
+                    mock.patch.object(s, "resume_refusal", return_value=None) as refusal:
+                s.AUTO_RESUME.clear()
+                stalls.unlink(missing_ok=True)
+                self.assertEqual(self.heavy_park_pass(job, cap), want)
+                self.assertEqual(stalls.read_text() if stalls.exists() else "", noted)
+                self.assertNotIn(True, [c.kwargs.get("pace_light") for c in refusal.call_args_list])
+
     def test_heavy_park_hold_notes_one_gate(self):
         """Job 3172: the numbers of the cap text move between passes; stall-holds.txt keeps the one token `heavy_cap`."""
         b = self.serve.board
@@ -28509,6 +28531,32 @@ class ParkedResumeTickTest(unittest.TestCase):
     def heavy_parked(self, job_id, project="onewitharts", at="2026-12-10T21:18:00+00:00"):
         return dict(self.parked, id=job_id, stage="build", lane="standard", updatedAt=at,
                     reason="stalled: " + self.serve.board.HEAVY_PARK)
+
+    def test_cpu_park_waits_for_cpu_room(self):
+        """Job 3343: a CPU_PARK job is held, noted with the CPU gate and spending no try, while CPU load is over its
+        limit, then on the heavy cap; once both pass it resumes with one try."""
+        s = self.serve
+        job = dict(self.heavy_parked("3003-cpu"), reason="stalled: " + s.board.CPU_PARK)
+        self.put("onewitharts", job)
+        stalls = self.roots["onewitharts"] / "jobs" / "3003-cpu" / "stall-holds.txt"
+        stalls.parent.mkdir(exist_ok=True)
+        rows = (("CPU load over", "400", "heavy_cap(9/2)", set(), "cpu_load(400%)\n"),
+                ("heavy cap", "100", "heavy_cap(2/2)", set(), "heavy_cap\n"),
+                ("both pass", "100", None, {"onewitharts"}, ""))
+        for name, load, cap, want, noted in rows:
+            with self.subTest(name):
+                s.RESUME_ROOM = 2
+                stalls.unlink(missing_ok=True)
+                with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT=load, SCRUM_CPU_BUSY_PCT="10"), \
+                        mock.patch.object(s.board, "cooling_down", return_value=False), \
+                        mock.patch.object(s.board, "machine_ok", return_value=None), \
+                        mock.patch.object(s.board, "heavy_counted", return_value=([], 2 if cap else 0)), \
+                        mock.patch.object(s.board, "heavy_limit", return_value=2), \
+                        mock.patch.object(s, "resume_job", return_value="log") as resume:
+                    self.assertEqual(s.parked_resume_tick(), want)
+                self.assertEqual(len(resume.call_args_list), len(want))
+                self.assertEqual(s.AUTO_RESUME.get("onewitharts/3003-cpu", [0])[0], len(want))
+                self.assertEqual(stalls.read_text() if stalls.exists() else "", noted)
 
     def test_heavy_count_read_once_per_pass_and_after_a_resume(self):
         """Job 3395: three jobs parked at the cap cost one heavy_counted call and stay held with the note; with one free

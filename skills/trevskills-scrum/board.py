@@ -15611,11 +15611,12 @@ FLIGHT_HOLD_SECS = 600  # job 3171: a queue or resume wait older than this no lo
 
 def resume_waits(job: dict, by_id: dict, root=None) -> bool:
     """A stalled job serve.py auto_resume restarts once the machine lets it: stalled in its own WATCHED stage (never
-    needs-human, never paused: job 751), not simple-in-checkout, not parked for cool down, a heavy slot (job 3172) or GitHub billing, with no
+    needs-human, never paused: job 751), not simple-in-checkout, not parked for cool down, a heavy slot (job 3172), CPU
+    room (job 3343) or GitHub billing, with no
     parent or a running, unpaused Run-all/BigBoy parent."""
     reason = str(job.get("reason") or "")
     if not stalled(job) or job.get("stage") == "needs-human" or simple_in_checkout(job) or no_pr_job(job, root) \
-            or reason.startswith((STALL + COOLDOWN_PARK, STALL + HEAVY_PARK, STALL + CI_BILLING_WAIT)):
+            or reason.startswith((STALL + COOLDOWN_PARK, STALL + HEAVY_PARK, STALL + CPU_PARK, STALL + CI_BILLING_WAIT)):
         return False
     p = by_id.get(job.get("parent")) if job.get("parent") else None
     return not job.get("parent") or bool(p) and p.get("stage") == "running" and not p.get("paused") \

@@ -1801,8 +1801,8 @@ def note_hand_queued_behind(later, why):
             board.note_queue_gate(root, job_id, gate, reason=why)
 
 
-# A cool-down park, a park for a heavy slot (board.HEAVY_PARK, job 3172), or a shop-built job with an open PR that _cloud_home_plan left as a spec stall (job 2564).
-PARKED_RESUME_REASONS = (board.STALL + board.COOLDOWN_PARK, board.STALL + board.HEAVY_PARK,
+# A cool-down park, a park for a heavy slot (board.HEAVY_PARK, job 3172) or CPU room (board.CPU_PARK, job 3343), or a shop-built job with an open PR that _cloud_home_plan left as a spec stall (job 2564).
+PARKED_RESUME_REASONS = (board.STALL + board.COOLDOWN_PARK, board.STALL + board.HEAVY_PARK, board.STALL + board.CPU_PARK,
                          board.STALL + "shop session ended leaving PR")
 
 
@@ -1818,7 +1818,9 @@ def parked_resume_tick() -> set[str]:
     job) and one take_room per resume (none left: noted resume_room, the pass ends). Each resume spends one try, as the
     park branch does. A HEAVY_PARK job (job 3172) is held, noted `heavy_cap` and spending no try, while
     the cap holds (board.heavy_cap_reason's test on one board.heavy_counted read, job 3395: read once per pass and again
-    only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
+    only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). A
+    CPU_PARK job (job 3343) is held the same way, noted with its CPU gate, while board.cpu_refusal() names a limit, and
+    then on the heavy cap as a HEAVY_PARK job. Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
         return set()
@@ -1841,8 +1843,11 @@ def parked_resume_tick() -> set[str]:
         if solo_only(root, job_id) or running(project, job_id) or tries >= AUTO_RESUME_MAX \
                 or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
             continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
-        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and job.get("stage") != "spec" \
-                and board.heavy_job(root, job):
+        if str(job.get("reason") or "").startswith(board.STALL + board.CPU_PARK) and (cpu := board.cpu_refusal()):
+            note_stall_hold(root, job_id, cpu_token() if held_gate(cpu) == "cpu_load" else held_gate(cpu))
+            continue  # job 3343: waits for CPU room, no try spent
+        if str(job.get("reason") or "").startswith((board.STALL + board.HEAVY_PARK, board.STALL + board.CPU_PARK)) \
+                and job.get("stage") != "spec" and board.heavy_job(root, job):
             if at_cap is None:
                 at_cap = board.heavy_counted(root, skip=job_id)[1] >= board.heavy_limit()
             if at_cap:
@@ -4458,7 +4463,9 @@ def auto_resume(project, root, jobs):
     next column for cool down (board.COOLDOWN_PARK, board.cmd_set) is held while board.cooling_down(), spending no try
     and not busy (noted cool_down), and resumed on the first pass after the flag is gone, whatever its parent, with no
     per-stage limit (job 1994). A job parked for a heavy slot (board.HEAVY_PARK, job 3172) is held while
-    board.heavy_cap_reason(root, job) gives a reason (noted heavy_cap, no try, not busy) and resumed like a cool-down park once it is None. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
+    board.heavy_cap_reason(root, job) gives a reason (noted heavy_cap, no try, not busy) and resumed like a cool-down park once it is None.
+    A job parked for CPU room (board.CPU_PARK, job 3343) is held the same way while board.cpu_refusal() names a limit
+    (noted with its CPU gate) or the heavy cap holds it, and never gets the pace-light bypass below. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
     per call, once a check.lock slot is free and nobody waits on it. A spec stall with no spec.md (a claim whose
     launch never started) is resumed whatever its parent, with no per-stage limit, once board.ram_room(floor=0) >= 1;
     it waits, spending no try and not busy, until then. A GitHub billing stall (board.CI_BILLING_WAIT) is resumed
@@ -4611,7 +4618,10 @@ def auto_resume_pass(project, root, jobs, timed):
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
             note_stall_hold(root, job["id"], "cool_down")  # job 1994: held at its column while the flag is on, no try spent
             continue
-        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and heavy_cap(job):
+        if str(job.get("reason") or "").startswith(board.STALL + board.CPU_PARK) and (cpu := board.cpu_refusal()):
+            note_stall_hold(root, job["id"], cpu_token() if held_gate(cpu) == "cpu_load" else held_gate(cpu))
+            continue  # job 3343: waits for CPU room, no try spent, never parked as spent
+        if str(job.get("reason") or "").startswith((board.STALL + board.HEAVY_PARK, board.STALL + board.CPU_PARK)) and heavy_cap(job):
             note_stall_hold(root, job["id"], "heavy_cap")  # job 3172: waits for a heavy slot, no try spent, never parked as spent
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.CI_BILLING_WAIT):  # no try spent, never spent
@@ -4676,7 +4686,7 @@ def auto_resume_pass(project, root, jobs, timed):
         if tries >= AUTO_RESUME_MAX:
             timed("park_spent", park_spent, root, job, board.stall_stage(job), AUTO_RESUME_MAX, project=project)
             continue
-        if str(job.get("reason") or "").startswith((board.STALL + board.COOLDOWN_PARK, board.STALL + board.HEAVY_PARK)):  # cool down over or a heavy slot free: resumes here
+        if str(job.get("reason") or "").startswith(PARKED_RESUME_REASONS[:3]):  # cool down over, a heavy slot free or CPU room (job 3343): resumes here
             if refused(job) is None and room(job):
                 busy = True
                 AUTO_RESUME[key] = [tries + 1, now]
