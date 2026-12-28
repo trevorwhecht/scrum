@@ -366,10 +366,17 @@ def waiting_line():
         return WAITING_CACHE["line"]
 
 
+BOARD_DONE_MAX = 50
+
+
 def t_board(a):
     jobs = jobs_of(a.get("project"))
+    finished = lambda j: j.get("stage") in ("done", "aborted")
     if not a.get("include_done"):
-        jobs = [j for j in jobs if j.get("stage") not in ("done", "aborted")]
+        jobs = [j for j in jobs if not finished(j)]
+    else:  # a whole board was 1.2 million characters: every open job, only the newest BOARD_DONE_MAX finished ones
+        keep = {id(j) for j in sorted((j for j in jobs if finished(j)), key=lambda j: str(j.get("updatedAt") or ""), reverse=True)[:BOARD_DONE_MAX]}
+        jobs = [j for j in jobs if not finished(j) or id(j) in keep]
     return [brief(j) for j in jobs]
 
 
@@ -992,7 +999,7 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                                              **({"approved_by_trevor": approval} if approval is not None else {}),
                                              **({"replaces": old or str(replaces).strip()} if replaces is not None else {}),
                                              **({"machine": machine} if machine and not target else {})},
-                                            timeout=DIRECT_ADD_WAIT if urgency == "now" else 30))  # job 3421: a Now add may run a 60 s quote edit
+                                            **({"timeout": DIRECT_ADD_WAIT} if urgency == "now" else {})))  # job 3421: a Now add may run a 60 s quote edit
         out = added_summary(reply, urgency)
         if "direct" in out:
             return out  # job 3168: nothing was filed, so the same ask may run again
@@ -2419,7 +2426,7 @@ TOOLS = {
     "scrum_drafts": (t_drafts, "Message drafts waiting for Trevor's OK, each with who it goes to, the channel and the "
                      "full text. Read them to him word for word.", {}, [], RO),
     "scrum_board": (t_board, "A project's jobs (id, title, stage, reason, PR). Done and aborted jobs are left out "
-                    "unless include_done."
+                    "unless include_done, which adds only the 50 newest finished ones: older ones are read with scrum_job."
                     " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
     "scrum_job": (t_job, "One job in full, including its question and options when it is stopped."
                   " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.",

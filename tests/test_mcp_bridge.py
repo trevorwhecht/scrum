@@ -834,6 +834,18 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([j["id"] for j in out], ["101", "102"])
         self.assertEqual(FakeDashboard.seen[-1][1], "/p/owner%2Frepo/board.json")
 
+    def test_board_include_done_keeps_open_jobs_and_the_50_newest_finished(self):
+        jobs = [{"id": f"d{n}", "title": "t", "stage": "done" if n % 2 else "aborted", "updatedAt": f"2026-12-01T00:{n:02d}:00Z"} for n in range(60)]
+        jobs += [{"id": f"o{n}", "title": "t", "stage": "build", "updatedAt": "2020-01-01T00:00:00Z"} for n in range(3)]
+        FakeDashboard.boards["big"] = {"jobs": jobs}
+        self.addCleanup(FakeDashboard.boards.pop, "big", None)
+        out = json.loads(self.call("scrum_board", {"project": "big", "include_done": True})["content"][0]["text"])
+        ids = {j["id"] for j in out}
+        self.assertEqual(len(out), 53)
+        self.assertTrue({"o0", "o1", "o2", "d59", "d10"} <= ids)
+        self.assertFalse({"d0", "d9"} & ids)
+        self.assertIn("scrum_job", mcp_bridge.TOOLS["scrum_board"][1])
+
     def test_answer_forwards_like_a_click(self):
         r = self.call("scrum_answer", {"project": "vanguard", "job_id": "101", "key": "b", "note": "use magic links"})
         self.assertFalse(r["isError"])
@@ -1122,7 +1134,7 @@ class BridgeTest(unittest.TestCase):
         listing = [{"id": "n3", "text": "print the tags" + TAG, "done": False}]
         real = mcp_bridge.call_dashboard
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             return (200, listing) if method == "GET" and path.endswith("/backlog") else real(method, path, body)
 
         with unittest.mock.patch.object(mcp_bridge, "call_dashboard", side_effect=fake):
@@ -1318,7 +1330,7 @@ class BridgeTest(unittest.TestCase):
         merged = "Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B" + TAG
         real = mcp_bridge.call_dashboard
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             return (200, listing) if method == "GET" and path.endswith("/backlog") else real(method, path, body)
         with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value=item), \
                 unittest.mock.patch.object(mcp_bridge, "call_dashboard", fake):
@@ -1354,7 +1366,7 @@ class BridgeTest(unittest.TestCase):
             time.sleep(0.05)  # the read-to-edit gap two simultaneous calls would both sit in
             return {"id": "n7", "text": text}
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             if method == "POST" and body["op"] == "edit":
                 state["text"] = body["text"]
             return 200, []
@@ -1685,7 +1697,7 @@ class BridgeTest(unittest.TestCase):
         """Job 3302: the duplicate check and the add are one step."""
         items = []
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             if method == "POST":
                 items.append({"id": "n1", "text": body["text"]})
                 return 200, list(items)
@@ -1764,7 +1776,7 @@ class BridgeTest(unittest.TestCase):
         state = {"items": [], "jobs": []}
         real = mcp_bridge.call_dashboard
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             if method == "GET" and path.endswith("/backlog"):
                 return 200, [dict(i) for i in state["items"]]
             if method == "GET" and path.endswith("/board.json"):
@@ -4604,7 +4616,7 @@ class FakeBoard:
     def __init__(self, items=(), jobs=(), refuse=()):
         self.items, self.jobs, self.calls, self.refuse = [dict(i) for i in items], [dict(j) for j in jobs], [], set(refuse)
 
-    def __call__(self, method, path, body=None):
+    def __call__(self, method, path, body=None, timeout=30):
         self.calls.append((method, path, body))
         op = (body or {}).get("op")
         if path == "/api/projects":
