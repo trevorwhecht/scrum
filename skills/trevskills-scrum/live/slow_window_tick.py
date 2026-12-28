@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Live check for job 3348's problem: a serve.py `window_tick` takes up to an hour.
 
-Reads board.processes_path() lines from LIVE_CHECK_SINCE (epoch seconds; default now - 48 h) + 24 h to
-LIVE_CHECK_SINCE + 72 h (the first post-merge day fills the merged-PR cache from GitHub).
+Reads board.processes_path() lines from LIVE_CHECK_SINCE (epoch seconds) + 24 h to
+LIVE_CHECK_SINCE + 72 h (the first post-merge day fills the merged-PR cache from GitHub); unset, the last 48 h.
 Exit 75 before that span has ended (not yet). Exit 1, printing those lines and every `_scorecard.` line in the span, when
 a `Watchdog` `slow step` line with step `window_tick`, no `call` and `secs` over SLOW_S lies in it; exit 1 when there is
 no processes log; exit 0 otherwise. Read-only."""
@@ -19,7 +19,7 @@ NOT_YET = 75
 
 def main(now=None) -> int:
     now = time.time() if now is None else now
-    since = int(os.environ.get("LIVE_CHECK_SINCE") or now - 2 * DAY_S)
+    since = int(os.environ.get("LIVE_CHECK_SINCE") or now - 3 * DAY_S)  # unset: the span is the last 48 h
     start, until = since + DAY_S, since + 3 * DAY_S
     if now < until:
         print(f"not yet: {int(until - now)} s until the span ends")
