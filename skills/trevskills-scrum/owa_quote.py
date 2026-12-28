@@ -215,18 +215,23 @@ def find_art(name):
     dirs = os.environ.get("SCRUM_OWA_ART_DIRS")
     dirs = [d for d in dirs.split(os.pathsep) if d] if dirs else list(ART_DIRS)
     names = [name] if Path(name).suffix.lower() in ART_TYPES else [name + ext for ext in ART_TYPES]
-    found = []
+    found, searched, unlistable = [], [], []
     for d in dirs:
         folder = Path(d).expanduser()
         try:
             if folder.is_dir():
                 found += [p for p in sorted(folder.iterdir()) if p.is_file() and p.name.lower() in {n.lower() for n in names}]
         except OSError:
+            unlistable.append(str(folder))
             continue
+        searched.append(str(folder))
+    skipped = ""
+    if unlistable:
+        skipped = f" Could not list {', '.join(unlistable)}, so {'it was' if len(unlistable) == 1 else 'they were'} not searched."
     if len(found) > 1:
         raise Refuse(f"More than one art file is named {name}: " + ", ".join(str(p) for p in found) + ". Give the full path. Nothing was saved.")
     if not found:
-        raise Refuse(f"No art file named {name} is in " + ", ".join(str(Path(d).expanduser()) for d in dirs) + ". Nothing was saved.")
+        raise Refuse(f"No art file named {name} is in {', '.join(searched)}.{skipped} Nothing was saved.")
     return found[0]
 
 

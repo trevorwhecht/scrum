@@ -280,6 +280,16 @@ class QuoteTest(unittest.TestCase):
         self.assertIn(f"swap the front art on line 1 to {here}/logo.png. Nothing was saved.", out)
         self.assertNotIn("unexpected", out)
 
+    def test_the_refusal_names_an_unlistable_art_folder(self):
+        a, b, c, d = self.art_folders("a", "b", "c", "d")
+        self.lock(b)
+        self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                         f"No art file named logo is in {a}, {c}, {d}. Could not list {b}, so it was not searched. Nothing was saved.")
+        self.lock(d)
+        self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                         f"No art file named logo is in {a}, {c}. Could not list {b}, {d}, so they were not searched. Nothing was saved.")
+        self.assertEqual(self.stub.log, [])
+
     def test_only_a_bare_name_that_is_not_here_is_looked_up(self):
         art = self.tmp / "art"
         art.mkdir()
