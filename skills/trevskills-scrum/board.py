@@ -7879,7 +7879,7 @@ def _simple_test_skipped(root, check_dir, names, job=None) -> str | None:
 DB_UNRUN_RE = re.compile(r"Test: environment(?![A-Za-z])|Can['\u2019]?t reach database server", re.I)
 DB_UNRUN_DO = (
     "Database suites never ran, so this pass is not proof. 1. Run Check gate step 2's `db-up`. 2. On `{\"up\": false}` ask "
-    "step 2's `Build check could not run: local database down` question and stop. 3. Otherwise re-run the suites the `unrun` "
+    "step 2's `Build check could not run: local database down` question and stop. 3. Otherwise re-run the suites every `unrun` "
     "line names, each whole (the full `Test:` command when it names none), through the check lock, and rewrite that check.md "
     "with what they did, without the words `Test: environment` or `Can't reach database server` outside fenced output. "
     "A suite that still cannot reach the database asks the same question and stops, leaving check.md as it was; any other "
@@ -7887,18 +7887,20 @@ DB_UNRUN_DO = (
 
 
 def _db_unrun(check_dir) -> str | None:
-    """Job 3445: the first line of a passed check.md, outside fenced blocks, saying a database suite never ran
-    (billmeez job 1329: `Test: environment`; job 1531: `Cant reach database server`), stripped to 200 characters."""
+    """Job 3445: every line of a passed check.md, outside fenced blocks, saying a database suite never ran
+    (billmeez job 1329: `Test: environment`; job 1531: `Cant reach database server`), each stripped to 200 characters
+    and joined by newlines, so a second flagged suite is never lost."""
     path = Path(check_dir) / "check.md"
     if first_word(path, ("PASS", "FAIL")) != "PASS":
         return None
     fenced = False
+    hits = []
     for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         if line.lstrip().startswith(("```", "~~~")):
             fenced = not fenced
         elif not fenced and DB_UNRUN_RE.search(line):
-            return line.strip()[:200]
-    return None
+            hits.append(line.strip()[:200])
+    return "\n".join(hits) or None
 
 
 def cmd_db_unrun(root, job_id: str) -> dict:

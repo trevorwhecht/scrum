@@ -26569,6 +26569,12 @@ class DbUnrunTest(unittest.TestCase):
         self.put("CHECK: PASS\nclean\n", 9)
         self.assertEqual(self.run_cmd()["unrun"], "x" * 200)
 
+    def test_db_unrun_reports_every_flagged_line(self):
+        self.put("CHECK: PASS\nTest: environment, a.test.ts\nok\n```\nCan't reach database server\n```\nCan't reach database server for b.test.ts\n", 1)
+        got = self.run_cmd()
+        self.assertEqual(got["unrun"], "Test: environment, a.test.ts\nCan't reach database server for b.test.ts")
+        self.assertIn("every `unrun` line", got["do"])
+
     def test_db_unrun_fallback_and_reused_copy(self):
         self.put("CHECK: PASS\nTest: environment, a.test.ts\n")
         got = self.run_cmd()
