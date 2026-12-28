@@ -20,11 +20,14 @@ os.environ["SCRUM_CPU_BUSY_PCT"] = "1"  # CPU nearly idle unless a test says so;
 os.environ["SCRUM_CPU_LOAD_PCT"] = "1"  # load nearly nil unless a test says so; no test reads the real load average
 os.environ["SCRUM_NET_UP"] = "1"  # the network lookup passes unless a test says so; no test resolves api.anthropic.com
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
+import test_serve  # noqa: E402
 
 LIKELY = "# x\n## Likely files\n- `src/shared.py`: why\n- `src/{}.py`: why\n"
 
 
 class SweepReproTest(unittest.TestCase):
+    calm_machine = test_serve.ServeTest.calm_machine
+
     def setUp(self):
         import serve
         self.serve, self.board = serve, serve.board
@@ -34,6 +37,7 @@ class SweepReproTest(unittest.TestCase):
         env.start(); self.addCleanup(env.stop)
         for s in (serve.ORPHAN_RESPAWN, serve.STALL_RESUMED, serve.AUTO_RESUME):
             s.clear(); self.addCleanup(s.clear)
+        self.calm_machine()
 
     def write(self, jobs):
         for j in jobs:
@@ -60,6 +64,13 @@ class SweepReproTest(unittest.TestCase):
         self.write([{"id": "001-a", "stage": "needs-human", "reason": "stalled in plan: no live session",
                      "runlog": "runs/001-a.log"}])
         self.assertEqual(self.tick(), [("001-a", "resume")], "the resumed job makes the project busy: no run-all")
+
+    def test_limit_stalled_job_resumed_on_a_loaded_machine(self):
+        hot = mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="900", SCRUM_CPU_BUSY_PCT="100", SCRUM_FREE_RAM="5",
+                              SCRUM_SWAP_PCT="90")
+        hot.start(); self.addCleanup(hot.stop)
+        self.calm_machine()
+        self.test_limit_stalled_job_resumed_blocks_run_all()
 
     def test_limit_stalled_build_job_held_in_its_stage_blocks_run_all(self):
         (self.root / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n")
