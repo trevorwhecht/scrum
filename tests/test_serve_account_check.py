@@ -33,7 +33,7 @@ class AccountCheckTest(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        self.sent, self.now = [], 1_800_000_000.0
+        self.sent, self.now = [], 4_000_000_000.0  # later than any real clock a throttle may already hold
 
     def send(self, argv):
         self.sent.append(argv[-1])
