@@ -1,0 +1,272 @@
+"""Job 3391: a phased project (project.md `- Phases: <plan file>`) gives every new backlog line a `{phase:N}` marker
+and every job made directly a `phase` on its board row; phase_tick marks the lines still without one; phase-set and
+phase-check correct and report them. Jev is always mocked: a test never reaches the network or the Keychain."""
+import os, re, sys, tempfile, unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
+os.environ.pop("SCRUM_SHOP", None)  # a shop Mac sets it; backlog-add without --job is refused there (job 1504)
+os.environ.pop("CLAUDE_CODE_REMOTE", None)
+os.environ.pop("SCRUM_API_WORKER", None)
+os.environ.setdefault("SCRUM_REGISTRY", os.path.join(tempfile.mkdtemp(), "projects.json"))  # never the real home
+os.environ.setdefault("SCRUM_PULSE", os.path.join(tempfile.mkdtemp(), "pulse.log"))  # never the real pulse.log
+os.environ.setdefault("SCRUM_USAGE", os.path.join(os.devnull, "no-usage.json"))
+os.environ["SCRUM_MUTE"] = "1"
+os.environ["SCRUM_IDLE_CLEANUP"] = "0"
+os.environ["SCRUM_PS"] = os.devnull
+os.environ["SCRUM_FREE_RAM"] = "100"
+os.environ["SCRUM_VM_PRESSURE"] = "1"
+os.environ["SCRUM_SWAP_PCT"] = "1"
+os.environ["SCRUM_CPU_BUSY_PCT"] = "1"
+os.environ["SCRUM_CPU_LOAD_PCT"] = "1"
+os.environ["SCRUM_NET_UP"] = "1"
+os.environ["SCRUM_FREE_DISK_GB"] = "1000"
+import board, jev  # noqa: E402
+
+PLAN = """# billmeez — Master Plan (phased)
+
+## Decisions locked (with their reasoning docs)
+Phase talk in a non-phase section.
+
+## Phase 0 — spikes (days, not weeks; run against staging)
+Spike the tenant router and the theme engine prototype.
+
+## Phase 1 — fork and foundation (first code)
+Fork the repository and lay the database schema foundations.
+
+## Phase 2 — signup and isolation
+Google sign-in, owner signup, tenant isolation and login.
+
+## Phase 3 — theming and storefront sections
+Storefront sections, the theme picker and the owner policies page.
+
+## Phase 4 — platform billing
+Stripe subscription billing for shop owners.
+
+## Phase 5 — AI builder v1 (paid add-on, after billing)
+An assistant chat that builds the storefront for the owner.
+
+## Phase 6 — growth surface (v1.5+, order flexible)
+Art rate suggestions, referrals and growth experiments.
+
+## What is deliberately NOT planned yet
+Nothing here.
+"""
+
+
+def picked(name, confidence=0.8):
+    """A jev.choice return value."""
+    return name, {"choice": name, "confidence": confidence}
+
+
+class PhaseBase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "billmeez"
+        self.root = self.repo / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "backlog.md").write_text("# Backlog\n")
+        (self.repo / "docs" / "architecture").mkdir(parents=True)
+        (self.repo / "docs" / "architecture" / "plan.md").write_text(PLAN)
+        (self.root / "project.md").write_text("# Project\n- Test: none\n- Phases: docs/architecture/plan.md\n")
+        self.choice = mock.Mock(side_effect=AssertionError("unexpected Jev call"))
+        for p in (mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(Path(tmp.name) / "projects.json"),
+                                               "SCRUM_COOLDOWN": str(Path(tmp.name) / "no-cooldown")}),
+                  mock.patch.object(jev, "choice", self.choice),
+                  mock.patch.object(jev, "api_key", side_effect=AssertionError("no Keychain in tests"))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def lines(self):
+        return (self.root / "backlog.md").read_text().splitlines()
+
+    def line_of(self, text):
+        return next(l for l in self.lines() if f" {text} " in l + " " or l.endswith(text))
+
+    def write_backlog(self, *lines):
+        (self.root / "backlog.md").write_text("# Backlog\n" + "".join(f"{l}\n" for l in lines))
+
+
+class AddPhaseTest(PhaseBase):
+    # criterion 1
+    def test_add_marks_phase_and_keeps_text(self):
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 2", 0.74)
+        spec = board.spec_path(self.root, "Google sign-in for owners")
+        spec.parent.mkdir(exist_ok=True)
+        spec.write_text("# Pre-written\n")
+        items = board.backlog_op(self.root, "add", text="Google sign-in for owners")
+        new = items[-1]
+        self.assertEqual((new["text"], new["phase"], new["phaseWhy"], new["phaseLabel"]),
+                         ("Google sign-in for owners", 2, "", "Phase 2: signup and isolation"))
+        self.assertRegex(self.lines()[-1], r"^- \[ \] Google sign-in for owners \{#[a-z0-9]{4}\} \{on:\d{4}-\d{2}-\d{2}\} \{phase:2\}$")
+        self.assertEqual(board.spec_path(self.root, new["text"]).read_text(), "# Pre-written\n")  # its spec is still found
+        self.assertEqual(self.choice.call_count, 1)
+        # duplicate refusal and unless_open: nothing written, as before
+        before = self.lines()
+        self.assertIsNone(board.backlog_op(self.root, "add", text="Google sign-in again", unless_open="Google sign-in"))
+        board.backlog_op(self.root, "add", text="Fix the export (from 042-x)")
+        self.assertIsNone(board.backlog_op(self.root, "add", text="Fix the export (from 042-x)"))
+        self.assertEqual(len(self.lines()), len(before) + 1)
+        # the CLI's cmd_backlog_add, an agent item
+        self.choice.return_value = picked("Phase 3")
+        self.assertEqual(board.cmd_backlog_add(self.root, ["Owner policies page"]), ["Owner policies page"])
+        self.assertTrue(self.lines()[-1].endswith(" {phase:3}"), self.lines()[-1])
+        # claiming: the claimed line keeps its marker, its text and its spec
+        job = board.cmd_next(self.root, index=0)
+        self.assertEqual(job["feature"], "Google sign-in for owners")
+        first = board.read_backlog(self.root)[1][0]
+        self.assertEqual((first["done"], first["phase"], first["job"]), (True, 2, job["id"]))
+        self.assertRegex(self.lines()[1], r" \{phase:2\} → " + re.escape(job["id"]) + "$")
+        self.assertEqual((self.root / "jobs" / job["id"] / "spec.md").read_text(), "# Pre-written\n")
+
+    def test_backlog_spec_followup_gets_phase(self):
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 4")
+        d = self.root / "jobs" / "095-big" / "followups"
+        d.mkdir(parents=True)
+        (d / "a.md").write_text("Backlog: new\nItem: Bill owners monthly\n\n# Billing\nDo it.\n")
+        (d / "b.md").write_text("Backlog: add\nItem: Subscription receipts\n")
+        out = board.cmd_backlog_spec(self.root, "095-big")
+        self.assertEqual(out["added"], ["Bill owners monthly (from 095-big)", "Subscription receipts"])
+        items = board.read_backlog(self.root)[1]
+        self.assertEqual([(i["text"], i["phase"]) for i in items],
+                         [("Bill owners monthly (from 095-big)", 4), ("Subscription receipts", 4)])
+        self.assertEqual(self.lines()[1], "- [ ] Bill owners monthly (from 095-big) {phase:4}")
+        self.assertEqual(board.spec_path(self.root, items[0]["text"]).read_text(), "# Billing\nDo it.\n")
+        # a rerun adds no copy and asks Jev nothing new for the held line
+        calls = self.choice.call_count
+        board.cmd_backlog_spec(self.root, "095-big")
+        self.assertEqual(len(board.read_backlog(self.root)[1]), 2)
+        self.assertEqual(self.choice.call_count, calls)
+
+    def test_marker_round_trips_with_other_markers(self):
+        lines = ["- [ ] [3] Theme picker {phase:3 closest: no phase clearly covers it} {#ab12} {p:4} {needs #cd34} {by:t} <!-- small -->",
+                 "- [ ] Theme picker two {#ef56} {by:t} {phase:3} {p:2} {setup: log in; upload}",
+                 "- [x] Done one {#gh78} {phase:5} → 123-done-one",
+                 "- [ ] Prose that says {phase:9} in the middle and goes on {#ij90}"]
+        self.write_backlog(*lines)
+        items = board.read_backlog(self.root)[1]
+        a, b, c, d = items
+        self.assertEqual((a["text"], a["phase"], a["phaseWhy"], a["id"], a["priority"], a["needs"], a["by"], a["points"], a["why"]),
+                         ("Theme picker", 3, "no phase clearly covers it", "ab12", 4, ["cd34"], "t", 3, "small"))
+        self.assertEqual((b["text"], b["phase"], b["phaseWhy"], b["priority"], b["setup"]),
+                         ("Theme picker two", 3, "", 2, ["log in", "upload"]))
+        self.assertEqual((c["text"], c["phase"], c["job"], c["done"]), ("Done one", 5, "123-done-one", True))
+        self.assertEqual((d["text"], d.get("phase")), ("Prose that says {phase:9} in the middle and goes on", None))
+        for item in items:  # format_item then read again gives the same item
+            self.write_backlog(board.format_item(item))
+            back = board.read_backlog(self.root)[1][0]
+            self.assertEqual({k: v for k, v in back.items() if k not in ("index", "line")},
+                             {k: v for k, v in item.items() if k not in ("index", "line")})
+        # the other ops keep the marker: priority splice, setup-done, edit
+        self.write_backlog(*lines)
+        board.backlog_op(self.root, "priority", id="ef56", priority=5)
+        board.backlog_op(self.root, "setup-done", index=1)
+        board.backlog_op(self.root, "edit", id="ab12", text="Theme picker, bigger")
+        items = board.read_backlog(self.root)[1]
+        self.assertEqual([(i["text"], i.get("phase"), i.get("phaseWhy")) for i in items[:2]],
+                         [("Theme picker, bigger", 3, "no phase clearly covers it"), ("Theme picker two", 3, "")])
+        self.assertEqual((items[1]["priority"], items[1]["setup"]), (5, []))
+
+    def test_unphased_project_unchanged(self):
+        cases = {"no Phases line": "# Project\n- Test: none\n",
+                 "missing plan": "# Project\n- Phases: docs/architecture/nope.md\n",
+                 "no Phase headings": "# Project\n- Phases: docs/architecture/flat.md\n"}
+        (self.repo / "docs" / "architecture" / "flat.md").write_text("# Plan\n\n## Gate A\nText.\n\n## Later\nMore.\n")
+        for name, project in cases.items():
+            with self.subTest(name):
+                (self.root / "project.md").write_text(project)
+                self.write_backlog()
+                self.assertEqual(board.phase_plan(self.root), [])
+                self.assertIsNone(board.pick_phase(self.root, "Google sign-in, Phase 2"))
+                items = board.backlog_op(self.root, "add", text="Google sign-in")
+                self.assertNotIn("phase", items[-1])
+                self.assertNotIn("phaseLabel", items[-1])
+                self.assertNotIn("{phase", (self.root / "backlog.md").read_text())
+                job_id = board.cmd_new(self.root, "A direct job")
+                self.assertNotIn("phase", board.find(board.read_board(self.root), job_id))
+        self.choice.assert_not_called()
+
+
+class PickPhaseTest(PhaseBase):
+    # criterion 2
+    def test_named_phase_wins(self):
+        self.assertEqual(board.pick_phase(self.root, "Move the Phase 3 theme work first"), (3, ""))
+        self.assertEqual(board.pick_phase(self.root, "phase 5 and Phase 5 again"), (5, ""))
+        self.choice.assert_not_called()
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 4", 0.9)
+        self.assertEqual(board.pick_phase(self.root, "Everything from Phase 2 to 6"), (4, ""))  # a range is two phases
+        self.assertEqual(board.pick_phase(self.root, "Phase 1 and Phase 2 both"), (4, ""))
+        self.assertEqual(board.pick_phase(self.root, "Phase 9 is not in the plan"), (4, ""))
+        self.assertEqual(self.choice.call_count, 3)
+        state, _instructions, options = self.choice.call_args.args
+        self.assertEqual(state, "Phase 9 is not in the plan")
+        self.assertEqual(list(options), [f"Phase {n}" for n in range(7)])
+        self.assertTrue(options["Phase 2"].startswith("## Phase 2 — signup and isolation\n"), options["Phase 2"])
+        self.assertIn("Google sign-in", options["Phase 2"])
+        self.assertEqual(self.choice.call_args.kwargs, {"timeout": 5})
+
+    def test_option_text_is_heading_plus_600_chars(self):
+        long = PLAN.replace("Stripe subscription billing for shop owners.", "word " * 400)
+        (self.repo / "docs" / "architecture" / "plan.md").write_text(long)
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 4")
+        board.pick_phase(self.root, "billing")
+        option = self.choice.call_args.args[2]["Phase 4"]
+        self.assertEqual(option, "## Phase 4 — platform billing\n" + ("word " * 400)[:600])
+
+    def test_low_confidence_marks_closest(self):
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 6", 0.36)
+        self.assertEqual(board.pick_phase(self.root, "Suggest an art rate"), (6, "no phase clearly covers it"))
+        self.choice.return_value = picked("Phase 6", 0.5)
+        self.assertEqual(board.pick_phase(self.root, "Suggest an art rate"), (6, ""))
+        self.choice.return_value = ("Phase 5", {"choice": "Phase 5"})  # no confidence given: not sure
+        self.assertEqual(board.pick_phase(self.root, "AI help chat"), (5, "no phase clearly covers it"))
+        self.choice.return_value = picked("Phase 5", 0.22)
+        items = board.backlog_op(self.root, "add", text="AI help chat")
+        self.assertEqual((items[-1]["phase"], items[-1]["phaseWhy"]), (5, "no phase clearly covers it"))
+        self.assertTrue(self.lines()[-1].endswith(" {phase:5 closest: no phase clearly covers it}"), self.lines()[-1])
+        self.assertEqual(items[-1]["phaseLabel"], "Phase 5: AI builder")
+
+    def test_jev_failure_still_assigns_phase(self):
+        for err in (jev.JevError("no TYPESAFE_API_KEY"), jev.JevError("timed out after 5s"), jev.JevError("network error: x")):
+            with self.subTest(str(err)):
+                self.choice.side_effect = err
+                self.assertEqual(board.pick_phase(self.root, "Stripe billing for shop owners"),
+                                 (4, "picked by matching words, Jev unavailable"))
+        # no word shared with any phase: the lowest number, still a phase
+        self.assertEqual(board.pick_phase(self.root, "zzz qqq"), (0, "picked by matching words, Jev unavailable"))
+        # a tie goes to the lowest number: "storefront" is in Phase 3 and Phase 5
+        self.assertEqual(board.pick_phase(self.root, "storefront"), (3, "picked by matching words, Jev unavailable"))
+        items = board.backlog_op(self.root, "add", text="Stripe billing for shop owners")
+        self.assertTrue(self.lines()[-1].endswith(" {phase:4 closest: picked by matching words, Jev unavailable}"))
+        self.assertEqual(items[-1]["phase"], 4)
+
+    def test_pick_runs_outside_the_board_lock(self):
+        held = []
+
+        def check(*a, **k):
+            lock = self.root / ".board.lock"
+            import fcntl
+            with open(lock, "a") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+            return picked("Phase 2")
+        self.choice.side_effect = check
+        board.backlog_op(self.root, "add", text="Google sign-in")
+        board.cmd_new(self.root, "Owner signup")
+        self.assertEqual(held, [False, False])
+
+
+if __name__ == "__main__":
+    unittest.main()
