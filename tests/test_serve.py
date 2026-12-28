@@ -11832,6 +11832,64 @@ class AutoResumeTest(unittest.TestCase):
                 self.assertEqual(stalls.read_text() if stalls.exists() else "", noted)
                 self.assertNotIn(True, [c.kwargs.get("pace_light") for c in refusal.call_args_list])
 
+    def test_auto_resume_behind_pace_resumes_pace_light_past_cpu(self):
+        """Job 3343: behind pace, a stalled pace-light job resumes (pace_light=True to resume_job) while only CPU load or
+        busy refuses it, on a budget a CPU refusal saved too; free RAM, a not pace-light job, not behind pace, a RAM-zeroed
+        budget and the queue, solo and CPU_PARK waits keep every limit; a limit-held job resumes the same way."""
+        s, b = self.serve, self.serve.board
+        mac = {"SCRUM_CPU_LOAD_PCT": "400", "SCRUM_CPU_BUSY_PCT": "10", "SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
+               "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500", "SCRUM_NET_UP": "1"}
+        exited = "stalled: session exited while the job was still in build."
+        cpu, ram = "CPU load 400% of 8 cores (> 300%)", "free RAM 14% (< 20%)"
+        rows = (  # name, env, behind, pace-light, reason, budget (None: no tick; else the refusal that zeroed it), resumed
+            ("CPU load only", mac, True, True, exited, None, True),
+            ("CPU busy only", dict(mac, SCRUM_CPU_LOAD_PCT="100", SCRUM_CPU_BUSY_PCT="95"), True, True, exited, None, True),
+            ("on a CPU-saved budget", mac, True, True, exited, cpu, True),
+            ("RAM-zeroed budget", mac, True, True, exited, ram, False),
+            ("free RAM", dict(mac, SCRUM_FREE_RAM="14"), True, True, exited, None, False),
+            ("not pace-light", mac, True, False, exited, None, False),
+            ("not behind pace", mac, False, True, exited, None, False),
+            ("E2E wait", mac, True, True, b.STALL + s.E2E_WAIT, None, False),
+            ("Check wait", mac, True, True, b.STALL + s.CHECK_WAIT, None, False),
+            ("load block wait", mac, True, True, b.STALL + b.LOAD_BLOCK_WAIT, None, False),
+            ("solo wait", mac, True, True, b.STALL + b.LOAD_SOLO_WAIT, None, False),
+            ("quiet check wait", mac, True, True, b.STALL + b.QUIET_CHECK_WAIT, None, False),
+            ("CPU_PARK", mac, True, True, b.STALL + b.CPU_PARK, None, False))
+        self.addCleanup(setattr, s, "RESUME_ROOM", None)
+        self.addCleanup(setattr, s, "CPU_ROOM", None)
+        self.addCleanup(setattr, s, "MACHINE_WHY", None)
+        for name, env, behind, light, reason, budget, resumed in rows:
+            with self.subTest(name):
+                s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
+                s.RESUME_ROOM, s.CPU_ROOM = (None, None) if budget is None else (1, None)
+                if budget:
+                    s.zero_room(budget)
+                (self.root / "runs" / "pl.log").write_text("session ended")
+                (self.root / "jobs" / "pl").mkdir(parents=True, exist_ok=True)
+                self.jobs = [{"id": "pl", "stage": "build", "stalled": True, "runlog": "runs/pl.log", "reason": reason,
+                              "lane": "standard", "soloSince": "2026-12-28T00:00:00+00:00"}]
+                with mock.patch.dict(os.environ, env), mock.patch.object(b, "pace_behind", return_value=behind) as pace, \
+                        mock.patch.object(b, "pace_light", return_value=light), mock.patch.object(b, "live_sessions", return_value=0), \
+                        mock.patch.object(b, "pick_account", return_value=("main", None)), \
+                        mock.patch.object(s, "queue_free", return_value=True), mock.patch.object(s, "e2e_queue_free", return_value=True), \
+                        mock.patch.object(s, "resume_job", return_value="runs/x.log") as resume, \
+                        mock.patch.object(s, "running", return_value=False):
+                    s.auto_resume("p", self.root, self.jobs)
+                self.assertEqual([(c.args[2]["id"], c.kwargs.get("pace_light")) for c in resume.call_args_list],
+                                 [("pl", True)] if resumed else [])
+                self.assertLessEqual(pace.call_count, 1, "pace_behind is read at most once a pass")
+        with self.subTest("limit-held job"):
+            s.AUTO_RESUME.clear()
+            s.RESUME_ROOM = s.CPU_ROOM = None
+            self.jobs = [{"id": "lh", "stage": "build", "lane": "standard", "limitResetAt": int(time.time()) - 600}]
+            with mock.patch.dict(os.environ, mac), mock.patch.object(b, "pace_behind", return_value=True), \
+                    mock.patch.object(b, "pace_light", return_value=True), mock.patch.object(b, "live_sessions", return_value=0), \
+                    mock.patch.object(b, "pick_account", return_value=("main", None)), \
+                    mock.patch.object(s, "resume_job", return_value="runs/x.log") as resume, \
+                    mock.patch.object(s, "running", return_value=False):
+                s.auto_resume("p", self.root, self.jobs)
+            self.assertEqual([(c.args[2]["id"], c.kwargs.get("pace_light")) for c in resume.call_args_list], [("lh", True)])
+
     def test_heavy_park_hold_notes_one_gate(self):
         """Job 3172: the numbers of the cap text move between passes; stall-holds.txt keeps the one token `heavy_cap`."""
         b = self.serve.board
