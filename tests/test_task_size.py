@@ -75,7 +75,7 @@ REGISTRY = SKILL / "direct-tasks.json"
 
 
 def connector_names():
-    return [n for n in mcp_bridge.TOOLS if n in ("print_ink_label", "open_order") or n.startswith(("sonos_", "spotify_"))]
+    return [n for n in mcp_bridge.TOOLS if n in ("print_ink_label", "open_order", "take_note", "owa_orders") or n.startswith(("sonos_", "spotify_"))]
 
 
 class RegistryTest(Base):
@@ -91,6 +91,9 @@ class RegistryTest(Base):
                     re.compile(pattern)
                 self.assertTrue(0 < e["timeout"] <= 15)
                 self.assertTrue(all(isinstance(c, str) for c in e["command"]))
+                if e["name"] == "open-film":  # a script of its own, not a connector tool
+                    self.assertEqual(e["command"], ["{python}", "{here}/open_film.py", "--name={name}"])
+                    continue
                 self.assertEqual(e["command"][:3], ["{python}", "{here}/task_size.py", "tool"])
                 tool = e["command"][3]
                 covered.add(tool)
@@ -158,6 +161,18 @@ SAMPLES = [
     ("Please print 2 copies of the ink label for tub #121 on the downstairs printer.", "print-ink-label-tub",
      {"copies": "2", "tub": "121", "printer": "downstairs"}),
     ("print the ink label for Warm Red", "print-ink-label", {"ink": "Warm Red"}),
+    ("reprint the ink label for Warm Red", "print-ink-label", {"ink": "Warm Red"}),
+    ("reprint the ink label for tub #121 on the downstairs printer", "print-ink-label-tub",
+     {"tub": "121", "printer": "downstairs"}),
+    ("shop note: wipe the squeegee first", "take-note", {"text": "wipe the squeegee first"}),
+    ("save a shop note: wipe the squeegee first", "take-note", {"text": "wipe the squeegee first"}),
+    ("ink mixing tip: add white last", "take-note", {"text": "add white last"}),
+    ("what's in print ready", "owa-orders", {"column": "print ready"}),
+    ("show me the pick up ready orders", "owa-orders", {"column": "pick up ready"}),
+    ("list the needs review orders", "owa-orders", {"column": "needs review"}),
+    ("list open orders", "owa-orders", {}),
+    ("open the film for Sourpuss", "open-film", {"name": "Sourpuss"}),
+    ("open the Sourpuss film", "open-film", {"name": "Sourpuss"}),
     ("open order 560 on the shop Mac", "open-order", {"order": "560", "mac": "shop"}),
     ("list my spotify devices", "spotify-devices", {}),
     ("play the album Animals on spotify", "spotify-play", {"kind": "album", "query": "Animals"}),
@@ -206,6 +221,46 @@ class DirectTest(Base):
                 self.assertEqual((size, entry and entry["name"], got), ("direct", name, args))
         self.assertEqual({s[1] for s in SAMPLES}, {e["name"] for e in json.loads(REGISTRY.read_text())})
         self.assertEqual(self.asked, [])
+
+    def test_shop_note_needs_colon(self):
+        size, entry, _ = task_size.sort_ask(self.root, "save a shop note about white", ask_jev=False)
+        self.assertNotEqual(entry and entry["name"], "take-note")
+        self.assertNotEqual(size, "direct")
+
+    def test_owa_orders_asks(self):
+        for text in ("what's in awaiting payment", "list the payment needed orders"):
+            with self.subTest(text=text):
+                self.assertEqual(task_size.sort_ask(self.root, text, ask_jev=False), task_size.BUILD)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("open_order.orders_by_column", side_effect=lambda c: f"orders for {c}"), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(task_size.main(["tool", "owa_orders", "column=print ready"]), 0)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("orders for print ready\n", ""))
+
+    def test_open_film_asks_not_direct(self):
+        for text in ("open the film", "open the Sourpuss film on the shop Mac",
+                     "open the film for Sourpuss on the shop Mac"):
+            with self.subTest(text=text):
+                self.assertNotEqual(task_size.sort_ask(self.root, text, ask_jev=False)[0], "direct")
+        self.assertEqual(task_size.sort_ask(self.root, "open order 560 on the shop Mac")[1]["name"], "open-order")
+
+    def test_tool_take_note(self):
+        with tempfile.TemporaryDirectory() as notes:
+            env = {**os.environ, "SCRUM_NOTES_DIR": notes}
+            argv = [sys.executable, str(SKILL / "task_size.py"), "tool", "take_note", "text=wipe the squeegee first"]
+            first = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertTrue(first.stdout.strip())
+            queued = lambda: [p.read_text() for p in Path(notes).rglob("*") if p.is_file()]  # noqa: E731
+            self.assertEqual(sum(t.count("wipe the squeegee first") for t in queued()), 1)
+            again = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual(sum(t.count("wipe the squeegee first") for t in queued()), 1)
+        with tempfile.TemporaryDirectory() as notes:
+            secret = subprocess.run([*argv[:4], "text=the password is hunter2 sk-abcdefghijklmnopqrstuvwxyz123456"],
+                                    capture_output=True, text=True, timeout=60, env={**os.environ, "SCRUM_NOTES_DIR": notes})
+            self.assertEqual(secret.returncode, 1, secret.stdout)
+            self.assertEqual(queued(), [])
 
     def test_direct_missing_argument_is_quick(self):
         for text in ("pause the music", "turn shuffle on", "open order 560", "set OWA volume to 500", "set the volume to 20",
