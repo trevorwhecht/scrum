@@ -3006,7 +3006,7 @@ PROCESSES = (
     ("Stuck stops", ("stuck_tick",), ()),
     ("Port sweep", ("port_sweep_tick", "slow_ticks_bg", "cmd_port_sweep", "port_sweep"), ()),
     ("Actions alerts", ("actions_alert", "checkout_alert_refresh", "checkout_alert_bg"), ()),
-    ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
+    ("Disk reclaim", ("reclaim_disk", "reclaim_regenerable", "free_disk_gb", "shop_reclaim_tick", "shop_reclaim",
                       "shop_stats", "refresh_shop_stats"), ()),
     ("Idle cleanup", ("idle_cleanup", "idle_cleanup_bg", "stop_dev_servers", "stop_orphans", "stop_headless_chrome",
                       "docker_tick", "prune_worktrees", "prune_worktrees_bg"), ()),
@@ -16479,6 +16479,39 @@ def prune_node_cache(project_dir: Path, keep: int = NODE_CACHE_KEEP) -> None:
                   key=lambda p: p.stat().st_mtime, reverse=True)
     for old in keys[keep:]:
         shutil.rmtree(old)
+
+
+def reclaim_node_cache(enough, keep: int = 1, in_use=None) -> list[str]:
+    """Job 3255: the disk reclaim's cache stage. For each project dir under node_cache_root(), delete its `<sha>` keys
+    beyond the `keep` most recently used, oldest first, calling enough() before each (true: stop) and skipping a
+    project whose `.lock` another process holds (an install in flight), a key `in_use(key)` says a process has open, a
+    symlink, and a delete that raises. Returns the key paths removed."""
+    root, removed = node_cache_root(), []
+    if not root.is_dir():
+        return removed
+    for proj in sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")):
+        try:
+            lk = open(proj / ".lock", "a")
+        except OSError:
+            continue
+        with lk:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            keys = sorted((p for p in proj.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")),
+                          key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in reversed(keys[keep:]):
+                if enough():
+                    return removed
+                if in_use and in_use(old):
+                    continue
+                try:
+                    shutil.rmtree(old)
+                except OSError:
+                    continue
+                removed.append(str(old))
+    return removed
 
 
 def _install_log(project, target, mode, rc) -> None:
