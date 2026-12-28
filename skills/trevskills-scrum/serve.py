@@ -2618,6 +2618,109 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     return 202, {"id": job_id, "action": "answer", "command": verb, **queued(started)}
 
 
+DRAFT_LINE_RE = re.compile(r"^- Draft id: ([0-9a-f]{16})[ \t]*$", re.M)  # the one line lanes/task.md's Send approval writes to stop.md
+ORDER_URL = "https://www.onewitharts.com/order/"
+ORDER_LINK_RE = re.compile(r"https://www\.onewitharts\.com/order/([A-Za-z0-9_-]+)")
+DRAFT_MAX_CHARS = {"text": 1600, "instagram": 1000}  # an SMS limit; Instagram's is unverified against the live API (job 3251)
+
+
+def draft_card(root, job):
+    """(card fields, "") for a send-approval card (job 3251): lane task, needs-human, an open `resume` option
+    (task_resume_pick), exactly one `- Draft id: <16 hex>` line in jobs/<id>/stop.md and that draft readable in
+    board.drafts_dir(), neither sent nor retired. Any other job is (None, ""); a draft that is sent, retired, missing
+    or unreadable is (None, the note the stop box shows). `text` is the whole stored text; `attach` holds file names."""
+    if not task_resume_pick(job):
+        return None, ""
+    try:
+        stop = (Path(root) / "jobs" / str(job.get("id")) / "stop.md").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None, ""
+    ids = set(DRAFT_LINE_RE.findall(stop))
+    if len(ids) != 1:
+        return None, ""
+    draft_id = ids.pop()
+    record, why = board.read_draft(draft_id)
+    if record is None:
+        return None, ("The draft file is missing, so the words cannot be shown here." if "no draft" in why
+                      else "The draft file is unreadable, so the words cannot be shown here.")
+    if record.get("sent") is not None:
+        return None, "That draft was already sent, so there is nothing left to approve here."
+    if record.get("retired"):
+        return None, "That draft was replaced by a newer one; the job needs to ask again."
+    order = record.get("order")
+    order_id = str(order) if isinstance(order, (str, int)) and not isinstance(order, bool) \
+        and re.fullmatch(r"[A-Za-z0-9_-]+", str(order)) else None
+    if order_id is None and (found := ORDER_LINK_RE.search(record["text"])):
+        order_id = found.group(1)
+    strs = lambda v: [x for x in v if isinstance(x, str)] if isinstance(v, list) else []  # noqa: E731
+    return {"draft_id": draft_id, "person": record["person"], "channel": record["channel"],
+            "to": record["to"] if isinstance(record.get("to"), str) else "", "text": record["text"],
+            "subject": record["subject"] if isinstance(record.get("subject"), str) else "",
+            "cc": strs(record.get("cc")), "attach": [os.path.basename(a) for a in strs(record.get("attach"))],
+            "orderUrl": ORDER_URL + order_id if order_id else None}, ""
+
+
+def stop_md_for_draft(record):
+    """The jobs/<id>/stop.md text lanes/task.md's Send approval defines: the one Draft id line, person, channel, the
+    subject of a new email, then the exact words."""
+    return (f"# Send approval\n\n- Draft id: {record['id']}\n- Person: {record['person']}\n- Channel: {record['channel']}\n"
+            + (f"- Subject: {record['subject']}\n" if record.get("subject") else "")
+            + f"\nExact words:\n\n{record['text']}\n")
+
+
+def send_draft(project, root, job, jobs, draft_id, text, cooldown_bypass=False):
+    """Trevor's Send on a send-approval card (job 3251): approve `text` as the card's words. Writes
+    jobs/<id>/approval.json (via "card") and takes the job's `resume` option through answer_job, so its gates and
+    queueing apply. Words that differ from the stored draft in any character are saved first as a new Message Helper
+    draft (board.edit_draft) and stop.md is rewritten with it. Refuses (409, or 400 for bad words) before writing
+    anything when the job is not a card, is running or replaced, draft_id is not the card's current draft, the words
+    are blank or over the channel's limit, or this Mac cools down without cooldown_bypass. One Send of a card at a
+    time runs under an flock on the job folder, so of two at once exactly one approves."""
+    if not job:
+        return 409, {"error": "job isn't waiting on that answer, or is already running"}
+    job_id = job["id"]
+    folder = Path(root) / "jobs" / job_id
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / ".send-draft.lock", "w") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        job = next((j for j in board.read_board(root)["jobs"] if j["id"] == job_id), None)  # the state after any Send ahead of this one
+        if not job or job["stage"] != "needs-human" or running(project, job_id):
+            return 409, {"error": "job isn't waiting on that answer, or is already running"}
+        if board.replaced_hold(job):
+            return 409, {"error": REPLACED_MSG}
+        if job.get("play_queued"):  # a Send ahead of this one already queued the resume
+            return 409, {"error": "this job's start is already queued"}
+        card, note = draft_card(root, job)
+        if card is None:
+            return 409, {"error": note or "this job is not waiting on a send approval"}
+        if draft_id != card["draft_id"]:
+            return 409, {"error": "this card shows an older draft; close it and open the job again"}
+        if not isinstance(text, str) or not text.strip():
+            return 400, {"error": "the words are blank"}
+        if len(text) > (limit := DRAFT_MAX_CHARS.get(card["channel"], 10 ** 9)):
+            return 400, {"error": f"a {card['channel']} message holds at most {limit} characters; these are {len(text)}"}
+        if not cooldown_bypass and board.cooling_down():
+            return 409, {"error": board.COOLDOWN_CHAT}
+        opt = next(o for o in job["options"] if isinstance(o, dict) and (option_command(o.get("command")) or (None,))[0] == "resume")
+        if (refusal := resume_refusal(project, root, job, manual=True)) and not refusal.startswith(board.MACHINE_WAIT) \
+                and not getattr(refusal, "blocker", None):
+            return refused(root, job_id, refusal)
+        record = {"id": draft_id, "person": card["person"], "channel": card["channel"], "text": card["text"],
+                  "subject": card["subject"]}
+        if text != card["text"]:
+            record, why = board.edit_draft(draft_id, text)
+            if record is None:
+                return 409, {"error": why}
+            board._write_text(folder / "stop.md", stop_md_for_draft(record))
+        approval = folder / board.APPROVAL_FILE
+        board._write_json(approval, {"draft_id": record["id"], "person": record["person"], "channel": record["channel"],
+                                     "message": record["text"], "approved_by": "trevor", "via": "card", "at": board.now()})
+        status, out = answer_job(project, root, job, jobs, opt["key"], raise_window=False, cooldown_bypass=True)
+        if status >= 400:
+            approval.unlink(missing_ok=True)  # a refused start leaves no yes behind
+        return status, out
+
+
 LOAD_WAIT_NOTE = ("the last run failed under machine load and no code changed: re-run the step that failed "
                   "(for check, the whole Check gate) on the quiet machine")
 LOAD_BLOCK_NOTE = "re-read assessment.md, reproduce on a quiet machine and diagnose again"
@@ -14727,7 +14830,8 @@ def board_with_activity(root, project):
     cannot go live, or None), `hogAlert` (hog_alert, or None), `memAlert` (mem_alert, or None), `digestAlerts` (digest_alerts: list of lines), `replyAlerts` (reply_alerts: list of lines; both, and autoOff, read from the HEADER_ALERTS cache that checkout_alert_bg's thread refreshes, never computed here; [] and None before the first refresh), `actionsAlert` (actions_alert's last result from the watchdog's ACTIONS_ALERT cache, or
     None), `e2eFull` (the full-E2E record's at, head, result, failed, or None), `uiSweep` (the UI sweep record's at,
     head, result, findings, and `open`: open backlog lines starting `UI sweep`; or None) and `autoOff` (auto_off, from HEADER_ALERTS).
-    A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). A stuck job keeps
+    A send-approval card (draft_card, job 3251) gets `draftCard`, else `draftCardNote` when its draft is sent, retired,
+    missing or unreadable. A job with a board `liveCheck` gets `liveCheckInfo` (live_check_info, from its live-checks.json only). A stuck job keeps
     its board `stuck` (job 2761: the dashboard's Stuck: Claude clears column). board.json comes from cached_board, and each job is a fresh shallow copy, so
     no live field outlives the poll that computed it. Each named slow-poll suspect is timed into the GET's SLOW_CALLS
     (request_timer; job 2477)."""
@@ -14786,6 +14890,11 @@ def board_with_activity(root, project):
                 if any_fable and "fable" in (timed("orchestrator_model", board.orchestrator_model, root, job.get("id")) or "").lower():
                     job["fable"] = True  # the card's Fable chip
                 job["runsOn"] = runs_on[job.get("id")]  # the card's Runs on chip
+                card, note = draft_card(root, job)  # job 3251: a Message Helper send approval's words
+                if card:
+                    job["draftCard"] = card
+                elif note:
+                    job["draftCardNote"] = note
                 if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                                 or (job.get("queued_launch") or {}).get("action") == "start"):
                     job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
@@ -17741,7 +17850,7 @@ class Handler(BaseHTTPRequestHandler):
             return digest_revert(root, digest_id, unquote(pid))
         job_id, action = board.check_id(rest.split("/")[2]), rest.split("/")[3]
         if action not in ("abort", "pause", "setup-done", "reopen", "answer", "resume", "approve", "discuss", "rework", "view",
-                          "customer-waiting"):
+                          "customer-waiting", "send-draft"):
             return 404, {"error": "no such action"}  # else it would fall through to rework
         if action in ("reopen", "resume", "rework") and (why := cooldown_refusal(body)):
             return 409, {"error": why}  # before any lookup: a held start changes nothing (job 2021)
@@ -17775,6 +17884,9 @@ class Handler(BaseHTTPRequestHandler):
         job = next((j for j in jobs if j["id"] == job_id), None)
         if action == "view":
             return view_job(root, job)
+        if action == "send-draft":  # job 3251: Trevor's Send on a Message Helper draft's needs-human card
+            return send_draft(project, root, job, jobs, body.get("draft_id"), body.get("text"),
+                              cooldown_bypass=body.get("cooldown_bypass") is True)
         if action == "answer":
             return answer_job(project, root, job, jobs, body.get("key"), body.get("note"), raise_window=body.get("manual") is True,
                               cooldown_bypass=body.get("cooldown_bypass") is True)
