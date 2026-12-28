@@ -1,0 +1,2 @@
+Backlog: add
+Item: board.py edit_draft: call message_helper revise with a draft id and a body (messageManager item filed from job 3436) instead of writing the draft files itself; keep its return shape and refusals for blank words and a sent, retired or unreadable draft, with cases in tests/test_board.py. Waits until messageManager has merged the revise --body command (from 3436-worked-around-in-job-3251-edit-draft-in)
