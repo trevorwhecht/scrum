@@ -9827,6 +9827,7 @@ def watchdog_tick():
     4. Window report: window_tick_bg starts one thread (none while the last still runs; job 2100) whose window_tick
        scores every project's closed usage windows and starts an early digest on a bad one. Then note_tick_bg starts one
        thread (none while the last still runs; job 3037) whose note_tick files the notes he taught by phone.
+       Then closed_triage_tick sorts the stored closed chats once a day on its own thread (job 3259).
     5. Weekly digest: weekly_tick, late in the 7d window while Fable has room.
     6. Pulse: pulse_loop runs pulse_tick on its own 60 s timer thread (job 1429, so a slow step here never delays its
        stuck_alert); this tick only publishes its busy map to PULSE_BUSY. Slow steps are named on stderr by TIMED_STEPS' wrappers.
