@@ -1,5 +1,6 @@
 """A needs-human job whose Play click was queued (serve.py resume -> play_queued) waits on the machine, not on Trevor:
-it sits in the waiting column with no red, no "Waiting on you" box, and no place in a parent's "Waiting on you in:".
+a needs-human one stays in the
+needs-human column (job 3406), and it has no place in a parent's "Waiting on you in:".
 A job file that 404s in the modal drops its tab instead of showing the error."""
 import json, re, shutil, subprocess, unittest
 from pathlib import Path
@@ -74,10 +75,10 @@ class PlayQueued(unittest.TestCase):
             jobs = [q, s, a, o]; render(); out(els.board.innerHTML);
             out(statusLine(q)); out(statusLine({{...q, resumeRefusal: null}}));
             out(statusLine({{...q, resumeRefusal: "waiting: CPU busy 95% (> 90%). Fix: click Resume once memory or disk frees up."}}));""")
-        self.assertEqual(cols, ["stalled", "stalled", "waiting", "done", "build", "needs-human"])
+        self.assertEqual(cols, ["stalled", "stalled", "needs-human", "done", "build", "needs-human"])
         self.assertEqual(column_of(html, "p/200-q"), "stalled")
         self.assertEqual(column_of(html, "p/201-s"), "stalled")
-        self.assertEqual(column_of(html, "p/203-o"), "waiting")
+        self.assertEqual(column_of(html, "p/203-o"), "needs-human")
         self.assertEqual(column_of(html, "p/202-a"), "needs-human")
         for key in ("p/200-q", "p/201-s"):
             card = re.search(rf'<button class="([^"]*)" data-key="{key}">(.*?)</button>', html, re.S)
@@ -133,23 +134,22 @@ class PlayQueued(unittest.TestCase):
         jobs = [{**base, **f, "key": f"p/30{i}-x", "id": f"30{i}-x"} for i, f in enumerate(fixtures)]
         # Done shows only api/done page rows (job 2090): the done fixture is marked as one.
         cols, html = run(f"""jobs = {json.dumps(jobs)}; done.paged = new Set(jobs.map(j => j.key)); out(jobs.map(colOf)); render(); out(els.board.innerHTML);""")
-        self.assertEqual(cols, ["stalled", "stalled", "stalled", "needs-human", "build", "done", "waiting"])
+        self.assertEqual(cols, ["stalled", "stalled", "stalled", "needs-human", "build", "done", "needs-human"])
         for i, col in enumerate(cols):
             self.assertEqual(column_of(html, f"p/30{i}-x"), col)
         sections = re.findall(r'<section class="([^"]*)" data-col="([^"]+)">', html)
         self.assertEqual([c for _, c in sections],
-                         ["spec", "build", "review", "shipping", "stalled", "needs-human", "waiting", "done"])
+                         ["spec", "build", "review", "shipping", "stalled", "needs-human", "done"])
         self.assertEqual(dict((c, k) for k, c in sections)["stalled"], "col")  # no human class
         self.assertIn('data-col="stalled"><h2><span>stalled</span> <span>· 3</span></h2>', html)
 
-    def test_queued_approve_says_approved_and_sits_before_done(self):
+    def test_queued_approve_says_approved_in_needs_human(self):
         job = {**OFF_TRACK, "reason": "video storyboard: ready", "stopTitle": "EDIT_APPROVE",
                "queued_launch": {"action": "approve", "stage": "needs-human"}}
         line, other, html = run(f"""const a = {json.dumps(job)}; out(statusLine(a));
             out(statusLine({{...a, queued_launch: {{action: "rework"}}}})); jobs = [a]; render(); out(els.board.innerHTML);""")
         self.assertEqual((line, other), ("Approved, starts when this Mac has room", "Queued, starts next"))
-        self.assertEqual(re.findall(r'data-col="([^"]+)">', html)[-2:], ["waiting", "done"])
-        self.assertEqual(column_of(html, job["key"]), "waiting")
+        self.assertEqual(column_of(html, job["key"]), "needs-human")
 
     def test_approved_status_line_names_machine_hold(self):
         """Job 1540: an approved card held by board.machine_ok (serve.py machine_hold) names the check after its line."""

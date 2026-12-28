@@ -71,7 +71,7 @@ class StopBox(unittest.TestCase):
         tail = (card + """
           const job = {...JOB, options: OPTS}, at = STARTED;
           const view = run => { runs = run ? {[job.key]: run} : {}; renderActions(job);
-            const c = card(job); return {box: stopBox(job), actions: els.actions.innerHTML, status: statusLine(job), human: /class="card[^"]*human/.test(c),
+            const c = card(job); return {box: stopBox(job), actions: els.actions.innerHTML, status: statusLine(job), human: /class="card human approve"/.test(c),
               running: (c.match(/<span class="running">/g) || []).length}; };
           out([view({alive: true, action: "answer", started: at}), view({alive: true, action: "rework", started: at}), view({alive: true, action: "discuss", started: at}),
             view(null), view({alive: false, action: "answer", started: at, exit: 0})]);""").replace("JOB", json.dumps(ASKED)).replace("OPTS", json.dumps(OPTIONS)).replace("STARTED", str(started))
@@ -82,7 +82,7 @@ class StopBox(unittest.TestCase):
             self.assertRegex(r["status"], rf"^{word} running since \d")
             self.assertIn('<p class="running">' + r["status"], r["actions"])
             self.assertNotIn("Waiting on you", r["actions"])
-            self.assertFalse(r["human"])
+            self.assertTrue(r["human"])
             self.assertEqual(r["running"], 1)
         for r in (discuss, none, ended):
             self.assertIn("Waiting on you", r["box"])
@@ -278,7 +278,7 @@ class StopBox(unittest.TestCase):
                                "Waiting on 221-a Add the orders table (not merged yet)", "Waiting on 221-a (runs alone)",
                                ""])
         text = DASHBOARD.read_text()
-        self.assertIn('const colOf = job => job.stage === "aborted" ? "done" : isStuck(job) ? "stuck" : isStalled(job) || limitHeld(job) ? "stalled"'
+        self.assertIn('const colOf = job => job.stage === "aborted" ? "done" : job.stage === "needs-human" ? "needs-human" : isStalled(job) || limitHeld(job) ? "stalled"'
                       ' : playQueued(job) ? "waiting" : GROUPED[job.stage] || job.stage;', text)
         card = text[text.index("function card(job)"):text.index("function render(")]
         self.assertIn('const asked = job.stage === "needs-human" && !playQueued(job) && !stall && !answering(job) && !isStuck(job);', card)

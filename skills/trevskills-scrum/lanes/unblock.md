@@ -27,10 +27,10 @@ Runs when a `B ask` run with `--kind` prints `{"unblock": true, "n": N}`. board.
 
 ## Stuck stops
 
-`/trevskills-scrum unblock <id> <N>` runs here. serve.py `stuck_tick` starts it headless after `B stuck-start <id>` printed `{"unblock": true, "n": N}` for a needs-human stop that auto-answer will not or cannot answer (a title outside Trevor's conversation and approval titles). Unlike the kinds above, the job **is** parked: it stays needs-human with `stuck` set, in the dashboard's Stuck: Claude clears column, until this run moves it. Trevor is never asked, and the side steps above already ran when it parked. serve.py starts no stuck pass for a task (Lilguy lane) job: its stop stays open for Trevor's answer.
+`/trevskills-scrum unblock <id> <N>` runs here. serve.py `stuck_tick` starts it headless after `B stuck-start <id>` printed `{"unblock": true, "n": N}` for a needs-human stop that auto-answer will not or cannot answer (a title outside Trevor's conversation and approval titles). Unlike the kinds above, the job **is** parked: it stays needs-human with `stuck` set, in the dashboard's needs-human column, marked Stuck: Claude clears, until this run moves it. Trevor is never asked, and the side steps above already ran when it parked. serve.py starts no stuck pass for a task (Lilguy lane) job: its stop stays open for Trevor's answer.
 
 1. Load the job like `approve` (`WT`, `BASE`, `DEFAULT`, `N` from the board). `QUESTION` is its board `question`.
 2. Run step 1 above with `KIND=stuck` and `N=<N>`, then `B unblock-log $ID`.
 3. Act on `verdict`:
    - **REWORK:** and **RESPEC:** as in step 2 above; their `B set $ID stage=... reason=` clears `stuck` with the rest of the park fields.
-   - **ESCALATE or INVALID:** (any ESCALATE, machine load and queue waits included) run `B stuck-escalate $ID` and stop, with no `B ask`: the job keeps its open question in the Stuck column, and one `--top` backlog item names the stop to fix at its source.
+   - **ESCALATE or INVALID:** (any ESCALATE, machine load and queue waits included) run `B stuck-escalate $ID` and stop, with no `B ask`: the job keeps its open question in the needs-human column, marked Stuck, and one `--top` backlog item names the stop to fix at its source.

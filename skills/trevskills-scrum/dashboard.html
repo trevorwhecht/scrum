@@ -418,9 +418,9 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
 const STAGES = ["spec", "build", "review", "shipping", "stalled", "needs-human", "done"];
 const GROUPED = {check: "review", review: "review", approve: "review", merging: "shipping", deploying: "shipping", cloud: "build"};
 // Aborted jobs are finished too: they sit, dimmed, in the done column rather than a column of their own.
-// A stalled or limit-held job (queued Play included) waits on its retry in the stalled column.
-// A stuck job (serve.py stuck_tick, job 2761) waits on Claude, so it sits apart from Waiting on you (needs-human).
-const colOf = job => job.stage === "aborted" ? "done" : isStuck(job) ? "stuck" : isStalled(job) || limitHeld(job) ? "stalled" : playQueued(job) ? "waiting" : GROUPED[job.stage] || job.stage;
+// Every needs-human job (stuck or queued included, job 3406) stays in the needs-human column.
+// Elsewhere a stalled or limit-held job (queued Play included) waits on its retry in the stalled column.
+const colOf = job => job.stage === "aborted" ? "done" : job.stage === "needs-human" ? "needs-human" : isStalled(job) || limitHeld(job) ? "stalled" : playQueued(job) ? "waiting" : GROUPED[job.stage] || job.stage;
 const COL_LABELS = {stuck: "Stuck: Claude clears"};
 const colLabel = s => COL_LABELS[s] || s;
 const REVIEWERS = [["security", "sec"], ["ux", "ux"], ["ui", "ui"], ["code", "code"]];
@@ -586,7 +586,7 @@ const WATCHED = ["spec", "build", "check", "review", "approve", "merging", "depl
 const isStalled = job => !job.paused && (job.stalled ? WATCHED.includes(job.stage) : job.stage === "needs-human" && (job.reason || "").startsWith("stalled in "));
 // serve.py limit_held(): held in its stage until the usage limit resets.
 const limitHeld = job => !!job.limitResetAt && WATCHED.includes(job.stage) && !job.paused;
-// A stalled job whose Resume the machine guard queued (serve.py play_queued): nothing left for Trevor to do.
+// A stalled or needs-human job whose launch is queued (serve.py play_queued): it starts without another click.
 const playQueued = job => (job.stage === "needs-human" || !!job.stalled) && !!job.play_queued;
 // board.py stuck-start/stuck-escalate (job 2761): a needs-human stop Claude's stuck pass owns, never Trevor's.
 const isStuck = job => job.stage === "needs-human" && !!job.stuck;
@@ -713,7 +713,7 @@ function card(job) {
   // waiting/plan/running sit idle by design (a BigBoy parent or a child waiting its turn), as does a queued job, and cloud runs elsewhere, so they never go stale.
   const stale = !human && !hold && !held && !stall && !job.play_queued && !["done", "needs-human", "aborted", "waiting", "plan", "running", "cloud"].includes(job.stage) && Date.now() - staleAt(job) > STALE_MS;
   const staleText = `<span class="stale">stale since ${esc(new Date(staleAt(job)).toLocaleString())}</span>`;
-  return `<button class="card${human || setup ? " human" : ""}${asked && approveStop(job) ? " approve" : ""}${hold ? " paused" : ""}${job.stage === "aborted" ? " aborted" : ""}${shop || runner ? " shop" : ""}" data-key="${esc(job.key)}">
+  return `<button class="card${job.stage === "needs-human" ? " human approve" : human || setup ? " human" : ""}${hold ? " paused" : ""}${job.stage === "aborted" ? " aborted" : ""}${shop || runner ? " shop" : ""}" data-key="${esc(job.key)}">
     ${tag(job.project, job.kind)}<span class="lanechip">${esc(laneLabel(job))}</span>${job.account ? `<span class="lanechip">${esc(job.account)}</span>` : ""}${GROUPED[job.stage] && colOf(job) === GROUPED[job.stage] ? `<span class="lanechip">${esc(job.stage)}</span>` : ""}${job.fable ? '<span class="lanechip">Fable</span>' : ""}${runsOn ? `<span class="lanechip" title="Runs on">${runsOn}</span>` : ""}${shop ? `<span class="lanechip">${job.worker ? `Shop · ${esc(job.worker)}` : "Shop"}</span>` : runner ? '<span class="lanechip">Cloud runner</span>' : ""}${job.diverged ? '<span class="badge">diverged</span>' : ""}<span class="id">${esc(job.id)}</span><span class="title">${esc(job.title)}</span>${titled ? `<span class="badge">${esc(titled)}</span>` : ""}${hold ? '<span class="badge">paused</span>' : ""}${stall || held ? `<span class="badge" data-agent-hint="The session stopped (usage limit, RAM guard, crash or the 30-minute watchdog). serve.py resumes it by itself at the retry time; Resume in its panel starts it now.">${job.nextRetryAt ? `stalled · retry ${esc(when(job.nextRetryAt))}` : "stalled"}</span>` : ""}
     ${bigboyLines(job)}
     ${waitingNote(job, "meta")}
@@ -1703,6 +1703,9 @@ const setActionError = (key, stage, msg) => {
 // Recommended option first, then key order.
 const stopOptions = job => [...(job.options || [])].sort((a, b) =>
   (b.key === job.recommend?.key) - (a.key === job.recommend?.key) || String(a.key).localeCompare(String(b.key)));
+// While a launch is queued an approve pick is not offered: a queued rework would silently win over it (job 3406).
+const pickable = job => stopOptions(job).filter(o => !(job.play_queued && /^approve /.test(o.command || "")));
+const replaceNote = job => job.queued_launch?.action === "rework" ? '<p class="note">A send-back is already queued. Picking here replaces it.</p>' : "";
 // An EDIT_APPROVE (job 1363) or VIDEO_REVIEW (job 1398) stop asks Trevor to approve work, not to fix a failure: its box and card are green.
 const approveStop = job => job.stopTitle === "EDIT_APPROVE" || job.stopTitle === "VIDEO_REVIEW";
 // An edit job's clip and pictures (serve.py edit_preview), above the option buttons. data-sig names the project, the job,
@@ -1768,7 +1771,7 @@ function draftBox(job) {
   const facts = [["Subject", c.subject], ["Cc", (c.cc || []).join(", ")], ["Attachments", (c.attach || []).join(", ")]]
     .filter(([, v]) => v).map(([k, v]) => `<p class="note">${k}: ${esc(v)}</p>`).join("");
   const order = c.orderUrl ? `<p><a href="${esc(c.orderUrl)}" target="_blank" rel="noopener">${esc(c.orderUrl)}</a></p>` : "";
-  const others = stopOptions(job).filter(o => !/^resume\b/.test(o.command || "")).map(o => {
+  const others = pickable(job).filter(o => !/^resume\b/.test(o.command || "")).map(o => {
     const armed = answerState[job.key]?.armed === o.key;
     return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${dis}>${armed ? "Confirm: " : ""}${esc(o.label)}</button>`;
   }).join("");
@@ -1776,17 +1779,17 @@ function draftBox(job) {
     data-agent-hint="A Message Helper draft waits for Trevor's yes. The words box holds the whole draft: Send approves exactly what it holds (an edit is saved as a new draft first); Send back asks for a redraft from the note.">
     <b>${esc(stopTitleText(job) || "Waiting on you")}</b>
     <p>${esc(c.person)} by ${esc(c.channel)}${c.to ? ` (${esc(c.to)})` : ""}</p>${order}${facts}
-    <div class="draftbox"><textarea name="draft" data-draft-field="text" rows="${draftRows(st.text ?? c.text)}" aria-label="Words to send" spellcheck="true"${dis}>${esc(st.text ?? c.text)}</textarea>
-    <button class="btn primary tall" type="button" data-draft="send"${dis}>${st.pending === "send" ? "Sending…" : "Send"}</button>
+    <div class="draftbox"><textarea name="draft" data-draft-field="text" rows="${draftRows(st.text ?? c.text)}" aria-label="Words to send" spellcheck="true"${job.play_queued ? " disabled" : dis}>${esc(st.text ?? c.text)}</textarea>
+    ${job.play_queued ? "" : `<button class="btn primary tall" type="button" data-draft="send"${dis}>${st.pending === "send" ? "Sending…" : "Send"}</button>`}
     <textarea name="redraft" data-draft-field="note" maxlength="2000" placeholder="Not right? Say what should change" aria-label="Note for the redraft"${dis}>${esc(st.note || "")}</textarea>
     <button class="btn tall" type="button" data-draft="back"${dis}>${st.pending === "back" ? "Sending…" : "Send back"}</button></div>
-    ${others ? `<div class="acts">${others}</div>` : ""}</div>`;
+    ${replaceNote(job)}${others ? `<div class="acts">${others}</div>` : ""}</div>`;
 }
 function stopBox(job) {
   if (paused(job)) return `<div class="stop" role="status"
     data-agent-hint="This job's interactive session is paused on a permission prompt, a question or a reply. The first line is what it is waiting for.">
     <b>Waiting on you</b><p>${linkify(job.waiting)}</p><p>Answer it in the job's terminal.</p></div>`;
-  if (job.stage !== "needs-human" || playQueued(job) || isStalled(job) || answering(job)) return "";
+  if (job.stage !== "needs-human" || isStalled(job) || answering(job)) return "";
   if (isStuck(job)) return `<div class="stop" role="status"
     data-agent-hint="Claude's stuck pass owns this stop (job 2761): no answer is needed from Trevor.">
     <b>${esc(COL_LABELS.stuck)}</b><p>${linkify(job.question || stopIssue(job.reason))}</p></div>`;
@@ -1799,12 +1802,12 @@ function stopBox(job) {
   // A job with a page (serve.py `page`, an .html line in view.md) gets a link the dashboard serves, so it opens on the phone too.
   const pageLink = job.page
     ? `<a class="btn tall" data-page href="api/p/${enc(job.project)}/jobs/${enc(job.id)}/page/${job.page}" target="_blank" rel="noopener">Open the page ↗</a>` : "";
-  const buttons = view + (job.play_queued ? "" : stopOptions(job).map((o, i) => {
+  const buttons = view + pickable(job).map((o, i) => {
     const armed = st.armed === o.key, top = i === 0 && !!rec && o.key === rec.key, gate = need && /^approve\b/.test(o.command || "");
     return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${gate ? " data-approve disabled" : dis}>${st.pending === o.key && !st.noteOpen ? "Sending…" : `${armed ? "Confirm: " : ""}${esc(o.label)}${top ? ' <span class="badge">Recommended</span>' : ""}`}</button>`
       + (gate ? '<p class="note" data-pick-need>Pick one first</p>' : "")
       + (top && rec.why ? `<p class="note">${esc(rec.why)}</p>` : "");
-  }).join(""));
+  }).join("");
   // Without options the reason's own fix (after " Fix: ") stays as the box's second line, as before.
   const fix = buttons ? "" : (job.reason || "").split(" Fix: ").slice(1).join(" Fix: ");
   const asks = specAnswer(job, job.options?.find(o => o.key === st.noteOpen)), hint = asks ? "Your answer" : "Anything the builder should know? (optional)";
@@ -1812,7 +1815,7 @@ function stopBox(job) {
     <button class="btn primary tall" type="button" data-send="${esc(st.noteOpen)}"${off || attaching[job.key] ? " disabled" : ""}>${st.pending ? "Sending…" : asks ? "Send answer" : "Send back"}</button></div>`;
   return `<div class="stop${approveStop(job) ? " approve" : ""}" role="status"
     data-agent-hint="This job stopped and needs Trevor. The first line is the agent's question in full, or what went wrong; then either the exact fix or the buttons for the ways forward, the recommended one first.">
-    <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${linkify(job.question || stopIssue(job.reason))}</p>${job.draftCardNote ? `<p class="note">${esc(job.draftCardNote)}</p>` : ""}${confirmPlaces(job)}${pageLink}${fix ? `<p>${linkify(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
+    <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${linkify(job.question || stopIssue(job.reason))}</p>${job.draftCardNote ? `<p class="note">${esc(job.draftCardNote)}</p>` : ""}${confirmPlaces(job)}${pageLink}${fix ? `<p>${linkify(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${replaceNote(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
 }
 
 function renderActions(job) {
