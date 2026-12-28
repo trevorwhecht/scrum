@@ -347,7 +347,8 @@ FABLE_BUILDER_RESET_H = 12  # a complex job's builder gets Fable only this close
 STAGES = ("plan", "running", "waiting", "spec", "build", "check", "review", "approve", "merging", "deploying", "done",
           "needs-human", "aborted", "cloud")  # cloud: running in a claude.ai/code session (SKILL.md Cloud lane); never WATCHED
 FIELDS = ("stage", "round", "limit", "pr", "reason", "worktree", "builder", "base", "tty", "runlog", "lane", "setup",
-          "waiting", "specwriter", "cloud", "outcome", "account", "reset", "shop", "worker", "kind", "host", "band")  # the `waiting` field (paused on Trevor) is unrelated to the bigboy "waiting" stage
+          "waiting", "specwriter", "cloud", "outcome", "account", "reset", "shop", "worker", "kind", "host", "band",
+          "cpu_ahead")  # the `waiting` field (paused on Trevor) is unrelated to the bigboy "waiting" stage
 ACTIVE = ("spec", "build", "check", "review", "approve", "merging", "deploying")  # stages an interactive session can pause in
 # Where the job's terminal and run log are: both are matched or read by path, so they're strict.
 SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-]+\.log$"),
@@ -358,6 +359,7 @@ SHAPES = {"tty": re.compile(r"^ttys[0-9]+$"), "runlog": re.compile(r"^runs/[\w.-
           "reset": re.compile(r"^[0-9]{0,12}$"),  # the account's seven_day resets_at when board.spawn recorded it: fallback_account favours the recorded account only until then
           "cloud": re.compile(r"^https://claude\.ai/code/session_[A-Za-z0-9_-]+$"),  # the dashboard links it
           "band": re.compile(r"^(?:true)?$"),  # board.spawn: the session ran at medium effort because its account read BAND_PCT+ weekly
+          "cpu_ahead": re.compile(r"^(?:true)?$"),  # board.spawn, job 3343: a heavy spec started past the CPU gates behind pace (cpu_park)
           "shop": re.compile(r"^[0-9]{1,10}$"),  # the shop Mac pid of a stage-cloud job's session (serve.py shop_tick)
           "host": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$"),  # this_host(): the machine a session started on
           "worker": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")}  # the workers.txt ssh alias that session runs on
@@ -11392,14 +11394,22 @@ def machine_ok(path, manual=False, claim=False, own_load=False, cool=True, pace_
     disk = free_disk_gb(path)
     if disk is not None and disk < MIN_FREE_DISK_GB:
         return f"free disk {disk:.1f} GB (< {MIN_FREE_DISK_GB} GB)"
-    cpu = None if manual or pace_light else cpu_busy_pct()
-    if cpu is not None and cpu > MAX_CPU_BUSY_PCT:
-        return f"CPU busy {cpu:.0f}% (> {MAX_CPU_BUSY_PCT}%)"
-    load = None if manual or own_load or pace_light else cpu_load_pct()
-    if load is not None and load > MAX_CPU_LOAD_PCT:
-        return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
+    if not (manual or pace_light) and (cpu := cpu_refusal(own_load=own_load)):
+        return cpu
     if ceiling and (live := live_sessions()) >= session_limit():
         return f"{live} sessions running (ceiling {session_limit()})"
+    return None
+
+
+def cpu_refusal(own_load=False) -> str | None:
+    """machine_ok's two CPU checks (job 3343): CPU busy over MAX_CPU_BUSY_PCT, then the CPU load over MAX_CPU_LOAD_PCT
+    (skipped with own_load), as the refusal text; None when both are under or unread."""
+    cpu = cpu_busy_pct()
+    if cpu is not None and cpu > MAX_CPU_BUSY_PCT:
+        return f"CPU busy {cpu:.0f}% (> {MAX_CPU_BUSY_PCT}%)"
+    load = None if own_load else cpu_load_pct()
+    if load is not None and load > MAX_CPU_LOAD_PCT:
+        return f"CPU load {load:.0f}% of {os.cpu_count()} cores (> {MAX_CPU_LOAD_PCT}%)"
     return None
 
 
@@ -12679,7 +12689,9 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     headless session makes (park_caller) also writes `stalled` and reason STALL + COOLDOWN_PARK in the same locked
     write, keeping the new stage, then SIGTERMs that session; serve.py auto_resume restarts it once cool down ends.
     Not cooling down, a job leaving `spec` while the heavy cap is full for it (heavy_park, job 3172) is parked the same
-    way with reason STALL + HEAVY_PARK; serve.py auto_resume and parked_resume_tick restart it once a heavy slot frees."""
+    way with reason STALL + HEAVY_PARK; serve.py auto_resume and parked_resume_tick restart it once a heavy slot frees.
+    Else a `cpu_ahead` job leaving `spec` while a CPU limit is over (cpu_park, job 3343) is parked with STALL + CPU_PARK,
+    resumed the same way once CPU and the heavy cap let it. `cpu_ahead` is dropped whenever the stage is not `spec`."""
     if "stage=needs-human" in pairs and not internal:
         raise SystemExit(f'use board.py ask {job_id} "<question>" --a "Label=command" --b "Label=command" --title TITLE: '
                          "set never parks a job at needs-human")
@@ -12690,7 +12702,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     pid = (caller_claude_pid() if given["tty"] else None) if "tty" in given else None  # ps before the lock, never under it
     if "stage" in given:
         hoist_feature(d)  # a Lane:/Complex: line below the first `## ` heading moves above it before a gate reads it (job 2338)
-    park_pid = feature_at = heavy_why = None
+    park_pid = feature_at = heavy_why = cpu_why = None
     if park and "stage" in given and cooling_down():
         park_pid = headless_caller_pid()  # ps before the lock, never under it
         try:
@@ -12705,6 +12717,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if before.get("stage") == "spec" and given["stage"] in WATCHED and given["stage"] != "spec":
             park_pid = headless_caller_pid()  # ps before the lock, never under it
             heavy_why = park_pid is not None and heavy_park(root, before, given["stage"], park_pid)
+            cpu_why = park_pid is not None and not heavy_why and cpu_park(  # job 3343: a lane= in the same write counts
+                root, {**before, **({"lane": given["lane"]} if given.get("lane") else {})}, given["stage"], park_pid)
     if isinstance(spawn_pid, int) and "tty" in given and not given["tty"]:  # int: a mock Popen has a MagicMock pid
         pid = spawn_pid  # job 1274: spawn passes its child's pid (a keyword, not a set key), so a short-id prompt reads alive
     if given.get("stage") == "done":
@@ -12745,6 +12759,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             pairs = ["lane=fast" if p == "lane=standard" else p for p in pairs]
         parks = park_caller(job, given["stage"], park_pid, feature_at) if park_pid is not None and not heavy_why else False
         heavy_parks = bool(heavy_why) and was == "spec" and job.get("pid") in (None, park_pid)
+        cpu_parks = bool(cpu_why) and not parks and not heavy_parks and was == "spec" and job.get("pid") in (None, park_pid)
         for pair in pairs:
             key, sep, value = pair.partition("=")
             if not sep or key not in FIELDS:
@@ -12757,7 +12772,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                 value = clean(value, 200)
             if key == "outcome":
                 value = clean(value, 300)
-            job[key] = int(value) if key in ("round", "limit") else (value == "true" or None) if key == "band" else (value or None)
+            job[key] = int(value) if key in ("round", "limit") else (value == "true" or None) if key in ("band", "cpu_ahead") else (value or None)
         if unpause and "stage" in given:
             job.pop("holdPause", None)  # Trevor's Play: a later overload pause may be auto-played again
             job.pop("paused", None)  # resume and rework re-enter a stage; spawn bookkeeping keeps the pause
@@ -12777,9 +12792,13 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             job["stalled"], job["reason"] = True, STALL + COOLDOWN_PARK
         if heavy_parks:  # job 3172: specced, and this Mac's heavy slots are full: the build waits for one
             job["stalled"], job["reason"] = True, STALL + HEAVY_PARK
+        if cpu_parks:  # job 3343: specced ahead of a hot CPU: the build waits for CPU room
+            job["stalled"], job["reason"] = True, STALL + CPU_PARK
+        if job["stage"] != "spec":
+            job.pop("cpu_ahead", None)  # job 3343: only a spec start past the CPU gates carries it
         job["files"], job["diverged"] = files, div
         job["updatedAt"] = now()
-    if parks or heavy_parks:
+    if parks or heavy_parks or cpu_parks:
         try:
             os.kill(park_pid, signal.SIGTERM)  # after the lock: the session ends having written its new column
         except OSError:
@@ -15771,6 +15790,7 @@ LEGACY_STALL_RE = re.compile(rf"^{STALLED}(\w+): (.*)$", re.S)
 # --- cool down drains fast: lock waiters are served by progress, and far-off jobs park at their next checkpoint ---
 COOLDOWN_PARK = "parked for cool down; resumes when cool down ends"  # serve.py auto_resume resumes it after cool down
 HEAVY_PARK = "parked for a heavy slot; resumes when a heavy slot frees"  # job 3172: serve.py auto_resume / parked_resume_tick resume it
+CPU_PARK = "parked for CPU room; resumes when CPU load and busy are under the limits"  # job 3343: a cpu_ahead job after its spec
 PARK_STAGES = ("spec", "build")  # a job that has not reached its first Check gate (board round 0)
 
 
@@ -15800,6 +15820,26 @@ def heavy_park(root, job: dict, new_stage: str, caller_pid: int | None) -> str |
             or job.get("pid") not in (None, caller_pid) or job.get("manual_run"):
         return None
     return heavy_cap_reason(root, {**job, "stage": new_stage})
+
+
+def cpu_ahead(root, job: dict) -> bool:
+    """True when a `start` of this board job may write its spec past the CPU gates (job 3343): stage `spec`, no `shop`
+    field, the primary account behind pace (pace_behind), a heavy_job and not pace_light (pace-light work has its own
+    bypass). serve.spawn and board.spawn let it past CPU load and busy only; board.spawn marks it `cpu_ahead` when CPU
+    was over a limit (cpu_refusal), so cmd_set parks it at its spec exit (cpu_park)."""
+    return job.get("stage") == "spec" and not job.get("shop") and pace_behind(time.time()) and heavy_job(root, job) \
+        and not pace_light(root, job)
+
+
+def cpu_park(root, job: dict, new_stage: str, caller_pid: int | None) -> bool:
+    """True when cmd_set must park this job for CPU room at its spec exit (job 3343): heavy_park's conditions (it leaves
+    `spec` for another WATCHED stage, from its own headless session, with no `manual_run`), the job carries `cpu_ahead`,
+    it is still heavy past spec (heavy_job with its new stage: a fast or simple job is not) and cpu_refusal() names a
+    CPU limit. Reads ps, the spec and the CPU: never under a lock."""
+    if job.get("stage") != "spec" or new_stage not in WATCHED or new_stage == "spec" or caller_pid is None \
+            or job.get("pid") not in (None, caller_pid) or job.get("manual_run") or not job.get("cpu_ahead"):
+        return False
+    return heavy_job(root, {**job, "stage": new_stage}) and cpu_refusal() is not None
 
 
 def lock_rank(cwd) -> int:

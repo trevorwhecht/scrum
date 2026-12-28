@@ -4034,6 +4034,42 @@ class BoardTest(unittest.TestCase):
                 if not parks:
                     self.assertNotIn(job.get("reason"), (board.STALL + board.HEAVY_PARK, board.STALL + board.COOLDOWN_PARK))
 
+    def test_cmd_set_parks_cpu_ahead_job_at_spec_exit(self):
+        """Job 3343: a cpu_ahead job's own headless session leaving spec while CPU is over a limit is parked (STALL +
+        CPU_PARK, SIGTERM) and loses cpu_ahead; no park when CPU is calm, with no cpu_ahead, manual_run, another caller
+        or a light lane; a cool-down or heavy-cap park wins, in that order."""
+        hot = {"SCRUM_CPU_LOAD_PCT": "400", "SCRUM_CPU_BUSY_PCT": "10"}
+        busy = {"SCRUM_CPU_LOAD_PCT": "100", "SCRUM_CPU_BUSY_PCT": "95"}
+        calm = {"SCRUM_CPU_LOAD_PCT": "100", "SCRUM_CPU_BUSY_PCT": "10"}
+        rows = (  # name, cpu env, live heavy others, edits, caller, cooling, reason (None: no park)
+            ("control: CPU load over", hot, 0, {}, 4242, False, board.CPU_PARK),
+            ("CPU busy over", busy, 0, {}, 4242, False, board.CPU_PARK),
+            ("CPU calm", calm, 0, {}, 4242, False, None),
+            ("no cpu_ahead", hot, 0, {"cpu_ahead": None}, 4242, False, None),
+            ("manual_run", hot, 0, {"manual_run": True}, 4242, False, None),
+            ("chat, not claude -p", hot, 0, {}, None, False, None),
+            ("another job's session", hot, 0, {"pid": 999}, 4242, False, None),
+            ("lane fast", hot, 0, {"lane": "fast"}, 4242, False, None),
+            ("lane simple", hot, 0, {"lane": "simple"}, 4242, False, None),
+            ("cooling down", hot, 0, {}, 4242, True, board.COOLDOWN_PARK),
+            ("heavy cap full", hot, 2, {}, 4242, False, board.HEAVY_PARK))
+        for name, cpu, live, edits, caller, cooling, why in rows:
+            with self.subTest(name):
+                self.heavy_cap_full(live)
+                job_id = self.spec_job(name, **{"cpu_ahead": True, **edits})
+                ctx = self.cooling() if cooling else mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(Path(self.tmp.name) / "no-flag"))
+                with ctx, mock.patch.dict(os.environ, cpu):
+                    job, killed = self.park_set(job_id, ["stage=build", "reason="], caller=caller)
+                self.assertEqual(job["stage"], "build")
+                self.assertEqual((job.get("stalled"), job.get("reason"), killed is not None),
+                                 (True, board.STALL + why, True) if why else (None, None, False))
+                self.assertNotIn("cpu_ahead", job, "cpu_ahead leaves with stage spec")
+        with self.subTest("a write that stays in spec keeps cpu_ahead"):
+            job_id = self.spec_job("stays", cpu_ahead=True)
+            with mock.patch.dict(os.environ, hot):
+                job, killed = self.park_set(job_id, ["reason=still writing"])
+            self.assertEqual((job.get("cpu_ahead"), job.get("stalled"), killed), (True, None, None))
+
     def test_headless_caller_pid_reads_print_flag(self):
         """Job 1994: the caller's claude pid only when its argv holds -p or --print; None for an interactive chat,
         no claude ancestor, or a failed ps (no park on a guess)."""
