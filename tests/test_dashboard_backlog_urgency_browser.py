@@ -84,7 +84,8 @@ class DashboardBacklogUrgencyBrowserTest(unittest.TestCase):
             {"id": "001-done", "title": "Done", "stage": "done", "files": []}]}))
         registry = Path(self.tmp.name) / "projects.json"
         registry.write_text(json.dumps([str(self.repo)]))
-        patcher = mock.patch.dict(os.environ, CLAUDE_HOME=str(user), CLAUDE_MANAGED_DIR=str(managed), SCRUM_REGISTRY=str(registry))
+        patcher = mock.patch.dict(os.environ, CLAUDE_HOME=str(user), CLAUDE_MANAGED_DIR=str(managed), SCRUM_REGISTRY=str(registry),
+                                  SCRUM_SIZE_JEV=os.devnull)  # job 3168: the now add sorts with no live Jev call
         patcher.start()
         self.addCleanup(patcher.stop)
         import serve  # noqa: E402
