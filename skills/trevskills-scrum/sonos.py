@@ -7,7 +7,10 @@ shuffle(room, on) turns shuffle on or off there, keeping repeat; transport(room,
 skips on the coordinator; set_volume(room, level) sets the room's own volume. SoCo is imported only inside functions,
 so the bridge starts, and every other tool works, when SoCo is missing. Errors are mcp_bridge.ToolError.
 """
+import contextlib
+import fcntl
 import functools
+import os
 import random
 import re
 import sys
@@ -27,6 +30,8 @@ MODES = {"NORMAL": (False, False), "REPEAT_ALL": (False, True), "REPEAT_ONE": (F
 # radio streams, line-in and TV have no moving track position
 LIVE = re.compile(r"(x-rincon-mp3radio|x-sonosapi-stream|x-sonosapi-radio|x-sonosapi-hls|aac|hls-radio|"
                   r"x-rincon-stream|x-sonos-htastream):")
+LINK = re.compile(r"(?:https?://open\.spotify\.com/(?:intl-[a-z]+/)?playlist/|spotify:playlist:)"
+                  r"([A-Za-z0-9]+)/?(?:\?\S*)?")
 ACTIVE = ("PLAYING", "TRANSITIONING")
 BUDGET = 8.0  # seconds one call spends waiting on playback checks, inside the 15 s direct-task timeout
 
@@ -170,8 +175,55 @@ def _check(groups, budget, started):
         time.sleep(min(1, left))
 
 
-def _room(name):
-    spk = _speakers()
+def _link_uri(text):
+    """spotify:playlist:<id> for a Spotify playlist link, else None."""
+    m = LINK.fullmatch(str(text or "").strip())
+    return f"spotify:playlist:{m.group(1)}" if m else None
+
+
+def _link_path():
+    return Path(os.environ.get("SCRUM_SONOS_LINK") or Path.home() / ".claude" / "trevskills-scrum" / "sonos-link")
+
+
+@contextlib.contextmanager
+def _queue_lock(coord):
+    """One queue change at a time per coordinator, across the bridge's threads and the direct-task processes."""
+    path = _link_path()
+    lock = path.with_name(f"{path.name}.{re.sub(r'[^A-Za-z0-9]+', '-', coord.player_name)}.lock")
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        f = open(lock, "a")
+    except OSError as e:
+        _log("queue not locked", e)
+        f = None
+    with f or contextlib.nullcontext():
+        if f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def _start_queue(coord, random_start):
+    size = coord.queue_size if random_start else 0
+    coord.play_from_queue(random.randrange(size) if size else 0)
+
+
+def _play_link(coord, uri, shuffle, random_start):
+    """Make `uri` the whole queue and start it. A link the speaker refuses leaves the queue as it was."""
+    from soco.plugins.sharelink import ShareLinkPlugin
+    with _queue_lock(coord):
+        try:
+            first = ShareLinkPlugin(coord).add_share_link_to_queue(uri)
+        except Exception as e:
+            raise ToolError(f"{coord.player_name} refused that Spotify playlist link, so the queue is unchanged: {e}")
+        if first > 1:
+            coord.remove_range_from_queue(0, first - 1)
+        if shuffle is not None:
+            _set_shuffle(coord, shuffle)
+        _start_queue(coord, random_start)
+
+
+def _room(name, speakers=None):
+    spk = speakers or _speakers()
     return spk[_pick(name, sorted(spk), "room")]
 
 
@@ -185,6 +237,40 @@ def _members(speakers, coord):
         except Exception as e:
             _log("group not read", e)
     return members
+
+
+def _unmute(members):
+    for s in members:
+        try:
+            if s.mute:
+                s.mute = False
+        except Exception as e:
+            _log("not unmuted", e)
+
+
+def _verify(coord, members):
+    """Raise unless a start on this group is really heard."""
+    got = _check([(coord, members)], BUDGET, started=True)[0]
+    if not got["playing"]:
+        raise ToolError(f"Nothing is playing on {coord.player_name}: {got['reason']}.")
+
+
+def _resume(coord, members):
+    _unmute(members)
+    silent = _silence(members)
+    if silent:
+        raise ToolError(f"Nothing is playing on {coord.player_name}: {silent}.")
+    try:
+        coord.play()
+        started = True
+    except Exception as e:
+        _log(f"{coord.player_name} refused resume", e)
+        started = False
+    got = _check([(coord, members)], BUDGET, started)[0]
+    if not got["playing"]:
+        raise ToolError(f"Nothing is playing on {coord.player_name}: {got['reason']}.")
+    what = (f" {got['title']}" if got["title"] else "") + (f" by {got['artist']}" if got["artist"] else "")
+    return f"Playing{what} on {coord.player_name}."
 
 
 @_tool_errors
@@ -211,14 +297,33 @@ def rooms():
     return out
 
 
+def _shuffle_note(shuffle):
+    if shuffle is None:
+        return ""
+    return " Shuffle on." if shuffle else " Shuffle off."
+
+
 @_tool_errors
 def play(room, kind, name, shuffle=None):
     if shuffle is not None:
         _need_bool(shuffle, "shuffle")
-    if kind not in KINDS:
+    link = _link_uri(name)
+    if link is None and kind not in KINDS:
         raise ToolError(f"kind must be one of {', '.join(KINDS)}")
-    spk = _room(room)
+    speakers = _speakers()
+    spk = _room(room, speakers)
     coord = spk.group.coordinator
+    members = _members(speakers, coord)
+    if link:
+        _unmute(members)
+        try:
+            _play_link(coord, link, shuffle, bool(shuffle))
+        except ToolError:
+            raise
+        except Exception as e:
+            raise ToolError(f"{spk.player_name} would not play that Spotify playlist link: {e}")
+        _verify(coord, members)
+        return f"Playing the Spotify playlist on {coord.player_name}." + _shuffle_note(shuffle)
     # SoCo's music_library has no get_sonos_playlists; the speaker object does (SoCo 0.33.0)
     got = getattr(spk if kind == "playlist" else spk.music_library, KINDS[kind])()
     if isinstance(got, dict):  # get_favorite_radio_stations returns {"favorites": [{"title", "uri"}, ...], ...}
@@ -234,16 +339,15 @@ def play(room, kind, name, shuffle=None):
             raise  # an ambiguous or missing name keeps its own message
         raise ToolError(f"{e}. Spotify playlists play with spotify_play, kind playlist, device {spk.player_name}.")
     item = titles[title]
+    _unmute(members)
     try:
         if kind == "playlist":
-            coord.clear_queue()
-            coord.add_to_queue(item)
-            start = 0
-            if shuffle is not None:
-                _set_shuffle(coord, shuffle)
-                if shuffle and coord.queue_size:
-                    start = random.randrange(coord.queue_size)
-            coord.play_from_queue(start)
+            with _queue_lock(coord):
+                coord.clear_queue()
+                coord.add_to_queue(item)
+                if shuffle is not None:
+                    _set_shuffle(coord, shuffle)
+                _start_queue(coord, shuffle)
         else:
             res = getattr(item, "resources", None) or []
             if not res:
@@ -253,12 +357,13 @@ def play(room, kind, name, shuffle=None):
         raise
     except Exception as e:
         raise ToolError(f"{spk.player_name} would not play {title!r}: {e}")
+    _verify(coord, members)
     done = f"Playing {title} on {coord.player_name}."
     if shuffle is None:
         return done
     if kind != "playlist":
         return done + " Shuffle was not applied: it works only on a Sonos playlist."
-    return done + (" Shuffle on." if shuffle else " Shuffle off.")
+    return done + _shuffle_note(shuffle)
 
 
 @_tool_errors
@@ -276,7 +381,10 @@ def shuffle(room, on):
 def transport(room, action):
     if action not in ACTIONS:
         raise ToolError(f"action must be one of {', '.join(ACTIONS)}")
-    coord = _room(room).group.coordinator
+    speakers = _speakers()
+    coord = _room(room, speakers).group.coordinator
+    if action == "resume":
+        return _resume(coord, _members(speakers, coord))
     try:
         getattr(coord, ACTIONS[action])()
     except Exception as e:

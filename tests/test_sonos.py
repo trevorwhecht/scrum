@@ -1,5 +1,5 @@
 """sonos.py with SoCo faked through sys.modules."""
-import sys, types, unittest, unittest.mock  # noqa: E401
+import os, sys, tempfile, threading, types, unittest, unittest.mock  # noqa: E401
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"))
@@ -36,7 +36,7 @@ class Spk:
         self.refuse = None
         self.playlists = []
         self.mode = "NORMAL"
-        self.queue_size = 0
+        self.queue_size, self.tracks = 0, []
         self.mute, self.state = False, "PLAYING"
         self.uri, self.title, self.artist = "x-sonos-spotify:spotify%3atrack%3a1", "Song", "Band"
         self.moving, self.starts_at = True, 0.0  # before starts_at it is TRANSITIONING at 0:00:00
@@ -46,6 +46,11 @@ class Spk:
         secs = max(0, int(self.clock.now - self.starts_at)) if self.moving else 83
         return {"title": self.title, "artist": self.artist, "uri": self.uri,
                 "position": f"0:{secs // 60:02d}:{secs % 60:02d}"}
+
+    def remove_range_from_queue(self, start, num_tracks):
+        self.calls.append(("remove_range", (start, num_tracks), {}))
+        del self.tracks[start:start + num_tracks]
+        self.queue_size = len(self.tracks)
 
     def get_sonos_playlists(self):
         return self.playlists
@@ -82,6 +87,23 @@ class Spk:
         raise AttributeError(n)
 
 
+class ShareLink:
+    """soco.plugins.sharelink.ShareLinkPlugin: adds a two-track playlist at the end of the speaker's queue."""
+    def __init__(self, spk):
+        self.spk = spk
+
+    def add_share_link_to_queue(self, uri):
+        spk = self.spk
+        if spk.refuse == "link":
+            raise RuntimeError("UPnP Error 800")
+        first = len(spk.tracks) + 1
+        spk.tracks += [uri + " 1", uri + " 2"]
+        spk.queue_size = len(spk.tracks)
+        spk.calls.append(("add_link", (uri,), {}))
+        spk.on.get("add_link", lambda: None)()
+        return first
+
+
 class SonosTest(unittest.TestCase):
     def setUp(self):
         self.stations = {"favorites": [{"title": "KBSU", "uri": "x-sonosapi:kbsu"}, {"title": "KBSX", "uri": "x-sonosapi:kbsx"}],
@@ -94,9 +116,17 @@ class SonosTest(unittest.TestCase):
         self.den.group = types.SimpleNamespace(coordinator=self.kitchen)
         self.found = {self.kitchen, self.den}
         fake = types.SimpleNamespace(discover=lambda timeout=5: self.found)
-        p = unittest.mock.patch.dict(sys.modules, {"soco": fake})
+        share = types.SimpleNamespace(ShareLinkPlugin=ShareLink)
+        p = unittest.mock.patch.dict(sys.modules, {"soco": fake, "soco.plugins": types.SimpleNamespace(sharelink=share),
+                                                   "soco.plugins.sharelink": share})
         p.start()
         self.addCleanup(p.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.link_file = Path(tmp.name) / "state" / "sonos-link"
+        env = unittest.mock.patch.dict(os.environ, {"SCRUM_SONOS_LINK": str(self.link_file)})
+        env.start()
+        self.addCleanup(env.stop)
         self.clock = Spk.clock = Clock()
         t = unittest.mock.patch.object(sonos, "time", self.clock, create=True)
         t.start()
@@ -284,6 +314,90 @@ class SonosTest(unittest.TestCase):
         sonos.transport("Den", "next")
         self.assertEqual([c[0] for c in self.kitchen.calls], ["pause", "play", "next"])
         self.assertEqual(self.den.calls, [])
+
+    def refused(self, call):
+        with self.assertRaises(mcp_bridge.ToolError) as cm:
+            call()
+        return str(cm.exception)
+
+    def test_sonos_play_and_resume_report_real_playback(self):
+        self.kitchen.mute = self.den.mute = True
+        self.assertEqual(sonos.transport("Den", "resume"), "Playing Song by Band on Kitchen.")
+        self.assertEqual((self.kitchen.mute, self.den.mute), (False, False))
+        self.assertEqual((self.kitchen.volume, self.den.volume), (15, 30))
+        self.kitchen.title = ""
+        self.assertEqual(sonos.transport("Den", "resume"), "Playing by Band on Kitchen.")
+        self.kitchen.title, self.kitchen.artist = "Song", ""
+        self.assertEqual(sonos.transport("Den", "resume"), "Playing Song on Kitchen.")
+        self.kitchen.title = ""
+        self.assertEqual(sonos.transport("Den", "resume"), "Playing on Kitchen.")
+        self.den.mute = True
+        self.assertEqual(sonos.play("Den", "station", "kbsu"), "Playing KBSU on Kitchen.")
+        self.assertFalse(self.den.mute)
+        self.kitchen.moving = False
+        for call in (lambda: sonos.play("Den", "station", "kbsu"), lambda: sonos.play("Den", "playlist", "mix")):
+            self.assertEqual(self.refused(call), "Nothing is playing on Kitchen: no track is moving.")
+        self.kitchen.state = "STOPPED"
+        self.assertEqual(self.refused(lambda: sonos.play("Den", "favorite", "Dinner")),
+                         "Nothing is playing on Kitchen: it is stopped.")
+        self.assertTrue(self.refused(lambda: sonos.transport("Den", "resume"))
+                        .startswith("Nothing is playing on Kitchen: it is stopped."))
+        self.kitchen.volume = self.den.volume = 0
+        self.clock.slept = 0.0
+        self.assertEqual(self.refused(lambda: sonos.play("Den", "playlist", "mix")),
+                         "Nothing is playing on Kitchen: every room is at volume 0.")
+        self.assertEqual(self.clock.slept, 0.0)
+        self.assertEqual((self.kitchen.volume, self.den.volume), (0, 0))
+
+    def test_sonos_play_spotify_link(self):
+        uri = "spotify:playlist:37i9dQZF1x"
+        done = "Playing the Spotify playlist on Kitchen."
+        for name, kind in [("https://open.spotify.com/playlist/37i9dQZF1x", "station"),
+                           (" https://open.spotify.com/playlist/37i9dQZF1x?si=a1-b_2&pt=3 ", "favorite"),
+                           (uri, "nonsense")]:
+            self.kitchen.tracks, self.kitchen.calls = ["old 1", "old 2", "old 3"], []
+            self.assertEqual(sonos.play("Den", kind, name), done, name)
+            self.assertEqual(self.kitchen.tracks, [uri + " 1", uri + " 2"], name)
+            self.assertEqual(self.kitchen.calls, [("add_link", (uri,), {}), ("remove_range", (0, 3), {}),
+                                                  ("play_from_queue", (0,), {})], name)
+            self.assertEqual(self.den.calls, [])
+        self.kitchen.tracks, self.kitchen.calls = [], []  # an empty queue has nothing to trim
+        with unittest.mock.patch.object(sonos.random, "randrange", return_value=1) as rr:
+            self.assertEqual(sonos.play("Den", "playlist", uri, True), done + " Shuffle on.")
+        rr.assert_called_once_with(2)
+        self.assertEqual(self.kitchen.mode, "SHUFFLE_NOREPEAT")
+        self.assertEqual([(c[0], c[1]) for c in self.kitchen.calls],
+                         [("add_link", (uri,)), ("play_mode", ("SHUFFLE_NOREPEAT",)), ("play_from_queue", (1,))])
+        self.assertEqual(sonos.play("Den", "playlist", uri, False), done + " Shuffle off.")
+        self.assertEqual(self.kitchen.mode, "NORMAL")
+        self.kitchen.tracks, self.kitchen.calls, self.kitchen.refuse = ["old 1"], [], "link"
+        self.assertEqual(self.refused(lambda: sonos.play("Den", "playlist", uri, True)),
+                         "Kitchen refused that Spotify playlist link, so the queue is unchanged: UPnP Error 800")
+        self.assertEqual((self.kitchen.tracks, self.kitchen.calls), (["old 1"], []))
+        self.kitchen.refuse = None
+        for name in ("https://open.spotify.com/album/abc", "https://open.spotify.com/track/abc"):
+            self.assertIn("no playlist", self.refused(lambda: sonos.play("Den", "playlist", name)))
+
+    def test_sonos_play_spotify_link_one_at_a_time(self):
+        """A second request for the same group touches the queue only once the first has started playing."""
+        uri = "spotify:playlist:first"
+        for what, second in [("link", lambda: sonos.play("Den", "playlist", "spotify:playlist:second")),
+                             ("sonos playlist", lambda: sonos.play("Den", "playlist", "mix"))]:
+            self.kitchen.calls, self.kitchen.tracks, threads, early = [], ["old"], [], []
+
+            def mid_add():
+                if threads:
+                    return
+                threads.append(threading.Thread(target=second))
+                threads[0].start()
+                threads[0].join(1)
+                early.extend(c[0] for c in self.kitchen.calls[1:])
+
+            self.kitchen.on["add_link"] = mid_add
+            sonos.play("Den", "playlist", uri)
+            threads[0].join(30)
+            self.assertEqual(early, [], what)
+            self.assertEqual([c[0] for c in self.kitchen.calls[:3]], ["add_link", "remove_range", "play_from_queue"], what)
 
     def test_sonos_next_refusal(self):
         self.kitchen.refuse = "next"
