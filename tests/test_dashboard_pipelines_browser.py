@@ -34,7 +34,14 @@ try { ({chromium} = require("playwright")); } catch (e) { console.log(JSON.strin
       await page.click(`#pipeTabs [data-tab="${tab}"]`);
       await page.evaluate(z => setZoom(z), z);
       await page.waitForSelector('#flow [data-agent="scrum-builder"]');
-      await page.waitForTimeout(50);
+      // Wait for the layout to hold still across two frames (with a deadline), never a fixed sleep.
+      await page.waitForFunction(() => {
+        const flow = document.getElementById("flow"), sig = `${flow.scrollWidth}x${flow.scrollHeight}:${flow.querySelectorAll("*").length}`;
+        const same = window.__pipeSig === sig && window.__pipeSigAt && performance.now() - window.__pipeSigAt > 100;
+        if (window.__pipeSig !== sig) { window.__pipeSig = sig; window.__pipeSigAt = performance.now(); }
+        return same;
+      }, null, {timeout: 15000, polling: "raf"});
+      await page.evaluate(() => { window.__pipeSig = null; });
     };
     if (mode === "loop") {
       const out = [];
