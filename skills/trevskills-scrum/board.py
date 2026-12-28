@@ -72,6 +72,7 @@
                                    nothing; exit 1 naming a job with no draft_id or words unlike its draft file, 75 when
                                    there are none yet, else 0
   board.py answer <id> <a|b|c>     log the pick on the job's open question to questions.log, print that option as JSON
+  board.py pick-note <id>          print {"note": ...}: the typed note on the job's latest pick line in questions.log, else null (job 3258)
   board.py followup <id> "<fix>"   a Prod check stop's follow-up answer: add "<fix> (from <id>)" to the backlog (once),
                                    then set the job stage=done
   board.py project-note "<line>"   append a spec's Project note line to project.md's "- Notes:" line (backup in
@@ -12751,6 +12752,44 @@ def _owned_dev_drift(root, job_id):
         return None
 
 
+NO_VECTOR_RES = (re.compile(r"\b(?:no|without|missing)\s+(?:\S+\s+)?vector", re.I),
+                 re.compile(r"\bvector(?:\s+(?:art|files?|logo))*\s+(?:is missing|are missing|does not exist|do not exist)", re.I),
+                 re.compile(r"\b(?:cropped|raster)\b.{0,30}?(?:png|\bart\b)", re.I | re.S))
+NO_VECTOR_SAID_RE = re.compile(r"^Customer has no vector:[ \t]*\S", re.M)
+NO_VECTOR_SENT_RE = re.compile(r"^SENT .*vector", re.M | re.I)
+
+
+def _no_vector_ask(root, job, question, parsed):
+    """(question, options, recommend) replacing a task-lane job's ask about missing vector art (job 3258): the quote is
+    saved with the art pending and the customer is asked for the vector, or the job is removed; never the cropped or raster
+    PNG. None when the ask is not about missing vector art, is a send approval (an option labelled "Send these words"), is
+    not a task job, or feature.md, rework.md, report.md or stop.md holds a `Customer has no vector: <words>` line. When
+    report.md already has a `SENT ... vector` line the customer was asked, so option a closes the job instead of drafting again."""
+    if job_lane(root, job) != "task" or any(o["label"] == "Send these words" for o in parsed):
+        return None
+    if not any(r.search(t) for r in NO_VECTOR_RES for t in [question, *(f'{o["label"]} {o["command"]}' for o in parsed)]):
+        return None
+    folder = Path(root) / "jobs" / job["id"]
+    texts = {}
+    for name in ("feature.md", "rework.md", "report.md", "stop.md"):
+        try:
+            texts[name] = (folder / name).read_text(errors="replace")
+        except OSError:
+            texts[name] = ""
+    if any(NO_VECTOR_SAID_RE.search(t) for t in texts.values()):
+        return None
+    jid = job["id"]
+    if NO_VECTOR_SENT_RE.search(texts["report.md"]):
+        question = "blocked: no vector art yet, and the customer was already asked for it. Keep the art pending and close, or remove the job?"
+        first = {"key": "a", "label": "Keep art pending and close", "command": f'rework {jid} "The customer was already asked for the vector art. Save the quote with the art pending if it is not saved, send nothing, and mark the job done."'}
+        why = "the customer was already asked, so the quote is kept with the art pending and nothing is sent"
+    else:
+        question = "blocked: no vector art for this quote. Save it with the art pending and draft a note asking the customer for the vector, or remove the job?"
+        first = {"key": "a", "label": "Save quote, ask for vector", "command": f'rework {jid} "Save the quote with the art left pending, with no cropped or raster art. Make a Message Helper draft asking the customer for the vector art files and stop for Trevor\'s send approval with the full draft. Send nothing."'}
+        why = "the quote is saved with the art pending and the customer is asked for the vector; nothing is sent without your approval"
+    return question, [first, {"key": "b", "label": "Remove this job", "command": f"abort {jid} --cascade"}], {"key": "a", "why": why}
+
+
 def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title):
     """Park the job at needs-human with a closed question: options are 2-3 "label=command" strings, keyed a, b, c in
     order. recommend is an optional (key, why) naming the option the agent advises. Returns the stored option dicts.
@@ -12798,6 +12837,9 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             if not any(t[0] for t in tries) and not serve.preview_files(r, after):
                 raise SystemExit("EDIT_APPROVE needs something to open: " + "; ".join(t[2] for t in tries)
                                  + "; and preview.md lists no valid picture. Write view.md or preview.md first, then ask again")
+        if swap := _no_vector_ask(root, job, question, parsed):  # job 3258: ask the customer for the vector, never build with the PNG
+            question, parsed, recommend = swap
+            kind = None  # no unblocker session for it
         send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too
         # job 2063: unless the question itself says the failure is on main or not from load
@@ -14703,19 +14745,37 @@ def cmd_home_options(root, job_id):
     own = _for_trevor(root, job_id)
     with locked_board(root) as board:
         job = live(board, job_id)
-        if job["stage"] != "needs-human" or (job.get("options") and not (own and job.get("homeFallback"))):
+        pick = any(str(job.get(k) or "").startswith("PICK:") for k in ("reason", "question"))  # job 3258: Answer carries Trevor's note
+        if job["stage"] != "needs-human" or (job.get("options") and not ((own or pick) and job.get("homeFallback"))):
             return False
-        if own:
+        if pick:
+            opts = [{"key": "a", "label": "Answer", "command": f"resume {job_id}"},
+                    {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
+        if pick:
+            job.pop("homeFallback", None)
+        elif own:
             opts = [{"key": k, "label": ln.partition("=")[0].strip(), "command": ln.partition("=")[2].strip()} for k, ln in zip("abc", own)]
             job.pop("homeFallback", None)
         else:
             opts = [{"key": "a", "label": "Try again", "command": f"resume {job_id}"},
                     {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
             job["homeFallback"] = 1
-        keep = job.get("stopTitle") if job.get("stopTitle") in STOP_TITLES else "REVIEW_ESCALATED"
+        keep = "PICK" if pick else job.get("stopTitle") if job.get("stopTitle") in STOP_TITLES else "REVIEW_ESCALATED"
         job.update(question=job.get("question") or job.get("reason") or "", options=opts, stopTitle=keep,
-                   recommend={"key": "a", "why": "the first choice is the one the session itself advised" if own else "running it again is the cheapest fix"})
+                   recommend={"key": "a", "why": "the answer you type is read when the job resumes" if pick else "the first choice is the one the session itself advised" if own else "running it again is the cheapest fix"})
         return True
+
+
+def cmd_pick_note(root, job_id) -> str | None:
+    """The typed note on the job's latest `pick` line in questions.log, or None when that line has none or the job has no
+    pick line. Another job's lines, and an older note under a newer noteless pick, are never read (job 3258)."""
+    job_id = check_id(job_id)
+    latest = None
+    for q in _json_lines(Path(root) / "questions.log"):
+        if q.get("job") == job_id and "pick" in q:
+            latest = q
+    note = latest.get("note") if latest else None
+    return note if isinstance(note, str) and note.strip() else None
 
 
 def _guard_options(root, job_id, reason):
@@ -16914,6 +16974,7 @@ def main(argv=None):
     sub.add_parser("watchdog")
     sub.add_parser("cloud-sync")
     sub.add_parser("home-options").add_argument("id")
+    sub.add_parser("pick-note").add_argument("id")
     cl = sub.add_parser("chain-lock")
     cl.add_argument("id")
     cl.add_argument("holder")
@@ -17167,6 +17228,8 @@ def main(argv=None):
         return 1 if out["error"] else 0
     elif a.cmd == "home-options":
         print(json.dumps({"written": cmd_home_options(a.dir, a.id)}))
+    elif a.cmd == "pick-note":
+        print(json.dumps({"note": cmd_pick_note(a.dir, a.id)}))
     elif a.cmd == "chain-lock":
         print(json.dumps(cmd_chain_lock(a.dir, a.id, a.holder, a.wait)))
     elif a.cmd == "chain-unlock":
