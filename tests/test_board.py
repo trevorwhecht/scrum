@@ -25614,6 +25614,24 @@ class PrintTaskTest(unittest.TestCase):
                 board.spawn(self.root, other, "start", now_task=True)
             self.assertEqual(sub.Popen.call_count, 1)
 
+    def test_board_spawn_holds_a_print_task_on_a_full_disk(self):
+        """Review 1: a chat `B spawn start` of a print task under 1 GB free queues as HeldStart; at 1.5 GB it starts."""
+        printing = self.job("Lane: task\nprint the black film", stage="spec")
+        proc = mock.Mock(pid=4242)
+        with mock.patch.dict(os.environ, SCRUM_FREE_DISK_GB="0.4"), \
+                mock.patch.object(board, "subprocess") as sub, mock.patch.object(board.os, "setpriority"), \
+                mock.patch.object(board, "hard_stop", return_value=None), \
+                mock.patch.object(board, "note_queue_gate"), \
+                mock.patch.object(board, "session_alive_fn", return_value=lambda j: False):
+            sub.Popen.return_value = proc
+            with self.assertRaises(board.HeldStart) as cm:
+                board.spawn(self.root, printing, "start", now_task=True)
+            self.assertIn("disk full: 0.4 GB free", str(cm.exception))
+            self.assertEqual(sub.Popen.call_count, 0)
+            with mock.patch.dict(os.environ, SCRUM_FREE_DISK_GB="1.5"):
+                board.spawn(self.root, printing, "start", now_task=True)
+            self.assertEqual(sub.Popen.call_count, 1)
+
     def test_printer_ask_keeps_resume_and_abort_options(self):
         """Job 3247: lanes/task.md's printer stop offers only resume and abort, which B ask accepts for it alone."""
         job_id = self.job("Lane: task\nprint the black film")

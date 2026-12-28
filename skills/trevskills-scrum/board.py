@@ -17666,6 +17666,11 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     printing = bool(job) and print_task(root, job, now_task)  # job 3247: past every machine hold, at normal priority
     if printing and nice == SESSION_NICE:
         nice = 0
+    if printing and action == "start" and job.get("stage") == "spec" and not job.get("shop") \
+            and (why := print_disk_hold(root)) and queue_start(root, job_id, prompt):
+        why = f"job {job_id} queued, not started on this Mac: {why}"
+        note_queue_gate(root, job_id, "disk", reason=why)
+        raise HeldStart(why)
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") and not printing \
             and (why := hand_hold(root, now_task=now_task or pace_light)) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
