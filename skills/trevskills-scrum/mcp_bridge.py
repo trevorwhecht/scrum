@@ -23,10 +23,13 @@ internet. Every request must carry the secret, either as the last path segment
 secret is 32 random bytes in ~/.claude/trevskills-scrum/mcp-secret (0600), made on first run; delete the file and
 restart to rotate it. A wrong secret gets a bare 404. A browser Origin other than claude.ai/claude.com gets a 403.
 scrum_map note "phone rules" returns phone-chat-rules.md beside this file, the one rule set a phone or voice chat
-follows; it ends with the whole "Open orders" block of open_order.orders_digest_text, read from a cache file. The
+follows; it ends with the press cheat sheet (cheat_sheet: the on-press sections and the LSA and HSA lines of the
+trevskills-screenprint skill's onboarding.md and notes/, read at each call, SCRUM_CHEAT_SHEET overrides the path) and the
+whole "Open orders" block of open_order.orders_digest_text, read from a cache file. The
 initialize instructions (opening_text) start with that file's 27 numbered rules, a line pointing at the note, and the open
 part of the left off note, all within OPENING_KEEP characters, since claude.ai cuts them near character 4,000; then the
-know-this part (KNOW_THIS), the "Waiting on you" line, the tool hints, the actions and the whole "Open orders" block.
+know-this part (KNOW_THIS), the "Waiting on you" line, the tool hints, the actions, the press cheat sheet and the whole
+"Open orders" block.
 handoff reads or edits one line of the left off note, the memory note voice-chat-handoff (notes.handoff; a missing note is
 made with empty sections), and mistake appends one line to phone-mistakes.log beside projects.json, never a job.
 scrum_map returns ~/.claude/scrum-map.md (or SCRUM_MAP), the one-page map of projects, folders and lanes, so a chat
@@ -989,14 +992,132 @@ def opening_left_off(limit):
                 "Whole note: act action handoff.")
 
 
+# The press cheat sheet (job 3242): the shop's own lessons, sent with the opening text so a press question needs no lookup.
+# Each entry is a section of the screenprint skill's onboarding.md, or of a topic file in notes/ beside it, by its
+# heading or another heading it goes by there.
+SHEET_SECTIONS = (("Lining up the print height", "Placement"), ("Floods and passes",), ("Mesh",), ("Picking a squeegee",),
+                  ("Light ink (water-based HSA, print-flash-print)",), ("Off contact",), ("When to flash, when to spin",))
+SHEET_NAMED = re.compile(r"\b[LH]SAs?\b")
+# Topic files and their sections whose LSA and HSA lines stay off the sheet: run logs, press specs, mixing and buying ink.
+SHEET_SKIP_FILES = {"index.md", "run-times.md", "presses.md", "ink-mixing.md"}
+SHEET_SKIP_SECTIONS = ("Shop ink groups", "Usage", "Ink structure", "Compa 560 notes")
+SHEET_LINES = 60
+SHEET_CHARS = 9000
+SHEET_FIRST = ("Press cheat sheet, word for word from his print notes. When he asks a press question, answer it from this sheet "
+               "first and on its own, with no notes_search, and never guess what it does not say: tell him it is not here, "
+               "then look with notes_search.")
+SHEET_UNLOADED = ("The press cheat sheet could not be loaded from {}: say so when he asks a press question, never guess, and "
+                  "look with notes_search.")
+
+
+def sheet_path():
+    """onboarding.md of the screenprint skill, or SCRUM_CHEAT_SHEET; None when that is "" (no sheet is sent)."""
+    env = os.environ.get("SCRUM_CHEAT_SHEET")
+    if env is None:
+        return Path.home() / ".claude" / "skills" / "trevskills-screenprint" / "onboarding.md"
+    return Path(env) if env else None
+
+
+def sheet_sections(texts):
+    """([groups], [names of the listed sections with no line]) of the (is a topic file, text) pairs. A group is
+    [heading, lines]: first each SHEET_SECTIONS entry in order, its subsections after it, then every other line naming
+    LSA or HSA under the heading it stands under, but a checklist's tick box. A line is taken once."""
+    listed, other, seen = [[] for _ in SHEET_SECTIONS], [], set()
+    wanted = {name.casefold(): i for i, names in enumerate(SHEET_SECTIONS) for name in names}
+    rest = []  # (heading, line) of the lines in no listed section, looked at after all of those
+    for topic, text in texts:
+        stack = []  # [level, heading line, its SHEET_SECTIONS place or None, its group or None] of each open heading
+        for line in text.splitlines():
+            if head := re.match(r"(#{1,6}) +(.*\S)", line):
+                while stack and stack[-1][0] >= len(head[1]):
+                    stack.pop()
+                stack.append([len(head[1]), line.rstrip(), wanted.get(head[2].casefold()), None])
+                continue
+            if not line.strip():
+                continue
+            top = next((i for i, h in enumerate(stack) if h[2] is not None), None)
+            if top is None:
+                if SHEET_NAMED.search(line) and not line.lstrip().startswith("- [") and not (topic and any(
+                        h[1].lstrip("# ").startswith(SHEET_SKIP_SECTIONS) for h in stack)):
+                    rest.append((stack[-1][1] if stack else "", line))
+            elif line.strip() not in seen:
+                seen.add(line.strip())
+                if stack[-1][3] is None:  # the section's own heading comes with the first subsection that has a line
+                    lead = [h for h in stack[top:-1] if h[3] is None]
+                    stack[-1][3] = ["\n".join(h[1] for h in [*lead, stack[-1]]), []]
+                    for h in lead:
+                        h[3] = stack[-1][3]
+                    listed[stack[top][2]].append(stack[-1][3])
+                stack[-1][3][1].append(line)
+    for heading, line in rest:
+        if line.strip() not in seen:
+            seen.add(line.strip())
+            if not other or other[-1][0] != heading:
+                other.append([heading, []])
+            other[-1][1].append(line)
+    return [g for groups in [*listed, other] for g in groups], [names[0] for names, got in zip(SHEET_SECTIONS, listed) if not got]
+
+
+def sheet_fit(groups, tail, cut):
+    """The sheet's text from its groups and closing lines. Over SHEET_LINES or SHEET_CHARS, whole lines go until it fits
+    and `cut` ends it: the last plain line of the group with the most plain text (or lines, once the text fits) each
+    time, then LSA and HSA lines from the end."""
+    def text(end):
+        return "\n".join([SHEET_FIRST, *(x for h, lines in groups if lines for x in ([h] if h else []) + lines), *end])
+
+    def fits(s):
+        return len(s) <= SHEET_CHARS and s.count("\n") < SHEET_LINES
+
+    if fits(whole := text(tail)):
+        return whole
+    while not fits(out := text([*tail, cut])):
+        long = len(out) > SHEET_CHARS
+        plain = [(sum(len(ln) if long else 1 for ln in lines if not SHEET_NAMED.search(ln)), i)
+                 for i, (_h, lines) in enumerate(groups)]
+        most, i = max(plain, default=(0, 0))
+        if not most:
+            i = max((i for i, (_h, lines) in enumerate(groups) if lines), default=None)
+            if i is None:
+                return out
+        lines = groups[i][1]
+        del lines[max(n for n, ln in enumerate(lines) if not most or not SHEET_NAMED.search(ln))]
+    return out
+
+
+def cheat_sheet():
+    """The press cheat sheet, read from the screenprint notes at each call: SHEET_FIRST, the SHEET_SECTIONS and the other
+    LSA and HSA lines. One line saying so when it cannot be built, "" when SCRUM_CHEAT_SHEET is ""."""
+    f = sheet_path()
+    if f is None:
+        return ""
+    shown = str(f).replace(str(Path.home()) + os.sep, "~/", 1)
+    try:
+        texts, tail = [(False, f.read_text(errors="replace"))], []
+        for topic in sorted((f.parent / "notes").glob("*.md")):
+            try:
+                text = topic.read_text(errors="replace")
+            except OSError:
+                tail.append(f"notes/{topic.name} could not be read: say so, never guess what it holds.")
+                continue
+            if topic.name not in SHEET_SKIP_FILES:
+                texts.append((True, text))
+        groups, absent = sheet_sections(texts)
+        tail += [f'Section "{name}" is not in the notes now: say so, never guess it.' for name in absent]
+        return sheet_fit(groups, tail, f"Cut to fit: read the rest with notes_read, path {shown}, and the files in notes/ beside it.")
+    except Exception as e:  # noqa: BLE001 - a chat still starts without it
+        sys.stderr.write(f"the press cheat sheet could not be built: {e.__class__.__name__}: {e}\n")
+        return SHEET_UNLOADED.format(shown)
+
+
 def opening_text():
     """The initialize instructions, built from the files at each call. By OPENING_KEEP characters: the 27 rules,
     RULES_POINTER and the left off note's open part. After them, where claude.ai may cut: KNOW_THIS, the "Waiting on
-    you" line, TOOL_HINTS, the actions and the whole "Open orders" block, which the phone rules note ends with too."""
+    you" line, TOOL_HINTS, the actions, the press cheat sheet and the whole "Open orders" block; the phone rules note ends
+    with those last two too."""
     start = opening_rules() + "\n\n" + RULES_POINTER + "\n\n"
     waiting = waiting_line()  # its own paragraph after KNOW_THIS (job 3134)
     return "\n\n".join([start + opening_left_off(OPENING_KEEP - len(start)), KNOW_THIS, *([waiting] if waiting else []),
-                        TOOL_HINTS, action_index(), orders_block()])
+                        TOOL_HINTS, action_index(), *([sheet] if (sheet := cheat_sheet()) else []), orders_block()])
 
 
 def map_note(note):
@@ -1006,7 +1127,8 @@ def map_note(note):
                         "follow its [[links]] by name")
     if " ".join(note.lower().split()) in PHONE_RULES_NOTES:  # the phone chat's rule file, one home beside this file
         try:
-            return PHONE_RULES.read_text(errors="replace") + "\n\n" + orders_block()
+            rules = PHONE_RULES.read_text(errors="replace")
+            return "\n\n".join([rules, *([sheet] if (sheet := cheat_sheet()) else []), orders_block()])
         except OSError as e:
             raise ToolError(f"could not read the phone chat rules at {PHONE_RULES} ({e.__class__.__name__})")
     try:
