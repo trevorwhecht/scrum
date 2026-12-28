@@ -1271,12 +1271,19 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     refusal, usage_allowance for the rest (the usage cap; held_gate knows every machine_ok reason).
     timed is the caller's step_timer (sweep_parents; default: untimed): cpu_hot, board.cmd_ready, each note_held and
     each spawn are timed as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and start_ready.spawn,
-    so a slow one names itself in the caller's slow step (job 2248)."""
+    so a slow one names itself in the caller's slow step (job 2248).
+    Behind pace (board.pace_behind, job 3343) a non-manual call the CPU holds (cpu_hot, or a cpu_load / cpu_busy `held`)
+    runs light_ready instead: the pace-light waiting children still claim and start, past the CPU gates only."""
     timed = timed or board.untimed
     if timed("start_ready.cpu_hot", cpu_hot, manual):
+        if not manual and timed("start_ready.pace_behind", board.pace_behind, time.time()):
+            return light_ready(project, root, parent_id, cpu_token(), cpu_text(), timed)
         timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text(), timed=timed)
         return {"ready": []}
     out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual, timed=timed)
+    if not manual and (held := out.get("held")) and held_gate(held) in CPU_GATES and not out["ready"] \
+            and timed("start_ready.pace_behind", board.pace_behind, time.time()):
+        return light_ready(project, root, parent_id, held_token(held), held, timed)
     if held := out.get("held"):
         timed("start_ready.note_held", note_held, root, held_token(held), ready_waiting(root, parent_id), held, timed=timed)
     elif out.get("left"):  # `any` children kept for the shop Mac (cmd_ready's shop-first wait), noted beside a claim too
@@ -1286,6 +1293,23 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     for child in out["ready"]:
         timed("start_ready.spawn", spawn, project, root, child, "start", f"/trevskills-scrum start {child}", manual=manual)
     return out
+
+
+def light_ready(project, root, parent_id, token, why, timed):
+    """start_ready behind pace once the CPU alone held it (job 3343): board.cmd_ready(pace_light=True, light_only=True)
+    claims the parent's pace-light waiting children under every other cmd_ready rule (overlap, finish_first, usage cap,
+    RAM room), each is spawned with pace_light=True, and the children left waiting get the CPU gate `token` with `why`
+    (or the light call's own hold). Returns that output with `held` naming the CPU hold, so _sweep_parents sees it."""
+    out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), timed=timed,
+                pace_light=True, light_only=True)
+    left = ready_waiting(root, parent_id)
+    if other := out.get("held"):
+        timed("start_ready.note_held", note_held, root, held_token(other), left, other, timed=timed)
+    elif left:
+        timed("start_ready.note_held", note_held, root, token, left, why, timed=timed)
+    for child in out["ready"]:
+        timed("start_ready.spawn", spawn, project, root, child, "start", f"/trevskills-scrum start {child}", pace_light=True)
+    return {**out, "held": other or why}
 
 
 def wake_waiting(project, root):

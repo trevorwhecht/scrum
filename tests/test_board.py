@@ -26229,3 +26229,50 @@ class PrintTaskTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as refused:
                 ask("the printer is off")
         self.assertIn("ask refused", str(refused.exception))
+
+
+class LightOnlyReadyTest(unittest.TestCase):
+    """Job 3343: cmd_ready(light_only=True), start_ready's behind-pace claim while CPU alone holds it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "repo" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+        kids = {"002-code": "src/c.py", "003-docs": "docs/a.md", "004-notes": "docs/b.md"}
+        jobs = [{"id": "001-par", "stage": "running", "lane": "runall", "children": list(kids), "reason": None}]
+        jobs += [{"id": k, "stage": "waiting", "parent": "001-par", "lane": "standard", "parallel": True} for k in kids]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for k, path in kids.items():
+            (self.root / "jobs" / k).mkdir()
+            (self.root / "jobs" / k / "spec.md").write_text(f"# x\n## Likely files\n- `{path}`\n")
+        mac = {"SCRUM_CPU_LOAD_PCT": "400", "SCRUM_CPU_BUSY_PCT": "10", "SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
+               "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500", "SCRUM_USAGE": str(self.root / "no-usage.json"),
+               "SCRUM_REGISTRY": str(self.root / "projects.json"),
+               "SCRUM_COOLDOWN": str(self.root / "no-cooldown")}
+        for p in (mock.patch.dict(os.environ, mac), mock.patch.object(board, "live_sessions", return_value=0),
+                  mock.patch.object(board, "ram_room", return_value=5), mock.patch.object(board, "shop_room", return_value=False),
+                  mock.patch.object(board, "session_alive_fn", return_value=lambda job: False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def stages(self):
+        return {j["id"]: (j["stage"], j.get("reason")) for j in board.read_board(self.root)["jobs"]}
+
+    def test_cmd_ready_light_only_skips_cpu_for_pace_light_children(self):
+        """At CPU load 400%, light_only claims the pace-light docs children only (the code child stays waiting) and names
+        no hold; a plain call claims nothing and names the CPU load; free RAM still holds light_only; a second call
+        claims no child twice."""
+        plain = board.cmd_ready(self.root, "001-par")
+        self.assertEqual((plain["ready"], plain["held"]), ([], f"CPU load 400% of {os.cpu_count()} cores (> 300%)"))
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="14"):
+            low = board.cmd_ready(self.root, "001-par", pace_light=True, light_only=True)
+        self.assertEqual((low["ready"], low["held"]), ([], "free RAM 14% (< 20%)"))
+        out = board.cmd_ready(self.root, "001-par", pace_light=True, light_only=True)
+        self.assertEqual((out["ready"], out["held"]), (["003-docs", "004-notes"], None))
+        got = self.stages()
+        self.assertEqual((got["002-code"][0], got["003-docs"][0], got["004-notes"][0]), ("waiting", "spec", "spec"))
+        again = board.cmd_ready(self.root, "001-par", pace_light=True, light_only=True)
+        self.assertEqual(again["ready"], [])
+        self.assertEqual(self.stages()["002-code"][0], "waiting")
+        self.assertEqual(self.stages()["001-par"][0], "running", "a light pass that claims nothing leaves the parent running")

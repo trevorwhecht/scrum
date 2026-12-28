@@ -18223,6 +18223,36 @@ class IdleClaimTest(unittest.TestCase):
                 elif room:
                     self.assertEqual(gates, "cpu_load(600%)\n")
 
+    def test_start_ready_behind_pace_claims_pace_light_past_cpu(self):
+        """Job 3343: behind pace, a start_ready the CPU holds (cmd_ready's CPU load hold at 400%, or cpu_hot at 600%)
+        still claims and spawns the pace-light docs child with pace_light=True; the code child stays waiting with the
+        CPU gate noted; a second call claims nothing twice; not behind pace, or with free RAM low, nothing starts."""
+        s = self.serve
+        rows = (("cmd_ready CPU hold", "400", True, {}, ["003-docs"], "cpu_load"),
+                ("cpu_hot", "600", True, {}, ["003-docs"], "cpu_load(600%)"),
+                ("not behind pace", "400", False, {}, [], None),
+                ("free RAM low", "400", True, {"SCRUM_FREE_RAM": "14"}, [], None))
+        for name, cpu, behind, env, want, gate in rows:
+            with self.subTest(name):
+                self.mixed()
+                for k in ("002-code", "003-docs"):
+                    (self.root / "jobs" / k / "queue-gates.txt").unlink(missing_ok=True)
+                self.pace(behind=behind, cpu=cpu)
+                with mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0", "SCRUM_VM_PRESSURE": "1",
+                                                  "SCRUM_FREE_DISK_GB": "500", "SCRUM_CPU_BUSY_PCT": "10", **env}), \
+                        mock.patch.object(self.board, "live_sessions", return_value=0), \
+                        mock.patch.object(self.board, "shop_room", return_value=False), \
+                        mock.patch.object(s, "note_held", side_effect=lambda root, reason, ids, text=None, timed=None:
+                                          [self.board.note_queue_gate(root, i, reason, reason=text) for i in ids]), \
+                        mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+                    s.start_ready("ic", self.root, "001-par")
+                    s.start_ready("ic", self.root, "001-par")
+                self.assertEqual([(c.args[2], c.kwargs.get("pace_light")) for c in spawn.call_args_list],
+                                 [(k, True) for k in want])
+                self.assertEqual((self.stage("002-code"), self.stage("003-docs")), ("waiting", "spec" if want else "waiting"))
+                if gate:
+                    self.assertIn(gate, self.gates("002-code"))
+
     def test_launch_reserved_behind_pace_heavy_spec_spends_cpu_room(self):
         """Job 3343: a queued heavy spec start behind pace spends the one session a CPU refusal saved (CPU_ROOM) and
         launches; a second finds none left; a budget a RAM refusal zeroed, or not behind pace, stops it."""

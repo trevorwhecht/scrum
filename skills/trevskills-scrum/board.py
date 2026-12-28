@@ -11620,6 +11620,9 @@ def pace_light(root, job: dict) -> bool:
         return False
 
 
+is_pace_light = pace_light  # job 3343: cmd_ready's `pace_light` parameter hides the function there
+
+
 HEAVY_PER_MAC = 2  # job 1314: heavy jobs (heavy_job) this Mac runs at once; further heavy work waits for the shop Mac.
 #                   Job 3138: the start and no-file value of heavy_limit, which serve.py's mac_limit_tick moves
 HEAVY_PER_MAC_MAX = 4  # job 3138: the highest heavy_limit climbs to (the shop's most, shop.AUTO_CEILING // 2)
@@ -12170,7 +12173,7 @@ def untimed(_name, fn, *args, **kw):
 
 
 def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, shop: str | None = None,
-              specs_done=False, timed=None, pace_light=False, reads: dict | None = None):
+              specs_done=False, timed=None, pace_light=False, reads: dict | None = None, light_only=False):
     """Claim (stage -> spec) every waiting child that may start now, under the lock, so no child starts twice.
     While child_specs_pending(parent) (BigBoy step 2 writing the child specs, job 1275) it claims nothing and leaves
     the parent, as for a paused one; `specs_done` (step 3's `ready --specs-done`, never serve.py) first drops the mark.
@@ -12209,7 +12212,10 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     The backlog is read once per call and goes to heavy_job as `items` (billmeez's 1882-item backlog.md was parsed once per lane-less child).
     `reads` (one dict per serve.py shop_pass, job 3355; default: this call's own) keeps each job's child_files, spec_funcs
     and holder_files and the big_shared paths across calls, so a claim loop reads them once; the board is still read
-    fresh under the lock on every call."""
+    fresh under the lock on every call.
+    `light_only` (serve.py start_ready behind pace while only the CPU holds it, job 3343) runs machine_ok without its CPU
+    checks and claims only board.pace_light children; every other rule (overlap, finish_first, usage cap, RAM room)
+    holds, and a call that claims nothing leaves the parent as it was."""
     timed = timed or untimed
     reads = {} if reads is None else reads
 
@@ -12256,7 +12262,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         go = not held and (parent["stage"] == "running" or legacy)
         # checked once: a machine-wide state, so it gates the whole call
         machine = go and not shop and timed("cmd_ready.machine_ok", machine_ok, root, manual=manual, claim=True,
-                                                    **({"pace_light": True} if pace_light and only else {}))  # a shop claim runs off this Mac
+                                                    **({"pace_light": True} if pace_light and (only or light_only) else {}))  # a shop claim runs off this Mac
         light_hold, lights = None, set()  # job 3171: a finish_first hold that only these light children pass
         if go and not shop and not manual and not machine:  # job 971: work in flight finishes before new claims
             machine = timed("cmd_ready.finish_first", finish_first, root, board["jobs"]) or False
@@ -12326,6 +12332,8 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                     or only and k["id"] != only or shop and k["id"] != shop:  # a held (replaced) child is never claimed
                 continue
             if light_hold and k["id"] not in lights:
+                continue
+            if light_only and not timed("cmd_ready.pace_light", is_pace_light, root, k):  # job 3343: the parameter hides pace_light()
                 continue
             if hold := k.get("overlap_hold"):  # a pass that skips the overlap check below (no room, heavy cap) must not keep finished holders
                 live = [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]
@@ -12430,7 +12438,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         merged = sum(k["stage"] == "done" for k in kids)
         finished = sum(k["stage"] in ("done", "aborted") for k in kids)  # an aborted child never runs again
         new = parent["stage"], parent.get("reason")
-        if (only or shop or ram_full) and not ready:  # an idle or shop claim that claimed nothing leaves the parent as it was
+        if (only or shop or ram_full or light_only) and not ready:  # an idle, shop or light-only claim that claimed nothing leaves the parent as it was
             pass
         elif machine or light_hold and not ready:  # wait for RAM, disk or usage; never needs-human, and a legacy parent keeps its reason to re-evaluate
             if parent["stage"] == "running" and finished < len(kids):
