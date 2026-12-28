@@ -1915,6 +1915,7 @@ async function answer(key, k, note) {
   if (!opt || st.pending) return;
   if (/^approve\b/.test(opt.command || "") && needsPick(job)) return;
   if (note === undefined && (/^rework /.test(opt.command || "") || specAnswer(job, opt))) { answerState[key] = {noteOpen: k, note: st.note}; return redrawAnswer(key, k); }
+  if (note !== undefined && /^rework /.test(opt.command || "") && /<[^<>\s][^<>]*>/.test(opt.command) && !note.trim()) return setActionError(key, job.stage, "Type what the builder should change first.");  // job 3468: a template option never sends its placeholder
   if (/^abort\b/.test(opt.command || "") && st.armed !== k) { answerState[key] = {armed: k}; return redrawAnswer(key, k); }
   const keep = note === undefined ? {} : {noteOpen: k, note};
   answerState[key] = {...keep, pending: k}; redrawAnswer(key, k);

@@ -2920,6 +2920,8 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
             and board.cooling_down():
         return 409, {"error": board.COOLDOWN_CHAT}
     verb, arg = option_command(opt.get("command"))
+    if verb == "rework" and AUTO_ANSWER_PLACEHOLDER.search(arg or "") and not board.clean(note or ""):
+        return 400, {"error": "Type what the builder should change first: this option's text is only a template."}  # job 3468: never send `<fix text>` as the note
     picked_file = None
     if verb in ("approve", "rework"):
         picked_file, why = resolve_pick(root, job, pick, need=verb == "approve")
