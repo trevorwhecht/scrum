@@ -16,7 +16,7 @@ unconfirmed preview of POST /api/orders/agent/discount.
 Stdlib only. Env: SCRUM_OWA_URL (the app; with --dev it must be localhost or 127.0.0.1), SCRUM_OWA_DIR (the onewitharts
 checkout holding .env.prod, or .env.local with --dev), SCRUM_OWA_QUOTE_DIR (snapshots, locks and the copy record).
 """
-import argparse, base64, contextlib, fcntl, hashlib, http.client, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request  # noqa: E401
+import argparse, base64, contextlib, fcntl, hashlib, http.client, json, os, re, stat, sys, time, urllib.error, urllib.parse, urllib.request  # noqa: E401
 from datetime import datetime
 from pathlib import Path
 
@@ -210,17 +210,34 @@ def pick_location(targets, want, order):
                  + ". Add front, back, left sleeve or right sleeve to the ask. Nothing was saved.")
 
 
+def art_stat(path):
+    """os.stat of the path, None when nothing is there (missing, under a file, a broken link); any other OSError is raised."""
+    try:
+        return os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
 def find_art(name):
-    """A bare file name (no folder) is looked for in the art folders; one match is the file, none or several is a refusal."""
+    """A bare file name (no folder) is looked for in the art folders; one match is the file, none or several is a refusal.
+    A folder that cannot be listed or searched is skipped and named in the refusals."""
     dirs = os.environ.get("SCRUM_OWA_ART_DIRS")
     dirs = [d for d in dirs.split(os.pathsep) if d] if dirs else list(ART_DIRS)
     names = [name] if Path(name).suffix.lower() in ART_TYPES else [name + ext for ext in ART_TYPES]
     found, searched, unlistable = [], [], []
     for d in dirs:
         folder = Path(d).expanduser()
-        try:
-            if folder.is_dir():
-                found += [p for p in sorted(folder.iterdir()) if p.is_file() and p.name.lower() in {n.lower() for n in names}]
+        try:  # os.stat, not is_dir/is_file: from Python 3.14 those answer False for a path they may not check
+            info = art_stat(folder)
+            if info and stat.S_ISDIR(info.st_mode):
+                art_stat(os.path.join(folder, "."))  # raises when the folder can be listed but not searched
+                matches = []  # added only once every entry was checked
+                for p in sorted(folder.iterdir()):
+                    if p.name.lower() in {n.lower() for n in names}:
+                        info = art_stat(p)
+                        if info and stat.S_ISREG(info.st_mode):
+                            matches.append(p)
+                found += matches
         except OSError:
             unlistable.append(str(folder))
             continue

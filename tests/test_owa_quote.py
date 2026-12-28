@@ -310,6 +310,35 @@ class QuoteTest(unittest.TestCase):
                          f"{found} Could not list {c}, {d}, so they were not searched. Give the full path. Nothing was saved.")
         self.assertEqual(self.stub.log, [])
 
+    def test_what_counts_as_an_unlistable_art_folder(self):
+        ok, closed, unsearchable, outer, missing = (self.tmp / n for n in ("ok", "closed", "unsearchable", "outer", "missing"))
+        for folder in (ok, closed, unsearchable, outer / "inner"):
+            folder.mkdir(parents=True)
+        (unsearchable / "other.txt").write_text("x")
+        (ok / "gone.png").symlink_to(self.tmp / "nowhere")  # a broken link does not make its folder unlistable
+        (self.tmp / "file").write_text("x")
+        self.lock(closed), self.lock(unsearchable, 0o600), self.lock(outer)
+        for folder, unlistable in ((closed, True), (unsearchable, True), (outer / "inner", True), (outer / "absent", True),
+                                   (missing, False), (self.tmp / "file", False), (self.tmp / "file" / "sub", False)):
+            with self.subTest(folder=folder.name), mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{ok}{os.pathsep}{folder}"}):
+                said = (f"is in {ok}. Could not list {folder}, so it was not searched. Nothing was saved." if unlistable
+                        else f"is in {ok}, {folder}. Nothing was saved.")
+                self.assertEqual(self.run_ask("art", "--order=598", "--art=gone", "--yes=yes"), f"No art file named gone {said}")
+        (ok / "logo.png").write_bytes(b"a")
+        (ok / "logo.jpg").write_bytes(b"b")
+        half = self.tmp / "half"  # its second match cannot be checked, so the whole folder is skipped, the first one too
+        half.mkdir()
+        (half / "logo.png").write_bytes(b"c")
+        (half / "logo.svg").symlink_to(outer / "inner" / "logo.svg")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{ok}{os.pathsep}{half}"}):
+            self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                             f"More than one art file is named logo: {ok}/logo.jpg, {ok}/logo.png. Could not list {half}, "
+                             "so it was not searched. Give the full path. Nothing was saved.")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{ok}{os.pathsep}{missing}{os.pathsep}{self.tmp / 'file'}"}):
+            self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                             f"More than one art file is named logo: {ok}/logo.jpg, {ok}/logo.png. Give the full path. Nothing was saved.")
+        self.assertEqual(self.stub.log, [])
+
     def test_only_a_bare_name_that_is_not_here_is_looked_up(self):
         art = self.tmp / "art"
         art.mkdir()
