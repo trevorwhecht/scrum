@@ -2094,10 +2094,11 @@ def home_worktree_clean(job: dict) -> bool:
 
 
 def parked_takeable(project, job: dict, by_id: dict) -> bool:
-    """True when the shop may take a job parked for a heavy slot (job 3368): heavy_parked at stage `build`, not paused,
-    no queued_launch, no live run (running) or session (board.session_alive_fn), its parent (if any) running and not
-    paused, and its home worktree holds no work (home_worktree_clean). The cheap checks go first; git runs last."""
-    if not heavy_parked(job) or job.get("stage") != "build" or job.get("paused") or job.get("queued_launch"):
+    """True when the shop may take a job parked for a heavy slot (job 3368): heavy_parked at stage `build` (board.stalled
+    is never true for a paused job), no queued_launch, no live run (running) or session (board.session_alive_fn), its
+    parent (if any) running and not paused, and its home worktree holds no work (home_worktree_clean). The cheap checks
+    go first; git runs last."""
+    if not heavy_parked(job) or job.get("stage") != "build" or job.get("queued_launch"):
         return False
     if job.get("parent"):
         p = by_id.get(job["parent"]) or {}
@@ -6592,8 +6593,6 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
             files = None if is_child(j) else board.child_files(jobs_dir, j["id"])
             if is_child(j):
                 blocker = None
-            elif heavy_parked(j):  # job 3368: a parked job's files, child or not: no cmd_ready checks them
-                blocker = busy_blocker(files, busy)
             elif board.quick_job(root, j):  # job 3106: only a shared path holds a quick job, never unknown files
                 blocker = next((i for i, b in busy if files and b and board.shared_files(files, b)), None)
             else:

@@ -13086,7 +13086,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if expect and was != expect:
             raise SystemExit(f"job {job_id} is {was}, not {expect}; left alone")
         if expect_parked and not (stalled(job) and str(job.get("reason") or "").startswith(STALL + HEAVY_PARK)
-                                  and was == "build" and not job.get("paused") and not job.get("queued_launch")):
+                                  and was == "build" and not job.get("queued_launch")):  # stalled() is False when paused
             raise SystemExit(f"job {job_id} is no longer parked for a heavy slot; left alone")
         lane = given.get("lane") or job.get("lane")  # job 1044: a shop fast job merged with no reviewer
         if given.get("stage") == "merging" and was != "merging" and lane in ("fast", "standard") \

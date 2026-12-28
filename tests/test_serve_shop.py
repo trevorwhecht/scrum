@@ -4744,6 +4744,41 @@ class ShopTickTest(unittest.TestCase):
                 if gate:
                     self.assertIn(gate, (root / "jobs" / "070-p" / "queue-gates.txt").read_text().split())
 
+    def test_parked_takeable_and_home_worktree_clean(self):
+        """Job 3368: parked_takeable's own conditions, each alone, and home_worktree_clean on a real worktree (only an
+        untracked .env* passes) and on a git failure whose stdout looks clean."""
+        s, b = self.serve, self.board
+        base = self.parked()
+        par = {"id": PAR, "stage": "running", "lane": "runall"}
+        rows = (("control", {}, {}, True), ("not stalled", {"stalled": None}, {}, False),
+                ("another stall reason", {"reason": b.STALL + b.COOLDOWN_PARK}, {}, False),
+                ("stage check", {"stage": "check"}, {}, False), ("paused", {"paused": True}, {}, False),
+                ("queued launch", {"queued_launch": {"action": "resume", "prompt": "/p", "stage": "build"}}, {}, False),
+                ("child of a running parent", {"parent": PAR}, {}, True),
+                ("parent paused", {"parent": PAR}, {"paused": True}, False),
+                ("parent not running", {"parent": PAR}, {"stage": "needs-human"}, False))
+        for name, edit, parent_edit, want in rows:
+            with self.subTest(name):
+                self.assertIs(s.parked_takeable("mm", {**base, **edit}, {PAR: {**par, **parent_edit}}), want)
+        for name, run, alive in (("live run", True, False), ("live session", False, True)):
+            with self.subTest(name), mock.patch.object(s, "running", return_value=run), \
+                    mock.patch.object(b, "session_alive_fn", return_value=lambda job: alive):
+                self.assertIs(s.parked_takeable("mm", base, {}), False)
+        repo = self.base / "mm"
+        self.project("mm", [])
+        wt = self.home_worktree(repo)
+        job = {"worktree": str(wt)}
+        (wt / ".env.local").write_text("X=1\n")
+        self.assertIs(s.home_worktree_clean(job), True, "an untracked .env* only")
+        (wt / "notes.txt").write_text("x\n")
+        self.assertIs(s.home_worktree_clean(job), False, "an untracked file that is not .env*")
+        (wt / "notes.txt").unlink()
+        self.assertIs(s.home_worktree_clean({"worktree": str(self.base / "gone")}), False, "a git error")
+        fake = lambda wt, *a: subprocess.CompletedProcess(a, 128 if a[0] == "status" else 0, "", "fatal") \
+            if a[0] == "status" else subprocess.CompletedProcess(a, 0, "0\n", "")
+        with mock.patch.object(s, "git_run", side_effect=fake):
+            self.assertIs(s.home_worktree_clean(job), False, "a failed status with empty stdout")
+
     def resume_passes(self, root):
         """Run parked_resume_tick, then auto_resume, over mm with every resume gate open; the ids resume_job got from each."""
         s, b = self.serve, self.board
@@ -4782,14 +4817,17 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(self.resume_passes(root), [[], []])
                 self.assertNotIn("mm/070-p", s.AUTO_RESUME, "no try spent")
                 self.assertEqual(holds.read_text().split(), ["shop_sending"], "each pass names why it skipped the job")
-        s.SHOP_SENDING.update(project="other", job=None)
+        s.SHOP_SENDING.update(project="mm", job=None)
         s.SHOP_SENT.clear()
+        self.assertIs(s.shop_may_send("mm", dict(job, stage="check")), False, "only a build-stage park can be sent")
+        s.SHOP_SENDING.update(project="other", job=None)
         self.assertIs(s.shop_may_send("mm", job), False, "another project's pass sends nothing of mm's")
 
     def test_heavy_parked_resumed_mid_send_kills_shop_session(self):
         """Job 3368: the stage-cloud mark of a parked job is refused, and the shop session killed, when the job left its
         park while the pass ran its ssh steps (resumed here, paused, or given a queued launch); the board keeps that change."""
-        changes = (("resumed here", {"stalled": None, "reason": None}), ("paused", {"paused": True}),
+        changes = (("resumed here", {"stalled": None, "reason": None}), ("stall cleared, reason left", {"stalled": None}),
+                   ("parked again for cool down", {"reason": self.board.STALL + self.board.COOLDOWN_PARK}), ("paused", {"paused": True}),
                    ("queued launch", {"queued_launch": {"action": "resume", "prompt": "/p", "stage": "build"}}),
                    ("moved on", {"stage": "check"}))
         for name, change in changes:

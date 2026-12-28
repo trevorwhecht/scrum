@@ -24520,6 +24520,7 @@ class HeavyCapReasonTest(HeavyCapBase):
             ("parked at check", {"stage": "check", **parked}, 1),
             ("build, not parked", {"stage": "build"}, 0),
             ("stalled on cool down", {"stage": "build", "stalled": True, "reason": board.STALL + board.COOLDOWN_PARK}, 0),
+            ("HEAVY_PARK reason, stall cleared", {"stage": "build", "reason": board.STALL + board.HEAVY_PARK}, 0),
             ("shop", {"stage": "spec", "shop": 4242}, 0),
             ("cloudClaim", {"stage": "spec", "cloudClaim": "2026-12-28T10:00:00"}, 0),
             ("paused", {"stage": "spec", "paused": True}, 0),
