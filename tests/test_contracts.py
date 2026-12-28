@@ -5169,6 +5169,12 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn(phrase, step6, phrase)
         self.assertLess(step6.index("after the fix for the GitHub test failure"), step6.index("gh pr merge"))
 
+    def test_merge_squashes_only_the_pushed_head(self):
+        """Job 3487: a commit another Mac pushed after the last push is never squashed in unreviewed."""
+        text = (SKILL_DIR / "lanes" / "merge.md").read_text()
+        step6 = self.section(text, "6. **Merge:**", "\n7. **Clean up:**")
+        self.assertIn('`gh pr merge "scrum/$ID" --squash --match-head-commit "$(git -C "$WT" rev-parse HEAD)" ', step6)
+
     def test_merge_resyncs_before_pr_merge(self):
         text = (SKILL_DIR / "lanes" / "merge.md").read_text()
         step6 = self.section(text, "6. **Merge:**", "\n7. **Clean up:**")
