@@ -4034,6 +4034,80 @@ class BoardTest(unittest.TestCase):
                 if not parks:
                     self.assertNotIn(job.get("reason"), (board.STALL + board.HEAVY_PARK, board.STALL + board.COOLDOWN_PARK))
 
+    def test_cmd_set_parks_cpu_ahead_job_at_spec_exit(self):
+        """Job 3343: a cpu_ahead job's own headless session leaving spec while CPU is over a limit is parked (STALL +
+        CPU_PARK, SIGTERM) and loses cpu_ahead; no park when CPU is calm, with no cpu_ahead, manual_run, another caller
+        or a light lane; a cool-down or heavy-cap park wins, in that order."""
+        hot = {"SCRUM_CPU_LOAD_PCT": "400", "SCRUM_CPU_BUSY_PCT": "10"}
+        busy = {"SCRUM_CPU_LOAD_PCT": "100", "SCRUM_CPU_BUSY_PCT": "95"}
+        calm = {"SCRUM_CPU_LOAD_PCT": "100", "SCRUM_CPU_BUSY_PCT": "10"}
+        rows = (  # name, cpu env, live heavy others, edits, caller, cooling, reason (None: no park)
+            ("control: CPU load over", hot, 0, {}, 4242, False, board.CPU_PARK),
+            ("CPU busy over", busy, 0, {}, 4242, False, board.CPU_PARK),
+            ("CPU calm", calm, 0, {}, 4242, False, None),
+            ("no cpu_ahead", hot, 0, {"cpu_ahead": None}, 4242, False, None),
+            ("manual_run", hot, 0, {"manual_run": True}, 4242, False, None),
+            ("chat, not claude -p", hot, 0, {}, None, False, None),
+            ("another job's session", hot, 0, {"pid": 999}, 4242, False, None),
+            ("lane fast", hot, 0, {"lane": "fast"}, 4242, False, None),
+            ("lane simple", hot, 0, {"lane": "simple"}, 4242, False, None),
+            ("cooling down", hot, 0, {}, 4242, True, board.COOLDOWN_PARK),
+            ("heavy cap full", hot, 2, {}, 4242, False, board.HEAVY_PARK))
+        for name, cpu, live, edits, caller, cooling, why in rows:
+            with self.subTest(name):
+                self.heavy_cap_full(live)
+                job_id = self.spec_job(name, **{"cpu_ahead": True, **edits})
+                ctx = self.cooling() if cooling else mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(Path(self.tmp.name) / "no-flag"))
+                with ctx, mock.patch.dict(os.environ, cpu):
+                    job, killed = self.park_set(job_id, ["stage=build", "reason="], caller=caller)
+                self.assertEqual(job["stage"], "build")
+                self.assertEqual((job.get("stalled"), job.get("reason"), killed is not None),
+                                 (True, board.STALL + why, True) if why else (None, None, False))
+                self.assertNotIn("cpu_ahead", job, "cpu_ahead leaves with stage spec")
+        self.heavy_cap_full(0)
+        with self.subTest("a cool-down park that began after the pre-lock read wins"):
+            job_id = self.spec_job("race", cpu_ahead=True)
+            with mock.patch.dict(os.environ, hot), mock.patch.object(board, "park_caller", return_value=True):
+                job, killed = self.park_set(job_id, ["stage=build", "reason="])
+            self.assertEqual(job.get("reason"), board.STALL + board.COOLDOWN_PARK)
+        with self.subTest("another session owns the job under the lock"):
+            job_id = self.spec_job("owner", cpu_ahead=True, pid=999)
+            with mock.patch.object(board, "cpu_park", return_value=True):
+                job, killed = self.park_set(job_id, ["stage=build", "reason="])
+            self.assertEqual((job.get("stalled"), killed), (None, None))
+        with self.subTest("cpu_park needs a move out of spec into a watched stage"):
+            job = {"id": "x", "stage": "spec", "lane": "standard", "cpu_ahead": True}
+            with mock.patch.dict(os.environ, hot):
+                self.assertIs(board.cpu_park(self.root, job, "build", 4242), True)
+                self.assertIs(board.cpu_park(self.root, job, "spec", 4242), False)
+                self.assertIs(board.cpu_park(self.root, job, "done", 4242), False)
+                self.assertIs(board.cpu_park(self.root, dict(job, stage="build"), "check", 4242), False)
+        with self.subTest("a write that stays in spec keeps cpu_ahead"):
+            job_id = self.spec_job("stays", cpu_ahead=True)
+            with mock.patch.dict(os.environ, hot):
+                job, killed = self.park_set(job_id, ["reason=still writing"])
+            self.assertEqual((job.get("cpu_ahead"), job.get("stalled"), killed), (True, None, None))
+
+    def test_resume_gate_pace_light_skips_cpu_and_keeps_its_own_memo(self):
+        """Job 3343: resume_gate(pace_light=True) passes CPU load 400% but not free RAM 14%; a memo the plain call
+        filled with the CPU refusal is never reused for the pace-light one, and the plain key stays a 2-tuple."""
+        job = {"id": "001-a", "stage": "build", "stalled": True, "reason": board.STALL + "no live session"}
+        mac = {"SCRUM_CPU_LOAD_PCT": "400", "SCRUM_CPU_BUSY_PCT": "10", "SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
+               "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500"}
+        memo = {}
+        with mock.patch.dict(os.environ, mac), mock.patch.object(board, "live_sessions", return_value=0):
+            self.assertEqual(board.resume_gate(self.tmp.name, job, memo=memo), f"CPU load 400% of {os.cpu_count()} cores (> 300%)")
+            self.assertIsNone(board.resume_gate(self.tmp.name, job, memo=memo, pace_light=True))
+            self.assertEqual(sorted(memo, key=len), [(False, False), (False, False, True)])
+            with mock.patch.dict(os.environ, SCRUM_FREE_RAM="14"):
+                self.assertEqual(board.resume_gate(self.tmp.name, job, pace_light=True), "free RAM 14% (< 20%)")
+
+    def test_resume_waits_skips_cpu_park(self):
+        """Job 3343: a CPU_PARK stall waits for CPU room on its own, so it holds no new claim; a plain stall still does."""
+        parked = {"id": "001-a", "stage": "build", "stalled": True, "reason": board.STALL + board.CPU_PARK}
+        self.assertIs(board.resume_waits(parked, {}), False)
+        self.assertIs(board.resume_waits(dict(parked, reason=board.STALL + "no live session"), {}), True)
+
     def test_headless_caller_pid_reads_print_flag(self):
         """Job 1994: the caller's claude pid only when its argv holds -p or --print; None for an interactive chat,
         no claude ancestor, or a failed ps (no park on a guess)."""
@@ -11045,6 +11119,71 @@ print("stub err", file=sys.stderr)
                     self.assertIn("hot_mac", gates)
                     self.assertNotIn("heavy_cap", gates)
                     self.assertFalse(self.out.exists())
+
+    def test_spawn_behind_pace_heavy_spec_passes_cpu(self):
+        """Job 3343: behind pace, at CPU load 600% a heavy, not pace-light spec start launches and gets cpu_ahead;
+        memory pressure, swap, RAM and disk still hold it; not behind pace, or a fast or pace-light job, CPU holds it;
+        a start or rework on a calm Mac drops an earlier cpu_ahead."""
+        calm_mac = {"SCRUM_CPU_LOAD_PCT": "100", "SCRUM_CPU_BUSY_PCT": "10", "SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
+                    "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500"}
+        hot = dict(calm_mac, SCRUM_CPU_LOAD_PCT="600")
+        rows = (  # name, env, behind, lane, docs-only spec, launches
+            ("control", hot, True, "standard", False, True),
+            ("free RAM", dict(hot, SCRUM_FREE_RAM="14"), True, "standard", False, False),
+            ("memory pressure", dict(hot, SCRUM_VM_PRESSURE="4"), True, "standard", False, False),
+            ("swap", dict(hot, SCRUM_SWAP_PCT="30", SCRUM_FREE_RAM="30"), True, "standard", False, False),
+            ("disk", dict(hot, SCRUM_FREE_DISK_GB="6"), True, "standard", False, False),
+            ("not behind pace", hot, False, "standard", False, False),
+            ("fast lane", hot, True, "fast", False, False),
+            ("pace-light docs job", hot, True, "standard", True, False),
+            ("no-git project: not heavy", hot, True, "standard", False, False))
+        for name, env, behind, lane, docs, launches in rows:
+            with self.subTest(name):
+                self.out.unlink(missing_ok=True)
+                (self.root / "project.md").write_text("- Git: none\n" if name.startswith("no-git") else "")
+                job_id = self.hot_job("916-ahead", lane=lane)
+                (self.root / "jobs" / job_id / "spec.md").write_text(
+                    "# x\n## Likely files\n- `" + ("docs/a.md" if docs else "src/a.py") + "`\n")
+                with mock.patch.dict(os.environ, env), mock.patch.object(board, "pace_behind", return_value=behind), \
+                        mock.patch.object(board, "live_sessions", return_value=0), mock.patch.object(board, "projects", return_value={}):
+                    if launches:
+                        proc, _ = board.spawn(self.root, job_id, "start", "/p start", model="sonnet")
+                        proc.wait(timeout=self.WAIT_S)
+                    else:
+                        with self.assertRaises(board.HeldStart):
+                            board.spawn(self.root, job_id, "start", "/p start", model="sonnet")
+                row = self.board_row(job_id)
+                self.assertEqual((row.get("cpu_ahead"), "queued_launch" in row), (True, False) if launches else (None, True))
+                self.assertEqual(len(self.records()) if launches else self.out.exists(), 1 if launches else False)
+        with self.subTest("a now task launches unmarked"):
+            self.out.unlink(missing_ok=True)
+            (self.root / "project.md").write_text("")
+            job_id = self.hot_job("918-now", lane="standard")
+            (self.root / "jobs" / job_id / "spec.md").write_text("# x\n## Likely files\n- `src/a.py`\n")
+            with mock.patch.dict(os.environ, hot), mock.patch.object(board, "pace_behind", return_value=True), \
+                    mock.patch.object(board, "live_sessions", return_value=0), mock.patch.object(board, "projects", return_value={}):
+                proc, _ = board.spawn(self.root, job_id, "start", "/p", model="sonnet", now_task=True)
+            proc.wait(timeout=self.WAIT_S)
+            self.assertNotIn("cpu_ahead", self.board_row(job_id))
+        with self.subTest("a hot rework never marks cpu_ahead"):
+            self.out.unlink(missing_ok=True)
+            job_id = self.hot_job("919-rework", lane="standard")
+            (self.root / "jobs" / job_id / "spec.md").write_text("# x\n## Likely files\n- `src/a.py`\n")
+            with mock.patch.dict(os.environ, hot), mock.patch.object(board, "pace_behind", return_value=True), \
+                    mock.patch.object(board, "live_sessions", return_value=0), mock.patch.object(board, "projects", return_value={}):
+                proc, _ = board.spawn(self.root, job_id, "rework", "/p", model="sonnet")
+            proc.wait(timeout=self.WAIT_S)
+            self.assertNotIn("cpu_ahead", self.board_row(job_id))
+        for action in ("start", "rework"):
+            with self.subTest(f"calm {action} drops cpu_ahead"):
+                self.out.unlink(missing_ok=True)
+                job_id = self.hot_job("917-again", lane="standard", cpu_ahead=True)
+                (self.root / "jobs" / job_id / "spec.md").write_text("# x\n## Likely files\n- `src/a.py`\n")
+                with mock.patch.dict(os.environ, calm_mac), mock.patch.object(board, "pace_behind", return_value=True), \
+                        mock.patch.object(board, "live_sessions", return_value=0), mock.patch.object(board, "projects", return_value={}):
+                    proc, _ = board.spawn(self.root, job_id, action, "/p", model="sonnet")
+                proc.wait(timeout=self.WAIT_S)
+                self.assertNotIn("cpu_ahead", {k for k, v in self.board_row(job_id).items() if v})
 
     def test_heavy_cap_lets_fast_start_and_resume_through(self):
         for name, lane, action in (("fast start", "fast", "start"), ("heavy resume", "standard", "resume")):
@@ -26156,3 +26295,54 @@ class PrintTaskTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as refused:
                 ask("the printer is off")
         self.assertIn("ask refused", str(refused.exception))
+
+
+class LightOnlyReadyTest(unittest.TestCase):
+    """Job 3343: cmd_ready(light_only=True), start_ready's behind-pace claim while CPU alone holds it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "repo" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+        kids = {"002-code": "src/c.py", "003-docs": "docs/a.md", "004-notes": "docs/b.md"}
+        jobs = [{"id": "001-par", "stage": "running", "lane": "runall", "children": list(kids), "reason": None}]
+        jobs += [{"id": k, "stage": "waiting", "parent": "001-par", "lane": "standard", "parallel": True} for k in kids]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for k, path in kids.items():
+            (self.root / "jobs" / k).mkdir()
+            (self.root / "jobs" / k / "spec.md").write_text(f"# x\n## Likely files\n- `{path}`\n")
+        mac = {"SCRUM_CPU_LOAD_PCT": "400", "SCRUM_CPU_BUSY_PCT": "10", "SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
+               "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500", "SCRUM_USAGE": str(self.root / "no-usage.json"),
+               "SCRUM_REGISTRY": str(self.root / "projects.json"),
+               "SCRUM_COOLDOWN": str(self.root / "no-cooldown")}
+        for p in (mock.patch.dict(os.environ, mac), mock.patch.object(board, "live_sessions", return_value=0),
+                  mock.patch.object(board, "ram_room", return_value=5), mock.patch.object(board, "shop_room", return_value=False),
+                  mock.patch.object(board, "session_alive_fn", return_value=lambda job: False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def stages(self):
+        return {j["id"]: (j["stage"], j.get("reason")) for j in board.read_board(self.root)["jobs"]}
+
+    def test_cmd_ready_light_only_skips_cpu_for_pace_light_children(self):
+        """At CPU load 400%, light_only claims the pace-light docs children only (the code child stays waiting) and names
+        no hold; a plain call claims nothing and names the CPU load; free RAM still holds light_only; a second call
+        claims no child twice."""
+        plain = board.cmd_ready(self.root, "001-par")
+        self.assertEqual((plain["ready"], plain["held"]), ([], f"CPU load 400% of {os.cpu_count()} cores (> 300%)"))
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="14"):
+            low = board.cmd_ready(self.root, "001-par", pace_light=True, light_only=True)
+        self.assertEqual((low["ready"], low["held"]), ([], "free RAM 14% (< 20%)"))
+        out = board.cmd_ready(self.root, "001-par", pace_light=True, light_only=True)
+        self.assertEqual((out["ready"], out["held"]), (["003-docs", "004-notes"], None))
+        got = self.stages()
+        self.assertEqual((got["002-code"][0], got["003-docs"][0], got["004-notes"][0]), ("waiting", "spec", "spec"))
+        board.cmd_ready(self.root, "001-par")  # the code child is still held: the parent waits on the CPU again
+        parked = self.stages()["001-par"]
+        self.assertEqual(parked[1], board.MACHINE_WAIT + plain["held"])
+        again = board.cmd_ready(self.root, "001-par", pace_light=True, light_only=True)
+        self.assertEqual(again["ready"], [])
+        self.assertEqual(self.stages()["001-par"], parked, "a light pass that claims nothing leaves the parent's reason")
+        self.assertEqual(self.stages()["002-code"][0], "waiting")
+        self.assertEqual(self.stages()["001-par"][0], "running", "a light pass that claims nothing leaves the parent running")
