@@ -9701,6 +9701,10 @@ def watchdog_tick():
     except (Exception, SystemExit) as e:
         print(f"watchdog: usage refresh: {e}", file=sys.stderr, flush=True)
     try:
+        account_check_tick(time.time())  # job 3384: a config dir signed in on the wrong account, or both on one
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: account check: {e}", file=sys.stderr, flush=True)
+    try:
         free_reset_scan_tick()  # finds held free weekly resets from Claude's usage endpoint, every 30 min per account
     except (Exception, SystemExit) as e:
         print(f"watchdog: free reset scan: {e}", file=sys.stderr, flush=True)
@@ -10774,7 +10778,7 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
         except (OSError, ValueError):
             cur = {}
         clear = "dclear" if key == "dsent" else "clear"  # job 1497: the low-disk episode has its own clear count
-        own = (path.name in ("signin-alert.json", "free-reset-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
+        own = (path.name in ("signin-alert.json", "free-reset-alert.json", "account-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         own = own or key.startswith("stvsent:")  # starved_alert: its own episode
         if key == "dsent" and isinstance(cur, dict):  # job 3256: the last disk text's time and reading outlive the episode and a late send
@@ -11515,10 +11519,146 @@ def signin_ends() -> dict:
     return out
 
 
+ACCOUNT_CHECK_SECS = 60  # job 3384: the sign-in email check's interval
+ACCOUNT_STATUS_S = 20  # one `claude auth status` (about 0.4 s when healthy)
+ACCOUNT_CHECK_LOCK = threading.Lock()  # one check at a time
+ACCOUNT_CHECK_THREADS: list = []
+ACCOUNT_CHECK_AT = None
+ACCOUNT_ALERTS: list = []  # the last check's problems for machine_status, replaced whole, never edited
+
+
+def account_prefix(acc) -> str:
+    """What goes before `claude` in a command typed for this account: main (the first) with CLAUDE_CONFIG_DIR unset."""
+    if acc == board.accounts()[0]:
+        return "env -u CLAUDE_CONFIG_DIR"
+    home, where = str(Path.home()), str(acc.dir)
+    return f"CLAUDE_CONFIG_DIR={where.replace(home, '~', 1) if where.startswith(home) else where}"
+
+
+def signed_in_email(acc, run=subprocess.run, _real=subprocess.run) -> str | None:
+    """The email `claude auth status` reports for the account's config dir, or None when it could not be read. Under
+    unittest the real subprocess.run is refused, so no test launches claude."""
+    if run is _real and "unittest" in sys.modules:
+        return None
+    try:
+        r = run(["claude", "auth", "status"], env=board.account_env(acc), capture_output=True, text=True,
+                timeout=ACCOUNT_STATUS_S)
+        data = json.loads(r.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("loggedIn") is not True:
+        return None
+    email = data.get("email")
+    return email if isinstance(email, str) and email else None
+
+
+def expected_emails(emails: dict | None = None) -> dict:
+    """{account: email} from account-emails.json beside pulse.log (malformed: none). With `emails` (this check's reads),
+    a missing file is first written from them when there are 2 or more accounts, all were read and all differ."""
+    path = board.pulse_path().with_name("account-emails.json")
+    if (emails and len(emails) >= 2 and all(emails.values()) and len({e.casefold() for e in emails.values()}) == len(emails)
+            and not path.exists()):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(emails), encoding="utf-8")
+        os.replace(tmp, path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, str) and v} if isinstance(data, dict) else {}
+
+
+def account_problems(emails: dict, expected: dict) -> list:
+    """One {account, email, expected, same_as} per read account that is not its expected email or shares another's."""
+    out = []
+    for name, mail in emails.items():
+        if not mail:
+            continue
+        want = expected.get(name)
+        same = next((n for n, e in emails.items() if n != name and e and e.casefold() == mail.casefold()), None)
+        if same or want and want.casefold() != mail.casefold():
+            out.append({"account": name, "email": mail, "expected": want, "same_as": same})
+    return out
+
+
+def account_alert_text(problems: list, accs: list) -> str:
+    """The text for `problems` (job 3384), naming each command to sign in and read the email back."""
+    prefix = {a.name: account_prefix(a) for a in accs}
+
+    def wrong(p):
+        run, want = prefix[p["account"]], p["expected"]
+        return (f"Claude {p['account']} is signed in as {p['email']}, not {want}. Run {run} claude auth login, sign in as "
+                f"{want}, then run {run} claude auth status and check the email is {want}.")
+
+    differs = [p for p in problems if p["expected"] and p["expected"].casefold() != p["email"].casefold()]
+    same = [p for p in problems if p["same_as"]]
+    if not same:
+        return " ".join(wrong(p) for p in differs)
+    email = same[0]["email"]
+    head = f"{' and '.join('Claude ' + p['account'] for p in same)} are both signed in as {email}."
+    if differs:
+        return " ".join([head, *(wrong(p) for p in differs)])
+    steps = " ".join(f"For {p['account']} run {prefix[p['account']]} claude auth login, then {prefix[p['account']]} "
+                     "claude auth status." for p in same)
+    return f"{head} Sign one into its own account. {steps} Check the email shown is not {email}."
+
+
+def account_check_tick(now: float, read=None, send=None, background=None) -> None:
+    """Job 3384: every ACCOUNT_CHECK_SECS, read each account's signed-in email (signed_in_email; `read` replaces it) and
+    flag one that is not the expected one or is the other account's: ACCOUNT_ALERTS for the dashboard and one text per
+    problem, marked in account-alert.json and cleared once every account reads correct. An unread account keeps its alert.
+    Runs on a thread unless background is False, so the watchdog never waits on claude."""
+    global ACCOUNT_CHECK_AT
+    if ACCOUNT_CHECK_AT is not None and 0 <= now - ACCOUNT_CHECK_AT < ACCOUNT_CHECK_SECS:
+        return
+    if not ACCOUNT_CHECK_LOCK.acquire(blocking=False):
+        return
+    ACCOUNT_CHECK_AT = now
+
+    def run():
+        global ACCOUNT_ALERTS
+        try:
+            accs = board.accounts()
+            emails = {a.name: (read or signed_in_email)(a) for a in accs}
+            unread = {n for n, e in emails.items() if not e}
+            fold = lambda e: e.casefold() if e else e
+            kept = [p for p in ACCOUNT_ALERTS if p["account"] in unread
+                    or p["same_as"] in unread and fold(p["email"]) == fold(emails.get(p["account"]))]
+            held = {p["account"] for p in kept}
+            fresh = [p for p in account_problems(emails, expected_emails(emails)) if p["account"] not in held]
+            problems = sorted(fresh + kept, key=lambda p: list(emails).index(p["account"]))
+            ACCOUNT_ALERTS = problems
+            path = board.pulse_path().with_name("account-alert.json")
+            if not problems:
+                if not unread:
+                    with STUCK_LOCK:
+                        path.unlink(missing_ok=True)
+                return
+            try:
+                sent = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                sent = {}
+            keys = [f"{p['account']}|{fold(p['email'])}|{p['same_as'] or ''}" for p in problems]
+            if all(k in sent for k in keys):
+                return
+            # a matching pair's text covers each side being wrong on its own, so its bare key is marked too
+            marks = tuple(dict.fromkeys(keys + [f"{p['account']}|{fold(p['email'])}|" for p in problems]))
+            why = "Claude sign-in wrong: " + ", ".join(p["account"] for p in problems)
+            alert_dispatch(path, now, why, account_alert_text(problems, accs), marks, send, background)
+        finally:
+            ACCOUNT_CHECK_LOCK.release()
+
+    if background is False:
+        run()
+    else:
+        start_bg(ACCOUNT_CHECK_LOCK, ACCOUNT_CHECK_THREADS, "account-check", run)
+
+
 def signin_alert_tick(now: float, send=None, background=None) -> str | None:
     """Text Trevor once per account and end date when a Claude sign-in's earliest end date (signin_ends) is
-    SIGNIN_ALERT_DAYS days away or less, naming the account and its `claude auth login` (CLAUDE_CONFIG_DIR for an
-    account after the first, which board.spawn runs with it set). Sent texts are keyed `<account> <earliest date>` in
+    SIGNIN_ALERT_DAYS days away or less, naming the account, its `claude auth login` and the `claude auth status` that
+    reads the email back (account_prefix). Sent texts are keyed `<account> <earliest date>` in
     signin-alert.json beside pulse.log (stuck_mark), so a new sign-in's dates text again. Returns the text sent inline,
     else None (one text a pulse)."""
     path = board.pulse_path().with_name("signin-alert.json")
@@ -11537,11 +11677,9 @@ def signin_alert_tick(now: float, send=None, background=None) -> str | None:
                 continue
         except ValueError:
             continue
-        home = str(Path.home())
-        where = str(acc.dir).replace(home, "~", 1) if str(acc.dir).startswith(home) else str(acc.dir)
-        login = "claude auth login" if acc == accs[0] else f"CLAUDE_CONFIG_DIR={where} claude auth login"
+        run, want = account_prefix(acc), expected_emails().get(acc.name) or "that account's"
         text = (f"The {acc.name} Claude sign-in ends between {ends[0]} and {ends[1]}, and every scrum job on it stops then."
-                f" Run {login} before {ends[0]}")
+                f" Run {run} claude auth login before {ends[0]}, then run {run} claude auth status and check the email is {want}")
         return alert_dispatch(path, now, f"{acc.name} sign-in ends {ends[0]}", text, f"{acc.name} {ends[0]}", send, background)
     return None
 
@@ -13151,7 +13289,8 @@ def machine_status():
     shop entry, is cooldown_eta_tick's cached cool-down ETA (job 1994; never computed here), and each shop entry's
     "restart_waiting" is restart_blockers_cached(<its alias>) (job 2739: never a live restart_blockers call).
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
-    list (top runs in the background, never on this poll); "credits" is credit_status(). Each read is timed into the
+    list (top runs in the background, never on this poll); "credits" is credit_status(); "account_alerts" (job 3384, only
+    while there is a problem) is account_check_tick's last view. Each read is timed into the
     GET's SLOW_CALLS (request_timer, project "machine"; job 2477)."""
     r = lambda v: None if v is None else round(v, 1)
     timed = request_timer("machine")
@@ -13177,7 +13316,8 @@ def machine_status():
                      for s in timed("shop_stats", shop_stats)], "hogs": HOGS,
             "memory_holders": timed("memory_holders_cached", memory_holders_cached),
             "ttd": timed("ttd_status", ttd_status), "credits": timed("credit_status", credit_status),
-            **({"limits": mac_limits} if mac_limits else {})})
+            **({"limits": mac_limits} if mac_limits else {}),
+            **({"account_alerts": ACCOUNT_ALERTS} if ACCOUNT_ALERTS else {})})
 
 
 MACHINE_USAGE_TTL = 15  # seconds between background machine_usage reads (0: every call reads inline); /api/machine never waits on one

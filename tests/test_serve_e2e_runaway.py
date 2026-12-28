@@ -608,8 +608,9 @@ class SigninAlertTest(AlertBase):
         (self.repo / "scrum" / "runs" / "2b-running.log").write_text("")  # a running session's log is still empty
         text = self.tick()
         self.assertIn("The main Claude sign-in ends between 2026-11-27 and 2026-11-30", text)
-        self.assertIn("Run claude auth login before 2026-11-27", text)
-        self.assertNotIn("CLAUDE_CONFIG_DIR", text)
+        self.assertIn("Run env -u CLAUDE_CONFIG_DIR claude auth login before 2026-11-27, then run env -u CLAUDE_CONFIG_DIR "
+                      "claude auth status and check the email is that account's", text)
+        self.assertNotIn("CLAUDE_CONFIG_DIR=", text)
         self.assertNotRegex(text, r"^\w+:")
         self.assertIsNone(self.tick(1))
         self.assertEqual(len(self.sent), 1)
@@ -626,6 +627,15 @@ class SigninAlertTest(AlertBase):
         self.assertIn("The owa Claude sign-in", text)
         self.assertIn("Run CLAUDE_CONFIG_DIR=~/.claude-owa claude auth login before 2026-11-28", text)
 
+    def test_owa_reads_the_expected_email_back(self):
+        path = Path(os.environ["SCRUM_PULSE"]).with_name("account-emails.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"main": "main@example.com", "owa": "owa@example.com"}))
+        self.runlog("2-owa", "owa", self.warn("2026-11-28", "2026-12-01"), 0)
+        self.assertTrue(self.tick().endswith(
+            "Run CLAUDE_CONFIG_DIR=~/.claude-owa claude auth login before 2026-11-28, then run "
+            "CLAUDE_CONFIG_DIR=~/.claude-owa claude auth status and check the email is owa@example.com"))
+
     def test_far_or_missing_end_no_text(self):
         self.runlog("1-main", "main", self.warn("2026-11-29", "2026-12-02"), 0)  # 6 days away
         self.assertIsNone(self.tick())
@@ -641,6 +651,171 @@ class SigninAlertTest(AlertBase):
         self.assertIsNone(self.tick())
         self.assertEqual(len(self.sent), 2)
 
+
+
+class AccountAlertTest(AlertBase):
+    """Job 3384: account_check_tick compares each config dir's signed-in email with the expected one and the other's."""
+    MAIN, OWA, OTHER = "main@example.com", "owa@example.com", "other@example.com"
+
+    def setUp(self):
+        super().setUp()
+        self.owa_dir = self.tmp / "home" / ".claude-owa"
+        self.owa_dir.mkdir()
+        accs = json.dumps([["main", str(self.tmp / "home" / ".claude"), None], ["owa", str(self.owa_dir), None]])
+        for p in (mock.patch.dict(os.environ, {"SCRUM_ACCOUNTS": accs}),
+                  mock.patch.object(serve, "ACCOUNT_CHECK_AT", None, create=True),
+                  mock.patch.object(serve, "ACCOUNT_ALERTS", [], create=True),
+                  mock.patch.object(serve, "shop_stats", return_value=[])):  # machine_status never probes the shop Mac
+            p.start()
+            self.addCleanup(p.stop)
+        self.dir = Path(os.environ["SCRUM_PULSE"]).parent
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.emails, self.reads, self.now = {"main": self.MAIN, "owa": self.OWA}, [], 1000.0
+
+    def read(self, acc):
+        self.reads.append(acc.name)
+        return self.emails[acc.name]
+
+    def expect(self, text=None):
+        (self.dir / "account-emails.json").write_text(
+            text or json.dumps({"main": self.MAIN, "owa": self.OWA}))
+
+    def check(self, **emails):
+        """One check a minute after the last: the texts it tried to send."""
+        self.emails.update(emails)
+        self.now += 60
+        before = len(self.sent)
+        serve.account_check_tick(self.now, read=self.read, send=self.send, background=False)
+        return self.sent[before:]
+
+    def alerts(self):
+        return [(a["account"], a["email"], a["same_as"]) for a in serve.machine_status().get("account_alerts", [])]
+
+    def test_account_check_reads_each_config_dir_and_throttles(self):
+        calls, answer = [], {"loggedIn": True, "email": "who@example.com"}
+
+        def run(argv, env=None, capture_output=False, text=False, timeout=None):
+            calls.append((argv, env.get("CLAUDE_CONFIG_DIR"), timeout > 0))
+            return CompletedProcess(argv, 0, stdout=json.dumps(answer), stderr="")
+
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere"}):
+            got = [serve.signed_in_email(a, run=run) for a in serve.board.accounts()]
+        self.assertEqual(got, ["who@example.com", "who@example.com"])
+        status = ["claude", "auth", "status"]
+        self.assertEqual(calls, [(status, None, True), (status, str(self.owa_dir), True)])
+        bin_dir = self.tmp / "bin"  # a stand-in claude: a broken unittest guard reaches this one, never the real CLI
+        bin_dir.mkdir()
+        (bin_dir / "claude").write_text(f"#!/bin/sh\necho '{json.dumps(answer)}'\n")
+        (bin_dir / "claude").chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
+            self.assertIsNone(serve.signed_in_email(serve.board.accounts()[0]))
+        hold, started = threading.Event(), threading.Event()
+        self.addCleanup(hold.set)
+
+        def slow(acc):
+            started.set()
+            hold.wait(30)
+            return self.read(acc)
+
+        serve.account_check_tick(1000.0, read=slow)  # the first call checks, on a thread
+        self.assertTrue(started.wait(30))
+        serve.account_check_tick(2000.0, read=self.read)  # one is in flight: no second
+        self.assertEqual(self.reads, [])
+        hold.set()
+        for t in serve.ACCOUNT_CHECK_THREADS:
+            t.join(30)
+        self.assertEqual(self.reads, ["main", "owa"])
+        serve.account_check_tick(1059.0, read=self.read, background=False)
+        self.assertEqual(len(self.reads), 2)
+        serve.machine_status()
+        self.assertEqual(len(self.reads), 2)
+        serve.account_check_tick(1060.0, read=self.read, background=False)
+        self.assertEqual(len(self.reads), 4)
+
+    def test_unreadable_sign_in_neither_flags_nor_clears(self):
+        bad = [CompletedProcess([], 0, stdout=out, stderr="") for out in
+               ("not json", "[1]", json.dumps({"loggedIn": False, "email": self.OTHER}), json.dumps({"loggedIn": True}))]
+        for result in bad + [FileNotFoundError("claude"), subprocess.TimeoutExpired("claude", 1)]:
+            def run(*a, **k):
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            self.assertIsNone(serve.signed_in_email(serve.board.accounts()[0], run=run), result)
+        self.assertEqual(self.check(main=None, owa=None), [])
+        self.assertEqual(self.alerts(), [])
+        self.assertFalse((self.dir / "account-emails.json").exists())
+        self.expect()
+        self.assertEqual(len(self.check(main=self.OTHER, owa=self.OWA)), 1)
+        self.assertEqual(self.check(main=None), [])
+        self.assertEqual(self.alerts(), [("main", self.OTHER, None)])
+        self.assertTrue((self.dir / "account-alert.json").exists())
+        self.assertEqual(self.check(main=self.OTHER), [])
+        # a matching pair, then one side unreadable, keeps both entries and texts nothing more
+        self.assertEqual(len(self.check(main=self.MAIN, owa=self.MAIN)), 1)
+        self.assertEqual(self.check(owa=None), [])
+        self.assertEqual(self.alerts(), [("main", self.MAIN, "owa"), ("owa", self.MAIN, "main")])
+        # after a restart (empty view) an unreadable side still texts nothing already sent
+        serve.ACCOUNT_ALERTS = []
+        self.assertEqual(self.check(owa=None), [])
+        self.assertEqual(self.check(main=self.OWA, owa=self.MAIN)[0].count("is signed in as"), 2)
+        serve.ACCOUNT_ALERTS = []
+        self.assertEqual(self.check(owa=None), [])
+
+    def test_expected_emails_seeded_once_from_a_distinct_pair(self):
+        path = self.dir / "account-emails.json"
+        self.check(owa=self.MAIN)
+        self.assertFalse(path.exists(), "a matching pair never seeds")
+        self.check(owa=None)
+        self.assertFalse(path.exists(), "an unread account never seeds")
+        one = json.dumps([["main", str(self.tmp / "home" / ".claude"), None]])
+        with mock.patch.dict(os.environ, {"SCRUM_ACCOUNTS": one}):
+            self.check()
+        self.assertFalse(path.exists(), "one account never seeds")
+        self.check(owa=self.OWA)
+        self.assertEqual(json.loads(path.read_text()), {"main": "main@example.com", "owa": "owa@example.com"})
+        self.check(main=self.OTHER)
+        self.assertEqual(json.loads(path.read_text()), {"main": "main@example.com", "owa": "owa@example.com"})
+        path.write_text("not json")
+        self.assertEqual(self.check(), [])
+        self.assertEqual(path.read_text(), "not json")
+        self.assertEqual(self.alerts(), [])
+
+    def test_account_alert_texts_once_retries_and_rearms(self):
+        self.expect()
+        self.ok = False
+        self.check(main=self.OTHER)
+        self.ok = True
+        fix_main = ("Claude main is signed in as other@example.com, not main@example.com. Run env -u CLAUDE_CONFIG_DIR "
+                    "claude auth login, sign in as main@example.com, then run env -u CLAUDE_CONFIG_DIR claude auth status "
+                    "and check the email is main@example.com.")
+        self.assertEqual(self.check(), [fix_main])  # the failed send is tried again
+        self.assertEqual(self.check(), [])
+        serve.ACCOUNT_ALERTS, serve.ACCOUNT_CHECK_AT = [], None  # a restart
+        self.assertEqual(self.check(), [])
+        self.assertEqual(self.check(main=self.MAIN), [])
+        self.assertFalse((self.dir / "account-alert.json").exists())
+        self.assertEqual(self.check(main=self.OTHER), [fix_main])  # the same problem again, after a clear
+        self.assertEqual(len(self.check(main="third@example.com")), 1)  # another email is another problem
+        self.assertEqual(self.check(main=self.MAIN, owa=self.OTHER), [
+            "Claude owa is signed in as other@example.com, not owa@example.com. Run CLAUDE_CONFIG_DIR=~/.claude-owa claude "
+            "auth login, sign in as owa@example.com, then run CLAUDE_CONFIG_DIR=~/.claude-owa claude auth status and check "
+            "the email is owa@example.com."])
+        self.assertEqual(self.check(owa=self.MAIN), [
+            "Claude main and Claude owa are both signed in as main@example.com. Claude owa is signed in as main@example.com, "
+            "not owa@example.com. Run CLAUDE_CONFIG_DIR=~/.claude-owa claude auth login, sign in as owa@example.com, then "
+            "run CLAUDE_CONFIG_DIR=~/.claude-owa claude auth status and check the email is owa@example.com."])
+        (self.dir / "account-emails.json").write_text("{}")
+        self.check(main=self.MAIN, owa=self.OWA)
+        self.assertEqual(self.check(main=self.OTHER, owa=self.OTHER), [
+            "Claude main and Claude owa are both signed in as other@example.com. Sign one into its own account. For main "
+            "run env -u CLAUDE_CONFIG_DIR claude auth login, then env -u CLAUDE_CONFIG_DIR claude auth status. For owa run "
+            "CLAUDE_CONFIG_DIR=~/.claude-owa claude auth login, then CLAUDE_CONFIG_DIR=~/.claude-owa claude auth status. "
+            "Check the email shown is not other@example.com."])
+
+    def test_wrong_then_matching_is_a_new_problem(self):
+        self.expect()
+        self.assertEqual(len(self.check(owa=self.OTHER)), 1)
+        self.assertEqual(len(self.check(main=self.OTHER)), 1)
 
 
 class FreeResetAlertTest(AlertBase):

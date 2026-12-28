@@ -603,6 +603,34 @@ class MachineMeter(unittest.TestCase):
                      'aria-label="Cool down Shop Mac mac2"', '>Shop Mac mac2: mm: 1-x: clone failed</span>'):
             self.assertIn(want, out, want)
 
+    def test_row_two_flags_a_wrong_sign_in(self):
+        """Job 3384: a red line in the account's Claude tile, with no usage reading too, the email escaped."""
+        main = {"name": "main", "seven_day_pct": 49, "resets_at": None, "max_pct": 90}
+        claude = {"accounts": [main], "allowance": None, "fable": "ok", "hold_until": None}
+        wrong = [{"account": "owa", "email": "<x>@example.com", "expected": "owa@example.com", "same_as": None}]
+        pair = [{"account": "main", "email": "a@example.com", "expected": "a@example.com", "same_as": "owa"},
+                {"account": "owa", "email": "a@example.com", "expected": None, "same_as": "main"}]
+        cases = [[claude, wrong], [None, wrong], [claude, pair], [claude, []], [None, None]]
+        out = self.node_meter(f"console.log(JSON.stringify({json.dumps(cases)}.map(([c, a]) => aiUsageHtml(c, undefined, null, a))));")
+        text = [re.sub(r' data-agent-hint="[^"]*"', "", h) for h in out]
+        bar = T("Claude main", acct("ok", 49, "main 49%"))
+        owa = T("Claude owa", '<span class="danger wsi">Wrong sign-in: &lt;x&gt;@example.com</span>')
+        self.assertEqual(text, [
+            bar + owa, owa,
+            T("Claude main", acct("ok", 49, "main 49%") + ' <span class="danger wsi">Same sign-in as Claude owa: a@example.com</span>')
+            + T("Claude owa", '<span class="danger wsi">Same sign-in as Claude main: a@example.com</span>'),
+            bar, ""])
+        hint = re.search(r'data-agent-hint="([^"]*)"', out[0]).group(1)
+        for want in ("owa@example.com", "CLAUDE_CONFIG_DIR=~/.claude-owa claude auth login",
+                     "CLAUDE_CONFIG_DIR=~/.claude-owa claude auth status"):
+            self.assertIn(want, hint)
+        for want in ("env -u CLAUDE_CONFIG_DIR claude auth login", "env -u CLAUDE_CONFIG_DIR claude auth status"):
+            self.assertIn(want, out[2])
+        page = DASHBOARD.read_text()
+        self.assertIn("renderAiUsage.alerts = m?.account_alerts;", fn_body(page, "renderAiUsage"))
+        self.assertEqual(page.count("account_alerts: renderAiUsage.alerts"), 3, "every re-render keeps the line")
+        self.assertRegex(page, r"#meters \.wsi\{[^}]*white-space:normal")
+
     def test_reset_text(self):
         """Weekday, 12-hour time (minutes only off the hour) and AM/PM from the local Date getters; "" for no reset."""
         out = self.node_meter("console.log(JSON.stringify([1763830800, 1763474700, 1763424000, 1763467200, null, undefined, "
