@@ -483,5 +483,16 @@ class PhaseCommandTest(PhaseBase):
         self.choice.assert_not_called()
 
 
+class StopsRuleTest(unittest.TestCase):
+    # criterion 6
+    def test_stops_rule_names_phases(self):
+        stops = (ROOT / "skills" / "trevskills-scrum" / "lanes" / "stops.md").read_text()
+        line = next((l for l in stops.splitlines() if l.startswith("- **Phase words:**")), "")
+        for phrase in ("whose project.md has a `- Phases:` line", "never write version 1, version 2, v1 or v2 about its work",
+                       "in a question, stop.md or project.md", "name the master plan phase",
+                       "a product or API version name (Instagram API v2) stays"):
+            self.assertIn(phrase, line, phrase)
+
+
 if __name__ == "__main__":
     unittest.main()
