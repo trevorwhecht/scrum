@@ -31966,12 +31966,14 @@ class MachineAddTest(_OwnServer, unittest.TestCase):
         """Job 3235: the board names why the shop passed a queued job over, for the phone's "Queued for" reply."""
         code, out = self.add("Fix the header Lane: fast", machine="mac2")
         self.assertEqual(code, 202, out)
-        (self.root / "jobs" / out["id"] / "current-gates.json").write_text(json.dumps(
-            {"shop_full:mac2": {"at": time.time(), "text": "shop_full:mac2"}, "swap": {"at": time.time(), "text": "swap"}}))
-        self.serve.BOARD_ACTIVITY_CACHE.clear()
-        code, data = self.call_json("GET", "/p/repo/board.json")
-        job = next(j for j in data["jobs"] if j["id"] == out["id"])
-        self.assertEqual((code, job["shopHold"]), (200, "shop_full:mac2"))
+        for gate in ("shop_full:mac2", "shop_heavy:mac2"):
+            with self.subTest(gate):
+                (self.root / "jobs" / out["id"] / "current-gates.json").write_text(json.dumps(
+                    {gate: {"at": time.time(), "text": gate}, "swap": {"at": time.time(), "text": "swap"}}))
+                self.serve.BOARD_ACTIVITY_CACHE.clear()
+                code, data = self.call_json("GET", "/p/repo/board.json")
+                job = next(j for j in data["jobs"] if j["id"] == out["id"])
+                self.assertEqual((code, job["shopHold"]), (200, gate))
 
     def test_add_now_machine_refusals(self):
         code, run = self.add("Fix the old one Lane: fast", urgency="now")
