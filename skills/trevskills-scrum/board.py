@@ -114,6 +114,10 @@
   board.py rank-backlog [--all]    Jev rates each open backlog item with no {p:N} marker, or every open item with --all
                                    (jev-gate.py rank, plus critical for an agent "Critical:" item, logged to jev.log), writes
                                    the source-capped {p:N} where it changed, print {"rated","unrated","skipped"}
+  board.py phase-set <#id | job id> <0-6> [--why TEXT]
+                                   a phased project (project.md `- Phases: <plan>`): set a backlog item's {phase:N} marker or
+                                   a job's phase, --why as its closest note (none removes it); print the phase
+  board.py phase-check             list open backlog lines with no {phase:N} marker: exit 1, 0 when none, 75 when not phased
   board.py port-sweep [--dry-run]  for each project whose project.md has `- Port to: <dir>` and `- Port since: <sha>`,
                                    file the Merge port item in <dir>'s backlog for every merged PR after since that no
                                    Port line or <dir> commit covers, print one line per item filed (--dry-run: writes nothing)
@@ -673,9 +677,13 @@ def add_job(root, board, title, job_id=None, started_by="hand", urgent=False):
     return job_id
 
 
-def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=False, urgent=False):
+def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=False, urgent=False,
+            phase: tuple[int, str] | None = None):
     """unique: return None, adding nothing, while a job with this exact title is neither done nor aborted. refuse (the
-    CLI `new` without --id, job 1414): raise SystemExit naming that open job's id and stage instead, writing nothing."""
+    CLI `new` without --id, job 1414): raise SystemExit naming that open job's id and stage instead, writing nothing.
+    In a phased project (job 3391) the row gets `phase` and `phaseWhy`: `phase` ((number, why) the caller picked from
+    the full request, as serve.py's now add does), else pick_phase of the title, picked before the lock."""
+    phase = phase or pick_phase(root, title)
     with locked_board(root) as board:
         twin = (unique or refuse) and next((j for j in board["jobs"] if j.get("title") == title
                                             and j.get("stage") not in ("done", "aborted")), None)
@@ -684,18 +692,22 @@ def cmd_new(root, title, job_id=None, unique=False, started_by="hand", refuse=Fa
                              "work on that job, or give this one a different title")
         if twin and unique:
             return None
-        return add_job(root, board, title, job_id, started_by, urgent)
+        new = add_job(root, board, title, job_id, started_by, urgent)
+        if phase:
+            find(board, new).update(phase=phase[0], phaseWhy=phase_why(phase[1]))
+        return new
 
 
 # --- backlog.md: "- [ ] [5] Text {#k3f9} {p:4} {needs #a1b2} {setup: step; step} {after repo:1600} {confirm: Q? | safe | other} {by:t} → 003-id <!-- why -->";
 # points, the id, priority (1-5, highest claimed first), needs, setup, after, confirm and source markers, the job and the estimate's
 # reason are optional. A confirm marker (job 3087) is a fact only Trevor can confirm later: confirm-scan raises its CONFIRM card. The source marker is {by:t} (Trevor's item) or {by:back} (Trevor's, back of the backlog); no marker means an agent item.
 # An item's text excludes the markers, so its spec_path never changes. A setup marker is a Human setup checklist: next and runall-start skip the item until Setup done.
-# An after marker names jobs on other registered repos' boards (repo:job, space-separated): next, cloud-claim and runall-start skip the item until each is done. ---
+# An after marker names jobs on other registered repos' boards (repo:job, space-separated): next, cloud-claim and runall-start skip the item until each is done.
+# A phase marker {phase:N} or {phase:N closest: why} (job 3391, after {on:}) is a phased project's master plan phase: a label only. ---
 FIB = (1, 2, 3, 5, 8, 13)
 AFTER_REF = r"[\w./-]+:\d+(?:-[a-z0-9-]+)?"  # one {after} ref: a registered repo's folder or dashboard name, then a job number or id
 ITEM_RE = re.compile(r"^- \[( |x)\] (?:\[(\d+|\?)\] )?(.*?)(?: \{#([a-z0-9]{4})\})?(?: \{p:([1-5])\})?(?: \{needs((?: #[a-z0-9]{4})+)\})?"
-                     r"(?: \{setup: ([^{}]*)\})?(?: \{after((?: " + AFTER_REF + r")+)\})?(?: \{confirm: ([^{};]*)\})?(?: \{by:(t|back)\})?(?: \{on:(\d{4}-\d{2}-\d{2})\})?(?: → (\d{3,}-[a-z0-9-]+))?(?: <!-- (.*?) -->)?\s*$")
+                     r"(?: \{setup: ([^{}]*)\})?(?: \{after((?: " + AFTER_REF + r")+)\})?(?: \{confirm: ([^{};]*)\})?(?: \{by:(t|back)\})?(?: \{on:(\d{4}-\d{2}-\d{2})\})?(?: \{phase:(\d+)(?: closest: ([^{}]*))?\})?(?: → (\d{3,}-[a-z0-9-]+))?(?: <!-- (.*?) -->)?\s*$")
 ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
 KEEP = object()
 ITEM_MAX = 2000  # backlog item text; long enough that a triage merge keeps every original requirement
@@ -705,7 +717,8 @@ def clean(text, limit=300):
     return re.sub(r"\s+", " ", str(text).replace("<!--", "").replace("-->", "")).strip()[:limit]
 
 
-LOOSE_MARK_RE = re.compile(r" \{(?:#[a-z0-9]{4}|p:[1-5]|needs(?: #[a-z0-9]{4})+|setup: [^{}]*|after(?: " + AFTER_REF + r")+|confirm: [^{};]*|by:(?:t|back)|on:\d{4}-\d{2}-\d{2})\}| → \d{3,}-[a-z0-9-]+")
+LOOSE_MARK_RE = re.compile(r" \{(?:#[a-z0-9]{4}|p:[1-5]|needs(?: #[a-z0-9]{4})+|setup: [^{}]*|after(?: " + AFTER_REF + r")+|confirm: [^{};]*|by:(?:t|back)|on:\d{4}-\d{2}-\d{2}|phase:\d+(?: closest: [^{}]*)?)\}| → \d{3,}-[a-z0-9-]+")
+PHASE_MARK_RE = re.compile(r" \{phase:(\d+)(?: closest: ([^{}]*))?\}")  # job 3391: a phased project's master plan phase
 LOOSE_WHY_RE = re.compile(r" <!-- (.*?) -->")
 
 
@@ -714,7 +727,8 @@ def loose_item(line):
     (or the trailing estimate comment) when only markers follow it, else ITEM_RE decides, so prose that mentions marker
     syntax stays text. A repeated {p:N} keeps the lowest N; repeated needs or after markers join. None when it is not an item line.
     The confirm marker's group comes last (after the estimate's reason), so the older positions stay put; repeated confirm
-    markers join with ";" (a tag body never holds one), so a second tag on one line is never dropped."""
+    markers join with ";" (a tag body never holds one), so a second tag on one line is never dropped. The phase marker's
+    two groups (number, closest reason) follow it, last of all (job 3391), so no older index moves."""
     m = re.match(r"^- \[( |x)\] (?:\[(\d+|\?)\] )?(.*)$", line)
     if not m:
         return None
@@ -728,14 +742,15 @@ def loose_item(line):
         if not (g := ITEM_RE.match(line)):  # prose after a marker-like mention: the text keeps it
             return None
         gs = g.groups()
-        return gs[:8] + gs[9:] + gs[8:9]  # ITEM_RE's confirm group sits after {after}; loose_item returns it last
+        return gs[:8] + gs[9:11] + gs[13:] + gs[8:9] + gs[11:13]  # ITEM_RE's confirm group sits after {after}; loose_item returns it, then the phase, last
     one = lambda pat: (re.search(pat, tail) or [None, None])[1]
     prios = re.findall(r" \{p:([1-5])\}", tail)
     needs = "".join(re.findall(r" \{needs((?: #[a-z0-9]{4})+)\}", tail))
     after = "".join(re.findall(r" \{after((?: " + AFTER_REF + r")+)\}", tail))
+    phase = PHASE_MARK_RE.search(tail)
     return (m[1], m[2], text, one(r" \{#([a-z0-9]{4})\}"), min(prios) if prios else None, needs or None,
-            one(r" \{setup: ([^{}]*)\}"), after or None, one(r" \{by:(t|back)\}"), one(r" \{on:(\d{4}-\d{2}-\d{2})\}"), (re.search(r" → (\d{3,}-[a-z0-9-]+)", re.sub(r" \{(?:setup|confirm): [^{}]*\}", "", tail)) or [None, None])[1], why[1] if why else None,
-            ";".join(re.findall(r" \{confirm: ([^{};]*)\}", tail)) or None)
+            one(r" \{setup: ([^{}]*)\}"), after or None, one(r" \{by:(t|back)\}"), one(r" \{on:(\d{4}-\d{2}-\d{2})\}"), (re.search(r" → (\d{3,}-[a-z0-9-]+)", re.sub(r" \{(?:setup: |confirm: |phase:\d+ closest: )[^{}]*\}", "", tail)) or [None, None])[1], why[1] if why else None,
+            ";".join(re.findall(r" \{confirm: ([^{};]*)\}", tail)) or None, phase[1] if phase else None, phase[2] if phase else None)
 
 
 def read_backlog(root):
@@ -745,13 +760,14 @@ def read_backlog(root):
     items = []
     for n, line in enumerate(lines):
         if g := loose_item(line):
-            done, pts, text, item_id, prio, needs, setup, after, by, added, job, why, confirm = g
+            done, pts, text, item_id, prio, needs, setup, after, by, added, job, why, confirm, phase, phase_why = g
             items.append({"index": len(items), "line": n, "done": done == "x",
                           "points": int(pts) if pts and pts.isdigit() else None, "text": text.strip(), "why": why, "job": job,
                           "id": item_id, "priority": int(prio) if prio else None, "needs": needs.replace("#", "").split() if needs else [],
                           "setup": [s.strip() for s in setup.split(";") if s.strip()] if setup else [],
                           "after": list(dict.fromkeys(after.split())) if after else [], "by": by, "added": added,
-                          "confirm": [c.strip() for c in (confirm or "").split(";") if c.strip()]})
+                          "confirm": [c.strip() for c in (confirm or "").split(";") if c.strip()]}
+                         | ({"phase": int(phase), "phaseWhy": (phase_why or "").strip()} if phase is not None else {}))
     return lines, items
 
 
@@ -765,6 +781,8 @@ def format_item(item):
             + "".join(f" {{confirm: {c}}}" for c in item.get("confirm") or [])
             + (f" {{by:{item['by']}}}" if item.get("by") else "")
             + (f" {{on:{item['added']}}}" if item.get("added") else "")
+            + (f" {{phase:{item['phase']}" + (f" closest: {item['phaseWhy']}" if item.get("phaseWhy") else "") + "}"
+               if item.get("phase") is not None else "")
             + (f" → {item['job']}" if item["job"] else "") + (f" <!-- {item['why']} -->" if item["why"] else ""))
 
 
@@ -772,6 +790,177 @@ def item_feature(item):
     """A claimed item's feature text: its text, plus its {confirm:} marker when it has one (job 3087), so the job's
     feature.md carries the unanswered tag and confirm-answer fills it there too."""
     return item["text"] + "".join(f" {{confirm: {c}}}" for c in item.get("confirm") or [])
+
+
+# --- job 3391: master plan phases. A project is phased when its project.md has `- Phases: <repo-relative plan file>`
+# and that file has `## Phase N` headings; then each new backlog line gets a {phase:N} marker and each job made directly
+# (cmd_new) a `phase` and `phaseWhy` on its board row. The phase is a label: no gate or claim order reads it. ---
+PHASE_HEAD_RE = re.compile(r"## Phase (\d+)\b[ \t]*(?:[—–:.-][ \t]*)?([^\n]*)")
+PHASE_NAMED_RE = re.compile(r"\bphases? (\d+)(?:[ \t]*(?:to|through|and|-|–|—)[ \t]*(?:phase[ \t]*)?(\d+))?", re.I)
+PHASE_LOW = "no phase clearly covers it"  # Jev's confidence was under PHASE_MIN_CONFIDENCE
+PHASE_NO_JEV = "picked by matching words, Jev unavailable"
+PHASE_MIN_CONFIDENCE = 0.5
+PHASE_JEV_TIMEOUT = 5  # seconds: an add waits at most this long on Jev
+PHASE_SECTION_CHARS = 600  # of each section's body, after its heading, in the Jev option
+PHASE_TICK_LIMIT = 20  # serve.py phase_tick: unmarked open lines marked per tick per project
+PHASE_STOP_WORDS = frozenset("the and for with that this from into when what then than them they their have has are was "
+                             "not but all any its our your can will each only also".split())
+
+
+def phase_plan(root) -> list[tuple[int, str, str]]:
+    """(number, heading title, section text) for each `## Phase N` section of the plan file project.md's `- Phases:`
+    line names (relative to Path(root).parent, the repo), in file order, the first of a repeated number only. The section
+    text runs from its heading to the next `## ` heading. [] when the line, the file or any Phase heading is missing."""
+    try:
+        rel = project_value((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"), "Phases").strip("`")
+        plan = (Path(root).parent / rel).read_text(encoding="utf-8", errors="replace") if rel else ""
+    except OSError:
+        return []
+    out, seen = [], set()
+    for chunk in re.split(r"(?m)^(?=## )", plan):
+        if (m := PHASE_HEAD_RE.match(chunk)) and int(m[1]) not in seen:
+            seen.add(int(m[1]))
+            out.append((int(m[1]), m[2].strip(), chunk.strip()))
+    return out
+
+
+def phase_title(title: str) -> str:
+    """A plan heading's title for a reply: any parenthesised part and `v<number>` word removed (`AI builder v1 (paid
+    add-on)` reads `AI builder`)."""
+    t = re.sub(r"\([^()]*\)", " ", title)
+    t = re.sub(r"(?<!\S)v\d+(?:\.\d+)*\+?(?!\S)", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" -–—:,.")
+
+
+def phase_label(root, n, plan=None) -> str:
+    """`Phase <n>: <title>` (phase_title) from the plan; `Phase <n>` when the plan has no such heading or title."""
+    title = next((phase_title(t) for k, t, _ in (phase_plan(root) if plan is None else plan) if k == n), "")
+    return f"Phase {n}: {title}" if title else f"Phase {n}"
+
+
+def phase_words(label: str, why: str = "") -> str:
+    """The words a reply uses for a phase: its label, plus `(closest: <why>)` when it was marked closest."""
+    return f"{label} (closest: {why})" if why else label
+
+
+def phase_fields(root, phase, plan=None) -> dict:
+    """{"phase", "phaseWhy", "phaseLabel"} for a pick_phase result, {} for None: what a reply or board row carries."""
+    if not phase:
+        return {}
+    return {"phase": phase[0], "phaseWhy": phase[1], "phaseLabel": phase_label(root, phase[0], plan)}
+
+
+def phase_why(why) -> str:
+    """A closest reason as the marker can hold it: `{` and `}` stripped, on one line, trimmed."""
+    return clean(str(why or "").replace("{", "").replace("}", ""))
+
+
+def _phase_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]{3,}", text.lower()) if w not in PHASE_STOP_WORDS}
+
+
+def pick_phase(root, text, plan=None) -> tuple[int, str] | None:
+    """(phase number, why) for an item text in a phased project, why "" when the pick is clear; None when unphased.
+    (a) The text names exactly one distinct plan phase (`Phase 3`; `Phase 2 to 6` names two): that one, no Jev call.
+    (b) Else jev.choice over the `## Phase N` sections (heading plus the first PHASE_SECTION_CHARS of the body) with a
+    PHASE_JEV_TIMEOUT timeout; a confidence under PHASE_MIN_CONFIDENCE (or none given) is why PHASE_LOW. (c) Any Jev
+    failure: the phase whose section shares the most words with the text, ties to the lowest number, why PHASE_NO_JEV.
+    A network call: never call it under the board lock."""
+    plan = phase_plan(root) if plan is None else plan
+    if not plan:
+        return None
+    nums = [n for n, _, _ in plan]
+    named = {int(x) for m in PHASE_NAMED_RE.finditer(text or "") for x in m.groups() if x}
+    if len(named) == 1 and (n := next(iter(named))) in nums:
+        return n, ""
+    options = {}
+    for n, _, section in plan:
+        head, _, body = section.partition("\n")
+        options[f"Phase {n}"] = head + "\n" + body.strip()[:PHASE_SECTION_CHARS]
+    try:
+        import jev  # beside this file
+        name, answer = jev.choice(text or "", "Which phase of this project's master plan does this backlog item's work "
+                                  "belong to? Pick the phase whose scope covers it.", options, timeout=PHASE_JEV_TIMEOUT)
+        conf = answer.get("confidence") if isinstance(answer, dict) else None
+        sure = isinstance(conf, (int, float)) and not isinstance(conf, bool) and conf >= PHASE_MIN_CONFIDENCE
+        return int(name.split()[-1]), "" if sure else PHASE_LOW
+    except Exception as e:  # noqa: BLE001 - no key, a timeout, the network, a bad answer: never leave the line blank
+        print(f"phase: Jev unavailable ({str(e)[:120]}); matching words", file=sys.stderr)
+    mine = _phase_words(text or "")
+    best = max(plan, key=lambda p: (len(mine & _phase_words(p[2])), -p[0]))
+    return best[0], PHASE_NO_JEV
+
+
+def assign_phases(root, ids=None, limit=PHASE_TICK_LIMIT) -> list[dict]:
+    """Give up to `limit` open, unclaimed backlog lines with no phase marker (only those whose {#id} is in `ids`, when
+    given) their pick_phase, picked outside the lock. Then, under the lock, re-read backlog.md and write each pick only
+    to a line that still has the same text and id, is still open and unclaimed, and still has no marker. Returns
+    [{"id", "text", "phase", "phaseWhy"}] for the lines written; [] when the project is not phased."""
+    if not (plan := phase_plan(root)):
+        return []
+    todo = [i for i in read_backlog(root)[1] if not i["done"] and not i["job"] and "phase" not in i
+            and (ids is None or i["id"] in ids)][:max(limit, 0)]
+    picks = [(i["text"], i["id"], pick_phase(root, i["text"], plan)) for i in todo]
+    out = []
+    if not picks:
+        return out
+    with locked_board(root):
+        lines, items = read_backlog(root)
+        used = set()
+        for text, item_id, (n, why) in picks:
+            item = next((i for i in items if i["index"] not in used and not i["done"] and not i["job"]
+                         and "phase" not in i and i["text"] == text and i["id"] == item_id), None)
+            if item is None:  # edited, ticked, claimed, deleted or marked meanwhile
+                continue
+            used.add(item["index"])
+            item.update(phase=n, phaseWhy=why)
+            lines[item["line"]] = format_item(item)
+            out.append({"id": item_id, "text": text, "phase": n, "phaseWhy": why})
+        if out:
+            write_backlog(root, lines)
+    return out
+
+
+NOT_PHASED = "this project is not phased: its project.md has no `- Phases:` line naming a plan with `## Phase N` headings"
+
+
+def cmd_phase_set(root, ref, n, why=None) -> str:
+    """Set the phase of backlog item `#<id>` (the `#` optional) or board job `ref` to n (0-6), with `why` as its closest
+    note (`{` and `}` stripped); no why removes the note. Refuses, writing nothing, a number outside 0-6, an unknown id
+    and an unphased project. Returns the phase words (phase_words)."""
+    if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 6:
+        raise SystemExit(f"phase must be a number from 0 to 6, got {n!r}")
+    if not (plan := phase_plan(root)):
+        raise SystemExit(NOT_PHASED)
+    why, key = phase_why(why), str(ref).strip()
+    item_id = key.removeprefix("#")
+    with locked_board(root) as board:
+        lines, items = read_backlog(root)
+        item = next((i for i in items if re.fullmatch(r"[a-z0-9]{4}", item_id) and i["id"] == item_id), None)
+        job = None if item else next((j for j in board["jobs"] if j.get("id") == key), None)
+        if item:
+            item.update(phase=n, phaseWhy=why)
+            lines[item["line"]] = format_item(item)
+            write_backlog(root, lines)
+        elif job:
+            job.update(phase=n, phaseWhy=why)
+        else:
+            raise SystemExit(f"no backlog item or job {key!r}: give #<item id> or a job id")
+    return phase_words(phase_label(root, n, plan), why)
+
+
+def cmd_phase_check(root) -> int:
+    """Print each open, unclaimed backlog line with no phase marker (`#<id> <text>`) and return 1, else say all have one
+    and return 0; 75 for an unphased project. Writes nothing."""
+    if not phase_plan(root):
+        print(NOT_PHASED, file=sys.stderr)
+        return 75
+    missing = [i for i in read_backlog(root)[1] if not i["done"] and not i["job"] and "phase" not in i]
+    for i in missing:
+        print(f"#{i['id']} {i['text']}" if i["id"] else i["text"])
+    if not missing:
+        print("every open backlog line has a phase")
+    return 1 if missing else 0
 
 
 def new_item_id(items):
@@ -876,8 +1065,10 @@ def backlog_items(root):
         board = read_board(root)
     except SystemExit:  # a broken board.json must not break the backlog list; waits then only counts open lines
         board = {"jobs": []}
+    plan = phase_plan(root) if any("phase" in i for i in items) else []  # job 3391: one plan read per list
     # a done line waits on nothing: skip its needs and {after} refs, which would read other boards
     return [{k: v for k, v in item.items() if k != "line"} | {"waits": [] if item["done"] else waiting_on(item, items, board)}
+            | ({"phaseLabel": phase_label(root, item["phase"], plan)} if "phase" in item else {})
             for item in items]
 
 
@@ -1017,7 +1208,7 @@ def check_item_length(text):
 
 def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None, to=None, priority=None, top=False,
                by=None, critical=False, unless_open=None, id=None, later_of=None,
-               unless_any: str | None = None):
+               unless_any: str | None = None, phase: tuple[int, str] | None = None):
     """add / edit / delete / move / setup-done / priority one backlog item under the board lock. Returns the new item list.
     add with unless_open writes nothing and returns None when an open item's text contains it.
     add with unless_any does the same when any item's text contains it, open, claimed or ticked.
@@ -1031,7 +1222,15 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
     above the current priority (unmarked counts as 2.5, as priority_key does), else changes nothing.
     add's id (4 [a-z0-9] chars the caller already told someone) is used instead of a fresh one.
     add's later_of (a job id) also appends the new {#id} to the {needs} of every open item that needs the id of the item
-    whose `→ <job id>` suffix is that job (open or closed), in the same write; nothing changes when no such item exists."""
+    whose `→ <job id>` suffix is that job (open or closed), in the same write; nothing changes when no such item exists.
+    add in a phased project (job 3391) writes a {phase:N} marker: `phase` ((number, why) a caller picked already, as
+    the async dashboard add does), else pick_phase's, picked here before the lock (skipped when a read without the lock
+    already shows unless_open, unless_any or held_from_prefix refusing it)."""
+    if op == "add" and phase is None and clean(text or "") and (plan := phase_plan(root)):
+        seen = read_backlog(root)[1]
+        if not ((unless_open and any(unless_open in i["text"] for i in seen if not i["done"]))
+                or (unless_any and any(unless_any in i["text"] for i in seen)) or held_from_prefix(seen, text)):
+            phase = pick_phase(root, clean(text, ITEM_MAX), plan)
     with locked_board(root) as board:
         lines, items = read_backlog(root)
         if op == "add":
@@ -1056,7 +1255,8 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
                                 "priority": source_priority(by, 5 if top else priority, critical),
                                 "text": clean(text, ITEM_MAX), "job": None, "why": None,
                                 "setup": None if setup is None else setup_steps(setup), "by": by, "id": new_id,
-                                "added": datetime.now(timezone.utc).strftime("%Y-%m-%d")})
+                                "added": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                                **({"phase": phase[0], "phaseWhy": phase_why(phase[1])} if phase else {})})
             own = next((i["id"] for i in items if later_of and i["job"] == later_of and i["id"]), None)
             for dep in items:
                 if own and not dep["done"] and own in dep["needs"] and new_id not in dep["needs"]:
@@ -1674,6 +1874,9 @@ def requeue_job(root, job, folder, feature):
                 and header_in(feature_text(text), "Runs on", RUNS_ON) != "main":
             text += " Runs on: main."
         marks = {k: claimed[k] for k in REQUEUE_MARKS} if claimed else {}
+        has = claimed if claimed and claimed.get("phase") is not None else job  # job 3391: its phase stays (a direct job's row)
+        if has.get("phase") is not None:
+            marks.update(phase=has["phase"], phaseWhy=has.get("phaseWhy") or "")
         if claimed and claimed.get("id"):  # the id moves to the new line, so {needs #id} items keep waiting on the work
             marks["id"] = claimed["id"]
             claimed["id"] = None
@@ -2493,11 +2696,24 @@ def cmd_backlog_spec(root, job_id):
     project.md's `- Features to: <folder> {needs #id}` line also files each new item (a "Backlog: new" file, not an update)
     that jev-gate rank calls a `feature` in that registered project's backlog with the {needs} marker and its spec,
     outside the lock and not on a worker, listed under "moved"; the item stays here too. A rerun ranks again each
-    item it skips as already held here that the target holds in no state, so a failed first rank is retried (job 1847)."""
+    item it skips as already held here that the target holds in no state, so a failed first rank is retried (job 1847).
+    In a phased project each line it appends gets the {phase:N} marker pick_phase gave its text before the lock (job 3391)."""
     folder = Path(root) / "jobs" / check_id(job_id) / "followups"
     out = {"added": [], "updated": [], "skipped": []}
     worker, adds, dupes, feats, retry = on_worker(), [], 0, [], []
     too_long = None  # (file name, stored text) of the first follow-up over the cap
+    phases = {}  # stored text -> pick_phase, picked outside the lock; a line written meanwhile is left to phase_tick
+    if folder.is_dir() and (plan := phase_plan(root)):
+        held = read_backlog(root)[1]
+        for f in sorted(folder.glob("*.md")):
+            try:
+                kind, text, _ = parse_followup(f.read_text(encoding="utf-8", errors="replace"))
+            except ValueError:
+                continue
+            full = clean(text + f" (from {job_id})", ITEM_MAX)
+            if kind != "add" and not (kind == "update" and any(not i["done"] and i["text"] == text for i in held)) \
+                    and not held_from_prefix(held, full):
+                phases[full] = pick_phase(root, full, plan)
     with locked_board(root):
         lines, items = read_backlog(root)
         specs = {}
@@ -2525,7 +2741,9 @@ def cmd_backlog_spec(root, job_id):
                         retry.append((text, body))  # its first rank may have failed: rank it again (job 1847)
                     continue
                 items.append({"done": False, "job": None, "text": text})
-                lines.append(format_item({"done": False, "points": None, "text": text, "job": None, "why": None}))
+                ph = phases.get(text)
+                lines.append(format_item({"done": False, "points": None, "text": text, "job": None, "why": None,
+                                          **({"phase": ph[0], "phaseWhy": ph[1]} if ph else {})}))
                 out["added"].append(text)
                 if kind == "new":
                     feats.append((text, body))
@@ -3185,6 +3403,7 @@ PROCESSES = (
     ("Run all and triage", ("cmd_runall_start", "cmd_triage_start", "cmd_triage_apply"), ("triage/*",)),
     ("Roadmap and BigBoy", ("cmd_roadmap_next",), ("roadmap.md", "jobs/*/track-*.md", "jobs/*/bigboy-review.md")),
     ("Backlog ranking", ("cmd_rank_backlog",), ("jev.log",)),
+    ("Backlog phases", ("phase_tick", "assign_phases"), ()),
     ("Watchdog", ("timed_step", "watchdog_loop", "login_session_tick"), ()),
     ("Held items", (), ("held.md",)),
     ("Vendor replies", ("reply_tick", "reply_tick_bg"), ("reply-hits.json",)),
@@ -17789,6 +18008,11 @@ def main(argv=None):
     sub.add_parser("manual-add").add_argument("items", nargs="+")
     sub.add_parser("port-sweep").add_argument("--dry-run", action="store_true")
     sub.add_parser("rank-backlog").add_argument("--all", action="store_true", dest="all_items")
+    ps = sub.add_parser("phase-set", help="set a backlog item's (#id) or a job's master plan phase")
+    ps.add_argument("ref", help="#<item id> or a job id")
+    ps.add_argument("phase", type=int, help="0-6")
+    ps.add_argument("--why", help="closest note; left out, any closest note is removed")
+    sub.add_parser("phase-check", help="list open backlog lines with no phase: exit 1, 0 when none, 75 when not phased")
     sub.add_parser("roadmap-show")
     rl = sub.add_parser("roadmap-link")
     rl.add_argument("p", type=int)
@@ -17947,7 +18171,10 @@ def main(argv=None):
     if a.cmd == "install":
         return cmd_install(a.dir, a.target, a.home)
     if a.cmd == "new":
-        print(cmd_new(a.dir, a.title, a.id, started_by=a.by, refuse=a.id is None))
+        new = cmd_new(a.dir, a.title, a.id, started_by=a.by, refuse=a.id is None)
+        print(new)
+        if (row := find(read_board(a.dir), new)).get("phase") is not None:  # job 3391: stdout stays the id alone
+            print(phase_words(phase_label(a.dir, row["phase"]), row.get("phaseWhy") or ""), file=sys.stderr)
     elif a.cmd == "set":
         cmd_set(a.dir, a.id, a.pairs, unpause=a.unpause, park=True)
     elif a.cmd == "sync":
@@ -18201,6 +18428,10 @@ def main(argv=None):
             raise SystemExit("port-sweep files into other projects' backlogs, which a shop or cloud worker never syncs "
                              "home; nothing filed")
         cmd_port_sweep(a.dry_run, estimate=True)
+    elif a.cmd == "phase-set":
+        print(cmd_phase_set(a.dir, a.ref, a.phase, a.why))
+    elif a.cmd == "phase-check":
+        return cmd_phase_check(a.dir)
     elif a.cmd == "backlog-spec":
         out = cmd_backlog_spec(a.dir, a.id)
         print(json.dumps(out))
@@ -18219,8 +18450,12 @@ def main(argv=None):
             raise SystemExit("backlog-add on a shop or cloud worker needs --job <id>: this machine's backlog.md never "
                              "syncs home, so the add goes to jobs/<id>/followups/ instead; nothing added")
         else:
-            spawn_estimates(a.dir, cmd_backlog_add(a.dir, a.items, a.setup, a.priority, a.top, by, a.critical,
-                                            later_of=a.later_of, dupe=True))
+            added = cmd_backlog_add(a.dir, a.items, a.setup, a.priority, a.top, by, a.critical,
+                                    later_of=a.later_of, dupe=True)
+            for item in backlog_items(a.dir) if added else []:  # job 3391: name each new line's phase
+                if "phase" in item and not item["done"] and item["text"] in added:
+                    print(f"{item['text'][:60]}: {phase_words(item['phaseLabel'], item['phaseWhy'])}", file=sys.stderr)
+            spawn_estimates(a.dir, added)
 
 
 def spawn_estimates(root, texts):

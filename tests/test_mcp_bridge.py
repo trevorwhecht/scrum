@@ -1420,6 +1420,32 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "do the zebra thing", "started": True,
                                            "say": "Started."})
 
+    def test_add_say_names_phase(self):
+        """Job 3391: the say for a backlog line, a job started or queued now, an async queued add and words merged into
+        an open item names the phase the dashboard reply gives, with the closest reason when there is one."""
+        two = {"phase": 2, "phaseWhy": "", "phaseLabel": "Phase 2: signup and isolation"}
+        five = {"phase": 5, "phaseWhy": "no phase clearly covers it", "phaseLabel": "Phase 5: AI builder"}
+        out = json.loads(self.add_with_reply([{"id": "i1", "text": "old"}, {"id": "i3", "text": "brand new zebra task", **two}]))
+        self.assertEqual(out["say"], "On the backlog, not started. Phase 2: signup and isolation.")
+        self.assertEqual(out["phase"], "Phase 2: signup and isolation")
+        out = json.loads(self.add_with_reply({"id": "3060", "feature": "x", **five}, urgency="now"))
+        self.assertEqual(out["say"], "Started. Phase 5: AI builder (closest: no phase clearly covers it).")
+        out = json.loads(self.add_with_reply({"id": "3061", "feature": "y", "held": "queued, not started", **two}, urgency="now"))
+        self.assertEqual(out["say"], "Queued, not started. Phase 2: signup and isolation.")
+        out = json.loads(self.add_with_reply({"queued": True, "id": "ab12", **two}))
+        self.assertEqual(out["say"], "On the backlog, not started. Phase 2: signup and isolation.")
+        self.forget_adds()
+        FakeDashboard.add_reply = [{"id": "x1", "text": "Vanguard dark mode toggle Also: add a dark mode toggle", "phase": 3,
+                                    "phaseWhy": "", "phaseLabel": "Phase 3: theming and storefront sections"}]
+        try:
+            out = json.loads(unstamped(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"]))
+        finally:
+            FakeDashboard.add_reply = None
+        self.assertEqual(out["say"], "Added to backlog item x1, which has not started. Phase 3: theming and storefront sections.")
+        out = json.loads(self.add_with_reply([{"id": "i3", "text": "brand new zebra task"}]))  # an unphased project
+        self.assertEqual(out["say"], "On the backlog, not started.")
+        self.assertNotIn("phase", out)
+
     def test_add_now_held_reports_held_not_started(self):
         """Job 3100: a start serve.py queued answers held and the words to say, never started."""
         raw = self.add_with_reply({"id": "3060", "feature": "x", "held": "hard_stop: owa at 98%"}, urgency="now")

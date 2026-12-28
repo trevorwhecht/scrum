@@ -488,9 +488,32 @@ def await_worker(project, job_id):
         time.sleep(MACHINE_POLL_S)
 
 
+def phase_say(d) -> str:
+    """Job 3391: the words for the phase a dashboard item or reply carries (`phaseLabel`, `phaseWhy`), else ""."""
+    if not isinstance(d, dict) or not isinstance(d.get("phaseLabel"), str) or not d["phaseLabel"]:
+        return ""
+    import board  # beside this file
+    return board.phase_words(d["phaseLabel"], str(d.get("phaseWhy") or ""))
+
+
+def item_phase(reply, item_id) -> str:
+    """phase_say of item `item_id` in a backlog list reply (an edit's), else ""."""
+    items = reply if isinstance(reply, list) else []
+    return phase_say(next((i for i in items if isinstance(i, dict) and i.get("id") == item_id), None))
+
+
+def with_phase(out):
+    """Job 3391: `out` with its `phase` words added to the end of its say (the say alone when it has none). Each t_add
+    return path calls it once, after every other sentence is in the say."""
+    if not isinstance(out, dict) or not out.get("phase"):
+        return out
+    return {**out, "say": f"{out['say']} {out['phase']}." if out.get("say") else f"{out['phase']}."}
+
+
 def added_summary(reply, urgency):
     """Reduce the dashboard's add reply (the whole item list for a backlog line) to the one new item, with `say`: the
-    words the chat may use (job 3100: a start serve.py queued is held, never started)."""
+    words the chat may use (job 3100: a start serve.py queued is held, never started). `phase` is the phase words of
+    the new line or job (job 3391), which with_phase adds to the say once every other sentence is in it."""
     out = {"added": True, "started": False}
     item = replaced = None
     if isinstance(reply, dict) and "items" in reply and "replaced" in reply:  # job 3134: serve.py wraps a list reply
@@ -506,10 +529,12 @@ def added_summary(reply, urgency):
         return out
     if isinstance(reply, list) and reply:  # serve.py puts a `next` item first and any other last
         item = reply[0] if urgency == "next" else reply[-1]
+        out["phase"] = phase_say(item)
         item = {"id": item.get("id"), "text": item.get("text")} if isinstance(item, dict) else None
         out["say"] = ON_BACKLOG
     elif isinstance(reply, dict) and reply.get("feature") is not None:  # urgency now: a job made, started unless held
         item = {"id": reply.get("id"), "text": reply.get("feature")}
+        out["phase"] = phase_say(reply)
         machine = reply.get("machine")  # job 3235: where a `machine` send landed
         if machine:
             out["machine"] = machine
@@ -531,7 +556,7 @@ def added_summary(reply, urgency):
         if "direct_failed" in reply:  # job 3168
             out["say"] = f"The command failed, so a task session has it. {out['say']}"
     elif isinstance(reply, dict) and reply.get("queued"):
-        item, out["say"] = {"id": reply.get("id")}, ON_BACKLOG
+        item, out["say"], out["phase"] = {"id": reply.get("id")}, ON_BACKLOG, phase_say(reply)
     for key in ("id", "text"):
         if item and item.get(key) is not None:
             out[key] = item[key]
@@ -543,8 +568,8 @@ def added_summary(reply, urgency):
         else:
             how = "on hold" if replaced.get("held") else "paused"
             out["say"] = f"{out.get('say', '')} Old job {old} is {how} and replaced by {new}.".strip()
-    return {key: out[key] for key in ("added", "id", "text", "started", "machine", "held", "replaced", "say", "note")
-            if key in out}
+    return {key: out[key] for key in ("added", "id", "text", "started", "machine", "held", "replaced", "say", "note", "phase")
+            if key in out and (key != "phase" or out[key])}
 
 
 NOTE_VERB = re.compile(r"\b(add|append|save|write|update|edit|note|record|put)\b", re.I)
@@ -687,7 +712,7 @@ def merge_note(a, urgency, approval, kind, customer=False):
         reply = ok_or_raise(*call_dashboard("POST", path, {"op": "add", "text": merged, "urgency": "now",
                                                           **({"customer_waiting": True} if customer else {}),
                                                           **({"approved_by_trevor": approval} if approval is not None else {})}))
-        out = {**added_summary(reply, "now"), "routed": "docs-only scrum job"}
+        out = {**added_summary(reply, "now"), "routed": "docs-only scrum job"}  # its phase: with_phase in t_add
         out["merged"] = ("into the open note job, started now" if out.get("started")
                          else "into the open note job, queued, not started yet")
         try:  # the old line is now a job: drop it (an add "now" makes no backlog line, so a fresh read finds its index)
@@ -697,7 +722,9 @@ def merge_note(a, urgency, approval, kind, customer=False):
         except ToolError:
             out["note"] = "the older queued note line is still on the backlog; delete it"
         return out
-    ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": open_note["id"], "text": merged}))
+    edited = ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": open_note["id"], "text": merged}))
+    if named := item_phase(edited, open_note["id"]):  # job 3391: the note item's phase, given one first if it had none
+        out["phase"] = named
     if customer:  # job 3158: the note item is raised to critical at the top (raise_item moves it too)
         out["say"] = raise_item(a.get("project"), open_note["id"])
         if out["say"] == RAISED:
@@ -933,11 +960,13 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                     lead = ""
                 elif lead and item["text"].startswith(KNOWLEDGE_SAVE):
                     lead = KNOWLEDGE_LEAD  # an older note stays a note, so open_note_item still finds it
-                ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": item["id"], "text": tagged(f"{lead}{item['text']} Also: {a['text']}")}))
+                edited = ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": item["id"], "text": tagged(f"{lead}{item['text']} Also: {a['text']}")}))
                 out = {"added": True, "id": item["id"], "merged": "into the open backlog item, not started yet",
                        "say": f"Added to backlog item {item['id']}, which has not started."}
+                if named := item_phase(edited, item["id"]):  # job 3391: that item's phase, given one first if it had none
+                    out["phase"] = named
                 self_record(project, words_now, out["id"], file, day)
-                return with_raise(out, raise_item(project, item["id"])) if customer else out
+                return with_phase(with_raise(out, raise_item(project, item["id"])) if customer else out)
             ref = (job["id"] if job["kind"] == "job" else job["job"]) if job else (item or {}).get("id")
             out = refuse_add(dupes, ref)
             return with_raise(out, customer_raise(project, ref)) if customer and ref else out
@@ -948,7 +977,7 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
         if routed and replaces is None and not machine and (merged := merge_note(a, urgency, approval, kind, customer)):  # job 3084: one note job per project until it starts; a replace is its own item
             if merged.get("id"):
                 self_record(project, words_now, merged["id"], file, day)
-            return merged
+            return with_phase(merged)
         into, path_project = None, project
         if target:  # job 3157: a feature for a project that sends them on goes to that project's backlog
             path_project, urgency = target[0], ("next" if urgency == "next" else "later")
@@ -973,8 +1002,8 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
         worker, why = await_worker(path_project, out.get("id"))
         out = added_summary({**reply, "worker": worker, "why": why}, urgency)
     if routed and isinstance(out, dict):
-        return {**out, "routed": "docs-only scrum job"}
-    return {**out, "routed": MESSAGE_HELPER_TASK} if send and isinstance(out, dict) else out
+        return with_phase({**out, "routed": "docs-only scrum job"})
+    return with_phase({**out, "routed": MESSAGE_HELPER_TASK} if send and isinstance(out, dict) else out)
 
 
 def self_record(project, words_now, item_id, file, day):
