@@ -245,6 +245,18 @@ class QuoteTest(unittest.TestCase):
         out = self.run_ask("art", "--order=598", "--line=all lines", "--location=back", f"--art={self.art}")
         self.assertIn("swap the back art on line 1, line 2", out)
 
+    def test_art_named_by_file_name(self):
+        a, b = self.tmp / "artA", self.tmp / "artB"
+        a.mkdir(), b.mkdir()
+        (a / "Logo.PNG").write_bytes(b"\x89PNG a")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{a}{os.pathsep}{b}"}):
+            for name in ("Logo.PNG", "logo.png", "Logo"):
+                self.assertTrue(owa_quote.art_source(name).startswith("data:image/png;base64,"), name)
+            (b / "logo.png").write_bytes(b"\x89PNG b")
+            self.assertIn("More than one art file is named logo.png", self.run_ask("art", "--order=598", "--art=logo.png", "--yes=yes"))
+            self.assertIn("No art file named zzz.png", self.run_ask("art", "--order=598", "--art=zzz.png", "--yes=yes"))
+        self.assertEqual(self.stub.log, [])  # refused before anything was read
+
     def test_bad_input_is_refused(self):
         bad = self.tmp / "x.gif"
         bad.write_bytes(b"GIF")
