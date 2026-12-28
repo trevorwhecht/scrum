@@ -4415,6 +4415,16 @@ class ServeTest(unittest.TestCase):
         got = self.end_pcts()
         self.assertAlmostEqual(got["main"], 35.0)  # 5 to 15 in an hour, 2 hours left
         self.assertIsNone(got["owa"], "the drop is the current reading: nothing since it yet")
+        # 0.29 * 100 is 28.999999999999996, how the headless probe stores the statusline's 29: no drop
+        log = self.end_pct_setup(main=(29, 7200, 0), owa=(0.29 * 100, 7200, 0))
+        log.write_text(self.logged(7200, 7200, main=19, owa=19) + self.logged(3600, 7200, main=29, owa=29)
+                       + self.logged(1800, 7200, main=0.29 * 100))
+        got = self.end_pcts()
+        self.assertAlmostEqual(got["main"], 39.0, msg="a logged float-noise reading keeps the full rate")
+        self.assertAlmostEqual(got["owa"], 39.0, msg="a current float-noise reading keeps the full rate")
+        log = self.end_pct_setup(main=(30, 7200, 0))
+        log.write_text(self.logged(7200, 7200, main=29) + self.logged(3600, 7200, main=28))
+        self.assertAlmostEqual(self.end_pcts()["main"], 34.0, msg="a one-point drop still starts the rate over")
 
     def test_machine_usage_reads_only_the_pulse_log_tail(self):
         """Job 3174: only the last 1 MB of pulse.log is read."""

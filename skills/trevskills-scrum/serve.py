@@ -14001,6 +14001,7 @@ def cached_machine_usage(now):
 
 PACE_RATE_WINDOW_S = 3 * 3600  # pace_end_pct: how old a logged reading may be to set an account's burn rate
 PACE_RATE_MIN_SPAN_S = 1800  # pace_end_pct: the % comes in whole steps, so a shorter span swings the projection widely
+PACE_DROP_MIN = 0.01  # pace_end_pct: a smaller fall is float noise (the probe's 0.29 * 100 after the statusline's 29), not a free reset
 PACE_TAIL_BYTES = 1_000_000  # machine_usage reads this much of the end of pulse.log, never the whole file
 
 
@@ -14019,7 +14020,7 @@ def pace_end_pct(name: str, pct: float, resets_at: float, as_of: float, now: flo
                 and board.is_num(entry.get("as_of")) and now - PACE_RATE_WINDOW_S <= entry["as_of"] < as_of:
             seen.append((entry["as_of"], entry["u7d"]))
     seen = sorted(seen) + [(as_of, pct)]
-    start = max((i for i in range(1, len(seen)) if seen[i][1] < seen[i - 1][1]), default=0)
+    start = max((i for i in range(1, len(seen)) if seen[i][1] < seen[i - 1][1] - PACE_DROP_MIN), default=0)
     since, first = seen[start]
     if as_of - since < PACE_RATE_MIN_SPAN_S:
         return None
