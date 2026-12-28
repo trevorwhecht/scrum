@@ -153,7 +153,7 @@ header{flex-wrap:wrap}header .btn,#filter,#laneFilter{min-height:44px}  /* every
 .stop b{color:var(--human)}.stop p{margin:4px 0 0;overflow-wrap:anywhere}
 /* VIDEO_REVIEW asks for an approval, not a fix: green, never red (job 1398) */
 .stop.approve{border-color:var(--pass);background:color-mix(in srgb,var(--pass) 8%,var(--card))}.stop.approve b{color:var(--pass)}
-.stop .preview{display:grid;gap:8px;margin-top:8px}.stop .preview video,.stop .preview img{display:block;width:auto;max-width:100%;height:auto;border-radius:6px}.stop .preview video{width:100%}.stop .preview video,.stop .preview img{max-height:30vh;object-fit:contain}  /* clip, sheet and Approve fit one 1440x900 screen */
+.stop .preview{display:grid;gap:8px;margin-top:8px}.stop .preview label.pick{display:flex;align-items:center;gap:10px;min-height:44px;overflow-wrap:anywhere;word-break:break-word;cursor:pointer}.stop .preview label.pick input{flex:none;width:22px;height:22px;margin:0}.stop .preview .pv{display:grid;gap:4px}.stop .preview video,.stop .preview img{display:block;width:auto;max-width:100%;height:auto;border-radius:6px}.stop .preview video{width:100%}.stop .preview video,.stop .preview img{max-height:30vh;object-fit:contain}  /* clip, sheet and Approve fit one 1440x900 screen */
 .stop .acts{display:grid;gap:8px;margin-top:8px}.stop .acts .btn{width:100%;font-size:15px;text-align:left;overflow-wrap:anywhere}
 .stop a.btn[data-page]{display:flex;align-items:center;box-sizing:border-box;width:100%;margin-top:8px;font-size:15px;text-decoration:none}
 .stop p a{color:inherit;text-decoration:underline;overflow-wrap:anywhere}
@@ -1645,12 +1645,22 @@ const feedbackDraft = {}, attaching = {}, sending = {};
 // draftState: a send-approval card's (job 3251) typed words and redraft note per job key, kept across re-renders and a refused POST;
 // `id` is the draft they belong to, so a newer draft starts from its own words. `pending` is "send" or "back" while that POST is in flight.
 const draftState = {};
+// picks: the preview file Trevor picked among an edit job's 2 or more previews (job 3252), {n, rev} per job key, outside the
+// DOM so a poll redraw keeps it; livePick drops it once that entry's rev changed or the entry is gone.
+const picks = {};
+const livePick = job => {
+  const p = picks[job.key], e = p && job.preview?.length >= 2 && job.preview.find(x => x.n === p.n && (x.rev ?? null) === p.rev);
+  if (p && !e) delete picks[job.key];
+  return e ? p : null;
+};
+const needsPick = job => job.preview?.length >= 2 && !livePick(job);
 const NOTE_HINT = 'data-agent-hint="Drop or paste images here: each uploads to scrum/attachments/ and adds a [screenshot: path] token to the text."';
 // A job that left needs-human got its answer some way (this form, a Discuss session, a chat): its draft must not come back next round.
 const pruneDrafts = list => {
   const waits = new Set(list.filter(j => j.stage === "needs-human").map(j => j.key));
   for (const key of Object.keys(feedbackDraft)) if (!waits.has(key)) delete feedbackDraft[key];
   for (const key of Object.keys(draftState)) if (!waits.has(key)) delete draftState[key];
+  for (const key of Object.keys(picks)) if (!waits.has(key)) delete picks[key];
 };
 const setActionError = (key, stage, msg) => {
   actionError[key] = {msg, stage};
@@ -1668,9 +1678,26 @@ function previewHtml(job) {
   if (!job.preview?.length) return "";
   const src = p => `api/p/${enc(job.project)}/jobs/${enc(job.id)}/preview/${enc(p.n)}`;
   const sig = JSON.stringify([job.project, job.id, job.preview.map(p => [src(p), p.type, p.rev ?? null])]);
-  return `<div class="preview" data-sig="${esc(sig)}">${job.preview.map(p => p.type === "video"
-    ? `<video controls playsinline preload="metadata" src="${esc(src(p))}"></video>` : `<img alt="${esc(p.name)}" src="${esc(src(p))}">`).join("")}</div>`;
+  const many = job.preview.length >= 2, chosen = many && livePick(job);
+  // With 2 or more files each gets a radio (one group); the pick is state in `picks`, not in the sig, so choosing never restarts a clip.
+  return `<div class="preview" data-sig="${esc(sig)}">${job.preview.map(p => {
+    const media = p.type === "video"
+      ? `<video controls playsinline preload="metadata" src="${esc(src(p))}"></video>` : `<img alt="${esc(p.name)}" src="${esc(src(p))}">`;
+    return many ? `<div class="pv">${media}<label class="pick"><input type="radio" name="pick" value="${esc(p.n)}"${chosen?.n === p.n ? " checked" : ""} data-agent-hint="Pick this edit: Approve stays disabled until one file is picked, and a Send back note starts with its file name."><span>${esc(p.name)}</span></label></div>` : media;
+  }).join("")}</div>`;
 }
+// A radio's change: remember the pick, then enable Approve and drop the "Pick one first" line in place (a redraw would restart
+// the clips and lose focus).
+function setPick(key, n) {
+  const job = jobs.find(j => j.key === key), e = job?.preview?.find(x => x.n === n);
+  if (!e) return;
+  picks[key] = {n, rev: e.rev ?? null};
+  if ($("viewer").dataset.key !== key) return;
+  const off = stopOff(job);
+  for (const b of $("actions").querySelectorAll(".stop button[data-approve]")) b.disabled = !!off;
+  for (const t of $("actions").querySelectorAll(".stop [data-pick-need]")) t.remove();
+}
+const stopOff = job => answerState[job.key]?.pending || (runs[job.key]?.alive && runs[job.key].action !== "discuss");
 // A re-render of the stop box puts the old preview node back when it shows the same files, so a playing clip keeps playing.
 function keepPreview(old, box) {
   const now = box?.querySelector?.(".stop .preview");
@@ -1731,7 +1758,7 @@ function stopBox(job) {
     data-agent-hint="Claude's stuck pass owns this stop (job 2761): no answer is needed from Trevor.">
     <b>${esc(COL_LABELS.stuck)}</b><p>${linkify(job.question || stopIssue(job.reason))}</p></div>`;
   if (job.draftCard) return draftBox(job);
-  const st = answerState[job.key] || {}, run = runs[job.key], off = st.pending || (run?.alive && run.action !== "discuss");
+  const st = answerState[job.key] || {}, off = stopOff(job), need = needsPick(job);
   const rec = job.recommend, dis = off ? " disabled" : "";
   // An EDIT_APPROVE edit job with a View line (serve.py `view`) opens its file in the right app: View sits first in the box, beside Approve.
   const view = job.stopTitle === "EDIT_APPROVE" && job.view && !job.play_queued
@@ -1740,8 +1767,9 @@ function stopBox(job) {
   const pageLink = job.page
     ? `<a class="btn tall" data-page href="api/p/${enc(job.project)}/jobs/${enc(job.id)}/page/${job.page}" target="_blank" rel="noopener">Open the page ↗</a>` : "";
   const buttons = view + (job.play_queued ? "" : stopOptions(job).map((o, i) => {
-    const armed = st.armed === o.key, top = i === 0 && !!rec && o.key === rec.key;
-    return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${dis}>${st.pending === o.key && !st.noteOpen ? "Sending…" : `${armed ? "Confirm: " : ""}${esc(o.label)}${top ? ' <span class="badge">Recommended</span>' : ""}`}</button>`
+    const armed = st.armed === o.key, top = i === 0 && !!rec && o.key === rec.key, gate = need && /^approve\b/.test(o.command || "");
+    return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${gate ? " data-approve disabled" : dis}>${st.pending === o.key && !st.noteOpen ? "Sending…" : `${armed ? "Confirm: " : ""}${esc(o.label)}${top ? ' <span class="badge">Recommended</span>' : ""}`}</button>`
+      + (gate ? '<p class="note" data-pick-need>Pick one first</p>' : "")
       + (top && rec.why ? `<p class="note">${esc(rec.why)}</p>` : "");
   }).join(""));
   // Without options the reason's own fix (after " Fix: ") stays as the box's second line, as before.
@@ -1848,12 +1876,14 @@ function redrawAnswer(key, k) {
 async function answer(key, k, note) {
   const job = jobs.find(j => j.key === key), opt = job?.options?.find(o => o.key === k), st = answerState[key] || {};
   if (!opt || st.pending) return;
+  if (/^approve\b/.test(opt.command || "") && needsPick(job)) return;
   if (note === undefined && (/^rework /.test(opt.command || "") || specAnswer(job, opt))) { answerState[key] = {noteOpen: k, note: st.note}; return redrawAnswer(key, k); }
   if (/^abort\b/.test(opt.command || "") && st.armed !== k) { answerState[key] = {armed: k}; return redrawAnswer(key, k); }
   const keep = note === undefined ? {} : {noteOpen: k, note};
   answerState[key] = {...keep, pending: k}; redrawAnswer(key, k);
   try {
-    await post(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/answer`, note === undefined ? {key: k, manual: true, cooldown_bypass: true} : {key: k, note, manual: true, cooldown_bypass: true});
+    const pk = /^(approve|rework)\b/.test(opt.command || "") && livePick(job), pick = pk ? {pick: {n: pk.n, rev: pk.rev}} : {};
+    await post(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/answer`, note === undefined ? Object.assign({key: k, manual: true, cooldown_bypass: true}, pick) : Object.assign({key: k, note, manual: true, cooldown_bypass: true}, pick));
     delete answerState[key];
     delete actionError[key];
     await poll();
@@ -1923,6 +1953,9 @@ $("actions").addEventListener("click", e => {
   else if (b && "view" in b.dataset) view(key);
   else if (b?.dataset.answer) answer(key, b.dataset.answer);
   else if (b) answer(key, b.dataset.send, $("actions").querySelector('.stop textarea[name="note"]')?.value ?? "");
+});
+$("actions").addEventListener("change", e => {  // a preview radio (job 3252)
+  if (e.target.matches?.('.stop input[name="pick"]')) setPick($("viewer").dataset.key, Number(e.target.value));
 });
 const STOP_NOTE = '.stop textarea[name="note"]', REWORK_NOTE = 'form[data-act="rework"] textarea[name="feedback"]';
 $("actions").addEventListener("input", e => {  // the note drafts live in answerState, draftState and feedbackDraft, so a re-render keeps them

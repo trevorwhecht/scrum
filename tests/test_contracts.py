@@ -5227,6 +5227,17 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "There is no PR URL"):
             self.assertIn(phrase, lane, phrase)
 
+    def test_edit_lane_reads_the_pick(self):
+        """Job 3252: a pick among 2 or more previews is the approved file; the storyboard's two screenshots are one storyboard."""
+        approval = self.section(self.lane("edit"), "6. **Approval.**", "\n7. **")
+        for phrase in ('ends `Trevor picked "<path>"`', 'that file is the approved version (over "the newest version")',
+                       "Write it to the job ledger first, then archive the other files listed in preview.md",
+                       "`~/.claude/rules/one-current-version.md`", "A rework note starting `About <file name>: ` is about that file"):
+            self.assertIn(phrase, approval, phrase)
+        board = self.section(self.lane("edit-animation"), "3. **Storyboard.**", "\n4. **")
+        for phrase in ("needs a pick between the two screenshots", "both show one storyboard, so either pick approves the whole storyboard and nothing is archived"):
+            self.assertIn(phrase, board, phrase)
+
     def test_edit_lane(self):
         """Job 1362 (was job 1340's video lane): every edit runs in one lane, outside git, with its own agents."""
         skill = ROOT / "skills" / "trevskills-scrum"
