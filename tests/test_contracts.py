@@ -1837,9 +1837,29 @@ class Cross:
         code = next(l for l in task.splitlines() if "**Code changes.**" in l)
         self.assertIn("no commit", code)
         self.assertIn("`B ask $ID 'blocked: this needs a code change, so add it as Scrum", code)
+        for phrase in ("a repo file change, a review or another agent",
+                       "would move or change money (a charge, refund, payment, purchase, price or discount",
+                       "makes no change and no commit", "Reading or reporting about money is still done",
+                       "a message goes out only under **Send approval.**"):
+            self.assertIn(phrase, code, phrase)
+        self.assertIn("It spawns no agent of any kind; a skill that needs one is handled by **Code changes.**", task)
         for banned in ("scrum-spec-writer", "git worktree add", "gh pr create", "stage=merging", "B review-plan"):
             self.assertNotIn(banned, task, banned)
         self.assertLess(task.index("**Read report.md first.**"), task.index("**Do the task.**"))
+
+    def test_task_lane_loads_topic_rules(self):
+        """Job 3239: the orchestrator does a Little Guy ask itself and reads only the topic's rules first."""
+        task = self.lane("task")
+        self.assertIn("This session is the Scrum orchestrator doing the Little Guy ask itself", task)
+        topic = next(l for l in task.splitlines() if "**Topic.**" in l)
+        for phrase in ("Before the task, name its topic and read only that topic's rules",
+                       "`grep -n '^## ' ~/.claude/scrum-map.md` plus the skill list",
+                       "only a matching map section and matching skill", "for one app that repo's `CLAUDE.md`",
+                       "`~/.claude/trevskills-scrum/projects.json`", "Skip a missing map or no match, never stop",
+                       '"no other lane or SKILL file" allows these', "A message job skips this step (**Message job.**)"):
+            self.assertIn(phrase, topic, phrase)
+        self.assertGreater(task.index("**Topic.**"), task.index("3. **Do the task.**"))
+        self.assertLess(task.index("**Topic.**"), task.index("**Printer check.**"))
 
     def test_task_lane_send_card_contract(self):
         """Job 3251: the dashboard card edits, sends or redrafts a Message Helper draft: stop.md holds one Draft id line,
