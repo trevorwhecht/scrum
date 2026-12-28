@@ -297,6 +297,19 @@ class QuoteTest(unittest.TestCase):
                          f"Could not list {a}, {b}, so no art folder was searched for logo. Give the full path. Nothing was saved.")
         self.assertEqual(self.stub.log, [])
 
+    def test_several_matches_and_an_unlistable_art_folder(self):
+        a, b, c, d = self.art_folders("a", "b", "c", "d")
+        (a / "logo.png").write_bytes(b"\x89PNG a")
+        (b / "logo.jpg").write_bytes(b"jpg b")
+        self.lock(c)
+        found = f"More than one art file is named logo: {a}/logo.png, {b}/logo.jpg."
+        self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                         f"{found} Could not list {c}, so it was not searched. Give the full path. Nothing was saved.")
+        self.lock(d)
+        self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                         f"{found} Could not list {c}, {d}, so they were not searched. Give the full path. Nothing was saved.")
+        self.assertEqual(self.stub.log, [])
+
     def test_only_a_bare_name_that_is_not_here_is_looked_up(self):
         art = self.tmp / "art"
         art.mkdir()
