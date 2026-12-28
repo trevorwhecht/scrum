@@ -227,8 +227,8 @@ def find_art(name):
     return found[0]
 
 
-def art_source(text):
-    """An https link as given, or a png/jpg/svg file of at most 3 MB as a data URL; a bare file name is found in the art folders."""
+def art_place(text):
+    """The https link as given, or the full path of the art file; a bare file name is found in the art folders."""
     text = (text or "").strip()
     if not text:
         raise Refuse("No art was given. Name a file name, a file path or an https link. Nothing was saved.")
@@ -237,8 +237,17 @@ def art_source(text):
     if re.match(r"[a-z][a-z0-9+.-]*://", text, re.I):
         raise Refuse("Art links must be https. Nothing was saved.")
     path = Path(text).expanduser()
-    if not path.is_absolute() and len(path.parts) == 1 and not text.startswith("~") and not path.exists():
+    if len(path.parts) == 1 and not text.startswith("~") and not path.exists():
         path = find_art(text)
+    return str(path.absolute())
+
+
+def art_source(text):
+    """An https link as given, or a png/jpg/svg file of at most 3 MB as a data URL."""
+    place = art_place(text)
+    if place.startswith("https://"):
+        return place
+    path = Path(place)
     mime = ART_TYPES.get(path.suffix.lower())
     if not path.is_file():
         raise Refuse(f"The art file {path} does not exist. Nothing was saved.")
@@ -361,8 +370,8 @@ def plan_version(args, lines, base):
         raise Refuse(f"Line {lines.index(reuse) + 1} ({color}) is already on the quote with different art; nothing to do. "
                      "Nothing was saved.")
     pieces = sum(sizes.values())
-    say = (f"finish line {lines.index(reuse) + 1} ({color}), added earlier with the old art: give it the new {where} art"
-           if reuse else f"add a {color} line like line {n} ({sizes_text(sizes)}) and give it the new {where} art; "
+    say = (f"finish line {lines.index(reuse) + 1} ({color}), added earlier with the old art: give it the new {where} art from {args.art}"
+           if reuse else f"add a {color} line like line {n} ({sizes_text(sizes)}) and give it the new {where} art from {args.art}; "
                          f"the piece count goes up from {sum(x['qty'] for x in lines)} to {sum(x['qty'] for x in lines) + pieces}")
     return {"say": say, "kind": "version", "source": source, "where": where, "artwork": artwork, "reuse": reuse,
             "add": {**base, "addLines": [{"fromLineId": source["lineId"], "color": color, "sizes": sizes}]},
@@ -616,6 +625,7 @@ def execute(args):
     if args.kind == "copy":
         return copy_quote(api, args, base, deadline)
     if args.kind in ("art", "version"):
+        args.art = art_place(args.art)  # looked up once, so the file the preview names is the file that is read
         art_source(args.art)  # a missing or wrong art file is refused before anything is read
     yes = (args.yes or "").lower() == "yes"
     with locked(f"quote-{hashlib.sha256(base.encode()).hexdigest()[:8]}-{args.order}.lock", deadline):
