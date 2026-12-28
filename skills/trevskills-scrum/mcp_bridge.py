@@ -2332,7 +2332,7 @@ TOOLS = {
     "spotify_previous": (t_spotify_previous, "Go back to the previous Spotify track.", {"device": DEVICE}, [], RW),
     "spotify_volume": (t_spotify_volume, "Set Spotify volume on a device, 0 to 100. Start low, such as 10.",
                        {"level": {"type": "integer", "minimum": 0, "maximum": 100}, "device": DEVICE}, ["level"], RW),
-    "spotify_now_playing": (t_spotify_now_playing, "What Spotify is playing: track, artists, album, device and progress.",
+    "spotify_now_playing": (t_spotify_now_playing, "What Spotify is playing: track, artists, album, device and progress, and whether the song is saved.",
                             {}, [], RO),
     "spotify_save_current": (t_spotify_save_current, "Save the song Spotify is playing to Trevor's library.", {}, [], RW),
     "print_ink_label": (t_print_ink_label, "Print One With Arts' ink label (the app's Print label) for a saved ink or "

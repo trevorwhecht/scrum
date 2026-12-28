@@ -33,7 +33,7 @@ API = "https://api.spotify.com/v1"
 AUTHORIZE = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
 SCOPES = ("user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-modify "
-          "playlist-read-private playlist-read-collaborative")
+          "user-library-read playlist-read-private playlist-read-collaborative")
 LOGIN = "python3 skills/trevskills-scrum/spotify.py login"
 KINDS = ("track", "album", "playlist", "artist")
 TRANSPORT = {"pause": ("PUT", "/me/player/pause"), "resume": ("PUT", "/me/player/play"),
@@ -309,16 +309,38 @@ def _current():
     return data
 
 
+def _saved(track_id):
+    """(saved, None) from /me/library/contains, or (None, reason) when the check cannot tell."""
+    try:
+        _, data = _api("GET", "/me/library/contains", {"uris": "spotify:track:" + track_id})
+    except ToolError as e:
+        msg = str(e)
+        if "HTTP 403" in msg:
+            msg += f"; log in again to grant the library-read scope: {LOGIN}"
+        return None, msg
+    except Exception as e:  # network errors must not hide the track details
+        return None, f"saved check failed: {e}"
+    if not isinstance(data, list) or not data or not isinstance(data[0], bool):
+        return None, "saved check failed: Spotify did not return a true/false answer"
+    return data[0], None
+
+
 @_tool_errors
 def now_playing():
     d = _current()
     if not d:
         return "Nothing is playing"
     it = d["item"]
-    return {"track": it.get("name"), "artists": ", ".join(a.get("name", "") for a in it.get("artists") or []),
+    saved, saved_error = None, None
+    if it.get("id") and it.get("type", "track") == "track":
+        saved, saved_error = _saved(it["id"])
+    out = {"track": it.get("name"), "artists": ", ".join(a.get("name", "") for a in it.get("artists") or []),
             "album": (it.get("album") or {}).get("name"), "device": (d.get("device") or {}).get("name"),
             "playing": bool(d.get("is_playing")), "progress_seconds": int((d.get("progress_ms") or 0) / 1000),
-            "duration_seconds": int((it.get("duration_ms") or 0) / 1000)}
+            "duration_seconds": int((it.get("duration_ms") or 0) / 1000), "saved": saved}
+    if saved_error:
+        out["saved_error"] = saved_error
+    return out
 
 
 @_tool_errors
@@ -326,7 +348,7 @@ def save_current():
     d = _current()
     if not d or not d["item"].get("id") or d["item"].get("type", "track") != "track":
         raise ToolError("Nothing is playing that can be saved; nothing was saved")
-    _api("PUT", "/me/tracks", None, {"ids": [d["item"]["id"]]})
+    _api("PUT", "/me/library", {"uris": "spotify:track:" + d["item"]["id"]})
     return f"Saved {d['item'].get('name')} to your library."
 
 
