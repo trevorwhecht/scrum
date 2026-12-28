@@ -10837,6 +10837,9 @@ class TaskLogTest(unittest.TestCase):
         with mock.patch.object(board, "merge_refusal", return_value=None):
             board.cmd_set(self.root, other, ["stage=done"])
         self.assertEqual([l for l in self.lines() if other in l], [])
+        with board.locked_board(self.root) as b:  # a job just added: feature.md may not be written yet
+            b["jobs"].append({"id": "009-new", "title": "New", "lane": "task", "stage": "waiting"})
+        self.assertEqual([l for l in self.lines() if "009-new" in l], [])
 
     def test_task_log_writes_result_per_stop(self):
         with mock.patch.object(board, "merge_refusal", return_value=None):
@@ -10849,6 +10852,10 @@ class TaskLogTest(unittest.TestCase):
             board.cmd_set(self.root, a, ["stage=done"])
             silent = self.job()
             board.cmd_set(self.root, silent, ["stage=done"])  # no report.md
+        old = board.cmd_new(self.root, "Old stop")
+        with board.locked_board(self.root) as b:  # parked before it was a Little Guy job
+            board.find(b, old).update(lane="fast", stage="needs-human")
+        board.cmd_set(self.root, old, ["lane=task"])  # the lane moved, the stage did not
         asks = self.job()
         board.cmd_ask(self.root, asks, "Which Nick?", [f"A=approve {asks}", f"B=abort {asks}"], title="MERGE_CONFLICT")
         gone = self.job()
@@ -10901,6 +10908,9 @@ class TaskLogTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()) as err:
             board.cmd_set(self.root, stuck, ["lane=task", "stage=done"])
         self.assertEqual(board.find(board.read_board(self.root), stuck)["stage"], "done")
+        self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
+        with redirect_stderr(io.StringIO()) as err:
+            board.log_direct(self.root, "print a label", True, "sent")  # never raises
         self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
 
 
