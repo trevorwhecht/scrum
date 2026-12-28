@@ -459,7 +459,7 @@ class LaunchCpuGate(ServeBase):
         b = self.serve.board
         with projects:
             for std_room, light_room, want in ((1, 1, fast), (1, 0, std), (0, 1, fast)):  # held_order: light first
-                with mock.patch.object(b, "ram_room", side_effect=lambda floor=0, light=False: light_room if light else std_room):
+                with mock.patch.object(b, "ram_room", side_effect=lambda floor=0, light=False, **_: light_room if light else std_room):
                     self.assertEqual(tuple(self.serve.cpu_first()), ("repo", want))
 
     def test_cpu_first_skips_leader_held_by_other_gates(self):
@@ -486,7 +486,7 @@ class LaunchCpuGate(ServeBase):
         (base / "scrum").symlink_to(self.root)
         projects, b = mock.patch.object(self.serve.board, "projects", return_value={"repo": base}), self.serve.board
         light_job = self.needs_human("Ram light", reason="approve: ready to merge", lane="fast")
-        with projects, mock.patch.object(b, "ram_room", side_effect=lambda floor=0, light=False: 1 if light else 0):
+        with projects, mock.patch.object(b, "ram_room", side_effect=lambda floor=0, light=False, **_: 1 if light else 0):
             out, spawn = self.launch(400, light_job, lambda: self.start(light_job))
         self.assertIsNotNone(out)
         self.assertEqual([c.args[1] for c in spawn.call_args_list], [light_job])

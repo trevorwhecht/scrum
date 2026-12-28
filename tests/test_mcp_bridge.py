@@ -4113,7 +4113,7 @@ class SayLineTest(PhoneStateBase):
             self.assertIn("- Person A (order 1) proof", out["note"])
 
     def test_load_gate_hold_says_mac_full(self):
-        for head in ("cpu_load", "cpu_busy", "ram", "ram_room", "vm_pressure", "swap", "heavy_cap"):
+        for head in ("cpu_load", "cpu_busy", "ram", "ram_room", "vm_pressure", "swap"):  # heavy_cap: test_held_reply_names_the_hold
             out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": f"{head}: held", "heads": [head]}, "now")
             self.assertEqual(out["say"], "Waiting, the Mac is full.", head)
             self.assertEqual(out["started"], False)
@@ -4121,6 +4121,30 @@ class SayLineTest(PhoneStateBase):
         self.assertEqual(out["say"], "Queued, not started: held by runs alone.")
         out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": "queued, not started", "heads": []}, "now")
         self.assertEqual(out["say"], "Queued, not started.")
+
+    def test_held_reply_names_the_hold(self):
+        """Job 3398: only a load gate says the Mac is full; every other hold is named, the first matching row winning."""
+        full = "Waiting, the Mac is full."
+        cap = "Queued, not started: 14 sessions are running and the limit is 14."
+        for held, heads, say in (
+                ("session_cap(14/14)", ["session_cap"], cap),
+                ("session_cap(14/14)", ["session_cap(14/14)"], cap),
+                ("14 sessions running (ceiling 14)", ["session_cap"], cap),
+                ("session_cap", ["session_cap"], "Queued, not started: the session limit is reached."),
+                ("heavy_cap(1/1)", ["heavy_cap"], "Queued, not started: the heavy job limit on this Mac is reached."),
+                ("cpu_queue(trevskills-scrum/3560-x)", ["cpu_queue"],
+                 "Queued, not started: waiting behind trevskills-scrum job 3560-x."),
+                ("cpu_queue", ["cpu_queue"], "Queued, not started: waiting behind another job."),
+                ("start_gap", ["start_gap"], "Queued, not started: another job just started; this one goes next."),
+                ("start_gap. session_cap(14/14)", ["start_gap", "session_cap"], cap),
+                ("session_cap(14/14). ram_room(free=10%,est=3%,min=20%,young=0/2,sessions=14/14). ram_room:900-x",
+                 ["session_cap", "ram_room", "ram_room:900-x"], full),
+                ("start_gap. heavy_cap(1/1)", ["start_gap", "heavy_cap"],
+                 "Queued, not started: the heavy job limit on this Mac is reached."),
+                ("runs alone", ["runs_alone"], "Queued, not started: held by runs alone.")):
+            with self.subTest(held, heads=heads):
+                out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": held, "heads": heads}, "now")
+                self.assertEqual((out["say"], out["started"], out["held"]), (say, False, held))
 
 
 class QueuedNotRunningTest(unittest.TestCase):
