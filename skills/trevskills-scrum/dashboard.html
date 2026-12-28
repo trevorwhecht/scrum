@@ -159,7 +159,7 @@ header{flex-wrap:wrap}header .btn,#filter,#laneFilter{min-height:44px}  /* every
 .stop p a{color:inherit;text-decoration:underline;overflow-wrap:anywhere}
 .stop .acts .badge{margin:0 0 0 2px;vertical-align:middle}.stop .acts .note{margin:-4px 0 0}
 .stop .sendback{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
-.stop .draftbox{display:grid;gap:8px;margin-top:8px}.stop .draftbox textarea{width:100%;box-sizing:border-box;min-height:96px;font-size:16px;overflow-wrap:anywhere}.stop .draftbox .note{margin:0}.stop .draftbox .btn{min-height:44px}
+.stop .draftbox{display:grid;gap:8px;margin-top:8px}.stop .draftbox textarea{width:100%;box-sizing:border-box;min-height:96px;font-size:16px;overflow-wrap:anywhere}.stop .draftbox textarea[data-draft-field=text]{field-sizing:content;max-height:70vh}  /* the whole words show without a scroll; rows is the fallback where field-sizing is missing */.stop .draftbox .note{margin:0}.stop .draftbox .btn{min-height:44px}
 details.more summary{display:flex;align-items:center;min-height:44px;min-width:44px;width:max-content;cursor:pointer;color:var(--muted);font-size:13px}
 details.more form{margin-top:4px}
 #actions:empty{display:none}
@@ -1701,6 +1701,8 @@ function draftState_(job) {
   const st = draftState[job.key];
   return st && st.id === job.draftCard.draft_id ? st : (draftState[job.key] = {id: job.draftCard.draft_id});
 }
+// Rows that fit the words at a phone's width (about 30 characters a line), between 4 and 24.
+const draftRows = text => Math.min(24, Math.max(4, String(text).split("\n").reduce((n, l) => n + Math.max(1, Math.ceil(l.length / 30)), 1)));
 function draftBox(job) {
   const c = job.draftCard, st = draftState_(job), run = runs[job.key], off = st.pending || (run?.alive && run.action !== "discuss"), dis = off ? " disabled" : "";
   const facts = [["Subject", c.subject], ["Cc", (c.cc || []).join(", ")], ["Attachments", (c.attach || []).join(", ")]]
@@ -1714,7 +1716,7 @@ function draftBox(job) {
     data-agent-hint="A Message Helper draft waits for Trevor's yes. The words box holds the whole draft: Send approves exactly what it holds (an edit is saved as a new draft first); Send back asks for a redraft from the note.">
     <b>${esc(stopTitleText(job) || "Waiting on you")}</b>
     <p>${esc(c.person)} by ${esc(c.channel)}${c.to ? ` (${esc(c.to)})` : ""}</p>${order}${facts}
-    <div class="draftbox"><textarea name="draft" data-draft-field="text" aria-label="Words to send" spellcheck="true"${dis}>${esc(st.text ?? c.text)}</textarea>
+    <div class="draftbox"><textarea name="draft" data-draft-field="text" rows="${draftRows(st.text ?? c.text)}" aria-label="Words to send" spellcheck="true"${dis}>${esc(st.text ?? c.text)}</textarea>
     <button class="btn primary tall" type="button" data-draft="send"${dis}>${st.pending === "send" ? "Sending…" : "Send"}</button>
     <textarea name="redraft" data-draft-field="note" maxlength="2000" placeholder="Not right? Say what should change" aria-label="Note for the redraft"${dis}>${esc(st.note || "")}</textarea>
     <button class="btn tall" type="button" data-draft="back"${dis}>${st.pending === "back" ? "Sending…" : "Send back"}</button></div>
