@@ -73,7 +73,7 @@ def counting(msgs: list) -> list:
     """The thread's messages that want an answer, oldest first: from ADDRESS, after a SENT message, with no SENT one
     later (a DRAFT is never his answer)."""
     sent = [int(m["internalDate"]) for m in msgs if "SENT" in m.get("labelIds", [])]
-    return sorted((m for m in msgs if from_sanmar(m) and sent and min(sent) < int(m["internalDate"]) > max(sent)),
+    return sorted((m for m in msgs if from_sanmar(m) and sent and int(m["internalDate"]) > max(sent)),
                   key=lambda m: int(m["internalDate"]))
 
 

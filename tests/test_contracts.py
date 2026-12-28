@@ -185,7 +185,7 @@ class Cross:
         lines = (SKILL_DIR / "phone-chat-rules.md").read_text().splitlines()
         rule = next((ln for ln in lines if ln.startswith("- When a reply carries a SanMar notice")), "")
         for phrase in ("say it first, before anything else", "read what went out word for word",
-                       "It adds no new yes: the vendor reply exception above stands"):
+                       "It adds no new yes: the vendor reply exception stands"):
             self.assertIn(phrase, rule, phrase)
         self.assertLess(len(lines), 150)
 
