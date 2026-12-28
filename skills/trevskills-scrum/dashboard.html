@@ -1770,8 +1770,8 @@ function draftBox(job) {
     data-agent-hint="A Message Helper draft waits for Trevor's yes. The words box holds the whole draft: Send approves exactly what it holds (an edit is saved as a new draft first); Send back asks for a redraft from the note.">
     <b>${esc(stopTitleText(job) || "Waiting on you")}</b>
     <p>${esc(c.person)} by ${esc(c.channel)}${c.to ? ` (${esc(c.to)})` : ""}</p>${order}${facts}
-    <div class="draftbox"><textarea name="draft" data-draft-field="text" rows="${draftRows(st.text ?? c.text)}" aria-label="Words to send" spellcheck="true"${dis}>${esc(st.text ?? c.text)}</textarea>
-    <button class="btn primary tall" type="button" data-draft="send"${dis}>${st.pending === "send" ? "Sending…" : "Send"}</button>
+    <div class="draftbox"><textarea name="draft" data-draft-field="text" rows="${draftRows(st.text ?? c.text)}" aria-label="Words to send" spellcheck="true"${job.play_queued ? " disabled" : dis}>${esc(st.text ?? c.text)}</textarea>
+    ${job.play_queued ? "" : `<button class="btn primary tall" type="button" data-draft="send"${dis}>${st.pending === "send" ? "Sending…" : "Send"}</button>`}
     <textarea name="redraft" data-draft-field="note" maxlength="2000" placeholder="Not right? Say what should change" aria-label="Note for the redraft"${dis}>${esc(st.note || "")}</textarea>
     <button class="btn tall" type="button" data-draft="back"${dis}>${st.pending === "back" ? "Sending…" : "Send back"}</button></div>
     ${replaceNote(job)}${others ? `<div class="acts">${others}</div>` : ""}</div>`;

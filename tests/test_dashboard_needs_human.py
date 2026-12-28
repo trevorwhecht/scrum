@@ -70,6 +70,18 @@ class NeedsHuman(unittest.TestCase):
         for box in (queued_approve, plain, plain_draft):
             self.assertNotIn("send-back is already queued", box)
 
+    def test_queued_draft_card_has_no_send(self):
+        base = job("603-d", options=OPTIONS, draftCard={"draft_id": "d1", "person": "Sam", "channel": "text", "text": "Hi"})
+        queued = {**base, "play_queued": QUEUED_AT, "queued_launch": {"action": "resume", "stage": "needs-human"}}
+        waiting, unqueued = run(f"runs = {{}}; out(stopBox({json.dumps(queued)})); out(stopBox({json.dumps(base)}));")
+        self.assertNotIn('data-draft="send"', waiting)
+        self.assertIn('data-draft="back"', waiting)
+        self.assertRegex(waiting, r'<textarea name="draft"[^>]* disabled>')
+        self.assertNotRegex(waiting, r'<textarea name="redraft"[^>]* disabled>')
+        self.assertIn('data-draft="send"', unqueued)
+        self.assertIn('data-draft="back"', unqueued)
+        self.assertNotRegex(unqueued, r'<textarea name="draft"[^>]* disabled>')
+
     def test_legacy_stalled_job_keeps_resume_without_stop_box(self):
         legacy = job("602-l", reason="stalled in plan: x. Fix: click Resume.", worktree="/w", options=OPTIONS)
         queued = {**legacy, "play_queued": QUEUED_AT, "queued_launch": {"action": "resume", "stage": "needs-human"}}
