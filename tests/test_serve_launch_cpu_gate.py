@@ -608,6 +608,23 @@ class LaunchCpuGate(ServeBase):
             self.assertIsNone(s.spawn("repo", self.root, job_id, "resume", "p", manual=False), "non-manual: gated as today")
         self.assertEqual(spawn.call_count, 1)
 
+    def test_print_task_launches_past_spent_budget_solo_run_and_shop_pass(self):
+        self.hot()
+        s = self.serve
+        queued = dict(stage="spec", started_by="hand", play_queued_manual=True, play_queued="2026-01-01T00:00:00+00:00",
+                      queued_launch={"action": "start", "prompt": "p", "stage": "spec"})
+        printing, other = self.print_job(**queued), self.print_job("Lane: task\nsend Sam a text", **queued)
+        with mock.patch.object(s, "RESUME_ROOM", 0), mock.patch.object(s, "RESUME_ONLY", ("/elsewhere", "solo-job")), \
+                mock.patch.object(s, "shop_may_send", return_value=True), \
+                mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+            self.assertEqual(s.launch_queued("repo", self.root, self.stage_of(printing), []), "started")
+            self.assertEqual(s.launch_queued("repo", self.root, self.stage_of(other), []), "skip", "a shop pass holds it")
+        self.assertEqual([c.args[2] for c in spawn.call_args_list], [printing])
+        with mock.patch.object(s, "RESUME_ROOM", 0), mock.patch.object(s, "RESUME_ONLY", ("/elsewhere", "solo-job")), \
+                mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+            self.assertEqual(s.launch_queued("repo", self.root, self.stage_of(other), []), "stop", "budget and solo run hold it")
+        spawn.assert_not_called()
+
     def test_print_task_never_launches_twice(self):
         self.hot()
         s = self.serve
