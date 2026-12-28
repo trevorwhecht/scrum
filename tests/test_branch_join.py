@@ -253,6 +253,50 @@ class BranchJoinTest(unittest.TestCase):
         out = self.join()
         self.assertEqual(out["outcome"], "review")
 
+    def test_octopus_merge_needs_review(self):
+        self.land_on_main("lib.txt", "lib 2\n")
+        git(self.b, "fetch", "-q", "origin")
+        git(self.b, "checkout", "-q", "-b", "side", "HEAD~1")  # off neither tip, so git keeps all three parents
+        commit(self.b, "side.txt", "side\n", "side work")
+        git(self.b, "checkout", "-q", self.branch)
+        git(self.b, "merge", "-q", "--no-edit", "origin/main", "side")
+        self.assertEqual(len(git(self.b, "rev-list", "--parents", "-n", "1", "HEAD").split()), 4)
+        git(self.b, "push", "-q", "origin", self.branch)
+        out = self.join()
+        self.assertEqual(out["outcome"], "review")
+
+    def test_review_keeps_a_higher_limit_and_drops_the_stage_outcome(self):
+        board.cmd_set(self.root, self.id, ["limit=5", "outcome=merging went fine"])
+        commit(self.b, "extra.txt", "extra\n", "shop work")
+        git(self.b, "push", "-q", "origin", self.branch)
+        out = self.join()
+        self.assertEqual(out["outcome"], "review")
+        self.assertEqual(self.stage_limit(), ("check", 5))
+        self.assertNotIn("outcome", self.job())
+
+    def test_failed_merge_never_undoes_another_board_write(self):
+        commit(self.b, "extra.txt", "extra\n", "shop work")
+        git(self.b, "push", "-q", "origin", self.branch)
+        write(self.a, "extra.txt", "untracked here\n")
+        real = board._git
+
+        def spy(wt, *args):
+            if args and args[0] == "merge":  # another writer moves the job while the merge runs
+                with board.locked_board(self.root) as b:
+                    board.find(b, self.id)["stage"] = "build"
+            return real(wt, *args)
+        with mock.patch.object(board, "_git", side_effect=spy):
+            out = self.join()
+        self.assertEqual(out["outcome"], "none")
+        self.assertEqual(self.job()["stage"], "build")
+
+    def test_git_errors_raise(self):
+        with self.assertRaises(ValueError):
+            board._is_ancestor(self.a, "no-such-ref", "HEAD")
+        with self.assertRaises(ValueError):
+            board._merged_tree(self.a, "no-such-ref", "HEAD")
+        self.assertEqual(git(self.a, "worktree", "list").count("\n"), 0)  # the throwaway worktree is gone
+
     # --- criterion 4 ---
     def test_conflict_left_for_builder(self):
         commit(self.b, "app.txt", edit_line(self.b, "app.txt", 1, "app line 1 shop"), "shop change")

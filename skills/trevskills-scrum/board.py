@@ -14017,11 +14017,8 @@ def cmd_join_branch(root, job_id) -> dict:
             default = ref.removeprefix("origin/") if ref.startswith("origin/") else None
         if not default or default.startswith("-"):
             return _join_out("none", "no default branch at origin")
-        try:
-            _git(wt, "fetch", "-q", "origin", f"+refs/heads/{default}:refs/remotes/origin/{default}",
-                 f"+refs/heads/scrum/{job_id}:refs/remotes/{remote}")
-        except (ValueError, OSError, subprocess.SubprocessError) as e:
-            return _join_out("none", f"git fetch failed: {e}")
+        _git(wt, "fetch", "-q", "origin", f"+refs/heads/{default}:refs/remotes/origin/{default}",
+             f"+refs/heads/scrum/{job_id}:refs/remotes/{remote}")  # a failure is none, below
         head, theirs, base = (_git(wt, "rev-parse", "--verify", f"{r}^{{commit}}").decode().strip()
                               for r in ("HEAD", remote, f"origin/{default}"))
         if _is_ancestor(wt, theirs, head):
