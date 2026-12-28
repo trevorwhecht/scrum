@@ -13015,7 +13015,8 @@ def prompt_growth_refusal(job_dir, job) -> str | None:
     return None
 
 
-def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False):
+def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False,
+            expect_parked: bool = False):
     """unpause writes to a paused job. Only the caller grants it: serve.py's Play and spawn bookkeeping, and
     `set --unpause`, which resume and rework use. Only an unpause write with stage= clears `paused`. expect: write only
     while the job is still in that stage (checked under the lock), else raise SystemExit and write nothing.
@@ -13027,7 +13028,10 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     Not cooling down, a job leaving `spec` while the heavy cap is full for it (heavy_park, job 3172) is parked the same
     way with reason STALL + HEAVY_PARK; serve.py auto_resume and parked_resume_tick restart it once a heavy slot frees.
     Else a `cpu_ahead` job leaving `spec` while a CPU limit is over (cpu_park, job 3343) is parked with STALL + CPU_PARK,
-    resumed the same way once CPU and the heavy cap let it. `cpu_ahead` is dropped whenever the stage is not `spec`."""
+    resumed the same way once CPU and the heavy cap let it. `cpu_ahead` is dropped whenever the stage is not `spec`.
+    expect_parked (serve.py shop_pass's mark of a parked job, job 3368): write only while the job is still stalled on
+    HEAVY_PARK at stage `build`, not paused and with no `queued_launch` (checked under the lock), else raise SystemExit
+    and write nothing, as expect= does."""
     if "stage=needs-human" in pairs and not internal:
         raise SystemExit(f'use board.py ask {job_id} "<question>" --a "Label=command" --b "Label=command" --title TITLE: '
                          "set never parks a job at needs-human")
@@ -13081,6 +13085,9 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         was = job["stage"]
         if expect and was != expect:
             raise SystemExit(f"job {job_id} is {was}, not {expect}; left alone")
+        if expect_parked and not (stalled(job) and str(job.get("reason") or "").startswith(STALL + HEAVY_PARK)
+                                  and was == "build" and not job.get("paused") and not job.get("queued_launch")):
+            raise SystemExit(f"job {job_id} is no longer parked for a heavy slot; left alone")
         lane = given.get("lane") or job.get("lane")  # job 1044: a shop fast job merged with no reviewer
         if given.get("stage") == "merging" and was != "merging" and lane in ("fast", "standard") \
                 and not any((d / f).exists() for f in ("decision.md", "human-approval.md")) \

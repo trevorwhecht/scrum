@@ -4643,6 +4643,227 @@ class ShopTickTest(unittest.TestCase):
                     serve.auto_continue_tick({"mm": False})
                 self.assertEqual(spawn.call_count, 1 if started else 0)
 
+    # --- job 3368: the shop takes a job parked for a heavy slot (board.HEAVY_PARK) ---
+    def parked(self, job_id="070-p", **extra):
+        """A job parked at stage build for a heavy slot, with a spec.md naming src/p.py."""
+        return {"id": job_id, "stage": "build", "lane": "standard", "stalled": True,
+                "reason": self.board.STALL + self.board.HEAVY_PARK, "likely": ["src/p.py"], **extra}
+
+    def home_worktree(self, repo, job_id="070-p"):
+        """A real home worktree at repo/.claude/worktrees/scrum-<id> on branch scrum/<id>, its commit on origin; its path."""
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                        check=True, capture_output=True)
+        (repo / "README").write_text("x\n")
+        git("add", "README")
+        git("commit", "-qm", "init")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        wt = repo / ".claude" / "worktrees" / f"scrum-{job_id}"
+        git("worktree", "add", "-q", "-b", f"scrum/{job_id}", str(wt))
+        return wt
+
+    def sent_parked(self, root, job_id="070-p"):
+        """The checks every sent parked job passes: marked stage cloud on shopmac with the stall gone, sent with the
+        cloud-job prompt and its spec.md as the pre-written spec."""
+        job = self.job(root, job_id)
+        self.assertEqual((job["stage"], job.get("shop"), job.get("worker"), job.get("stalled"), job.get("reason")),
+                         ("cloud", "4242", "shopmac", None, None))
+        prompt = self.sh.start.call_args.args[2]
+        self.assertTrue(prompt.startswith(f"/trevskills-scrum cloud-job {job_id} Fix the widget"), prompt)
+        self.assertIn("## Pre-written spec\n\n# Spec\n## Likely files\n- `src/p.py`\n", prompt)
+
+    def test_shop_takes_heavy_parked_job(self):
+        """Job 3368: a parked job (parentless, or the child of a running Run-all) with no worktree goes to the shop
+        with no cmd_ready, cmd_simple_fit or pin_simple; held_work lists it only for shop_held_pool (parked=True)."""
+        s, b = self.serve, self.board
+        for name, jobs in (("parentless", [self.parked()]),
+                           ("child", self.runall(self.parked(stage="build", parallel=True)))):
+            with self.subTest(name):
+                self.sh.reset_mock()
+                root = self.project("mm", jobs)
+                board_jobs = b.read_board(root)["jobs"]
+                self.assertEqual([j["id"] for j in s.held_work("mm", board_jobs)], [])
+                self.assertEqual([j["id"] for j in s.held_work("mm", board_jobs, parked=True)], ["070-p"])
+                with mock.patch.object(b, "cmd_ready", side_effect=AssertionError("no cmd_ready")), \
+                        mock.patch.object(b, "cmd_simple_fit", side_effect=AssertionError("no simple-fit")):
+                    got, out, err = self.tick()
+                self.assertEqual((got, out, err), (True, "shop: mm: 070-p: started on shopmac (pid 4242, account owa)\n", ""))
+                self.sent_parked(root)
+                self.assertNotIn("Lane: simple", (root / "jobs" / "070-p" / "feature.md").read_text())
+
+    def test_shop_leaves_ineligible_parked_job(self):
+        """Job 3368: one subcase per failed condition of criterion 4; each leaves the job at build and starts nothing."""
+        s, b = self.serve, self.board
+        cool = b.STALL + b.COOLDOWN_PARK
+        wt_path = str(self.base / "mm" / ".claude" / "worktrees" / "scrum-070-p")
+        heavy_shop = {"id": "010-c", "stage": "cloud", "shop": "11", "worker": "shopmac", "account": "main", "likely": ["src/z.py"]}
+        rows = (  # name, jobs, worktree edit (None, "dirty", "ahead"), patches, gate expected in queue-gates.txt
+            ("stalled on another reason", [self.parked(reason=cool)], None, {}, None),
+            ("not stalled", [self.parked(stalled=None)], None, {}, None),
+            ("stage check", [self.parked(stage="check")], None, {}, None),
+            ("paused", [self.parked(paused=True)], None, {}, None),
+            ("queued launch", [self.parked(queued_launch={"action": "resume", "prompt": "/p", "stage": "build"})], None, {}, None),
+            ("live run", [self.parked()], None, {"running": True}, None),
+            ("live session", [self.parked()], None, {"alive": True}, None),
+            ("parent paused", self.runall(self.parked()), None, {"parent": {"paused": True}}, None),
+            ("parent not running", self.runall(self.parked()), None, {"parent": {"stage": "needs-human"}}, None),
+            ("dirty worktree", [self.parked(worktree=wt_path)], "dirty", {}, None),
+            ("unpushed commit", [self.parked(worktree=wt_path)], "ahead", {}, None),
+            ("git error: no such worktree", [self.parked(worktree=str(self.base / "gone"))], None, {}, None),
+            ("shop_excluded", [self.parked(feature="Apply digests/003/proposals.json\n")], None, {}, None),
+            ("Runs on main", [self.parked(runs_on="main")], None, {}, None),
+            ("setup pending", [self.parked(setup="pending")], None, {}, None),
+            ("busy files, parentless", [self.parked(), {"id": "080-c", "stage": "cloud", "likely": ["src/p.py"]}], None, {},
+             "shop_busy_files:080-c"),
+            ("busy files, child", self.runall(self.parked()) + [{"id": "080-c", "stage": "cloud", "likely": ["src/p.py"]}],
+             None, {}, "shop_busy_files:080-c"),
+            ("worker at its heavy limit", [heavy_shop, self.parked()], None, {"limit": 3}, "shop_heavy:shopmac"))
+        for name, jobs, wt_edit, patches, gate in rows:
+            with self.subTest(name):
+                self.sh.reset_mock()
+                (self.base / "shop-limit.json").unlink(missing_ok=True)
+                if patches.get("limit"):
+                    self.limit(limit=patches["limit"], why="raised: 10 min with room")
+                jobs = [dict(j, **patches["parent"]) if j["id"] == PAR and "parent" in patches else j for j in jobs]
+                root = self.project("mm", jobs)
+                if wt_edit:
+                    wt = self.home_worktree(self.base / "mm")
+                    if wt_edit == "dirty":
+                        (wt / "README").write_text("changed\n")
+                    else:
+                        subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                                        "--allow-empty", "-m", "local"], check=True)
+                before = self.job(root, "070-p")
+                with mock.patch.object(s, "running", side_effect=lambda p, j: patches.get("running", False) and j == "070-p"), \
+                        mock.patch.object(b, "session_alive_fn",
+                                          return_value=lambda job: patches.get("alive", False) and job["id"] == "070-p"):
+                    got, out, _ = self.tick()
+                self.assertEqual((got, out), (False, ""))
+                self.assertNotIn("start", self.calls())
+                after = self.job(root, "070-p")
+                self.assertEqual({k: v for k, v in after.items() if k != "runs_on"}, {k: v for k, v in before.items() if k != "runs_on"})
+                if gate:
+                    self.assertIn(gate, (root / "jobs" / "070-p" / "queue-gates.txt").read_text().split())
+
+    def resume_passes(self, root):
+        """Run parked_resume_tick, then auto_resume, over mm with every resume gate open; the ids resume_job got from each."""
+        s, b = self.serve, self.board
+        s.AUTO_RESUME.clear()
+        self.addCleanup(s.AUTO_RESUME.clear)
+        got = []
+        for name in ("parked_resume_tick", "auto_resume"):
+            with mock.patch.object(s, "resume_job", return_value="runs/x.log") as resume, \
+                    mock.patch.object(b, "heavy_counted", return_value=([], 0)), mock.patch.object(b, "resume_gate", return_value=None), \
+                    mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "take_room", return_value=True), \
+                    mock.patch.object(s, "queued_holds_claims", return_value=False):
+                if name == "parked_resume_tick":
+                    s.parked_resume_tick()
+                else:
+                    s.auto_resume("mm", root, b.read_board(root)["jobs"])
+            got.append([c.args[2]["id"] for c in resume.call_args_list])
+        return got
+
+    def test_heavy_parked_not_resumed_while_sending(self):
+        """Job 3368: while mm's shop pass runs (SHOP_SENDING) or after it sent the job this tick (SHOP_SENT),
+        shop_may_send is True for a parked job and neither parked_resume_tick nor auto_resume resumes it or spends a try;
+        with neither, both resume it (the control)."""
+        s = self.serve
+        root = self.project("mm", [self.parked()])
+        job = self.job(root, "070-p")
+        self.assertEqual(s.shop_may_send("mm", job), False)
+        self.assertEqual(self.resume_passes(root), [["070-p"], ["070-p"]], "control: no pass sends it, so both resume it")
+        for name, sending, sent in (("sending", "mm", set()), ("sent this tick", None, {("mm", "070-p")})):
+            with self.subTest(name):
+                s.SHOP_SENDING.update(project=sending, job=None)
+                s.SHOP_SENT.clear()
+                s.SHOP_SENT.update(sent)
+                self.assertIs(s.shop_may_send("mm", job), True)
+                self.assertEqual(self.resume_passes(root), [[], []])
+                self.assertNotIn("mm/070-p", s.AUTO_RESUME, "no try spent")
+        s.SHOP_SENDING.update(project="other", job=None)
+        s.SHOP_SENT.clear()
+        self.assertIs(s.shop_may_send("mm", job), False, "another project's pass sends nothing of mm's")
+
+    def test_heavy_parked_resumed_mid_send_kills_shop_session(self):
+        """Job 3368: the stage-cloud mark of a parked job is refused, and the shop session killed, when the job left its
+        park while the pass ran its ssh steps (resumed here, paused, or given a queued launch); the board keeps that change."""
+        changes = (("resumed here", {"stalled": None, "reason": None}), ("paused", {"paused": True}),
+                   ("queued launch", {"queued_launch": {"action": "resume", "prompt": "/p", "stage": "build"}}),
+                   ("moved on", {"stage": "check"}))
+        for name, change in changes:
+            with self.subTest(name):
+                self.sh.reset_mock()
+                root = self.project("mm", [self.parked()])
+
+                def start(*a, change=change, root=root, **k):
+                    with self.board.locked_board(root) as b:
+                        live = self.board.find(b, "070-p")
+                        live.update(change)
+                        for key in [key for key, v in change.items() if v is None]:
+                            live.pop(key)
+                    return 4242
+                self.sh.start.side_effect = start
+                got, out, err = self.tick()
+                self.assertEqual((got, out), (False, ""))
+                self.assertIn("070-p: not marked", err)
+                self.assertEqual(self.sh.run.call_args.args[0], "kill 4242")
+                job = self.job(root, "070-p")
+                self.assertEqual({k: job.get(k) for k in change}, change)
+                self.assertNotIn("shop", job)
+
+    def test_heavy_parked_failed_send_stays_parked(self):
+        """Job 3368: a failed dispatch step leaves a parked job as it was (no board write), and a later pass sends it."""
+        root = self.project("mm", [self.parked()])
+        before = self.job(root, "070-p")
+        self.sh.clone.return_value = (False, "fatal: boom")
+        got, _, err = self.tick()
+        self.assertEqual(got, False)
+        self.assertIn("mm: 070-p: clone failed on shopmac: fatal: boom", err)
+        self.assertEqual({k: v for k, v in self.job(root, "070-p").items() if k != "runs_on"}, before)  # tag_runs_on stores its tag
+        self.serve.SHOP_RETRY_AT.clear()
+        self.serve.SHOP_JOB_HOLD.clear()
+        self.sh.clone.return_value = (True, "")
+        got, out, _ = self.tick()
+        self.assertEqual((got, out), (True, "shop: mm: 070-p: started on shopmac (pid 4242, account owa)\n"))
+        self.sent_parked(root)
+
+    def test_heavy_parked_home_worktree_removed(self):
+        """Job 3368: after the mark, the parked job's clean home worktree (an untracked .env.local only) is removed with
+        `git worktree remove --force`, branch scrum/<id> is deleted and worktree, branch and builder are cleared, so a
+        later home run can `git worktree add` it again."""
+        repo = self.base / "mm"
+        wt = repo / ".claude" / "worktrees" / "scrum-070-p"
+        root = self.project("mm", [self.parked(worktree=str(wt), branch="scrum/070-p", builder="scrum-builder")])
+        self.home_worktree(repo)
+        (wt / ".env.local").write_text("X=1\n")
+        got, out, err = self.tick()
+        self.assertEqual((got, out, err), (True, "shop: mm: 070-p: started on shopmac (pid 4242, account owa)\n", ""))
+        self.sent_parked(root)
+        job = self.job(root, "070-p")
+        self.assertEqual([k for k in ("worktree", "branch", "builder") if k in job], [])
+        self.assertFalse(wt.exists())
+        branches = subprocess.run(["git", "-C", str(repo), "branch", "--list", "scrum/070-p"], capture_output=True, text=True)
+        self.assertEqual(branches.stdout, "")
+        again = subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "scrum/070-p", str(wt)],
+                               capture_output=True, text=True)
+        self.assertEqual(again.returncode, 0, again.stderr)
+
+    def test_heavy_parked_worktree_removal_failure_keeps_dispatch(self):
+        """Job 3368: a home worktree `git worktree remove --force` refuses (locked) prints one line; the job stays sent
+        (stage cloud) and keeps its worktree fields."""
+        repo = self.base / "mm"
+        wt = repo / ".claude" / "worktrees" / "scrum-070-p"
+        root = self.project("mm", [self.parked(worktree=str(wt), branch="scrum/070-p")])
+        self.home_worktree(repo)
+        subprocess.run(["git", "-C", str(repo), "worktree", "lock", str(wt)], check=True)
+        got, out, err = self.tick()
+        self.assertEqual((got, out), (True, "shop: mm: 070-p: started on shopmac (pid 4242, account owa)\n"))
+        self.assertEqual(len(err.splitlines()), 1, err)
+        self.assertTrue(err.startswith("shop: mm: 070-p: home worktree not removed: "), err)
+        self.sent_parked(root)
+        job = self.job(root, "070-p")
+        self.assertEqual((job.get("worktree"), job.get("branch")), (str(wt), "scrum/070-p"))
+        self.assertTrue(wt.is_dir())
+
 
 class ShopTunnelStampTest(unittest.TestCase):
     """Job 3264: shop_tunnel_stamp keeps a confirmed live tunnel's marker fresh between watchdog ticks."""
