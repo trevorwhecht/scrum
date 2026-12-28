@@ -19,6 +19,7 @@ THREADS_API = GMAIL_API.replace("/messages", "/threads/")
 NOTHING_AFTER = 600  # seconds after its job was made before he is told that nothing has gone out
 CHAT_OPEN = 600  # a connector call this recent means a voice chat is open
 CHAT_WAIT = 300  # seconds an open chat has to carry a notice before it is texted
+REMIND_AFTER = 3600  # seconds after he was told nothing went out before the one reminder
 TEXT_STALE = 300  # a "texting" mark older than this was left by a process that died
 
 
@@ -231,6 +232,7 @@ def note_sends(state: dict, root: Path, now: float) -> None:
 
 
 def note_unanswered(state: dict, threads: dict, now: float) -> None:
+    told_at = {n["msg"]: n["delivered_at"] for n in state["notices"] if n["kind"] == "nothing" and "delivered_at" in n}
     for msg_id, entry in state["messages"].items():
         if sent_after(threads.get(entry["thread"], []), entry["at"]):
             entry["answered"] = True
@@ -240,6 +242,10 @@ def note_unanswered(state: dict, threads: dict, now: float) -> None:
             entry["warned"] = True
             add_notice(state, msg_id, "nothing", f"A SanMar integration reply landed {quoted(entry)} and nothing has "
                                                  f"gone out.", now)
+        elif not entry.get("reminded") and msg_id in told_at and now >= told_at[msg_id] + REMIND_AFTER:
+            entry["reminded"] = True
+            add_notice(state, msg_id, "reminder", f"Reminder: SanMar's integration reply {quoted(entry)} is still "
+                                                  f"unanswered.", now)
 
 
 def alert_handle() -> str:
@@ -317,6 +323,8 @@ def deliver(now: float, send_text, kinds=("sent", "nothing", "reminder")) -> Non
             for n in state["notices"]:
                 if (n["msg"], n["kind"]) == (notice["msg"], notice["kind"]):
                     n.update(done=done, delivered="text" if done == len(parts(n["text"])) else None)
+                    if n["delivered"]:
+                        n["delivered_at"] = now
 
 
 def notice(now=None) -> str:
@@ -330,7 +338,7 @@ def notice(now=None) -> str:
             note_sends(state, repo / "scrum", now)
         due = [n for n in state["notices"] if waiting(n, now) and not n.get("done") and not stale(state, n)]
         for n in due:
-            n["delivered"] = "chat"
+            n.update(delivered="chat", delivered_at=now)
     return "\n".join(f"SanMar notice for Trevor, say it first.\n{n['text']}" for n in due)
 
 
@@ -345,7 +353,7 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
     with locked_state() as state:
         note_sends(state, root, now)
         open_threads = [e["thread"] for e in state["messages"].values()
-                        if not (e.get("answered") or e.get("replaced"))]
+                        if not (e.get("answered") or e.get("replaced") or e.get("reminded"))]
     try:
         token = gmail_token(repo, fetch)
         if token is None:

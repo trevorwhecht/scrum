@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -406,6 +407,57 @@ class Watch(unittest.TestCase):
         self.assertEqual(ran[0][0], "osascript")
         self.assertEqual(ran[0][-3:], ["--", 'say "hi"\nnow', "+15550001111"])
         self.assertIn(sanmar_watch.mcp_bridge.SEND_SCRIPT[0], ran[0])
+
+
+    REMINDER = ("\U0001F916 Reminder: SanMar's integration reply (\"Re: API access\") is still unanswered.",
+                "+15550001111")
+
+    def test_one_reminder_after_an_hour(self):
+        self.handle()
+        self.started_job()
+        self.tick(now=NOW + 600, send_ok=False)
+        self.tick(now=NOW + 700)  # he is told here, so the hour starts here
+        self.tick(now=NOW + 4299)
+        self.assertEqual(len(self.texts), 2)
+        self.tick(now=NOW + 4300)
+        self.tick(now=NOW + 9000)
+        self.tick(now=NOW + 90000)
+        self.assertEqual(len(self.texts), 3)
+        self.assertEqual(self.texts[2], self.REMINDER)
+
+    def test_answered_stops_reminder(self):
+        self.handle()
+        self.started_job()
+        self.tick(now=NOW + 600)
+        self.threads["a1"].append(mine("a12", at=NOW + 900))
+        self.tick(now=NOW + 4200)
+        self.assertEqual(len(self.texts), 1)
+
+    def test_answer_drops_a_reminder_still_queued(self):
+        self.handle()
+        self.started_job()
+        self.tick(now=NOW + 600)
+        self.chat_call(NOW + 4200)
+        self.tick(now=NOW + 4200)  # queued for the open chat
+        self.threads["a1"].append(mine("a12", at=NOW + 4210))
+        self.tick(now=NOW + 4260)
+        self.assertEqual(sanmar_watch.notice(now=NOW + 4270), "")
+        self.tick(now=NOW + 4600)
+        self.assertEqual(len(self.texts), 1)
+
+    def test_state_lock(self):
+        def other():
+            with sanmar_watch.locked_state() as state:
+                state["messages"]["b"] = {"job": "2"}
+
+        thread = threading.Thread(target=other)
+        with sanmar_watch.locked_state() as state:
+            thread.start()
+            thread.join(1)
+            self.assertTrue(thread.is_alive(), "the second writer did not wait")
+            state["messages"]["a"] = {"job": "1"}
+        thread.join(60)
+        self.assertEqual(self.state(), {"a": {"job": "1"}, "b": {"job": "2"}})
 
 
 if __name__ == "__main__":
