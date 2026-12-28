@@ -7292,47 +7292,74 @@ def guard_cases(wt, tests: list, name, added: dict) -> list:
     """The unittest ids (`tests.test_x.Class.test_y`) of the test cases in the .py files `tests` (relative to wt) that
     name the function `name` as a whole word in their own source (decorators included) or hold a line of `added`
     (test file -> added line numbers); with `name` None only the added ones. A test method a
-    class inherits from a base class defined in the same module runs under each class that inherits it, and a
-    class with no base outside its module chain (a mixin) is never run itself."""
+    class inherits from a base class defined in the same module, or imported from another .py file of the repo
+    (`from base import Base`, `from tests.base import Base`, found beside the test file or under wt), runs under
+    each class that inherits it, and a class with no base outside its module chain (a mixin) is never run itself."""
     import ast
-    out = []
-    for f in tests:
+    wt = Path(wt)
+    cache = {}
+
+    def load(rel):
+        """rel (a .py path relative to wt) -> {class name: (ClassDef, lines, rel, scope)}, None when unreadable."""
+        if rel in cache:
+            return cache[rel]
+        cache[rel] = None  # an import cycle stops here
         try:
-            src = (Path(wt) / f).read_text(encoding="utf-8")
+            src = (wt / rel).read_text(encoding="utf-8")
             tree = ast.parse(src)
         except (OSError, SyntaxError, UnicodeDecodeError):
-            continue
+            return None
         lines = src.splitlines()
-        mod = ".".join(Path(f).with_suffix("").parts)
-        classes = {c.name: c for c in tree.body if isinstance(c, ast.ClassDef)}
-        fadded = set(added.get(f, ()))
+        scope = {}
+        cache[rel] = scope
+        for c in tree.body:
+            if isinstance(c, ast.ClassDef):
+                scope[c.name] = (c, lines, rel, scope)
+        for imp in tree.body:
+            if isinstance(imp, ast.ImportFrom) and imp.module and not imp.level:
+                path = Path(*imp.module.split(".")).with_suffix(".py")
+                found = next((r for r in (Path(rel).parent / path, path) if (wt / r).is_file()), None)
+                other = load(str(found)) if found else None
+                for al in imp.names:
+                    if other and al.name in other and (al.asname or al.name) not in scope:
+                        scope[al.asname or al.name] = other[al.name]
+        return scope
 
-        def methods(c, seen=()):
+    out = []
+    for f in tests:
+        scope = load(f)
+        if not scope:
+            continue
+        mod = ".".join(Path(f).with_suffix("").parts)
+
+        def methods(e, seen=()):
+            c, lines, rel, sc = e
             found = {}
             for b in c.bases:
-                if isinstance(b, ast.Name) and b.id in classes and b.id not in seen:
-                    found.update(methods(classes[b.id], (*seen, c.name)))
-            found.update({m.name: m for m in c.body
+                if isinstance(b, ast.Name) and b.id in sc and b.id not in seen:
+                    found.update(methods(sc[b.id], (*seen, c.name)))
+            found.update({m.name: (m, lines, rel) for m in c.body
                           if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test")})
             return found
 
-        def runnable(c, seen=()):
+        def runnable(e, seen=()):
+            c, _, _, sc = e
             for b in c.bases:
-                if isinstance(b, ast.Name) and b.id in classes:
-                    if b.id not in seen and runnable(classes[b.id], (*seen, c.name)):
+                if isinstance(b, ast.Name) and b.id in sc:
+                    if b.id not in seen and runnable(sc[b.id], (*seen, c.name)):
                         return True
                 elif not (isinstance(b, ast.Name) and b.id == "object"):
                     return True
             return False
 
-        for c in classes.values():
-            if not runnable(c):
+        for cname, e in scope.items():
+            if e[2] != f or not runnable(e):
                 continue
-            for mname, m in methods(c).items():
+            for mname, (m, lines, rel) in methods(e).items():
                 start = min([d.lineno for d in m.decorator_list] + [m.lineno])
                 seg = "\n".join(lines[start - 1:m.end_lineno])
-                if (name and re.search(rf"\b{re.escape(name)}\b", seg)) or not fadded.isdisjoint(range(start, m.end_lineno + 1)):
-                    out.append(f"{mod}.{c.name}.{mname}")
+                if (name and re.search(rf"\b{re.escape(name)}\b", seg)) or not set(added.get(rel, ())).isdisjoint(range(start, m.end_lineno + 1)):
+                    out.append(f"{mod}.{cname}.{mname}")
     return sorted(set(out))
 
 
