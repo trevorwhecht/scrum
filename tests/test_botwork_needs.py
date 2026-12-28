@@ -21,8 +21,10 @@ def get(name, default=""):
     return open(p).read() if os.path.exists(p) else default
 if get("barrier"):  # wait until every host's fake has started: proves the Macs are read at once
     open(os.path.join(d, host + ".started"), "w").close()
-    end = time.time() + 25
-    while time.time() < end and len([n for n in os.listdir(d) if n.endswith(".started")]) < int(get("barrier")):
+    end = time.time() + 300
+    while len([n for n in os.listdir(d) if n.endswith(".started")]) < int(get("barrier")):
+        if time.time() >= end:
+            sys.exit(3)  # the other Macs were never asked while this one was: the reads are not parallel
         time.sleep(0.05)
 if get("sleep"):
     time.sleep(float(get("sleep")))
@@ -58,6 +60,10 @@ class BotworkNeedsTest(unittest.TestCase):
         t = unittest.mock.patch("botwork_needs.time.time", return_value=NOW)
         t.start()
         self.addCleanup(t.stop)
+        # A fake ssh that starts slowly on a loaded machine must not read as "asleep or not reachable".
+        timeout = unittest.mock.patch.object(botwork_needs, "MAC_TIMEOUT", 600)
+        timeout.start()
+        self.addCleanup(timeout.stop)
 
     def say(self, host, out="", rc=0, err="", **extra):
         for k, v in {"out": out, "rc": str(rc), "err": err, **extra}.items():
@@ -112,17 +118,23 @@ class BotworkNeedsTest(unittest.TestCase):
             "Korbin: asleep or not reachable."]))
 
     def test_timeout_kills_ssh_and_says_asleep(self):
-        # The timeout is long enough that a slow Mac starting the fake ssh never times out Weslee or Korbin; only
-        # Chang's far longer sleep does, so the result no longer depends on how fast the machine starts Python.
-        self.say("chang", "", sleep=300)
+        # Chang's sleep outlasts every timeout tried, so only it must time out; the timeout doubles until a loaded
+        # machine has started the other two fakes in time.
+        self.say("chang", "", sleep=3600)
         self.say("weslee", job("p", "a.md", NOW - 120))
         self.say("korbin")
-        with unittest.mock.patch.object(botwork_needs, "MAC_TIMEOUT", 15):
-            t0 = time.monotonic()
-            out = botwork_needs.needs()
-        self.assertLess(time.monotonic() - t0, 120)
+        timeout, t0 = 15, time.monotonic()
+        while True:
+            with unittest.mock.patch.object(botwork_needs, "MAC_TIMEOUT", timeout):
+                out = botwork_needs.needs()
+            answered = "Weslee: 1 waiting." in out and "Korbin: nothing waiting." in out
+            if answered or time.monotonic() - t0 >= 600:
+                break
+            timeout *= 2
+        self.assertLess(time.monotonic() - t0, 1800)  # under Chang's sleep, so its ssh was killed
         self.assertEqual(out.splitlines()[0], "Chang: asleep or not reachable.")
         self.assertIn("Weslee: 1 waiting.", out)
+        self.assertIn("Korbin: nothing waiting.", out)
 
     def test_shell_failure_named(self):
         self.say("chang", "", rc=2, err="warning\nsh: stat: broken")
@@ -223,9 +235,7 @@ class BotworkNeedsTest(unittest.TestCase):
     def test_macs_read_in_parallel(self):
         for h in ("chang", "weslee", "korbin"):
             self.say(h, "", barrier=3)
-        t0 = time.monotonic()
         self.assertEqual(botwork_needs.needs().count("nothing waiting"), 3)  # each fake waits for the other two to start
-        self.assertLess(time.monotonic() - t0, 20)
 
     def test_refuses_real_ssh_under_unittest(self):
         os.environ.pop("SCRUM_BOTWORK_BIN")

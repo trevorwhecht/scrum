@@ -52,6 +52,9 @@ MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 WIDTHS = ((430, True), (1920, False))
 HEIGHT = {430: 739, 1920: 960}  # CSS px viewport height per width
 SCALE = {430: 2, 1920: 1}  # deviceScaleFactor per width; a CSS px rect times this is the screenshot's pixels
+START_WAIT = 20  # seconds for a launched Chrome to list its DevTools page
+CONNECT_WAIT = 10  # seconds to connect the CDP websocket
+CALL_WAIT = 30  # seconds for a CDP call that passes no timeout
 LOAD_CAP = 60  # seconds per page load
 BUDGET = 240  # seconds for the whole run, counted after main()'s hold (HOLD_CAP): both fit the 600 s Bash timeout
 #              of lanes/review.md's and lanes/uisweep.md's render steps
@@ -65,6 +68,7 @@ CACHE_PATTERNS = [{"urlPattern": CLOUDINARY + "*", "requestStage": "Request"}]
 # UB-47 busy check (job 2375): a click's fetch/XHR requests are held HOLD s; by BUSY_WITHIN s after the click the
 # clicked button must show a spinner, be disabled or be aria-busy. PROBE_MAX dialog/form buttons are probed per page.
 HOLD, BUSY_WITHIN, PROBE_MAX = 0.8, 0.15, 8
+INITIATOR_WAIT = 2.0  # s after a click that _checked_click reads on for a held request's requestWillBeSent
 HOLD_KINDS = ("Fetch", "XHR", "Document")  # Document only while probing (_hold(nav=True)): a probe never navigates
 COOKIE_KEYS = ("name", "value", "url", "domain", "path", "secure", "httpOnly", "sameSite", "expires")
 
@@ -126,7 +130,7 @@ def decode_frame(buf: bytes):
 class WebSocket:
     def __init__(self, url: str):
         u = urlparse(url)
-        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=10)
+        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=CONNECT_WAIT)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall((f"GET {u.path or '/'} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\n"
                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
@@ -242,7 +246,8 @@ class CDP:
             self.reply("Fetch.continueRequest", {"requestId": p["requestId"]})
         return True
 
-    def call(self, method: str, params: dict | None = None, timeout: float = 30):
+    def call(self, method: str, params: dict | None = None, timeout: float | None = None):
+        timeout = CALL_WAIT if timeout is None else timeout
         self.n += 1
         self.ws.send(json.dumps({"id": self.n, "method": method, "params": params or {}}))
         deadline = time.monotonic() + timeout
@@ -275,7 +280,7 @@ def _free_port() -> int:
 
 
 def _start_chrome(chrome: str, tmp: str):
-    """(process, page websocket URL); raises OSError when Chrome does not come up within 20 s."""
+    """(process, page websocket URL); raises OSError when Chrome does not come up within START_WAIT s."""
     port = _free_port()
     # Without MacAppCodeSignClone off, every Chrome.app launch leaves a com.google.Chrome.code_sign_clone folder.
     proc = subprocess.Popen([chrome, "--headless=new", f"--remote-debugging-port={port}",
@@ -284,7 +289,7 @@ def _start_chrome(chrome: str, tmp: str):
                              "--disable-gpu", "--hide-scrollbars", "--disable-extensions", "--mute-audio",
                              "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True)
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + START_WAIT
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             return proc, None
@@ -656,6 +661,13 @@ def _timer_started(ev: dict) -> bool:
     return False
 
 
+def _navigates(events: list, held: list) -> bool:
+    """True when the click's events show a navigation, or a held request is a document or RSC fetch."""
+    return any(e.get("method") in NAV_EVENTS for e in events) or any(
+        p.get("resourceType") == "Document" or "_rsc=" in p.get("request", {}).get("url", "")
+        or "rsc" in {k.lower() for k in p.get("request", {}).get("headers", {})} for p in held)
+
+
 def _checked_click(cdp: CDP, selector: str, path: str, width: int, log, probe: bool = False):
     """Click selector with its requests held (_hold already on); (clicked, UB-47 FAIL string or None). A click that
     starts no request or navigates is not checked; a checked one writes a `<path> <width> hold:` line to log. The
@@ -668,13 +680,28 @@ def _checked_click(cdp: CDP, selector: str, path: str, width: int, log, probe: b
     while (left := t0 + BUSY_WITHIN - time.monotonic()) > 0:
         if (ev := cdp.event(left)) is not None:
             events.append(ev)
+    # The busy reading is taken here, BUSY_WITHIN s after the click, before the read-on below can run it up to INITIATOR_WAIT
+    # s late: a spinner that shows only after 150 ms must still fail. Not read mid-navigation (it would hang), nor with
+    # nothing held; a request paused during the read-on is read after it.
+    unread = object()
+    busy = unread
+    if (mine := cdp.held[before:]) and not _navigates(events, mine):
+        busy = _eval(cdp, BUSY_CHECK_JS)
+    seen = {e["params"].get("requestId") for e in events if e.get("method") == "Network.requestWillBeSent"}
+    # A request paused in the window can have its requestWillBeSent still unread (Chrome may send it after the pause, and a
+    # loaded machine delays it): read on, up to INITIATOR_WAIT s, so a poll is never taken for the click's own request.
+    while (left := t0 + INITIATOR_WAIT - time.monotonic()) > 0 and any(
+            p.get("networkId") and p["networkId"] not in seen for p in cdp.held[before:]):
+        if (ev := cdp.event(min(left, 0.05))) is not None:
+            events.append(ev)
+            if ev.get("method") == "Network.requestWillBeSent":
+                seen.add(ev["params"].get("requestId"))
     timers = {e["params"].get("requestId") for e in events
               if e.get("method") == "Network.requestWillBeSent" and _timer_started(e)}
     held = [p for p in cdp.held[before:] if p.get("networkId") not in timers]  # only the click's own requests
-    nav = any(e.get("method") in NAV_EVENTS for e in events) or any(
-        p.get("resourceType") == "Document" or "_rsc=" in p.get("request", {}).get("url", "")
-        or "rsc" in {k.lower() for k in p.get("request", {}).get("headers", {})} for p in held)
-    busy = None if nav or not held else _eval(cdp, BUSY_CHECK_JS)  # never evaluated mid-navigation: it would hang
+    nav = _navigates(events, held)
+    if busy is unread:
+        busy = None if nav or not held else _eval(cdp, BUSY_CHECK_JS)  # never evaluated mid-navigation: it would hang
     nav = nav or busy is None
     fail = None
     if held:
@@ -746,7 +773,7 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
             manifest["error"] = f"Chrome failed to start: {e.strerror or e}"
             return manifest
         if not ws_url:
-            manifest["error"] = "Chrome failed to start: no DevTools page within 20 s"
+            manifest["error"] = f"Chrome failed to start: no DevTools page within {START_WAIT} s"
             return manifest
         try:
             ws = WebSocket(ws_url)
