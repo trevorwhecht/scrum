@@ -333,6 +333,7 @@ function pageInk(ink) {
     pantoneCode: ink.pantoneCode ?? null,
     inkType: ink.inkType,
     brand: ink.brand ?? null,
+    group: ink.group ?? null,
     librarySeries: ink.librarySeries ?? null,
     libraryCode: ink.libraryCode ?? null,
     ingredients: (ink.ingredients ?? []).map((i) => ({ name: i.name, percent: i.percent, sortOrder: i.sortOrder })),
@@ -344,13 +345,14 @@ function pageInk(ink) {
 async function labelInPage({ ink, sizeGrams, orderName, settings }) {
   const app = window.__inkLabel;
   const byKey = Object.fromEntries(settings.map((r) => [r.setting, r.value]));
+  const components = [...ink.ingredients].sort((a, b) => a.sortOrder - b.sortOrder).map((i) => ({ name: i.name, percentage: i.percent }));
   const input = {
     seriesLabel: app.helpers.inkLabelHeader(ink),
     pantoneCode: app.helpers.stockCardLabel(ink),
-    components: [...ink.ingredients].sort((a, b) => a.sortOrder - b.sortOrder).map((i) => ({ name: i.name, percentage: i.percent })),
+    components,
     batchGrams: sizeGrams,
     orderName,
-    additives: app.additives.resolveInkAdditives(byKey)[ink.inkType] ?? [],
+    additives: app.additives.mixAdditives(app.additives.resolveInkAdditives(byKey)[ink.inkType] ?? [], app.additives.inkMixLine(ink), components),
   };
   const bytes = new Uint8Array(await (await app.label.inkLabelPdfBlob(input)).arrayBuffer());
   let binary = "";

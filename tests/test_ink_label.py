@@ -161,10 +161,13 @@ def make_pdf(media="0 0 288. 432.", frame="ring", cm="288. 0 0 252. 0. 180. cm",
     return bytes(out)
 
 
-def ink_row(id, name, pantone=None, active=True, ingredients=2, series=None, code=None, ink_type="waterbased"):
-    rows = [{"name": "Royal Blue", "percent": 80, "sortOrder": 0}, {"name": "Clear Base", "percent": 20, "sortOrder": 1}]
-    return {"id": id, "name": name, "pantoneCode": pantone, "inkType": ink_type, "isActive": active, "brand": "Matsui",
-            "librarySeries": series, "libraryCode": code, "ingredients": rows[:ingredients]}
+def ink_row(id, name, pantone=None, active=True, ingredients=2, series=None, code=None, ink_type="waterbased",
+            group=None, brand="Matsui", recipe=None):
+    """recipe is [(name, percent), ...] in place of the first `ingredients` default rows."""
+    rows = [{"name": n, "percent": p, "sortOrder": i} for i, (n, p) in
+            enumerate(recipe or [("Royal Blue", 80), ("Clear Base", 20)][:ingredients])]
+    return {"id": id, "name": name, "pantoneCode": pantone, "inkType": ink_type, "isActive": active, "brand": brand,
+            "group": group, "librarySeries": series, "libraryCode": code, "ingredients": rows}
 
 
 def tub_row(id, ink_id, grams=800, note="Fixture Order"):
@@ -761,6 +764,27 @@ FIXTURE_ROWS = {"inks": [ink_row(7, "Test Blue", "2935 C")], "tubs": [tub_row(70
 LABEL_FILES = ("ink-label-template.svg", "fonts/WishfulWaves.ttf", "fonts/SuperFunky.ttf")
 
 
+def pdf_strings(data):
+    """Each string the label draws, in order. jsPDF writes the app's two fonts as glyph ids, read back here through
+    each font's ToUnicode map; the built-in Helvetica is written as literal text."""
+    objs = {int(n): body for n, body in re.findall(rb"\n(\d+) 0 obj\n(.*?)endobj", data, re.S)}
+    glyphs = {}
+    for name, ref in re.findall(rb"/(F\d+) (\d+) 0 R", data):
+        cmap = re.search(rb"/ToUnicode (\d+) 0 R", objs[int(ref)])
+        if cmap:
+            pairs = re.findall(rb"<([0-9a-f]{4})><([0-9a-f]{4})>", objs[int(cmap[1])].split(b"beginbfchar", 1)[1])
+            glyphs[name] = {g.decode(): chr(int(u, 16)) for g, u in pairs}
+    out, font = [], None
+    for name, hexed, literal in re.findall(rb"/(F\d+) [\d.]+ Tf|<([0-9a-f]+)> Tj|\(((?:\\.|[^\\()])*)\) Tj", data):
+        if name:
+            font = name
+        elif hexed:
+            out.append("".join(glyphs[font][hexed[i:i + 4].decode()] for i in range(0, len(hexed), 4)))
+        else:
+            out.append(literal.decode("latin-1"))
+    return out
+
+
 def real_render_missing():
     """Why the real render cannot run here, or None: node, the OWA packages it loads, and Chromium."""
     if not NODE:
@@ -817,6 +841,33 @@ class RealRenderTest(unittest.TestCase):
         self.assertIn(b"/BaseFont /SuperFunky", body)
         if Path(ink_label.SIPS).exists():
             ink_label.check_pdf(pdf)  # the app's real label passes the check every print goes through
+
+    def label_text(self, **ink):
+        """The strings on an 800 g label for one waterbased ink."""
+        pdf = self.dir / "label.pdf"
+        rows = {"inks": [ink_row(7, "Test Blue", "2935 C", **ink)], "tubs": [tub_row(70, 7)], "settings": []}
+        r = self.render(REAL_OWA, "--tub", "70", "--out", str(pdf), rows=rows)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return pdf_strings(pdf.read_bytes())
+
+    def test_magna_ink_label_has_no_rv_additive(self):
+        for recipe in (None, [("Royal Blue", 80), ("Matte 301M", 20)]):
+            with self.subTest(recipe=recipe):
+                words = self.label_text(brand="Magna", recipe=recipe)
+                self.assertNotIn("RV Additive", words)
+                self.assertIn("Quick Additive", words)
+                self.assertIn("80 g", words)  # Quick Additive, 10% of 800 g
+
+    def test_matte_lsa_ink_label_keeps_rv_additive(self):
+        matte = [("Royal Blue", 80), ("Matte 301M", 20)]
+        words = self.label_text(group="lsa", recipe=matte)
+        self.assertIn("RV Additive", words)
+        self.assertIn("24 g", words)  # 3% of 800 g
+        for recipe in (None, [("Royal Blue", 100), ("Matte 301M", 0)]):
+            with self.subTest(recipe=recipe):
+                words = self.label_text(group="lsa", recipe=recipe)
+                self.assertNotIn("RV Additive", words)
+                self.assertIn("Quick Additive", words)
 
     def test_missing_template_or_font_fails_with_its_path(self):
         owa, _ = self.owa_copy()
