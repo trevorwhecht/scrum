@@ -2580,19 +2580,26 @@ def tag_machine(feature: str, tag: str) -> str:
     return re.sub(r"^Runs on:.*\n", "", feature, flags=re.M | re.I) + f"Runs on: {tag}\n"
 
 
-def pin_gates(root, jobs, pins, why):
-    """Job 3235: the queue gate of each pinned job in `jobs` its own worker (pins[id]) passed over, naming that worker
-    only: a failed step's hold (shop_unheld), else shop_full, else shop_unready with `why`'s text (shop_worker's, a cool
-    down included)."""
+def pin_gates(root, jobs, pins, rooms, heavy, why):
+    """Job 3235: the pinned `jobs` their own worker (pins[id]) can be sent now. Each other one gets a queue gate naming
+    that worker only: a failed step's hold (shop_unheld), shop_full, shop_unready with `why`'s text (shop_worker's, a
+    cool down included), or shop_heavy (heavy[id], and its heavy slots are taken). `rooms` is shop_pass's
+    {alias: (worker, account, plain, full)} of the workers ready now."""
+    kept = []
     for job in jobs:
         alias = pins[job["id"]]
         if not shop_unheld(root, [job], alias):
             continue
         if alias in shop_full(quick=board.quick_job(root, job)):
             passed_over(root, [job], [f"shop_full:{alias}"])
-        elif reason := why.get(alias):
+        elif alias not in rooms:
             gate = f"shop_unready:{alias}"
-            passed_over(root, [job], [gate], {gate: f"{gate} ({reason})"})
+            passed_over(root, [job], [gate], {gate: f"{gate} ({why.get(alias, 'not checked')})"})
+        elif rooms[alias][3] and heavy[job["id"]]:
+            passed_over(root, [job], [f"shop_heavy:{alias}"])
+        else:
+            kept.append(job)
+    return kept
 
 
 def refused(root, job_id, refusal):
@@ -6397,7 +6404,8 @@ def shop_tick(project, repo, root) -> bool:
     first, then fast, then lowest id. A worker runs at most shoplimit.heavy_slots(its shop limit) heavy jobs (job 3098:
     half the limit, never under board.SHOP_HEAVY_PER_WORKER; board.shop_heavy_by_worker): with that many on it, heavy
     jobs in the pool are skipped (`shop_heavy:<alias>` when none is sent), the first light one is sent, and new work
-    claims only a light line.
+    claims only a light line. A job pinned to a worker (board.pinned_worker, job 3235) goes only there, in the same order;
+    pin_gates names what holds it, and workers are probed on until each pinned job's own is reached.
     A job tagged Runs on main (board.tag_runs_on; Jev is asked, if at all, only here, with a worker free) is never sent: it is skipped and the next one is tried (job 1155). A child is claimed (cmd_ready shop=), then md_sync, setup, clone, env_copy,
     profile_copy and start run on that worker (setup is skipped while SHOP_SETUP_AT says it passed there within
     SHOP_SETUP_TTL and shop.ready still says ready with the account true; job 1464); a failed step puts a claimed child
@@ -6516,52 +6524,41 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
         except (Exception, SystemExit) as e:
             print(f"shop: {project}: {job_id}: simple-fit failed: {e}", file=sys.stderr, flush=True)
 
-    port, w, account, plain = board.shop_tunnel_port(root), None, None, True
+    port = board.shop_tunnel_port(root)
     quick = [j for j in pool if board.quick_job(root, j) and board.stored_runs_on(root, j) != "main"]
     pins = {j["id"]: alias for j in pool if (alias := board.pinned_worker(j))}  # job 3235
-
-    def heavy_full(worker):  # job 3098: it already fills its heavy slots, half its shop limit (one at a limit of 1 or 2)
-        return board.shop_heavy_by_worker()[worker.alias] >= shoplimit.heavy_slots(
-            shoplimit.effective(shop_limits().get(worker.alias), worker.max))
-
-    def takes(worker, plain):  # job 3235: a pool job this worker may be sent now, so a pinned job's worker is reached
-        busy_heavy = heavy_full(worker)
-        return any(pins.get(j["id"]) in (None, worker.alias) and (plain or j in quick)
-                   and board.stored_runs_on(root, j) != "main"
-                   and SHOP_JOB_HOLD.get((worker.alias, j["id"]), (0,))[0] <= time.time()
-                   and not (busy_heavy and heavy[j["id"]] and not board.shop_task(root, j)) for j in pool)
-
-    spare = None  # job 3235: the first ready worker with no pool job for it, kept for new work
+    pinned, unpinned = [j for j in pool if j["id"] in pins], [j for j in pool if j["id"] not in pins]
+    quick_unpinned = [j for j in quick if j["id"] not in pins]
+    # alias -> (worker, account, plain, full) of each ready worker probed; the alias unpinned and new work goes to
+    rooms, first = {}, None
     probing = timed_iter(calls, project, "shop_worker", shop_worker, quick=bool(quick))
-    for w, account in probing:  # the first with room, ready and an account
+    for w, account in probing:  # the first with room, ready and an account, and on to each pinned job's own
         if port is None or board.shop_tunnel_fresh(port, w.alias):  # job 2278: a tunnel project needs that worker's own tunnel
             plain = not quick or w.alias not in shop_full()  # job 3106: room beside the reserved quick slot
-            if pins and not takes(w, plain):
-                spare = spare or (w, account, plain)
-                continue
-            if plain or shop_unheld(root, quick, w.alias):
+            # job 3098: full = this worker already fills its heavy slots, half its shop limit (one at a limit of 1 or 2)
+            full = board.shop_heavy_by_worker()[w.alias] >= shoplimit.heavy_slots(shoplimit.effective(shop_limits().get(w.alias), w.max))
+            rooms[w.alias] = (w, account, plain, full)
+            if first is None and (plain or shop_unheld(root, quick_unpinned, w.alias)):
+                first = w.alias
+            if first and set(pins.values()) <= rooms.keys():
                 break
         else:
             SHOP_WHY[w.alias] = f"no shop tunnel {port}"
-    else:
-        w, account, plain = spare or (None, None, plain)
     probing.close()  # at once, so its one `shop_worker` entry is in calls
     why = dict(SHOP_WHY)  # job 1801: only this thread fills SHOP_WHY, so no lock
-    if w is None:  # job 1558: each job passed over names every full worker; job 1568: else every unready one
+    if first is None:  # job 1558: each job passed over names every full worker; job 1568: else every unready one
         unready = [f"shop_unready:{x.alias}" for x in shop.workers()]
-        passed_full(root, [j for j in pool if j["id"] not in pins], unready,
-                    {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
-        pin_gates(root, [j for j in pool if j["id"] in pins], pins, why)
-        return False
-    alias, mains = w.alias, 0
-    if away := [j for j in pool if pins.get(j["id"]) not in (None, alias)]:  # job 3235: only its own worker takes it
-        pool = [j for j in pool if j not in away]
-        pin_gates(root, away, pins, why)
-    pool = shop_unheld(root, pool, alias)  # job 2195: a job whose clone or copy step failed here waits; the next one (or new work) goes
-    full = heavy_full(w)
+        passed_full(root, unpinned, unready, {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
+        unpinned = []
+    else:
+        unpinned = shop_unheld(root, unpinned, first)  # job 2195: a job whose clone or copy step failed here waits; the next one (or new work) goes
+    sendable = unpinned + pin_gates(root, pinned, pins, rooms, heavy, why)
+    pool, mains = [j for j in pool if j in sendable], 0  # still in send order, each for its own worker
     heavy_held, reserved = [], []
     reads = {}  # job 3355: cmd_ready's file reads, shared by this pass's claim calls
     for job in pool:  # the first that claims; a main job (never sent) or a child held on an overlap tries the next
+        w, account, plain, full = rooms[pins.get(job["id"], first)]
+        alias = w.alias
         if not plain and job not in quick:  # job 3106: the free slot here is a quick job's
             reserved.append(job)
             continue
@@ -6577,6 +6574,10 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
                                   timed=tm, reads=reads)["ready"]:
             break
     else:
+        if first is None:
+            return False
+        w, account, plain, full = rooms[first]
+        alias = w.alias
         passed_over(root, heavy_held, [f"shop_heavy:{alias}"])  # job 1593: a free worker, its heavy slot taken
         passed_over(root, reserved, [f"shop_full:{alias}"], {f"shop_full:{alias}": reserved_text(alias)})
         if not (plain and (new or mains == len(pool) and new_ok())):  # a pool of main jobs only holds no new work; new work is never quick
