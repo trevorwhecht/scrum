@@ -1873,7 +1873,7 @@ def parked_resume_tick() -> set[str]:
     only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). A
     CPU_PARK job (job 3343) is held the same way, noted with its CPU gate, while board.cpu_refusal() names a limit, and
     then on the heavy cap as a HEAVY_PARK job. A HEAVY_PARK job a shop pass is sending or sent this tick (shop_may_send,
-    job 3368) is skipped, spending no try. Returns the projects where it resumed one or a queued one still holds
+    job 3368) is skipped, noted shop_sending and spending no try. Returns the projects where it resumed one or a queued one still holds
     claims (queued_holds_claims), so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
@@ -1898,7 +1898,8 @@ def parked_resume_tick() -> set[str]:
                 or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
             continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
         if heavy_parked(job) and shop_may_send(project, job):
-            continue  # job 3368: a shop pass is sending it, or sent it this tick: no resume, no try spent
+            note_stall_hold(root, job_id, "shop_sending")  # job 3368: a shop pass is sending it, or sent it this tick
+            continue  # no resume, no try spent
         if str(job.get("reason") or "").startswith(board.STALL + board.CPU_PARK) and (cpu := board.cpu_refusal()):
             note_stall_hold(root, job_id, cpu_token() if held_gate(cpu) == "cpu_load" else held_gate(cpu))
             continue  # job 3343: waits for CPU room, no try spent
@@ -4653,7 +4654,7 @@ def auto_resume(project, root, jobs):
     and not busy (noted cool_down), and resumed on the first pass after the flag is gone, whatever its parent, with no
     per-stage limit (job 1994). A job parked for a heavy slot (board.HEAVY_PARK, job 3172) is held while
     board.heavy_cap_reason(root, job) gives a reason (noted heavy_cap, no try, not busy) and resumed like a cool-down park once it is None;
-    one a shop pass is sending or sent this tick (shop_may_send, job 3368) is skipped with no try spent.
+    one a shop pass is sending or sent this tick (shop_may_send, job 3368) is skipped, noted shop_sending, with no try spent.
     A job parked for CPU room (board.CPU_PARK, job 3343) is held the same way while board.cpu_refusal() names a limit
     (noted with its CPU gate) or the heavy cap holds it, and never gets the pace-light bypass below. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
     per call, once a check.lock slot is free and nobody waits on it. A spec stall with no spec.md (a claim whose
@@ -4826,7 +4827,8 @@ def auto_resume_pass(project, root, jobs, timed):
             continue
         key = f"{project}/{job['id']}"
         if heavy_parked(job) and shop_may_send(project, job):
-            continue  # job 3368: a shop pass is sending it, or sent it this tick: no resume here, no try spent
+            note_stall_hold(root, job["id"], "shop_sending")  # job 3368: a shop pass is sending it, or sent it this tick
+            continue  # no resume here, no try spent
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
             note_stall_hold(root, job["id"], "cool_down")  # job 1994: held at its column while the flag is on, no try spent
             continue

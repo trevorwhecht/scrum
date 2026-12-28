@@ -4777,8 +4777,11 @@ class ShopTickTest(unittest.TestCase):
                 s.SHOP_SENT.clear()
                 s.SHOP_SENT.update(sent)
                 self.assertIs(s.shop_may_send("mm", job), True)
+                holds = root / "jobs" / "070-p" / "stall-holds.txt"
+                holds.unlink(missing_ok=True)
                 self.assertEqual(self.resume_passes(root), [[], []])
                 self.assertNotIn("mm/070-p", s.AUTO_RESUME, "no try spent")
+                self.assertEqual(holds.read_text().split(), ["shop_sending"], "each pass names why it skipped the job")
         s.SHOP_SENDING.update(project="other", job=None)
         s.SHOP_SENT.clear()
         self.assertIs(s.shop_may_send("mm", job), False, "another project's pass sends nothing of mm's")
