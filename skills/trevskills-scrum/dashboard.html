@@ -2377,7 +2377,7 @@ $("dgList").addEventListener("click", async e => {
 });
 
 // Notes log (job 3311): the changes the note taker filed, newest 100, from GET /api/notes; Undo posts /api/notes/undo.
-let notesData = null, notesError = "";
+let notesData = null, notesError = "", notesGen = 0;  // notesGen: a reply that lands after a newer load began is dropped
 const noteErrors = {}, noteBusy = new Set();  // a row's refusal and its pending Undo outlive a reload of the list
 const noteWhen = at => Number.isFinite(at) ? new Date(at * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"}) : "";
 const noteState = c => ({
@@ -2400,6 +2400,7 @@ function renderNotes() {
     : (total > changes.length ? `<p class="note">Newest ${changes.length} of ${total}</p>` : "") + changes.map(noteRow).join("");
 }
 async function loadNotes() {
+  const gen = ++notesGen;
   let data = null, err = "";
   try {
     const r = await fetch("api/notes", {cache: "no-store"});
@@ -2409,6 +2410,7 @@ async function loadNotes() {
       if (r.ok && Array.isArray(body.changes)) data = body; else err = body.error || "Couldn't load the notes.";
     }
   } catch { err = "Couldn't load the notes."; }
+  if (gen !== notesGen) return;
   notesData = data; notesError = err;
   renderNotes();
 }

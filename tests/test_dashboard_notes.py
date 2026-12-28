@@ -86,6 +86,20 @@ class NotesRowsTest(unittest.TestCase):
         self.assertEqual(got["error"], "Couldn't load the notes.")
 
 
+class OverlapTest(unittest.TestCase):
+    def test_older_reply_arriving_last_is_dropped(self):
+        pre = """const replies = [];
+const fetch = () => new Promise(res => replies.push(res));
+const reply = (res, n) => res({status: 200, ok: true, json: async () => ({changes: [%s], total: 1})});
+""" % json.dumps(change(1, "can_undo")).replace("note 1", "OLDREPLY")
+        calls = """const a = loadNotes(); const b = loadNotes();
+const mk = text => ({status: 200, ok: true, json: async () => ({changes: [{id: 'c9', at: 1766800000, text, file: '/x/y.md', before: '', after: '', action: 'updated', state: 'undone', job: null}], total: 1})});
+replies[1](mk('NEWREPLY')); await b; replies[0](mk('OLDREPLY')); await a;"""
+        got = run(calls, pre)
+        self.assertIn("NEWREPLY", got["list"])
+        self.assertNotIn("OLDREPLY", got["list"])
+
+
 class UndoClickTest(unittest.TestCase):
     PRE = """
 let seen = [];
