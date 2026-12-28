@@ -257,6 +257,29 @@ class QuoteTest(unittest.TestCase):
             self.assertIn("No art file named zzz.png", self.run_ask("art", "--order=598", "--art=zzz.png", "--yes=yes"))
         self.assertEqual(self.stub.log, [])  # refused before anything was read
 
+    def art_folders(self, *names):
+        """Art folders under tmp, made the art folders for this test; their permissions are restored in cleanup."""
+        folders = [self.tmp / n for n in names]
+        for folder in folders:
+            folder.mkdir()
+        env = mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": os.pathsep.join(map(str, folders))})
+        env.start()
+        self.addCleanup(env.stop)
+        return folders
+
+    def lock(self, folder, mode=0):
+        folder.chmod(mode)
+        self.addCleanup(folder.chmod, 0o700)
+
+    def test_an_unlistable_art_folder_is_skipped(self):
+        before, here, after = self.art_folders("before", "here", "after")
+        (here / "logo.png").write_bytes(b"\x89PNG art")
+        self.lock(before), self.lock(after)
+        self.assertEqual(owa_quote.art_source("logo"), "data:image/png;base64,iVBORyBhcnQ=")
+        out = self.run_ask("art", "--order=598", "--art=logo")
+        self.assertIn(f"swap the front art on line 1 to {here}/logo.png. Nothing was saved.", out)
+        self.assertNotIn("unexpected", out)
+
     def test_only_a_bare_name_that_is_not_here_is_looked_up(self):
         art = self.tmp / "art"
         art.mkdir()

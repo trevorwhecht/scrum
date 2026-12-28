@@ -218,8 +218,11 @@ def find_art(name):
     found = []
     for d in dirs:
         folder = Path(d).expanduser()
-        if folder.is_dir():
-            found += [p for p in sorted(folder.iterdir()) if p.is_file() and p.name.lower() in {n.lower() for n in names}]
+        try:
+            if folder.is_dir():
+                found += [p for p in sorted(folder.iterdir()) if p.is_file() and p.name.lower() in {n.lower() for n in names}]
+        except OSError:
+            continue
     if len(found) > 1:
         raise Refuse(f"More than one art file is named {name}: " + ", ".join(str(p) for p in found) + ". Give the full path. Nothing was saved.")
     if not found:
