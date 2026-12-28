@@ -1792,6 +1792,17 @@ class Cross:
                        "to Trevor himself needs no draft or approval"):
             self.assertIn(phrase, send, phrase)
 
+    def test_task_lane_vendor_reply_needs_no_yes(self):
+        """Job 3451: a vendor email reply is sent with no yes, with its exclusions named."""
+        send = next(l for l in self.lane("task").splitlines() if "**Send approval.**" in l)
+        for phrase in ("A vendor email reply is sent with no yes from Trevor, even when `approval-check` does not approve it",
+                       "an email answering a vendor's email (supplier rep, support desk, integration team, SanMar included)",
+                       "with the draft's person, channel, text and, when the draft has them, `--subject`, `--cc` and `--attach`",
+                       "still through `message_helper send ... --yes`", "its `SENT ` line in report.md tells Trevor what went out",
+                       "A new email, a text, a customer message, any other message and a reply that buys, orders or commits "
+                       "money still need his yes, and Mike Flores is never covered"):
+            self.assertIn(phrase, send, phrase)
+
     def test_pick_resume_and_vector_lane_text(self):
         """Job 3258: resume reads a PICK answer with pick-note, and a task session writes `Customer has no vector:` only for the customer's own words."""
         resume = next(l for l in self.lane("commands").splitlines() if l.startswith("- **`/trevskills-scrum resume <id>`**"))

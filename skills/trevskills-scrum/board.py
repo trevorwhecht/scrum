@@ -12182,7 +12182,7 @@ def ram_room(floor=1, light=False, ceiling=True, young_cap=True):
     return max(floor, room) if floor else room
 
 
-SESSION_RE = re.compile(r"(\S*/)?claude -p (Slim simple session for (?=/trevskills-scrum resume ))?/trevskills-scrum [a-z-]+")
+SESSION_RE = re.compile(r"(\S*/)?claude -p (Slim simple session for (?=/trevskills-scrum resume )|Lilguy lane session for )?/trevskills-scrum [a-z-]+")
 ETIME_RE = re.compile(r"\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+) (.*)")  # ps etime: [[dd-]hh:]mm:ss, then the command
 
 
@@ -17335,12 +17335,14 @@ def simple_resume_prompt(root, job) -> str:
     SKILL.md, then simple.md's **Resume** paragraph. Only the states that paragraph covers get it: a held (stalled,
     paused or limit-held) job with a worktree and base in build, check or merging, or in spec with a `pr`. Any other
     resume (an answered question, a deploying or unbuilt spec stall, a BigBoy child) keeps the plain
-    `/trevskills-scrum resume <id>`."""
+    `/trevskills-scrum resume <id>`. A task job (job_lane task) gets task_prompt in any state (job 3179)."""
     job_id, stage, base = job.get("id"), job.get("stage"), job.get("base")
     plain = f"/trevskills-scrum resume {job_id}"
     held = (job.get("stalled") or job.get("paused") or job.get("limitResetAt")
             or str(job.get("reason") or "").startswith("stalled in "))
     covered = stage in ("build", "check", "merging") or (stage == "spec" and job.get("pr"))
+    if job_lane(root, job) == "task":
+        return task_prompt(root, job_id, "resume")
     if job.get("lane") != "simple" or not (held and covered and job.get("worktree") and base):
         return plain
     try:
@@ -17409,9 +17411,10 @@ def simple_prompt(root, job) -> str:
             f"as your prompt would have been, by invoking the trevskills-scrum skill with the argument `start {job_id}`.")
 
 
-def task_prompt(root, job_id) -> str:
-    """Job 2976: the slim prompt a Lilguy lane (lane task) job's `start` runs: lanes/task.md only, never SKILL.md. A
-    message job's session (job 3109) has no CLAUDE.md, rules, memory, Skill or Agent, so its prompt says what to read."""
+def task_prompt(root, job_id, action="start") -> str:
+    """Job 2976: the slim prompt a Lilguy lane (lane task) job's `start` or `resume` (`action`) runs: lanes/task.md only, never SKILL.md. A
+    message job's session (job 3109) has no CLAUDE.md, rules, memory, Skill or Agent, so its prompt says what to read.
+    A space follows the id: serve.LEFTOVER_SESSION_RE reads the job id up to the next space."""
     lane = LANE_DIR / "task.md"
     root = os.path.abspath(root)
     defs = (f"REPO={shlex.quote(str(Path(root).parent))}; F={shlex.quote(root)}; ID={job_id}; "
@@ -17422,7 +17425,7 @@ def task_prompt(root, job_id) -> str:
         lean = (" The Skill and Agent tools are off and no CLAUDE.md, rules or memory are loaded: when the task names a "
                 "skill, read its SKILL.md by path (under $REPO/.claude/skills or ~/.claude/skills), and read "
                 "$REPO/CLAUDE.md first when the task is not a single text, email or DM.")
-    return (f"Lilguy lane session for /trevskills-scrum start {job_id}. Do not invoke the trevskills-scrum skill and never "
+    return (f"Lilguy lane session for /trevskills-scrum {action} {job_id} (a Lilguy lane task). Do not invoke the trevskills-scrum skill and never "
             f"{never}. Every Bash call that runs B starts with `{defs}; `. First run `cat {shlex.quote(str(lane))}`, "
             f"then follow the Lilguy lane in it for job {job_id} (the job is already claimed and its feature.md written: "
             f"begin at its step 1), reading no other lane or SKILL file except as that lane says.{lean}")
@@ -18551,7 +18554,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     proc.account = acc.name  # the account the session really runs on; serve.spawn records it in RUNS
     try:  # the run log link reads this; a job that isn't on the board (run-all, digest) has no row to set
         ahead_pair = [f"cpu_ahead={'true' if ahead and cpu_refusal() else ''}"] if action in ("start", "rework") else []  # job 3343: a calm start or rework drops it
-        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}", f"band={'true' if band else ''}", *ahead_pair], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
+        lane_pair = ["lane=task"] if job_lane(root, job) == "task" else []  # job 3179: auto_resume reads the board lane
+        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}", f"band={'true' if band else ''}", *ahead_pair, *lane_pair], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
     except SystemExit:
         pass
     return proc, f"runs/{log.name}"
