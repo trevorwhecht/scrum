@@ -3474,6 +3474,111 @@ class ServeTest(unittest.TestCase):
                     self.assertEqual([c.args[4] for c in spawn.call_args_list],
                                      [f"/trevskills-scrum resume {job_id}{said}"])
 
+    CPU_WHY = "CPU load 600% (limit 500%)"
+
+    def cpu_tick(self, job_id, why=CPU_WHY, solo=None, **machine):
+        """play_queue_tick over one job with the tick's budget zeroed by `why` (as watchdog_tick leaves it); returns the
+        spawn mock. machine: board readings that override calm_machine's."""
+        s, b = self.serve, self.serve.board
+        self.calm_machine()
+        patches = contextlib.ExitStack()
+        self.addCleanup(patches.close)
+        for k, v in machine.items():
+            patches.enter_context(mock.patch.object(b, k, return_value=v))
+        with mock.patch.object(s, "RESUME_ROOM", 0), mock.patch.object(s, "MACHINE_WHY", why), \
+                mock.patch.object(s, "RESUME_ONLY", solo), \
+                mock.patch.object(s, "running", return_value=False), mock.patch.object(b, "cooling_down", return_value=False), \
+                mock.patch.object(b, "stored_runs_on", return_value=None), \
+                mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn, contextlib.redirect_stderr(io.StringIO()):
+            s.play_queue_tick("repo", self.root, [self.stage_of(job_id)])
+        return spawn
+
+    def test_customer_click_starts_past_a_cpu_zeroed_budget(self):
+        """Job 3438: a launch Trevor queued on a customer job starts while only CPU load or CPU busy refuses."""
+        for action in ("rework", "resume", "approve"):
+            for why in (self.CPU_WHY, "CPU busy 95% (limit 90%)"):
+                with self.subTest(action=action, why=why):
+                    job_id = self.queued_launch_job(f"Click {action} {why[:8]}", 0.1)
+                    self.edit_job(job_id, customer_waiting=True, play_queued_manual=True,
+                                  queued_launch={"action": action, "prompt": "p", "stage": "needs-human"})
+                    self.assertEqual(self.cpu_tick(job_id, why).call_count, 1)
+
+    def test_customer_click_past_cpu_still_waits_on_other_gates(self):
+        job_id = self.queued_launch_job("Click behind RAM", 0.1)
+        self.edit_job(job_id, customer_waiting=True, play_queued_manual=True)
+        for name, kw in (("ram", {"ram_room": 0}), ("swap", {"swap_used_pct": 90})):
+            with self.subTest(name):
+                self.assertEqual(self.cpu_tick(job_id, **kw).call_count, 0)
+        with self.subTest("solo run"):
+            self.assertEqual(self.cpu_tick(job_id, solo=("elsewhere", "2-y")).call_count, 0)
+        with self.subTest("not a CPU refusal"):
+            self.assertEqual(self.cpu_tick(job_id, why="free RAM 5% (floor 10%)").call_count, 0)
+
+    def test_automatic_customer_work_still_waits_on_cpu_load(self):
+        """Job 3438: a queued launch nobody clicked, and an auto-answer rework pick, stay held by CPU load."""
+        job_id = self.queued_launch_job("Auto customer", 0.1)
+        self.edit_job(job_id, customer_waiting=True)
+        self.assertEqual(self.cpu_tick(job_id).call_count, 0)
+        self.assertEqual(self.cpu_tick(job_id, "CPU busy 95% (limit 90%)").call_count, 0)
+        s, b = self.serve, self.serve.board
+        for auto, want in ((True, True), (False, False)):
+            with self.subTest(auto=auto):
+                pick = self.asked('rework 77 "fix it"', lane="task")
+                self.edit_job(pick, customer_waiting=True,
+                              options=[{"key": "a", "label": "Fix", "command": 'rework 77 "fix it"'}])
+                self.calm_machine()
+                with mock.patch.object(b, "cpu_load_pct", return_value=600.0), \
+                        mock.patch.object(b, "cooling_down", return_value=False), \
+                        mock.patch.object(b, "caller_claude_pid", return_value=None), \
+                        mock.patch.object(s, "running", return_value=False), \
+                        mock.patch.object(b, "spawn", return_value=(mock.Mock(), "runs/x.log")) as launch, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    out = s.answer_job("repo", self.root, self.stage_of(pick), [self.stage_of(pick)], "a", auto=auto)
+                self.assertEqual((out[1].get("queued") is True, launch.call_count), (want, 0 if want else 1), out)
+                if want:
+                    self.assertNotIn("play_queued_manual", self.stage_of(pick))
+                else:
+                    self.assertIsNone(self.stage_of(pick).get("play_queued"))
+
+    def test_customer_send_back_is_not_held_on_cpu_load(self):
+        """Job 3438: a picked rework the RAM gate queues keeps play_queued_manual, and the typed feedback."""
+        job_id = self.asked('rework 77 "fix the crop"', lane="task")
+        self.edit_job(job_id, customer_waiting=True,
+                      options=[{"key": "a", "label": "Fix", "command": 'rework 77 "fix the crop"'}])
+        self.gated_pick(job_id, {})
+        job = self.stage_of(job_id)
+        self.assertTrue(job.get("play_queued_manual"))
+        self.assertEqual(job["queued_launch"]["action"], "rework")
+
+    def test_answer_resume_pick_meeting_a_live_session_leaves_nothing_queued(self):
+        """Job 3438: spawn meets a live session and unqueues; the rewrite must not queue the older launch again."""
+        s, b = self.serve, self.serve.board
+        for command in ("resume {id}", "shell: ls"):
+            with self.subTest(command=command):
+                job_id = self.picked_job(command)
+                old = {"action": "resume", "prompt": f"/trevskills-scrum resume {job_id}", "stage": "needs-human"}
+                self.edit_job(job_id, play_queued="2020-01-01T00:00:00+00:00", queued_launch=old)
+                self.calm_machine()
+                with mock.patch.object(b, "resume_gate", return_value=None), \
+                        mock.patch.object(b, "cooling_down", return_value=False), \
+                        mock.patch.object(s, "running", return_value=False), \
+                        mock.patch.object(b, "caller_claude_pid", return_value=None), \
+                        mock.patch.object(b, "spawn", side_effect=b.LiveSession("live")):
+                    code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a", "note": "Phase 6"})
+                job = self.stage_of(job_id)
+                self.assertEqual(code, 202, out)
+                self.assertNotIn("queued_launch", job)
+                self.assertNotIn("answer_note", job)
+
+    def test_answer_gate_queued_rework_keeps_its_own_launch(self):
+        """Job 3438: a rework pick the gate queues is not rewritten into a resume launch."""
+        job_id = self.picked_job('rework 77 "fix the crop"')
+        self.gated_pick(job_id, {"note": "tighter"})
+        job = self.stage_of(job_id)
+        self.assertEqual(job["queued_launch"]["action"], "rework")
+        self.assertTrue(job["queued_launch"]["prompt"].startswith(f"/trevskills-scrum rework {job_id} "))
+        self.assertNotIn("answer_note", job)
+
     def gated_pick(self, job_id, body):
         """POST an answer through the real spawn with no RAM room, so spawn's gate queues the launch itself."""
         s, b = self.serve, self.serve.board
