@@ -25473,6 +25473,27 @@ class TaskLaneTest(unittest.TestCase):
                 proc.wait(timeout=30)
                 self.assertEqual(board.find(board.read_board(self.root), jid).get("lane"), want)
 
+    def test_resume_of_a_task_job_gets_the_task_prompt(self):
+        """Job 3179: a task job's resume loads lanes/task.md only, and its step 1 clears a pause or stall."""
+        (self.jd / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick the order is ready\n")
+        for name, fields in (("header only", {}), ("board lane", {"lane": "task"})):
+            with self.subTest(name):
+                prompt = board.simple_resume_prompt(self.root, {"id": self.id, "stage": "build", "paused": True, **fields})
+                self.assertIn(f"Lilguy lane session for /trevskills-scrum resume {self.id}.", prompt)
+                self.assertIn(str(board.LANE_DIR / "task.md"), prompt)
+                self.assertIn("begin at its step 1", prompt)
+                self.assertIn("never read SKILL.md", prompt)
+        self.assertIn("`B set --unpause $ID lane=task stage=build reason=`", (board.LANE_DIR / "task.md").read_text())
+        for name, held in (("paused", {"paused": True}), ("stalled", {"stalled": True})):
+            with self.subTest(name):
+                data = board.read_board(self.root)
+                board.find(data, self.id).update(stage="build", **held)
+                (self.root / "board.json").write_text(json.dumps(data))
+                board.cmd_set(self.root, self.id, ["lane=task", "stage=build", "reason="], unpause=True)
+                job = board.find(board.read_board(self.root), self.id)
+                self.assertNotIn("paused", job)
+                self.assertNotIn("stalled", job)
+
 
 class ApprovalCheckTest(unittest.TestCase):
     """Job 2983: approval-check reads jobs/<id>/approval.json, which serve.py writes from scrum_add's approved_by_trevor."""
