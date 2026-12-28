@@ -131,6 +131,27 @@ class ExitedRunTest(unittest.TestCase):
                 self.assertEqual(self.job(job_id)["limitResetAt"], 1_800_001_800)
                 spawn.assert_not_called()
 
+    def test_exited_task_run_is_flagged_stalled_never_held_or_respawned(self):  # job 3466
+        for line in ("working...", "rate_limit: rejected (five_hour) resets_at=1800003600"):
+            with self.subTest(line=line):
+                job_id = board.cmd_new(self.root, "Task run " + str(len(line)))
+                (self.root / "runs").mkdir(exist_ok=True)
+                (self.root / "runs" / "t.log").write_text(line + "\n")
+                self.edit_job(job_id, stage="build", lane="task", reason=None, runlog="runs/t.log")
+                key = f"repo/{job_id}"
+                dead = mock.Mock()
+                dead.poll.return_value = 0
+                serve.RUNS[key] = {"action": "start", "started": time.time(), "proc": dead, "log": "runs/t.log"}
+                self.addCleanup(lambda k=key: serve.RUNS.pop(k, None))
+                with mock.patch.object(board, "session_alive_fn", return_value=lambda job: False), \
+                        mock.patch.object(serve, "resume_job") as resume:
+                    self.assertEqual(serve.respawn_exited("repo", self.root), [job_id])
+                resume.assert_not_called()
+                job = self.job(job_id)
+                self.assertTrue(job["stalled"])
+                self.assertNotIn("limitResetAt", job)
+                self.assertTrue(job["reason"].startswith(board.STALL), job["reason"])
+
     def test_exited_roadmap_job_logs_roadmap_step(self):
         step_job, child = "017-step-job", "018-child-fix"
         (self.root / "roadmap.md").write_text("ROADMAP: x\n## P1 A\n- [~] S1 standard 017-step-job: a\n"

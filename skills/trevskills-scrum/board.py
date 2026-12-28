@@ -13202,7 +13202,13 @@ def no_pr_job(job: dict, root=None) -> bool:
     """True for an ops job (lanes/ops.md) or a Lilguy lane job (lane task, lanes/task.md): no worktree, branch, PR or
     builder session, so nothing resumes it. Given `root`, a job with no board lane whose feature.md header says
     `Lane: task` counts too (job_lane; job 3107)."""
-    return job.get("lane") in ("ops", "task") or (root is not None and job_lane(root, job) == "task")
+    return job.get("lane") in ("ops", "task") or task_job(job, root)
+
+
+def task_job(job: dict, root=None) -> bool:
+    """True for a Lilguy lane (lane task) job: the board lane, or with `root` feature.md's header (job_lane). Its dead
+    session is flagged stalled (job 3466) but never auto-resumed: Trevor's Resume click restarts it (serve.py resume_refusal)."""
+    return job.get("lane") == "task" or (root is not None and job_lane(root, job) == "task")
 
 
 NO_PR_REFUSAL = "not done: no PR recorded"
@@ -17051,7 +17057,7 @@ def cmd_watchdog(root, alive=None, exits=None, hold=None):
             # limitResetAt: serve.py holds the job until its usage limit resets, then auto_resume restarts it.
             # play_queued: serve.py's own CPU/RAM launch gate holds the launch: waiting, not stalled.
             stale = [j for j in board["jobs"] if j.get("stage") in WATCHED and not j.get("waiting") and not queue_waiting(j)
-                     and not j.get("paused") and not simple_in_checkout(j) and not no_pr_job(j, root) and not j.get("limitResetAt") and not j.get("play_queued")
+                     and not j.get("paused") and not simple_in_checkout(j) and (not no_pr_job(j, root) or task_job(j, root)) and not j.get("limitResetAt") and not j.get("play_queued")
                      and not j.get("stalled") and stalled_since(j, cutoff)]
             # job 1498: a net for a job that sat DEAD_HOURS with no update under any skip reason above
             dead_cutoff = datetime.now(timezone.utc) - timedelta(hours=DEAD_HOURS)

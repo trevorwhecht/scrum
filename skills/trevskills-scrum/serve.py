@@ -7211,13 +7211,18 @@ def respawn_exited(project, root):
     alive, flagged = None, []
     for key, run in runs:
         job = next((j for j in jobs if j["id"] == key.split("/", 1)[1]), None)
-        if not job or job.get("stage") not in board.WATCHED or job.get("waiting") or board.simple_in_checkout(job) or board.no_pr_job(job, root) \
+        if not job or job.get("stage") not in board.WATCHED or job.get("waiting") or board.simple_in_checkout(job) or board.no_pr_job(job, root) and not board.task_job(job, root) \
                 or job.get("paused") or job.get("stalled") or board.queue_waiting(job):
             run["handled"] = True
             continue
         alive = alive or board.session_alive_fn()  # one ps scan, only when something exited mid-stage
         if alive(job):
             continue  # another session (e.g. a Terminal) has the job; look again next tick
+        if board.task_job(job, root):  # job 3466: a dead task session is flagged stalled, never held or respawned (auto_resume skips it, so a hold would never lift): Trevor's Resume click restarts it
+            run["handled"] = True
+            if flag_stalled(root, job, EXITED):
+                flagged.append(job["id"])
+            continue
         run["handled"] = run["limit_noted"] = True  # hold_limited below notes the limit, not note_run_limits
         tail, written = run_log_tail(root, job)
         if billing_in(tail):  # job 1541: the subscription refusal holds it with no try spent and no limit marker
