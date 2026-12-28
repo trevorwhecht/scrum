@@ -220,10 +220,16 @@ class ShopTickTest(unittest.TestCase):
     def test_slow_claim_names_the_slow_part_of_cmd_ready(self):
         self.refused_pool()
 
+        started = time.monotonic()
+
         def slow(real, job_id):
             def read(*args):
                 if job_id(args) in ("101-kid", "201-bare"):
-                    time.sleep(0.7)  # over slowest_call's half second for a wrapped part
+                    # Under load the tick's other calls add up to more than a fixed 0.7 s, and slowest_call names the
+                    # largest sum. Hold until this call outlasts everything the tick has done so far, with a deadline.
+                    begun, deadline = time.monotonic(), time.monotonic() + 30
+                    while (now := time.monotonic()) < deadline and now - begun < max(0.7, 2 * (begun - started)):
+                        time.sleep(0.05)
                 return real(*args)
             return read
         for name, job_id, want in (("child_files", lambda a: a[1], "cmd_ready.child_files"),
