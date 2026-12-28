@@ -2172,6 +2172,22 @@ class MdSyncTest(SetupCase):
             self.assertEqual(sorted(os.listdir(self.sh / ".claude")), ["CLAUDE.md", "projects", "skills"])
             self.synced()
 
+    def test_skill_files_the_repo_ignores_are_not_copied(self):
+        here = self.mac / ".claude" / "skills"
+        art = here / "trevskills-vectorcraft"
+        self.write(art / "distress" / "packs", {"chip.svg": b"big\n"})
+        self.write(art, {"SKILL.md": b"skill\n", "customer.png": b"art\n", "tracked.png": b"kept\n",
+                         "new.md": b"untracked, not ignored\n"})
+        self.write(self.mac / "shared", {"x.md": b"via dir link\n"})
+        (art / "linked").symlink_to(self.mac / "shared")  # check-ignore refuses paths beyond a link
+        (here / ".gitignore").write_text("*.png\ntrevskills-vectorcraft/distress/packs/\n")
+        for args in (["init", "-q"], ["add", "-f", "trevskills-vectorcraft/tracked.png"]):
+            shop.REAL_RUN(["git", "-C", str(here), *args], check=True)
+        with tarfile.open(fileobj=io.BytesIO(shop._md_tar())) as tar:
+            self.assertEqual(sorted(n for n in tar.getnames() if n.startswith("skills")),
+                             ["skills/trevskills-vectorcraft/" + n
+                              for n in ("SKILL.md", "linked/x.md", "new.md", "tracked.png")])
+
     def test_first_sync_backs_up_then_deletes(self):
         h = self.sh
         self.write(h, {"MACHINES.md": b"avoid heavy builds\n"})  # every other item missing: skipped
