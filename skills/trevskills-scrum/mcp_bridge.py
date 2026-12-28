@@ -75,7 +75,8 @@ send_me_text sends an iMessage from this Mac's Messages app to the one number or
 goes to osascript as an argument, never pasted into the script.
 sonos_rooms, sonos_play, sonos_shuffle, sonos_pause, sonos_resume, sonos_next and sonos_volume run Trevor's S1 Sonos
 speakers through SoCo (sonos.py, imported only when one is called; without SoCo they return a tool error saying how to
-install it). spotify_devices, spotify_play (search text, a Spotify URI or link;
+install it). sonos_play also takes a Spotify playlist link; it and sonos_resume succeed only when sound is really
+playing. spotify_devices, spotify_play (search text, a Spotify URI or link;
 a named Spotify playlist plays with spotify_play, kind playlist, his own playlists first), spotify_shuffle,
 spotify_transfer, spotify_pause, spotify_resume, spotify_next, spotify_previous, spotify_volume, spotify_now_playing and
 spotify_save_current run Trevor's Spotify
@@ -450,6 +451,13 @@ def added_summary(reply, urgency):
         reply, replaced = reply["items"], reply["replaced"]
     elif isinstance(reply, dict) and isinstance(reply.get("replaced"), dict):
         replaced = reply["replaced"]
+    if isinstance(reply, dict) and "direct" in reply:  # job 3168: a registry command ran; no job was added or started
+        out = {"direct": reply["direct"], "ok": reply.get("ok"), "say": str(reply.get("say") or "").strip()}
+        if isinstance(replaced, dict):
+            said = out["say"] if out["say"].endswith((".", "!", "?")) else out["say"] + "."
+            how = "was already aborted" if replaced.get("aborted") else "is on hold" if replaced.get("held") else "is paused"
+            out.update(replaced=replaced.get("id"), say=f"{said} Old job {replaced.get('id')} {how}.")
+        return out
     if isinstance(reply, list) and reply:  # serve.py puts a `next` item first and any other last
         item = reply[0] if urgency == "next" else reply[-1]
         item = {"id": item.get("id"), "text": item.get("text")} if isinstance(item, dict) else None
@@ -463,6 +471,8 @@ def added_summary(reply, urgency):
             out["started"], out["say"] = True, "Started."
         if "note" in reply:  # job 3106: only this Mac can run it
             out["note"] = reply["note"]
+        if "direct_failed" in reply:  # job 3168
+            out["say"] = f"The command failed, so a task session has it. {out['say']}"
     elif isinstance(reply, dict) and reply.get("queued"):
         item, out["say"] = {"id": reply.get("id")}, ON_BACKLOG
     for key in ("id", "text"):
@@ -884,6 +894,8 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                                              **({"approved_by_trevor": approval} if approval is not None else {}),
                                              **({"replaces": old or str(replaces).strip()} if replaces is not None else {})}))
         out = added_summary(reply, urgency)
+        if "direct" in out:
+            return out  # job 3168: nothing was filed, so the same ask may run again
         if isinstance(out, dict):
             if into:
                 out["say"] = f"{ON_BACKLOG.rstrip('.')} on the {into} list. " + OWA_BOUNCE.format(name=into)
@@ -938,7 +950,8 @@ TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum
               "links. Read a job's question and options to him and confirm before scrum_answer, approve or run. Play a "
               "song, album or artist with spotify_play, optionally on a Connect device; a named Spotify playlist plays "
               "with spotify_play, kind playlist, device the room. sonos_play and spotify_play take shuffle true or "
-              "false, and sonos_shuffle or spotify_shuffle turns it on or off for what is playing. Print an ink label with "
+              "false, and sonos_shuffle or spotify_shuffle turns it on or off for what is playing. \"Play music\" with "
+              "nothing named is sonos_resume, and a Spotify playlist link goes to sonos_play. Print an ink label with "
               "print_ink_label (an ink or a tub id, upstairs or downstairs) and tell him its answer: printed, waiting "
               "or the choices. Put an order on a Mac's screen with open_order (an order number or a customer name, on "
               "the main or shop Mac) and read him its answer as it is. For his live orders in a dashboard column "
@@ -2282,16 +2295,21 @@ TOOLS = {
                       "send_right_away": {"type": "string", "description": "His words, only when he said to send a to "
                                                                           "do now while he prints, e.g. just send it"}},
                      ["message"], RW),
-    "sonos_rooms": (t_sonos_rooms, "List Trevor's Sonos rooms with play state, volume and group.", {}, [], RO),
+    "sonos_rooms": (t_sonos_rooms, "List Trevor's Sonos rooms with play state, volume, group, mute, whether sound is "
+                    "really playing, and the track.", {}, [], RO),
     "sonos_play": (t_sonos_play, "Play a Sonos favorite, Sonos playlist or radio station by name in a room. Names "
                    "match case-insensitively; a wrong or ambiguous name returns the choices. Shuffle applies only to "
-                   "a Sonos playlist. A Spotify playlist plays with spotify_play, kind playlist.",
+                   "a playlist. Also takes a Spotify playlist link as name, whatever kind says, with no "
+                   "Spotify login. A named Spotify playlist plays with spotify_play, kind "
+                   "playlist. Fails when nothing is heard.",
                    {"room": ROOM, "kind": {"type": "string", "enum": ["favorite", "playlist", "station"]},
                     "name": {"type": "string"}, "shuffle": SHUFFLE}, ["room", "kind", "name"], RW),
     "sonos_shuffle": (t_sonos_shuffle, "Turn shuffle on or off for what a room's group is playing, keeping repeat. "
                       "While Spotify drives the speaker, use spotify_shuffle.", {"room": ROOM, "on": ON}, ["room", "on"], RW),
     "sonos_pause": (t_sonos_pause, "Pause the music in a room's group.", {"room": ROOM}, ["room"], RW),
-    "sonos_resume": (t_sonos_resume, "Resume the music in a room's group.", {"room": ROOM}, ["room"], RW),
+    "sonos_resume": (t_sonos_resume, "Resume the music in a room's group. When that plays nothing, it starts the "
+                     "speaker's queue or the last playlist link that played, and fails when nothing is heard.",
+                     {"room": ROOM}, ["room"], RW),
     "sonos_next": (t_sonos_next, "Skip to the next track in a room's group.", {"room": ROOM}, ["room"], RW),
     "sonos_volume": (t_sonos_volume, "Set one room's own volume, 0 to 100. Start low, such as 10.",
                      {"room": ROOM, "level": {"type": "integer", "minimum": 0, "maximum": 100}}, ["room", "level"], RW),

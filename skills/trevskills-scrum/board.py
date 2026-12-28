@@ -2023,6 +2023,67 @@ def cmd_manual_add(root, items):
     return added
 
 
+REFUSED_LINE_RE = re.compile(r"(?=.*plugin)(?=.*(?:refused|denied))", re.I)
+REFUSED_NOT_RE = re.compile(r"refused no\b|not refused|\bno\b.*\b(?:was|were) refused", re.I)
+REFUSED_TEST_RE = re.compile(r"(?i:\btests?\b|\btest_\w|mutation)|\bRED\b")
+REFUSED_FILE_LINE_RE = re.compile(r"refused|denied|RED not|RED refused|NOT RUN", re.I)
+TEST_FILE_RE = re.compile(r"(?<![\w/.-])[\w./-]*?(?:test_\w+\.py|\w+_test\.py|\w+\.(?:test|spec)\.\w+)")
+REFUSED_QUOTE_MAX = 300
+REFUSED_NO_FILES = "the tests build.md and the reviews leave unrun (no test file named)"
+
+
+def refused_run_check(root, job_id) -> list:
+    """Job 3298: file one manual check when jobs/<id>/build.md or a round-*/review-*.md says a plugin refused a test or
+    mutation run (a refusal line, or one of the 5 non-blank lines above it, names a test, a mutation or RED). Filed once
+    per job: nothing when manual-checks.md already holds an item starting `Refused test run in <id>:`, open or ticked.
+    Returns the texts added. Call it without the board lock (cmd_manual_add takes it). A read or write error is printed
+    to stderr, never raised."""
+    try:
+        folder = Path(root) / "jobs" / check_id(job_id)
+        paths = [folder / "build.md", *sorted(folder.glob("round-*/review-*.md"))]
+        texts = []
+        for path in paths:
+            try:
+                texts.append((path, path.read_text(encoding="utf-8", errors="replace").splitlines()))
+            except OSError:
+                pass
+        refusals = []  # lines that say a plugin refused a test or mutation run
+        for _, lines in texts:
+            for n, line in enumerate(lines):
+                if not REFUSED_LINE_RE.search(line) or REFUSED_NOT_RE.search(line):
+                    continue
+                above = [l for l in lines[:n] if l.strip()][-5:]
+                if any(REFUSED_TEST_RE.search(l) for l in [line, *above]):
+                    refusals.append(line)
+        prefix = f"Refused test run in {job_id}:"
+        if not refusals or any(i["text"].startswith(prefix) for i in read_manual(root)[1]):
+            return []
+
+        def short(t):
+            return t.replace(".claude/", "claude/")
+        every = [l for _, lines in texts for l in lines]
+        quote = next((l for l in every if "denied by plugin" in l), refusals[0])
+        quote = short(re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", quote.strip()))[:REFUSED_QUOTE_MAX]
+        build = texts[0][1] if texts and texts[0][0].name == "build.md" else []
+        names = {}  # base name -> longest path, in first-seen order
+        for pool in ([l for l in every if REFUSED_FILE_LINE_RE.search(l)], build):
+            for l in pool:
+                for m in TEST_FILE_RE.finditer(l):
+                    f = short(m[0])
+                    base = f.rsplit("/", 1)[-1]
+                    if len(f) > len(names.get(base, "")):
+                        names[base] = f
+            if names:
+                break
+        files = ", ".join(names.values()) or REFUSED_NO_FILES
+        text = (f"{prefix} a plugin refused a test or mutation run before merge. Run {files} by hand, or decide about "
+                f'the plugin. Refusal: "{quote}" (from {job_id})')
+        return cmd_manual_add(root, [text])
+    except (OSError, SystemExit, ValueError) as e:
+        print(f"refused-run check for {job_id} failed: {e}", file=sys.stderr)
+        return []
+
+
 def _manual_tick(root, lines, item):
     """Write manual-checks.md with read_manual's `item` marked [x] in its `lines`. Caller holds the board lock."""
     lines[item["line"]] = f"- [x] {item['text']}"
@@ -4598,7 +4659,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
     asked, repeats = {}, set()  # an ask repeating the job's previous one with no pick between, skipped lines included
     for i, q in enumerate(qlines):
         job = q.get("job")
-        is_ask = q.get("kind") == "ask" or q.get("kind") is None and "question" in q
+        is_ask = q.get("kind") == "ask" or q.get("kind") is None and "question" in q and "pick" not in q  # a pick line (CONFIRM carries its question) answers an ask
         if is_ask:
             first_ask.setdefault(job, i)
         if "pick" in q:
@@ -4618,7 +4679,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
             if kind == "stall" and str(job) in claimed:
                 auto_stalls.append(job)
             continue
-        if str(job) not in claimed or not (kind in HEALTH_STOP_KINDS or "question" in q and kind is None):
+        if str(job) not in claimed or "pick" in q or not (kind in HEALTH_STOP_KINDS or "question" in q and kind is None):
             continue
         if kind == "machine":
             continue  # every machine wait clears on its own (serve.py, cmd_ready), like an auto line
@@ -12606,6 +12667,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             pass
     if job["stage"] != was and job["stage"] in ("done", "needs-human"):
         play(sound(job["stage"]))
+    if job["stage"] == "done" and was != "done" and job.get("pr"):
+        refused_run_check(root, job_id)  # job 3298: after the lock, cmd_manual_add takes it
     if job["stage"] != was and job["stage"] == "done" and job.get("lane") == "edit":
         sweep_video_disk(root, d)
 
@@ -14289,6 +14352,8 @@ def cmd_sync(root, job_id):
             lane = _promoted_lane(d) or job_lane(root, job)
             if lane:
                 job["lane"] = lane
+    if job.get("stage") == "done" and job.get("pr"):
+        refused_run_check(root, job_id)  # job 3298: a late build.md (cloud, shop) still files its check once
     complete = bool(last) and "pending" not in reviews.values()
     # Optional e2e review: counts toward verdict and invalid when present, never reported missing.
     e2e = first_word(round_dirs[-1] / "review-e2e.md", ("PASS", "CHANGES")) if round_dirs else None
@@ -17705,7 +17770,15 @@ def cmd_live_record(root: Path, job_id: str) -> int:
 def orchestrator_model(root: Path, job_id: str | None = None) -> str | None:
     """The `- Orchestrator model:` line of scrum/project.md: None for `inherit` (no --model), else the model.
     Missing, blank or malformed values give `sonnet`. The optional `- Big ticket model:` line wins for a big_ticket
-    job; the board and backlog are only read when that line is present and valid."""
+    job; the board and backlog are only read when that line is present and valid. A `Size: quick` task job is always
+    `sonnet`, whatever project.md says (job 3168)."""
+    if job_id and header_value(root / "jobs" / job_id / "feature.md", "Size", ("quick",)):
+        try:
+            job = find(read_board(root), job_id)
+        except SystemExit:  # not on the board, or a broken board.json
+            job = {"id": job_id}
+        if job_lane(root, job) == "task":
+            return "sonnet"
     try:
         text = (root / "project.md").read_text()
     except (OSError, ValueError):  # missing, or not UTF-8

@@ -53,6 +53,7 @@ import replay  # noqa: E402
 import route  # noqa: E402
 import shop  # noqa: E402
 import shoplimit  # noqa: E402
+import task_size  # noqa: E402
 
 CLAUDE = board.CLAUDE  # the cloud estimate and terminal launches; board.spawn reads board.CLAUDE
 LOCAL = {"localhost", "127.0.0.1"}
@@ -2445,6 +2446,22 @@ def cooldown_refusal(body, text=None):
     if board.cooling_down() and body.get("cooldown_bypass") is not True and not (text and board.print_add(text)):  # job 3247: a print add passes
         return board.COOLDOWN_CHAT
     return None
+
+
+def now_size(root, raw, approved):
+    """Job 3168: (size, registry entry, args) for an urgency Now add, from the request's text before its newlines are
+    collapsed, without the phone tag. Only a whole-command ask stays `direct`; a sorter error is `build`."""
+    ask = board.PHONE_MARK_RE.sub("", raw).strip().removesuffix(board.PHONE_TAG_END).strip()
+    if ask.startswith("Kind: "):  # keeps the ops and edit routes
+        return task_size.BUILD
+    try:
+        size, entry, args = task_size.sort_ask(root, ask)
+    except (Exception, SystemExit) as e:
+        print(f"now add: sorting failed, so build: {e}", file=sys.stderr, flush=True)
+        return task_size.BUILD
+    if size == "direct" and (approved or "{for-later}" in ask):  # the sorter never matches a second line
+        return task_size.QUICK
+    return size, entry, args
 
 
 def refused(root, job_id, refusal):
@@ -18664,11 +18681,29 @@ class Handler(BaseHTTPRequestHandler):
                     text = board.clean(body.get("text") or "", board.ITEM_MAX)
                     if not text:
                         raise SystemExit("backlog item text is empty")
+                    size, entry, args = now_size(root, str(body.get("text")), approval)
+                    failed = {}
+                    if size == "direct":  # job 3168: the registry command itself, no job and no session
+                        ok, output, seconds = task_size.run_direct(entry, args)
+                        try:
+                            task_size.record_direct(root, entry["name"], seconds, ok)
+                        except (Exception, SystemExit) as e:
+                            print(f"now add: direct run not recorded: {e}", file=sys.stderr, flush=True)
+                        timed_out = not ok and output.startswith("timed out after")  # never run a second time
+                        if ok or timed_out:
+                            say = f"The command timed out and may already have gone through.\n{output.strip()}" \
+                                if timed_out else output.strip() or f"Done: {entry['name']}."
+                            return replied(200, {"direct": entry["name"], "ok": ok, "output": output,
+                                                 "seconds": seconds, "say": say})
+                        size, failed = "quick", {"direct_failed": output}
                     job_id = board.cmd_new(root, board.short_title(text), urgent=True)
                     if customer:  # before the start, so a held launch is ranked first by held_order from its first tick
                         with board.locked_board(root) as b:
                             board.find(b, job_id)["customer_waiting"] = True
-                    (root / "jobs" / job_id / "feature.md").write_text(board.feature_text(text))
+                    feature = board.feature_text(text)
+                    if size == "quick" and not board.header_in(feature, "Lane", board.LANES):
+                        feature += "Lane: task\n"
+                    (root / "jobs" / job_id / "feature.md").write_text(f"{feature}Size: {size}\n")
                     if board.CONFIRM_RE.search(text):  # job 3087: its {confirm:} tag raises its card now
                         board.confirm_scan_quiet(root)
                     if approval:  # its own file, never feature.md, so job text alone grants no send approval
@@ -18683,7 +18718,7 @@ class Handler(BaseHTTPRequestHandler):
                                 shop_tick_bg([(name, repo, repo / "scrum") for name, repo in board.projects().items()])  # none while one runs: the tick sends it
                             except (Exception, SystemExit) as e:
                                 print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
-                        out = {"id": job_id, "feature": text,
+                        out = {"id": job_id, "feature": text, **failed,
                                "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started",
                                "heads": sorted(ents)}  # job 3158: the connector names a load gate from these, not the prose
                         only = None if printing else board.main_only_reason(root, job_id)  # job 3106: say at once that no shop slot helps; a print task's hold names its own reason
@@ -18691,7 +18726,7 @@ class Handler(BaseHTTPRequestHandler):
                             out["note"] = f"Main Mac only: {only}. It starts when this Mac has room."
                             board.note_queue_gate(root, job_id, "main_only", reason=only)
                         return replied(202, out)
-                    return replied(202, {"id": job_id, "feature": text})
+                    return replied(202, {"id": job_id, "feature": text, **failed})
                 top = urgency == "next" or customer  # job 3158: customer work goes first with {p:5}
                 if body.get("async") is True:  # answer now; a drain thread runs backlog_op under the board lock
                     board.check_item_length(body.get("text") or "")

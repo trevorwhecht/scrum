@@ -22,6 +22,7 @@ os.environ["SCRUM_CPU_BUSY_PCT"] = "1"  # CPU nearly idle unless a test says so;
 os.environ["SCRUM_CPU_LOAD_PCT"] = "1"  # load nearly nil unless a test says so; no test reads the real load average
 os.environ["SCRUM_NET_UP"] = "1"  # the network lookup passes unless a test says so; no test resolves api.anthropic.com
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
+os.environ["SCRUM_SIZE_JEV"] = os.devnull  # job 3168: a now add sorts to build with no live Jev call
 
 FEATURE = "Fix the widget\n"
 SPEC = "# Spec\n## Likely files\n- `src/a.py`\n"

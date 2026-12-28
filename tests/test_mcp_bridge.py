@@ -338,6 +338,16 @@ class BridgeTest(unittest.TestCase):
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
         self.assertIn("sonos_play", init)
 
+    def test_sonos_link_described(self):
+        self.assertIn("a Spotify playlist link as name, whatever kind says", mcp_bridge.TOOLS["sonos_play"][1])
+        resume = mcp_bridge.TOOLS["sonos_resume"][1]
+        self.assertIn("starts the speaker's queue or the last playlist link", resume)
+        self.assertIn("fails when nothing is heard", resume)
+        init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
+        rule = ('"Play music" with nothing named is sonos_resume, and a Spotify playlist link goes to sonos_play.')
+        self.assertIn(rule, init)
+        self.assertNotIn(rule, init[init.index("Know this already."):].split("\n\n", 1)[0])
+
     def test_print_ink_label_listed_with_schema(self):
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         tool = tools["print_ink_label"]
@@ -1390,6 +1400,32 @@ class BridgeTest(unittest.TestCase):
         note = "Main Mac only: task jobs run only here. It starts when this Mac has room."
         raw = self.add_with_reply({"id": "3070", "feature": "x", "held": "hot_mac", "note": note}, urgency="now")
         self.assertEqual(json.loads(raw).get("note"), note)
+
+    def test_add_reports_direct_result(self):
+        """Job 3168: a direct run answers its say and claims no job."""
+        for say, ok in (("black label sent", True),
+                        ("The command timed out and may already have gone through.", False)):
+            raw = self.add_with_reply({"direct": "label", "ok": ok, "output": "x", "seconds": 1.0, "say": say},
+                                      urgency="now")
+            self.assertEqual(json.loads(raw), {"direct": "label", "ok": ok, "say": say.rstrip(".") + "."})
+        raw = self.add_with_reply({"direct": "label", "ok": True, "say": "black label sent",
+                                   "replaced": {"id": "3050", "held": True}}, urgency="now")
+        self.assertEqual(json.loads(raw)["say"], "black label sent. Old job 3050 is on hold.")
+
+    def test_add_reports_direct_failed(self):
+        raw = self.add_with_reply({"id": "3060", "feature": "flash the lamp", "direct_failed": "lamp not found"},
+                                  urgency="now")
+        self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "flash the lamp", "started": True,
+                                           "say": "The command failed, so a task session has it. Started."})
+
+    def test_direct_run_can_repeat(self):
+        self.forget_adds()
+        FakeDashboard.add_reply = {"direct": "label", "ok": True, "say": "black label sent"}
+        self.addCleanup(setattr, FakeDashboard, "add_reply", None)
+        for _ in range(2):
+            r = self.call("scrum_add", {"project": "vanguard", "text": "print ink label black", "urgency": "now"})
+            self.assertIn("black label sent", r["content"][0]["text"])
+        self.assertEqual([m for m, path, _, _ in FakeDashboard.seen if m == "POST"], ["POST", "POST"])
 
     def test_add_unknown_reply_shape(self):
         for reply in (None, [], {"weird": "SECRET"}):
