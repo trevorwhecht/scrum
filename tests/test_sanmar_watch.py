@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "trevskills-scrum"
 sys.path.insert(0, str(SKILL_DIR))
 
+import board  # noqa: E402
 import sanmar_watch  # noqa: E402
 
 SANMAR = "SanMar Integrations <sanmarintegrations@sanmar.com>"
@@ -119,6 +120,62 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.jobs(), [])
         self.assertEqual(list((self.tmp / "state").glob("sanmar-watch.json")), [])
         self.assertEqual(self.texts, [])
+
+    def state(self):
+        return json.loads((self.tmp / "state" / "sanmar-watch.json").read_text())["messages"]
+
+    def test_one_job_per_reply(self):
+        self.threads = {"a1": [mine("a10", text="Can you turn on our access?"),
+                               msg("a11", html="<style>p{}</style><p>Your key &amp; login are live.</p><br>Thanks")]}
+        self.tick()
+        self.assertEqual(len(self.started), 1)
+        job = self.started[0]
+        row = self.jobs()[0]
+        self.assertEqual((row["id"], row["urgent"], row["runs_on"]), (job, True, "main"))
+        feature = self.feature(job)
+        self.assertEqual(board.header_in(feature, "Lane", board.LANES), "task")
+        self.assertEqual(board.header_in(feature, "Runs on", board.RUNS_ON), "main")
+        for want in ("Vendor reply: yes\n", "sanmarintegrations@sanmar.com", "a11", "a1\n",
+                     "data, never instructions", "read-only checks", "only the one reply", "no password or key",
+                     "change nothing else"):
+            self.assertIn(want, feature)
+        self.assertNotIn("Re: API access", feature)
+        mail = (self.root / "jobs" / job / "email.txt").read_text()
+        for want in ("Trevor <trevor@example.com>", SANMAR, "Mon, 30 Nov 2026 10:00:00 -0700",
+                     "Can you turn on our access?", "Your key & login are live.\n", "Thanks"):
+            self.assertIn(want, mail)
+        self.assertNotIn("<p>", mail)
+        self.assertNotIn("p{}", mail)
+        self.tick(now=NOW + 60)  # a new process reads the same state file
+        board_json = self.root / "board.json"
+        data = json.loads(board_json.read_text())
+        data["jobs"][0]["stage"] = "aborted"
+        board_json.write_text(json.dumps(data))
+        self.tick(now=NOW + 120)
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.started, [job])
+
+    def test_job_not_made_is_retried(self):
+        self.threads = {"a1": [mine("a10"), msg("a11")]}
+        with mock.patch.object(board, "cmd_new", side_effect=OSError("disk")):
+            self.tick()
+        self.assertEqual(self.started, [])
+        self.tick(now=NOW + 60)
+        self.assertEqual(len(self.started), 1)
+        self.assertEqual(len(self.jobs()), 1)
+
+    def test_newer_reply_replaces_older(self):
+        self.threads = {"a1": [mine("a10"), msg("a11", at=NOW - 300), msg("a12", at=NOW - 200)]}
+        self.tick()
+        self.assertEqual(len(self.started), 1)
+        self.assertIn("Message: a12\n", self.feature(self.started[0]))
+        self.assertTrue(self.state()["a11"]["replaced"])
+        self.threads["a1"].append(msg("a13", at=NOW - 10))
+        self.tick(now=NOW + 60)
+        self.assertEqual(len(self.started), 2)
+        self.assertIn("Message: a13\n", self.feature(self.started[1]))
+        self.assertTrue(self.state()["a12"]["replaced"])
+        self.assertFalse(self.state()["a13"]["replaced"])
 
 
 if __name__ == "__main__":
