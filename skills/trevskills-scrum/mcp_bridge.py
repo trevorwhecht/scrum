@@ -43,7 +43,8 @@ notes_search and notes_read find and read the local notes (notes.py: the home me
 files, the scrum map, each linked skill, the repos' .claude folders and each project's CLAUDE.md, AGENTS.md, README.md,
 .claude, docs, skills and agents) and, read-only, any text file under ~/Developer, which notes_list lists by folder:
 secrets, keys, logins, dumps, exports, .git, build and package folders, binaries and files over 512 KB are never
-shown, and secret values come back as [redacted]; memory_save adds a short fact to a memory note in the home memory
+shown, and secret values come back as [redacted]. main() starts notes_index.py, which keeps an index of those files in
+memory, so a notes_search takes no walk of ~/Developer; memory_save adds a short fact to a memory note in the home memory
 folder; take_note queues one note he teaches, in his words (note_queue.py), and serve.py's note_tick files the queued
 notes together in one headless session, so a note makes no job of its own. The rule for what lives where (structure
 map note "what lives where"): the local files are the source of truth, a short fact or preference is a memory note, repo, skill and shop knowledge goes through a knowledge save job
@@ -1218,7 +1219,12 @@ def notes_mod():
 
 
 def t_notes_search(a):
-    return notes_mod().search(a.get("query")) or "No note matches."
+    found, partial = notes_mod().find(a.get("query"))
+    if partial:  # the connector just started (notes_index.py)
+        return {"incomplete": "Only the memory notes and the screenprint notes were searched: the rest of the files are still "
+                              "being indexed, for a minute or two after the connector starts. Say so, and search again then "
+                              "before saying nothing is there.", "found": found}
+    return found or "No note matches."
 
 
 def t_notes_read(a):
@@ -2271,7 +2277,7 @@ TOOLS = {
                   ["project", "text"], RW),
     "notes_search": (t_notes_search, "Search Trevor's local notes on his Mac (memory notes, CLAUDE.md and rules files, "
                      "skills, the scrum map, each project's docs) and the text files under ~/Developer for words "
-                     "(not the scrum folders' jobs: use scrum_find). Returns at most 20, .md files first, each with its "
+                     "(not the scrum folders' jobs: use scrum_find). Returns at most 20, memory and screenprint notes first, then .md files first, each with its "
                      "~/... path and up to 3 matching lines. Search before answering about his work, shop or setup.",
                      {"query": {"type": "string"}}, ["query"], RO),
     "notes_read": (t_notes_read, "Read one note by the ~/... path notes_search returned, or any text file under "
@@ -3003,6 +3009,11 @@ def main(argv=None):
     srv = make_server(a.port, secret)
     print(f"trevskills-scrum MCP on 127.0.0.1:{a.port} → {dashboard()}  (--print-url for the connector URL)", flush=True)
     threading.Thread(target=session_send_mod().watch_loop, name="sessions-watch", daemon=True).start()
+    try:
+        import notes_index  # beside this file; it imports notes.py, which imports this module
+        notes_index.start()
+    except Exception as e:  # noqa: BLE001 - without the index a search walks the files, and the connector still serves
+        sys.stderr.write(f"the notes index did not start: {e.__class__.__name__}: {e}\n")
     srv.serve_forever()
 
 

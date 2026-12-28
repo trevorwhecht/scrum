@@ -2741,6 +2741,26 @@ class BridgeTest(unittest.TestCase):
         out = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(out, {"content": [{"type": "text", "text": "query needs at least one real word"}], "isError": True})
 
+    def test_connector_starts_the_notes_index(self):
+        """Job 3242: main() starts notes_index.py; without it the connector still serves and searches the files."""
+        skill = Path(mcp_bridge.__file__).resolve().parent
+        code = ("import http.server, json, runpy, sys, threading\n"
+                "http.server.ThreadingHTTPServer.serve_forever = lambda self: None\n"
+                f"sys.argv = ['mcp_bridge.py', '--port', '0']; sys.path.insert(0, {str(skill)!r})  # as a script run\n"
+                "BROKEN\n"
+                f"g = runpy.run_path({str(skill / 'mcp_bridge.py')!r}, run_name='__main__')\n"
+                "out = g['call_tool']('notes_search', {'query': 'egret'})\n"
+                "print(json.dumps([out['isError'], sorted(t.name for t in threading.enumerate() if t.name == 'notes-index')]))\n"
+                "import notes; print(notes.INDEX is not None)\n")
+        home = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        for broken, want in (("", [[False, ["notes-index"]], True]), ("sys.modules['notes_index'] = None", [[False, []], False])):
+            r = subprocess.run([sys.executable, "-c", code.replace("BROKEN", broken)], capture_output=True, text=True, timeout=120,
+                               env={**os.environ, "HOME": str(home), "SCRUM_REGISTRY": str(home / "none.json")})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            first, second = r.stdout.strip().splitlines()[-2:]
+            self.assertEqual([json.loads(first), second == "True"], want, r.stderr)
+            self.assertEqual("the notes index did not start: " in r.stderr, bool(broken), r.stderr)
+
     def test_send_me_text_passes_message_as_argument(self):
         calls = []
 
