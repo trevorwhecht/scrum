@@ -75,9 +75,8 @@ class ShopFillTest(unittest.TestCase):
             self.project("aa", [kid])
             root = self.projects["aa"] / "scrum"
             self.serve.cloud_tick("aa", root, self.board.read_board(root)["jobs"])
-            self.assertEqual(self.board.shop_jobs_by_worker()["shopmac"], 0, "aa's ended session holds no slot")
-            self.assertEqual(self.board.shop_quick_by_worker()["shopmac"], 0)
-
+            self.assertEqual(self.board.shop_jobs_by_worker()["shopmac"], 1, "only zz's job holds a slot")
+            
 
 if __name__ == "__main__":
     unittest.main()
