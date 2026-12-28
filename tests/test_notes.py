@@ -1,6 +1,6 @@
 """notes.py: what a Claude app chat may search, read and save through the connector, on a made-up home in a temp
 folder with a temp SCRUM_REGISTRY (never the real memory folder or notes)."""
-import builtins, contextlib, io, json, os, re, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
+import builtins, contextlib, io, json, os, pickle, re, subprocess, sys, tempfile, threading, time, unittest, zlib  # noqa: E401
 from pathlib import Path
 from unittest import mock
 
@@ -1154,6 +1154,96 @@ class NotesIndexTest(unittest.TestCase):
         self.assertTrue(self.index.failed)
         self.assertEqual(self.index.db.execute("SELECT count(*) FROM f WHERE f MATCH 'a'").fetchone(), (0,))
 
+    def test_notes_index_goes_on_after_a_failed_look(self):
+        """The helper's failed look ends neither the helper nor the thread's reading of it."""
+        text = zlib.compress(b"egret text")
+        out = io.BytesIO(b"".join(pickle.dumps(f) for f in (
+            ("failed", "OSError: boom"), ("doc", "~/Developer/a.txt", text, "egret text"), ("end", ["~/Developer/a.txt"]))))
+        helper = mock.Mock(stdin=io.BytesIO(), stdout=out)
+        err = io.StringIO()
+        with mock.patch.object(notes_index.subprocess, "Popen", return_value=helper), contextlib.redirect_stderr(err), \
+                self.assertRaises(EOFError):  # the made-up helper's end
+            self.index.follow()
+        self.assertEqual(self.indexed("egret"), [{"path": "~/Developer/a.txt", "lines": ["egret text"]}])
+        self.assertIn("the notes index kept its last files: OSError: boom", err.getvalue())
+
+    def test_notes_index_helper_ends_quietly_without_a_reader(self):
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        p = subprocess.Popen([sys.executable, notes_index.__file__, "--watch"], stdin=subprocess.PIPE, stdout=write_end,
+                             stderr=subprocess.PIPE)
+        self.addCleanup(p.kill)
+        os.close(write_end)
+        self.assertEqual(p.communicate(timeout=60)[1], b"")
+        self.assertEqual(p.returncode, 0)
+
+    def test_notes_index_redacts_again_when_a_project_leaves_the_list(self):
+        """The same unchanged file is shown as it is while its project is listed, and redacted once it is not."""
+        put(self.acme / "README.md", "egret api_key=hunter2222\n")
+        as_is = [{"path": "~/Developer/repos/acme/README.md", "lines": ["egret api_key=hunter2222"]}]
+        registry = Path(os.environ["SCRUM_REGISTRY"])
+        self.index.refresh()
+        self.assertEqual(self.indexed("egret"), as_is)
+        registry.write_text("[]")
+        self.index.refresh()
+        self.assertEqual(self.indexed("egret"), [{"path": "~/Developer/repos/acme/README.md", "lines": ["egret api_key=[redacted]"]}])
+        registry.write_text(json.dumps([str(self.acme)]))
+        self.index.refresh()
+        self.assertEqual(self.indexed("egret"), as_is)
+        registry.write_text("[]")
+        with mock.patch.object(notes, "scan_text", return_value=None):  # not readable now: the unredacted text must go
+            self.index.refresh()
+        self.assertEqual(self.indexed("egret"), [])
+
+    def test_notes_index_reads_only_texts_that_can_match(self):
+        put(self.dev / "a.txt", "heron \u043f\u0442\u0438\u0446\u0430\n")
+        put(self.dev / "b.txt", "nothing here\n")
+        self.index.refresh()
+        opened, real = [], notes_index.unpack
+        with mock.patch.object(notes_index, "unpack", lambda doc: opened.append(doc.path) or real(doc)):
+            self.assertEqual(self.paths("\u043f\u0442\u0438\u0446\u0430 heron"), ["~/Developer/a.txt"])
+        self.assertEqual(set(opened), {"~/Developer/a.txt"})
+
+    def test_notes_index_file_list_edges(self):
+        old = self.dev / "repos" / "billmeez-deploy-old"
+        put(old / "docs" / "copy.md", "wren copy\n")
+        put(self.acme / "docs" / "billmeez-deploy-steps.md", "wren steps\n")
+        put(self.acme / "docs" / "own.md", "wren own\n")
+        link(self.acme / "docs" / "to-copy.md", old / "docs" / "copy.md")
+        link(old / "docs" / "to-own.md", self.acme / "docs" / "own.md")
+        Path(os.environ["SCRUM_REGISTRY"]).write_text(json.dumps([str(old), str(self.acme)]))
+        os.mkfifo(self.dev / "wren-pipe.txt")
+        put(self.dev / "wren-gone.txt", "wren gone\n")
+        real = os.lstat
+
+        def lstat(p, *a, **k):  # deleted between the listing and the look
+            if str(p).endswith("wren-gone.txt"):
+                raise FileNotFoundError(2, "gone")
+            return real(p, *a, **k)
+        with mock.patch.object(notes.os, "lstat", lstat):
+            self.index.refresh()
+            self.assertEqual(sorted(self.paths("wren")), ["~/Developer/repos/acme/docs/billmeez-deploy-steps.md",
+                                                          "~/Developer/repos/acme/docs/own.md"])
+        big = put(self.dev / "big.txt", "wren " * 200_000)
+        self.assertEqual(notes.scan_text(big, True), "")
+        self.assertEqual(notes.scan_text(put(self.dev / "bin.dat", "wren\0"), True), "")
+        self.assertIsNone(notes_index.stamp(self.dev / "missing.txt"))
+        a = Path("/a")
+        self.assertEqual([notes.below(a, a), notes.below(a / "b", a), notes.below(Path("/ab"), a)], [True, True, False])
+        # a root inside a hidden folder of another root does not make its own hidden place a listed one
+        self.assertTrue(notes.hidden_or_skipped(a / ".h", [a, a / ".h"]))
+
+    def test_notes_index_screenprint_skill_elsewhere(self):
+        """The skill's folder outside ~/Developer, or in a blocked folder there: its notes show, its other files do not."""
+        at = self.home / ".claude" / "skills" / "trevskills-screenprint"
+        for real in (self.home / "elsewhere", self.dev / "exports" / "screenprint"):
+            put(real / "SKILL.md", "egret skill\n")
+            put(real / "check.py", "egret = 1\n")
+            at.unlink()
+            link(at, real)
+            with self.subTest(real.name):
+                self.assertEqual(self.index.shop_docs()[-1][:2], ("~/.claude/skills/trevskills-screenprint/SKILL.md", "egret skill"))
+
 
 class NotesTimingTest(unittest.TestCase):
     """Job 3242: notes_timing.py on a made-up log."""
@@ -1197,6 +1287,25 @@ class NotesTimingTest(unittest.TestCase):
                            env={**os.environ, "SCRUM_MCP_ACTIONS_LOG": str(self.log)})
         self.assertEqual((r.returncode, r.stdout.splitlines()), (0, [
             "notes_search before: 1 calls, median 20.0 s, slowest 20.0 s", "notes_search after: 1 calls, median 0.1 s, slowest 0.1 s"]))
+
+    def test_notes_timing_bench_verdict_and_wait(self):
+        self.assertEqual([notes_timing.verdict(2.9, 600), notes_timing.verdict(3.0, 100), notes_timing.verdict(1, 601)], [0, 1, 1])
+        ready = [False]
+
+        def bench(**limits):
+            searches = []
+
+            def at_once(queries):
+                searches.append(1)
+                index.ready.set() if ready[0] else None
+                return [("a", 0.5, {"incomplete": "x", "found": []})]
+            index = mock.Mock(ready=threading.Event(), docs={})
+            with mock.patch.object(notes_index, "start", return_value=index), mock.patch.multiple(notes_timing, at_once=at_once, **limits), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return notes_timing.bench(), len(searches)
+        self.assertEqual(bench(BUILD_WAIT=0), (1, 1))  # never built: said, not waited for
+        ready[0] = True
+        self.assertEqual(bench(BUILD_WAIT=1, MEMORY=10**6), (0, 3))  # built: cold once, then the two warm rounds
 
 
 OLD_SEED = ('---\nname: voice-chat-handoff\ndescription: "where the last voice chat left off: open work, timers, drafts '

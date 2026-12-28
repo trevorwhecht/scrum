@@ -44,9 +44,9 @@ class Query:
 
     def __init__(self, query):
         self.words = mcp_bridge.words(query)
-        self.must = mcp_bridge.words(clean(str(query or "")))
+        self.must = mcp_bridge.words(clean(str(query)))
         self.need = len(self.must) if len(self.must) <= 2 else len(self.must) - 1
-        one = "|".join(re.escape(w) for w in sorted(self.words, key=len, reverse=True)) or r"(?!)"
+        one = "|".join(re.escape(w) for w in sorted(self.words, key=len, reverse=True))
         self.word = re.compile(rf"(?<![^\W_])(?:{one})(?![^\W_])")
         self.line = re.compile(self.word.pattern + r"[^\n]*")
 
@@ -88,7 +88,7 @@ class Scanner:
         for path, real, secret in notes.scan_files():
             old, now = self.known.get(path), stamp(real)
             order.append(path)
-            if old and old[:2] == (real, secret) and now is not None and old[2] == now:
+            if old and old[:2] == (real, secret) and old[2] == now:
                 known[path] = old
                 continue
             text = notes.scan_text(real, secret)
@@ -182,7 +182,7 @@ class Index:
         old, new, out = self.shop, {}, []
         for path, real, secret in notes.shop_files():
             now, had = stamp(real), old.get((path, secret))
-            if had is None or now is None or had[0] != now:
+            if had is None or had[0] != now:
                 text = notes.scan_text(real, secret)
                 text = "\n".join(text.splitlines()) if text is not None else had[1] if had else ""
                 had = (now, text, mcp_bridge.words(clean(f"{path}\n{text}")))
@@ -198,16 +198,15 @@ class Index:
             if q.must and len(q.must & words) >= q.need:
                 hits.append(((False, not notes.is_md(path), -q.in_path(path), -q.line_count(text)), path, text))
         hits.sort(key=lambda h: h[0])
-        if len(hits) < notes.SEARCH_MAX and q.must:
-            groups = collections.defaultdict(list)
-            for place, doc in self.candidates(q):
-                groups[not notes.is_md(doc.path), -q.in_path(doc.path)].append((place, doc))
-            for key in sorted(groups):  # a later group ranks below every file of this one, so it is read only when needed
-                if len(hits) >= notes.SEARCH_MAX:
-                    break
-                got = [(-q.line_count(unpack(doc)), place, doc) for place, doc in groups[key]]
-                got.sort(key=lambda g: g[:2])
-                hits += [(None, doc.path, unpack(doc)) for _n, _place, doc in got[:notes.SEARCH_MAX]]
+        groups = collections.defaultdict(list)
+        for place, doc in self.candidates(q):
+            groups[not notes.is_md(doc.path), -q.in_path(doc.path)].append((place, doc))
+        for key in sorted(groups):  # a later group ranks below every file of this one, so it is read only when needed
+            if len(hits) >= notes.SEARCH_MAX:
+                break
+            got = [(-q.line_count(unpack(doc)), place, doc) for place, doc in groups[key]]
+            got.sort(key=lambda g: g[:2])
+            hits += [(None, doc.path, unpack(doc)) for _n, _place, doc in got[:notes.SEARCH_MAX]]
         return [{"path": path, "lines": q.lines(text)} for _key, path, text in hits[:notes.SEARCH_MAX]], partial
 
     def run(self):
@@ -256,8 +255,6 @@ def watch(out, ask):
         try:
             for frame in scanner.frames():
                 pickle.dump(frame, out, pickle.HIGHEST_PROTOCOL)
-        except BrokenPipeError:
-            return
         except Exception as e:  # noqa: BLE001 - said to the connector, which keeps its last good pass
             pickle.dump(("failed", f"{e.__class__.__name__}: {e}"), out, pickle.HIGHEST_PROTOCOL)
         out.flush()
@@ -277,5 +274,5 @@ if __name__ == "__main__":
         sys.exit("notes_index.py is run by the phone connector, with --watch")
     try:
         watch(sys.stdout.buffer, sys.stdin)
-    except (BrokenPipeError, KeyboardInterrupt):
+    except (BrokenPipeError, KeyboardInterrupt):  # the connector is gone: nobody to tell
         os._exit(0)

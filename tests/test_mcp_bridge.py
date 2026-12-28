@@ -2202,6 +2202,11 @@ class BridgeTest(unittest.TestCase):
             "## Washing out", "- An HSA screen is washed first."])
         f.write_text(f.read_text().replace("Flood one.", "Flood changed."))
         self.assertIn("\nFlood changed.\n", mcp_bridge.cheat_sheet())
+        # a section left off the sheet in a topic file still counts in onboarding.md itself
+        f.write_text(f.read_text() + "\n## Usage\n\n- Use HSA dry.\n")
+        (f.parent / "notes" / "extra.md").write_text("## Usage\n\n- Used one LSA.\n")
+        self.assertIn("\n## Usage\n- Use HSA dry.", mcp_bridge.cheat_sheet())
+        self.assertNotIn("Used one LSA", mcp_bridge.cheat_sheet())
         (f.parent / "notes" / "placement.md").write_text("# Placement\n\n- Placed by the collar.\n")
         self.assertIn("\n- Height three.\n# Placement\n- Placed by the collar.\n", mcp_bridge.cheat_sheet())
 

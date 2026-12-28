@@ -86,7 +86,7 @@ def bench():
     began = time.monotonic()
     index = notes_index.start()
     slowest = [show("cold, five at once", first := at_once(BENCH))]
-    if not all(isinstance(r, dict) and "incomplete" in r for _q, _s, r in first):
+    if not all("incomplete" in r for _q, _s, r in first):
         raise RuntimeError("the index was built before the cold searches: nothing cold was timed")
     cold = 0.0
     while not index.ready.wait(5) and time.monotonic() - began < BUILD_WAIT:
@@ -106,7 +106,12 @@ def bench():
             t.join(60)  # it takes the end of the helper, whose peak can be read from then on
     helper = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / unit
     print(f"peak memory: {peak:.0f} MB, and its helper process {helper:.0f} MB")
-    return 0 if max(slowest) < LIMIT and peak + helper <= MEMORY else 1
+    return verdict(max(slowest), peak + helper)
+
+
+def verdict(slowest, memory):
+    """--bench's exit code for the slowest search in seconds and the peak memory in MB."""
+    return 0 if slowest < LIMIT and memory <= MEMORY else 1
 
 
 def main(argv=None):

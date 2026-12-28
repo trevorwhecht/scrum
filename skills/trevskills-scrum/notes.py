@@ -14,8 +14,8 @@ and a link whose real file is outside every root never are.
 The ~/Developer tier adds, read-only, any other text file under ~/Developer, by its ~/... path: search() finds it
 (the walk prunes skipped, blocked and scrum/ folders and the billmeez-deploy* copies), read() returns it and list_dir()
 lists a folder. search() puts the memory notes and the screenprint skill's notes first, then .md files. In the running
-connector it asks an index kept in memory (notes_index.py); anywhere else it walks and reads the files. Never listed, searched or read there: a BLOCK name (secrets, keys, logins, dumps, exports, .git) or a DEV_SKIP
-folder anywhere in the path, by the name used or the real target, in any case and case-folded as APFS opens names
+connector it asks an index kept in memory (notes_index.py); anywhere else it walks and reads the files.
+Never listed, searched or read there: a BLOCK name (secrets, keys, logins, dumps, exports, .git) or a DEV_SKIP folder anywhere in the path, by the name used or the real target, in any case and case-folded as APFS opens names
 (paßwords.txt is passwords.txt); a path with a .. part; a link whose real target is outside the real ~/Developer and
 not a note on the list; a media file, a file with a NUL in its first PEEK bytes and a file over SIZE_MAX bytes
 (checked before it is opened). Secret values in what comes back are redacted.
@@ -285,7 +285,7 @@ def deploy_copy(folder):
 
 def in_deploy_copy(path):
     """True when a folder above the file `path` is a deploy copy."""
-    return DEPLOY_COPY in str(path).casefold() and any(deploy_copy(x) for x in Path(path).parts[:-1])
+    return f"/{DEPLOY_COPY}" in str(path).casefold().rpartition("/")[0]
 
 
 def dev_files(top=None):
@@ -324,12 +324,10 @@ def shop_files():
     """[(~/... path, real file, to be redacted)] of the notes a search shows first: the memory notes and the notes of the
     screenprint skill, then the skill folder's other text files when it lies under ~/Developer."""
     listed = note_files(only=shop_roots())
-    out, seen = [(p, r, False) for p, r in listed.items() if not in_deploy_copy(p)], set(listed.values())
+    out, seen = [(p, r, False) for p, r in listed.items()], set(listed.values())
     skill, dev = claude_map.realpath(shop_roots()[1]), claude_map.realpath(dev_root())
-    if below(skill, dev) and skill.is_dir():
-        top = dev_root() / skill.relative_to(dev)
-        if dev_check(top, True)[0] is not None and all(kept_name(x, True) for x in skill.relative_to(dev).parts):
-            out += [(p, r, True) for p, r in dev_files(top) if r not in seen]
+    if below(skill, dev) and all(kept_name(x, True) for x in skill.relative_to(dev).parts):
+        out += [(p, r, True) for p, r in dev_files(dev_root() / skill.relative_to(dev)) if r not in seen]
     return out
 
 
