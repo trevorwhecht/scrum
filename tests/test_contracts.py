@@ -4543,9 +4543,17 @@ class Cross:
                 self.assertIsNone(re.search(rf"\b{word}\b", q, re.I), f"{word!r} in {span}")
         self.assertGreaterEqual(checked, 20)
 
+    def test_live_chat_stop_lane_text(self):
+        """Job 3442: stops.md has a Live chat bullet that asks for a Terminal window with `simple`, never `resume`."""
+        stops = self.lane("stops")
+        bullet = next(ln for ln in stops.splitlines() if ln.startswith("- **Live chat**"))
+        self.assertLess(stops.index("- **Pick**"), stops.index("- **Live chat**"))
+        self.assertIn("""B ask $ID 'Live chat: <what needs asking>. Open it in a Terminal window?' --a "Run it in a Terminal window=simple $ID" --b "Remove this job=abort $ID --cascade" --title SPEC_QUESTION --recommend a 'only a Terminal window can chat with you'""", bullet)
+        self.assertNotIn("=resume", bullet)
+
     def test_stops_lane_shape(self):
         stops = self.lane("stops")
-        self.assertLessEqual(len(stops.splitlines()), 19)  # +Spec question bullet, job 2494; +Pick bullet; +Gate bullet, job 3035; +Confirm tag bullet, job 3087
+        self.assertLessEqual(len(stops.splitlines()), 20)  # +Live chat bullet, job 3442; +Spec question bullet, job 2494; +Pick bullet; +Gate bullet, job 3035; +Confirm tag bullet, job 3087
         for phrase in ("say what happened and why it needs Trevor", "say what each button does",
                        "must read on its own", "never use a file path or a rule number, even with an explanation",
                        "or an internal term (`human-only`",

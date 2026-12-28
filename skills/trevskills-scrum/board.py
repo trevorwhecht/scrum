@@ -8634,6 +8634,8 @@ def names_outside_claude_path(text: str, repo) -> bool:
     return any(is_outside_claude_path(p, repo) for p in HOME_CLAUDE_RE.findall(text))
 # A feature.md sentence that asks Trevor a question before the spec (job 2494); a quote of the phrase does not match.
 ASK_TREVOR_RE = re.compile(r"(?:^[ \t]*(?:[-*][ \t]+)?|[.!?]\s+)Ask Trevor\b", re.M)
+# `ask(s) Trevor each|every open|unanswered|question|gap` on one line (job 444: "Job 422 asks Trevor each OPEN line ...").
+ASK_EACH_RE = re.compile(r"\basks?\s+Trevor\s+(?:each|every)\s+(?:open|unanswered|questions?|gaps?)\b", re.I)
 
 
 def _request_text(feature_text: str) -> str:
@@ -8646,8 +8648,27 @@ def needs_live_chat(text: str) -> bool:
     """Job 3290: True when `text` (a feature.md) has no `## Q&A` and an ASK_TREVOR_RE sentence is followed on its line by
     `one at a time`: an interview, which only a session that can chat with Trevor can run."""
     request = _request_text(text)
-    return not re.search(r"^## Q&A", text, re.M) and any(
-        re.search(r"one at a time", request[m.end():].split("\n", 1)[0], re.I) for m in ASK_TREVOR_RE.finditer(request))
+    if re.search(r"^## Q&A", text, re.M):
+        return False
+    return any(re.search(r"one at a time", request[m.end():].split("\n", 1)[0], re.I) for m in ASK_TREVOR_RE.finditer(request)) \
+        or any(ASK_EACH_RE.search(re.sub(r'"[^"\n]*"|`[^`\n]*`', " ", ln)) for ln in request.splitlines())
+
+
+LIVE_CHAT_STOP_RE = re.compile(r"\A\s*(?:blocked:\s*)?Live chat:|\bcannot (?:talk to|chat with) (?:him|you|Trevor)\b|\bneeds a (?:live )?chat\b", re.I)
+
+
+def live_chat_stop(text: str) -> bool:
+    """True when text starts `Live chat:` (or `blocked: Live chat:`), says a session "cannot talk to" or "cannot chat with"
+    him, you or Trevor, or "needs a chat" or "needs a live chat": a stop only a Terminal window with Trevor can get past."""
+    return bool(LIVE_CHAT_STOP_RE.search(text or ""))
+
+
+def live_chat_options(job_id: str) -> list:
+    return [{"key": "a", "label": "Run it in a Terminal window", "command": f"simple {job_id}"},
+            {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
+
+
+LIVE_CHAT_WHY = "only a Terminal window can chat with you"
 
 
 def _simple_tracked(repo: Path) -> list[str]:
@@ -13665,10 +13686,15 @@ def _owned_dev_drift(root, job_id):
 
 
 NO_VECTOR_RES = (re.compile(r"\b(?:no|without|missing)\s+(?:\S+\s+)?vector", re.I),
-                 re.compile(r"\bvector(?:\s+(?:art|files?|logo))*\s+(?:is missing|are missing|does not exist|do not exist)", re.I),
-                 re.compile(r"\b(?:cropped|raster)\b.{0,30}?(?:png|\bart\b)", re.I | re.S))
+                 re.compile(r"\bvector(?:\s+(?:art|files?|logo))*\s+(?:is missing|are missing|does not exist|do not exist)", re.I))
 NO_VECTOR_SAID_RE = re.compile(r"^Customer has no vector:[ \t]*\S", re.M)
-NO_VECTOR_SENT_RE = re.compile(r"^SENT .*vector", re.M | re.I)
+NO_VECTOR_SENT_RE = re.compile(r"^SENT (?:to )?([^,:(\n]*).*vector", re.M | re.I)
+
+
+def _sent_to_customer(recipient: str, known: str) -> bool:
+    """True when a SENT line's recipient is not Trevor and its first word is a whole word of known (job 3442)."""
+    word = re.match(r"\w+", recipient.strip())
+    return bool(word) and "trevor" not in recipient.lower() and bool(re.search(rf"\b{re.escape(word[0])}\b", known, re.I))
 
 
 def _no_vector_ask(root, job, question, parsed):
@@ -13676,7 +13702,7 @@ def _no_vector_ask(root, job, question, parsed):
     saved with the art pending and the customer is asked for the vector, or the job is removed; never the cropped or raster
     PNG. None when the ask is not about missing vector art, is a send approval (an option labelled "Send these words"), is
     not a task job, or feature.md, rework.md, report.md or stop.md holds a `Customer has no vector: <words>` line. When
-    report.md already has a `SENT ... vector` line the customer was asked, so option a closes the job instead of drafting again."""
+    report.md already has a `SENT <customer> ... vector` line (not to Trevor) the customer was asked, so option a closes the job instead of drafting again."""
     if job_lane(root, job) != "task" or any(o["label"] == "Send these words" for o in parsed):
         return None
     if not any(r.search(t) for r in NO_VECTOR_RES for t in [question, *(f'{o["label"]} {o["command"]}' for o in parsed)]):
@@ -13691,7 +13717,8 @@ def _no_vector_ask(root, job, question, parsed):
     if any(NO_VECTOR_SAID_RE.search(t) for t in texts.values()):
         return None
     jid = job["id"]
-    if NO_VECTOR_SENT_RE.search(texts["report.md"]):
+    known = " ".join([texts["feature.md"], question, *(f'{o["label"]} {o["command"]}' for o in parsed)])
+    if any(_sent_to_customer(m[1], known) for m in NO_VECTOR_SENT_RE.finditer(texts["report.md"])):
         question = "blocked: no vector art yet, and the customer was already asked for it. Keep the art pending and close, or remove the job?"
         first = {"key": "a", "label": "Keep art pending and close", "command": f'rework {jid} "The customer was already asked for the vector art. Save the quote with the art pending if it is not saved, send nothing, and mark the job done."'}
         why = "the customer was already asked, so the quote is kept with the art pending and nothing is sent"
@@ -13785,6 +13812,8 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
         if swap := _no_vector_ask(root, job, question, parsed):  # job 3258: ask the customer for the vector, never build with the PNG
             question, parsed, recommend = swap
             kind = None  # no unblocker session for it
+        if live_chat_stop(question) and not any(o["command"].split()[0] in ("approve", "rework", "simple") for o in parsed):
+            parsed, recommend, kind = live_chat_options(job["id"]), {"key": "a", "why": LIVE_CHAT_WHY}, None  # job 3442: only a chat gets past it
         send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too
         # job 2063: unless the question itself says the failure is on main or not from load
@@ -15853,12 +15882,21 @@ def cmd_home_options(root, job_id):
     with locked_board(root) as board:
         job = live(board, job_id)
         pick = any(str(job.get(k) or "").startswith("PICK:") for k in ("reason", "question"))  # job 3258: Answer carries Trevor's note
-        if job["stage"] != "needs-human" or (job.get("options") and not ((own or pick) and job.get("homeFallback"))):
+        strong = any(ln.partition("=")[2].split()[0] not in ("resume", "abort") for ln in own)  # job 3442
+        try:
+            feature = (Path(root) / "jobs" / job_id / "feature.md").read_text(errors="replace")
+        except OSError:
+            feature = ""
+        chat = not pick and not strong and (live_chat_stop(str(job.get("reason") or "")) or live_chat_stop(str(job.get("question") or ""))
+                                            or (not own and needs_live_chat(feature)))
+        if job["stage"] != "needs-human" or (job.get("options") and not ((own or pick or chat) and job.get("homeFallback"))):
             return False
-        if pick:
+        if chat:
+            opts = live_chat_options(job_id)
+            job.pop("homeFallback", None)
+        elif pick:
             opts = [{"key": "a", "label": "Answer", "command": f"resume {job_id}"},
                     {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
-        if pick:
             job.pop("homeFallback", None)
         elif own:
             opts = [{"key": k, "label": ln.partition("=")[0].strip(), "command": ln.partition("=")[2].strip()} for k, ln in zip("abc", own)]
@@ -15867,9 +15905,9 @@ def cmd_home_options(root, job_id):
             opts = [{"key": "a", "label": "Try again", "command": f"resume {job_id}"},
                     {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]
             job["homeFallback"] = 1
-        keep = "PICK" if pick else job.get("stopTitle") if job.get("stopTitle") in STOP_TITLES else "REVIEW_ESCALATED"
+        keep = "SPEC_QUESTION" if chat else "PICK" if pick else job.get("stopTitle") if job.get("stopTitle") in STOP_TITLES else "REVIEW_ESCALATED"
         job.update(question=job.get("question") or job.get("reason") or "", options=opts, stopTitle=keep,
-                   recommend={"key": "a", "why": "the answer you type is read when the job resumes" if pick else "the first choice is the one the session itself advised" if own else "running it again is the cheapest fix"})
+                   recommend={"key": "a", "why": LIVE_CHAT_WHY if chat else "the answer you type is read when the job resumes" if pick else "the first choice is the one the session itself advised" if own else "running it again is the cheapest fix"})
         return True
 
 
@@ -18243,6 +18281,7 @@ def main(argv=None):
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
             or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) or q.startswith((MAC_PERMISSION, PRINTER_BLOCKED)) \
             or a.title in RESUME_ANSWER_TITLES or send_ask
+        exempt = exempt or (live_chat_stop(q) and not any(c.split()[0] in ("approve", "rework", "simple") for c in commands))
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '
                              'instead of asking')

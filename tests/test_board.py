@@ -480,10 +480,10 @@ class BoardTest(unittest.TestCase):
         draft = "Send this to Callie? Draft: Hi Callie, we have no vector for the logo yet, can you send one?"
         out, job = self.vask(send, draft, ["Send these words=resume {id}", "Remove this job=abort {id} --cascade"])
         self.assertEqual((job["question"], out[0]["label"]), (draft, "Send these words"))
-        for text in ("Which cropped PNG do you want?", "the vector logo is missing", "without a vector file", "vector art is missing"):
+        for text in ("the vector logo is missing", "without a vector file", "vector art is missing"):
             again = self.task_job()
             self.assertEqual(self.vask(again, text, opts2)[1]["options"][0]["label"], "Save quote, ask for vector", text)
-        for text in ("no reply yet from the printer", "cropping the art to fit", "a raster is not what the printer wants for this large job art"):
+        for text in ("Which cropped PNG do you want?", "blocked: the raster art is blurry. Use it?", "no reply yet from the printer", "cropping the art to fit", "a raster is not what the printer wants for this large job art"):
             again = self.task_job()
             self.assertEqual(self.vask(again, text, opts2)[1]["question"], text)
 
@@ -505,9 +505,45 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(out[0], {"key": "a", "label": "Keep art pending and close", "command":
                                   f'rework {job_id} "The customer was already asked for the vector art. Save the quote with the art pending if it is not saved, send nothing, and mark the job done."'})
         self.assertEqual((len(out), out[1]["command"], job["recommend"]["key"]), (2, f"abort {job_id} --cascade", "a"))
+        for sent in ("SENT Callie Blanchard, email: please send the vector files", "SENT trevorh12@gmail.com, iMessage: no vector yet\nSENT to callie: send the VECTOR art"):
+            job_id = self.task_job()
+            self.write(f"{job_id}/report.md", sent + "\n")
+            self.assertEqual(self.vask(job_id, self.VQ1, self.VQ1_OPTS)[0][0]["label"], "Keep art pending and close", sent)
+        for sent in ("SENT trevorh12@gmail.com, iMessage: no vector yet", "SENT Trevor, iMessage: is the vector in?",
+                     "SENT to Zelda (email): the vector files", "SENT to Trevor Hecht: vector"):
+            job_id = self.task_job()
+            self.write(f"{job_id}/report.md", sent + "\n")
+            self.assertEqual(self.vask(job_id, self.VQ1, self.VQ1_OPTS)[0][0]["label"], "Save quote, ask for vector", sent)
+        named = self.task_job()  # a recipient named only by feature.md
+        self.write(f"{named}/report.md", "SENT Zelda, email: the vector files\n")
+        self.write(f"{named}/feature.md", "Quote for zelda\n")
+        self.assertEqual(self.vask(named, self.VQ1, self.VQ1_OPTS)[0][0]["label"], "Keep art pending and close")
         other = self.task_job()  # a SENT line that is not about the vector leaves the draft option
         self.write(f"{other}/report.md", "SENT to Callie: the quote total\n")
         self.assertEqual(self.vask(other, self.VQ1, self.VQ1_OPTS)[0][0]["label"], "Save quote, ask for vector")
+
+    def test_ask_live_chat_offers_simple(self):
+        """Job 3442: a live chat stop stores a Terminal window option and Remove, even from resume/abort-only options."""
+        q = "Live chat: 40 open screenprint questions go one at a time. Open it in a Terminal window?"
+        want = [{"key": "a", "label": "Run it in a Terminal window", "command": "simple {id}"},
+                {"key": "b", "label": "Remove this job", "command": "abort {id} --cascade"}]
+        for question in (q, "blocked: " + q, "a cloud session cannot talk to him here", "this needs a live chat"):
+            job_id = self.task_job()
+            with mock.patch.object(board, "play"):
+                board.main(["--dir", str(self.root), "ask", job_id, question, "--a", f"Try again=resume {job_id}",
+                            "--b", f"Remove this job=abort {job_id} --cascade", "--kind", "check-fail", "--title", "SPEC_QUESTION",
+                            "--recommend", "a", "run it again"])
+            job = next(j for j in self.jobs() if j["id"] == job_id)
+            self.assertEqual(job["options"], [{**o, "command": o["command"].format(id=job_id)} for o in want], question)
+            self.assertEqual((job["question"], job["stopTitle"], job["recommend"], "unblocks" in job),
+                             (question, "SPEC_QUESTION", {"key": "a", "why": "only a Terminal window can chat with you"}, False))
+        job_id = self.task_job()  # an approve option keeps its own options
+        job = self.vask(job_id, q, [f"Approve=approve {{id}}", "Remove this job=abort {id} --cascade"])[1]
+        self.assertEqual(job["options"][0]["command"], f"approve {job_id}")
+        job_id = self.task_job()  # no live chat text: resume/abort-only is still refused
+        with self.assertRaises(SystemExit), mock.patch.object(board, "play"):
+            board.main(["--dir", str(self.root), "ask", job_id, "Which TTL should the cache use?", "--a", f"Try again=resume {job_id}",
+                        "--b", f"Remove this job=abort {job_id} --cascade", "--title", "BUILDER_BLOCKED"])
 
     def test_pick_note_latest_only(self):
         job_id, other = "101-a", "102-b"
@@ -3507,6 +3543,13 @@ class BoardTest(unittest.TestCase):
         out = board.cmd_cloud_claim(self.root, 1)
         self.assertEqual(out, {"claimed": [{"id": "001-beta", "feature": "Beta"}]})
         self.assertEqual((self.root / "backlog.md").read_text(), f"# Backlog\n- [ ] {ask}\n- [x] Beta → 001-beta\n")
+
+    def test_cloud_claim_skips_job_444_text(self):
+        """Job 3442: `asks Trevor each OPEN line ... one at a time` is a chat even without a sentence-start Ask Trevor."""
+        ask = "Job 422 asks Trevor each OPEN line of onboarding.md; save each answer"
+        self.cloud_backlog([(ask, ["a.py"]), ("Beta", ["a.py"])])
+        out = board.cmd_cloud_claim(self.root, 1)
+        self.assertEqual(out, {"claimed": [{"id": "001-beta", "feature": "Beta"}]})
 
     def test_cloud_claim_skips_ops_item(self):
         """Job 3276: an item starting `Kind: ops` (any form) stays open, plain or not, and the next item is claimed; one
@@ -12776,6 +12819,53 @@ class CloudSyncTest(unittest.TestCase):
         self.assertFalse(board.cmd_home_options(self.root, self.job))
         self.assertEqual((self.root / "board.json").read_text(), before)
 
+    def test_home_options_live_chat(self):
+        """Job 3442: a live chat stop, or a fallback job whose feature.md needs a chat, gets the Terminal window options."""
+        folder = self.root / "jobs" / self.job
+        folder.mkdir(parents=True, exist_ok=True)
+        comment = ("This job asks Trevor about 40 open screenprint questions one at a time. A cloud session cannot talk to him, "
+                   "so it needs a chat on the main Mac.")
+        want = [{"key": "a", "label": "Run it in a Terminal window", "command": f"simple {self.job}"},
+                {"key": "b", "label": "Remove this job", "command": f"abort {self.job} --cascade"}]
+
+        def park(**kw):
+            with board.locked_board(self.root) as b:
+                j = board.live(b, self.job)
+                for k in ("options", "homeFallback", "question", "reason", "stopTitle"):
+                    j.pop(k, None)
+                j.update(stage="needs-human", **kw)
+
+        park(reason=comment)
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        job = self.get()
+        self.assertEqual((job["options"], job["stopTitle"], job["recommend"]["why"]), (want, "SPEC_QUESTION", "only a Terminal window can chat with you"))
+        self.assertNotIn("homeFallback", job)
+        before = (self.root / "board.json").read_text()
+        self.assertFalse(board.cmd_home_options(self.root, self.job))
+        self.assertEqual((self.root / "board.json").read_text(), before)
+        (folder / "feature.md").write_text("Job 422 asks Trevor each OPEN line of onboarding.md.\n")
+        park(reason="Build check failed")  # fallback case from the feature text
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        self.assertEqual((self.get()["options"], self.get()["stopTitle"]), (want, "SPEC_QUESTION"))
+        park(reason="Build check failed", homeFallback=1, stopTitle="REVIEW_ESCALATED",  # a card already on Try again
+             options=[{"key": "a", "label": "Try again", "command": f"resume {self.job}"}])
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        job = self.get()
+        self.assertEqual((job["options"], job["stopTitle"]), (want, "SPEC_QUESTION"))
+        self.assertNotIn("homeFallback", job)
+        (folder / "stop.md").write_text(f"## For Trevor\nApprove it anyway=approve {self.job}\nDrop=abort {self.job}\n")
+        park(reason=comment)  # the session's own non-resume lines win
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        self.assertEqual(self.get()["options"][0]["command"], f"approve {self.job}")
+        (folder / "stop.md").write_text(f"## For Trevor\nTry again=resume {self.job}\nDrop=abort {self.job}\n")
+        park(reason=comment)  # resume/abort-only lines do not
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        self.assertEqual(self.get()["options"], want)
+        (folder / "stop.md").unlink()
+        park(reason="PICK: 1) red 2) blue " + comment)  # a PICK is unchanged
+        self.assertTrue(board.cmd_home_options(self.root, self.job))
+        self.assertEqual((self.get()["stopTitle"], self.get()["options"][0]["label"]), ("PICK", "Answer"))
+
     def test_cloud_sync_homed_pick_keeps_answer_option(self):
         self.needs_human([{"user": self.TREV, "body": "PICK: 1) red 2) blue" + self.MARK}], None)
         job = self.get()
@@ -17068,9 +17158,13 @@ class SimpleFitTest(unittest.TestCase):
         """Job 3290: an unanswered `Ask Trevor ... one at a time` request is a conversation, which needs a chat."""
         line = ("Ask Trevor each OPEN: line in global/skills/trevskills-screenprint/onboarding.md one at a time, the ink "
                 "conflicts included, and replace each with his answer. (from 418-kind-ops-finalize-the-new-employee-onboa)")
-        for text in (line + "\n", "Fill the gaps. Ask Trevor each gap ONE AT A TIME.\n", "- Ask Trevor each gap One at a time\n"):
+        for text in (line + "\n", "Fill the gaps. Ask Trevor each gap ONE AT A TIME.\n", "- Ask Trevor each gap One at a time\n",
+                     "Job 422 asks Trevor each OPEN line of onboarding.md; save each answer.\n", "Ask Trevor every question in the list.\n",
+                     "Then Ask Trevor each unanswered item.\n", 'He said "x" and asks Trevor each gap.\n'):
             self.assertTrue(board.needs_live_chat(text), text)
-        for text in ("Ask Trevor which TTL to use.\n",
+        for text in ("Ask Trevor which TTL to use.\n", "The card asks Trevor each time.\n",
+                     'Evidence: job 422 "asks Trevor each OPEN line".\n', "Evidence: `asks Trevor every question`.\n",
+                     "Job 422 asks Trevor each OPEN line.\n\n## Q&A\n- Q: a\n  A: b\n",
                      line + "\n\n## Q&A\n- Q: the ink conflict\n  A: plastisol wins\n",
                      'Evidence: job 422 says "Ask Trevor each OPEN: line in onboarding.md one at a time".\n',
                      "Review the drafts one at a time.\n",
