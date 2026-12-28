@@ -10921,6 +10921,7 @@ class SpawnTest(unittest.TestCase):
 st, null = os.fstat(0), os.stat(os.devnull)
 rec = {"argv": sys.argv[1:], "cwd": os.getcwd(), "notifier": os.environ.get("CLAUDE_NOTIFIER_DISABLE"),
        "new_session": os.getsid(0) == os.getpid(), "stdin_devnull": (st.st_dev, st.st_ino) == (null.st_dev, null.st_ino),
+       "artifact": os.environ.get("CLAUDE_CODE_ARTIFACT"),
        "claude_mds": os.environ.get("CLAUDE_CODE_DISABLE_CLAUDE_MDS"),
        "auto_memory": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY")}
 with open(os.environ["STUB_OUT"], "a") as fh:
@@ -11411,6 +11412,8 @@ print("stub err", file=sys.stderr)
                                        "--permission-mode", "acceptEdits", "--strict-mcp-config", "--settings", board.NO_CACHE_TAX, "--disallowedTools", *board.UNUSED_TOOLS])
         self.assertEqual(os.path.realpath(rec["cwd"]), os.path.realpath(self.repo))
         self.assertEqual(rec["notifier"], "1")
+        self.assertEqual(rec["artifact"], "1")  # job 3390
+        self.assertEqual(json.loads(board.NO_CACHE_TAX)["permissions"], {"allow": ["Artifact"]})
         self.assertTrue(rec["new_session"])
         self.assertTrue(rec["stdin_devnull"])
         log = self.root / line["log"]
@@ -22819,6 +22822,74 @@ class DevOrphansTest(ScratchBoardCase):
         self.assertIn('"down"', para)
         self.assertIn('"waits_on_me"', para)
         self.assertIn("aborted", para)
+
+
+class DesignPickLinkTest(ScratchBoardCase):
+    """Job 3390: a design pick asks only with a private Artifact link in the question."""
+    LINK = "https://claude.ai/artifact/QJVibbkg7ry2YpQ7iLzQun"
+    OPTS = ["Answer=resume 010-me", "Remove this job=abort 010-me --cascade"]
+
+    def setup_job(self, feature=None, picks=False):
+        shutil.rmtree(self.root / "jobs", ignore_errors=True)
+        self.put({"id": "010-me", "stage": "build"})
+        d = self.root / "jobs" / "010-me"
+        if feature is not None:
+            (d / "feature.md").write_text(feature)
+        if picks:
+            (d / "picks").mkdir()
+
+    def ask(self, question, title="PICK"):
+        with mock.patch.object(board, "play"):
+            board.cmd_ask(self.root, "010-me", question, self.OPTS, title=title)
+
+    def refused(self, question, **kw):
+        self.setup_job(**kw)
+        before = (self.root / "board.json").read_text()
+        with self.assertRaises(SystemExit) as cm:
+            self.ask(question)
+        self.assertEqual((self.root / "board.json").read_text(), before)
+        self.assertFalse((self.root / "questions.log").exists())
+        return str(cm.exception)
+
+    def test_ask_design_pick_needs_artifact_link(self):
+        q = "DESIGN PICK: 1) red 2) blue"
+        why = self.refused(q)
+        self.assertIn("Artifact link", why)
+        self.assertIn("publish", why)
+        for bad in ("file:///Users/t/jobs/x/boards.html", "http://localhost:8080/boards.html", "/Users/t/jobs/x/boards.html",
+                    "https://claude.ai/artifact/"):
+            with self.subTest(bad=bad):
+                self.refused(f"{q} Pictures: {bad}")
+        for link in (self.LINK, "https://claude.ai/code/artifact/abc-123_X"):
+            with self.subTest(link=link):
+                question = f"{q} Pictures: {link}"
+                self.setup_job()
+                self.ask(question)
+                job = self.jobs()[0]
+                self.assertEqual((job["stage"], job["question"], job["stopTitle"]), ("needs-human", question, "PICK"))
+                self.assertIn(question, (self.root / "questions.log").read_text())
+                (self.root / "questions.log").unlink()
+
+    def test_ask_pick_link_only_for_design_picks(self):
+        self.refused("PICK: 1) red 2) blue", picks=True)
+        self.refused("PICK: 1) red 2) blue", feature="# Design Pick for the shirt\nbody\n")
+        self.refused("DESIGN PICK: 1) red 2) blue")
+        for name, kw in (("note taker", {}), ("feature without it", {"feature": "# Hide features\nA design pick is in the body\n"}),
+                         ("feature missing", {})):
+            with self.subTest(name):
+                self.setup_job(**kw)
+                self.ask("PICK: keep the old note or the new one?")
+                self.assertEqual(self.jobs()[0]["stage"], "needs-human")
+
+    def test_ask_edit_approve_page_needs_link(self):
+        self.put({"id": "010-me", "stage": "build", "lane": "edit"})
+        view = self.root / "jobs" / "010-me" / "view.md"
+        for line in ("View: Google Chrome /a b/boards.html", "View: Chrome /x/p.html", "View: Safari /x/p.html"):
+            view.write_text(line + "\n")
+            with self.subTest(line):
+                with self.assertRaises(SystemExit) as cm, mock.patch.object(board, "play"):
+                    board.cmd_ask(self.root, "010-me", "Approve this?", self.OPTS, title="EDIT_APPROVE")
+                self.assertIn("Artifact link", str(cm.exception))
 
 
 class OwnedDevDriftAskTest(ScratchBoardCase):

@@ -1165,8 +1165,10 @@ class BridgeTest(unittest.TestCase):
 
     def test_rules_file_keeps_newer_corrections(self):
         """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
+        self.assertIn("Read a job's question and options to him and confirm before scrum_answer, approve or run. "
+                      "A design pick with an artifact link: say only to open it, then wait.", mcp_bridge.TOOL_HINTS)
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 14)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 15)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1188,7 +1190,11 @@ class BridgeTest(unittest.TestCase):
                  "(Trevor 2026-12-27)"),
                 ("Answer what he just asked first",),
                 ("when he asks to empty the Trash", "`empty_trash`"),
-                (VENDOR_BULLET,)), strict=True):
+                (VENDOR_BULLET,),
+                ("Whenever you make an artifact, say only to open it, then wait: never read out or explain the options or the page.",
+                 "This beats reading a job's question and options aloud.",
+                 "A design pick whose question has no artifact link: first make the artifact, every option drawn side by side under its letter, show it, then ask",
+                 "Please don't explain it line by line.")), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
 
@@ -1202,9 +1208,9 @@ class BridgeTest(unittest.TestCase):
             self.assertIn(phrase, rule)
 
     def test_phone_rules_vendor_reply_needs_no_yes(self):
-        """Job 3394: the vendor-reply carve-out is the last bullet, word for word; rules 6, 7 and 22 stay."""
+        """Job 3394: the vendor-reply carve-out is a bullet word for word (second to last since job 3390 added the artifact bullet); rules 6, 7 and 22 stay."""
         rules = PHONE_RULES_FILE.read_text()
-        self.assertEqual(rules.rstrip("\n").splitlines()[-1], VENDOR_BULLET)
+        self.assertEqual(rules.rstrip("\n").splitlines()[-2], VENDOR_BULLET)
         self.assertIn("22. Sends, buys, merges, price and live data changes need his spoken yes to that exact thing, not to something else.", rules)
 
     def test_vendor_reply_exception_in_connector_text(self):

@@ -11242,7 +11242,7 @@ MAX_CPU_LOAD_PCT = 300  # ... or with the 1-minute load average above this share
 # Job 1240: agent-model-clamp.py keeps a sonnet/haiku-pinned scrum agent off an Opus `model` override; --settings
 # hooks merge with settings.json's (code.claude.com/docs/en/hooks: "Hook entries merge across settings levels")
 # Job 3130: send-guard.py denies gmail-send.py and imsg-send.sh sends to anyone but Trevor
-NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": False}, "hooks": {"PreToolUse": [
+NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": False}, "permissions": {"allow": ["Artifact"]}, "hooks": {"PreToolUse": [
     {"matcher": matcher, "hooks": [{"type": "command", "command": "python3 " + shlex.quote(
         str(Path(__file__).resolve().parent / script))}]}
     for matcher, script in (("Agent|Task", "agent-model-clamp.py"), ("Bash", "send-guard.py"))]}})
@@ -13371,6 +13371,37 @@ def _no_vector_ask(root, job, question, parsed):
     return question, [first, {"key": "b", "label": "Remove this job", "command": f"abort {jid} --cascade"}], {"key": "a", "why": why}
 
 
+ARTIFACT_LINK_RE = re.compile(r"https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9_-]+")
+CHROME_VIEW_RE = re.compile(r"^View: (?:Google Chrome|Chrome|Safari) .+\.html\s*$", re.M | re.I)
+
+
+def pick_page_missing(root, job_id: str, title: str, question: str) -> str | None:
+    """Job 3390: the refusal text when a design pick (a PICK that starts DESIGN PICK, has a jobs/<id>/picks/ folder or whose
+    feature.md first line holds "design pick") or an EDIT_APPROVE with a View: <browser> <path>.html line has no private
+    Artifact link in its question; else None."""
+    d = Path(root) / "jobs" / job_id
+    if title == "PICK":
+        try:
+            first = (d / "feature.md").read_text().split("\n", 1)[0]
+        except OSError:
+            first = ""
+        if not (question.startswith("DESIGN PICK") or (d / "picks").is_dir() or "design pick" in first.lower()):
+            return None
+    elif title == "EDIT_APPROVE":
+        try:
+            if not CHROME_VIEW_RE.search((d / "view.md").read_text()):
+                return None
+        except OSError:
+            return None
+    else:
+        return None
+    if ARTIFACT_LINK_RE.search(question):
+        return None
+    return (f"a {title} with pictures to judge asks only with a private Artifact link: publish the pictures page with the "
+            "Artifact tool (every option side by side under its letter), put its https://claude.ai/artifact/<id> link "
+            "in the question, then ask again (lanes/stops.md Pick)")
+
+
 def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title):
     """Park the job at needs-human with a closed question: options are 2-3 "label=command" strings, keyed a, b, c in
     order. recommend is an optional (key, why) naming the option the agent advises. Returns the stored option dicts.
@@ -13410,6 +13441,8 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
         raise SystemExit(why)
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
+        if (title != "EDIT_APPROVE" or job.get("lane") == "edit") and (why := pick_page_missing(root, job["id"], title, question)):  # job 3390
+            raise SystemExit(why)
         if title == "EDIT_APPROVE" and job.get("lane") == "edit":  # job 2581: Trevor needs a page, a View app or a picture to judge from
             import serve  # here, not at the top: serve imports board
             after = {**job, "stage": "needs-human", "stopTitle": "EDIT_APPROVE"}
@@ -18512,6 +18545,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     env = dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1",  # board.py plays scrum's sounds
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
     account_env(acc, env)
+    env["CLAUDE_CODE_ARTIFACT"] = "1"  # job 3390: a headless session gets the Artifact tool, to publish a design pick's pictures
     env["SCRUM_SPAWN"] = "1"  # job 1261: simple-fit tells a spawn session from Trevor's interactive one
     if job_lane(root, job) in ("simple", "task") and not messages:  # its orchestrator writes the code (a task session runs skills by the global rules), so it keeps CLAUDE.md and the rules
         env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)  # a Run-all parent's own setting is inherited otherwise

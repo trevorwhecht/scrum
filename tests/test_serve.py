@@ -27265,7 +27265,7 @@ class ViewRouteTest(unittest.TestCase):
         self.serve.BOARD_ACTIVITY_CACHE.clear()
         self.assertNotIn("page", self.serve.board_with_activity(self.root, "edit")["jobs"][0])
 
-    def ask(self, line=None, preview=None):
+    def ask(self, line=None, preview=None, question="Approve this?"):
         import board
         d = self.root / "jobs" / "010-cut"
         for name, text in (("view.md", line), ("preview.md", preview)):
@@ -27277,7 +27277,7 @@ class ViewRouteTest(unittest.TestCase):
         before = (self.root / "board.json").read_text()
         opts = ["Approve=approve 010-cut", "Back=rework 010-cut \"x\"", "Remove=abort 010-cut"]
         try:
-            board.cmd_ask(self.root, "010-cut", "Approve this?", opts, title="EDIT_APPROVE")
+            board.cmd_ask(self.root, "010-cut", question, opts, title="EDIT_APPROVE")
         except SystemExit as e:
             self.assertEqual((self.root / "board.json").read_text(), before, "nothing written on a refusal")
             return str(e)
@@ -27288,9 +27288,14 @@ class ViewRouteTest(unittest.TestCase):
         err = self.ask(None, None)
         self.assertIn("view.md", err)
         self.assertIn("preview.md", err)
-        self.assertIsNone(self.ask(f"View: Google Chrome {art}/real/boards/index.html\n"))
+        link = "Pictures: https://claude.ai/artifact/QJVibbkg7ry2YpQ7iLzQun"
+        page = f"View: Google Chrome {art}/real/boards/index.html\n"
+        self.assertIn("Artifact link", self.ask(page))  # job 3390: a page to judge needs the private link
+        self.assertIn("Artifact link", self.ask(f"View: Safari {art}/real/boards/my page.html\n"))
+        self.assertIsNone(self.ask(page, question=f"Approve this? {link}"))
         self.assertEqual(json.loads((self.root / "board.json").read_text())["jobs"][0]["stage"], "needs-human")
         self.assertIsNotNone(self.ask(f"View: Safari {self.base}/outside/nope.html\n"))
+        self.assertIsNone(self.ask(f"View: QuickTime Player {self.clip}\n", f"- {art}/real/boards/a.png\n"), "an app View line asks as today")
         self.assertIsNone(self.ask(None, f"- {art}/real/boards/a.png\n"), "a valid preview file is enough")
 
 
