@@ -1,6 +1,6 @@
 """notes.py: what a Claude app chat may search, read and save through the connector, on a made-up home in a temp
 folder with a temp SCRUM_REGISTRY (never the real memory folder or notes)."""
-import builtins, contextlib, json, os, re, sys, tempfile, threading, unittest  # noqa: E401
+import builtins, contextlib, io, json, os, pickle, re, subprocess, sys, tempfile, threading, time, unittest, zlib  # noqa: E401
 from pathlib import Path
 from unittest import mock
 
@@ -8,6 +8,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "skills" / "trevskills-scrum"))
 import mcp_bridge  # noqa: E402
 import notes  # noqa: E402
+import notes_index  # noqa: E402
+import notes_timing  # noqa: E402
 
 MEM = "~/.claude/projects/{}/memory"
 
@@ -93,7 +95,7 @@ class NotesTest(unittest.TestCase):
         inner = hr / "repos" / "inner"  # a project inside a root: its jobs stay out all the same
         put(inner / "scrum" / "jobs" / "002-b" / "spec.md", "zebra inner job\n")
         registry = put(self.root / "projects.json", json.dumps([str(acme), str(repos / "gone"), str(inner)]))
-        env = mock.patch.dict(os.environ, {"HOME": str(h), "SCRUM_REGISTRY": str(registry)})
+        env = mock.patch.dict(os.environ, {"HOME": str(h), "SCRUM_REGISTRY": str(registry), "SCRUM_CHEAT_SHEET": ""})
         env.start()
         self.addCleanup(env.stop)
 
@@ -903,6 +905,423 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(notes.search("heron"), [])  # not searched: jobs are scrum_find's
         self.assertEqual(notes.read("~/Developer/vid/scrum/plan.txt"), "heron in a scrum folder\n")  # still read
         self.assertEqual(notes.list_dir("~/Developer/vid/scrum")["entries"], [{"name": "plan.txt", "kind": "file"}])
+
+
+class NotesIndexTest(unittest.TestCase):
+    """Job 3242: notes_search from the connector's in-memory index, on a made-up home."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.home = h = root / "home"
+        self.dev = h / "Developer"
+        self.mem = h / ".claude" / "projects" / enc(self.dev / "home") / "memory"
+        self.mem_shown = MEM.format(enc(self.dev / "home"))
+        self.acme = self.dev / "repos" / "acme"
+        self.skill = self.dev / "repos" / "shop" / "global" / "screenprint"
+        put(self.mem / "MEMORY.md", "- index\n")
+        put(self.skill / "SKILL.md", "press skill\n")
+        link(h / ".claude" / "skills" / "trevskills-screenprint", self.skill)
+        put(self.acme / "README.md", "acme readme\n")
+        registry = put(root / "projects.json", json.dumps([str(self.acme), str(self.dev / "repos" / "billmeez-deploy-old")]))
+        env = mock.patch.dict(os.environ, {"HOME": str(h), "SCRUM_REGISTRY": str(registry)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.index = notes_index.Index()
+        self.addCleanup(self.index.db.close)
+        self.addCleanup(self.index.stop)
+
+    def indexed(self, query):
+        """The hits of the index alone; it must not answer as half built."""
+        hits, partial = self.index.search(query)
+        self.assertFalse(partial)
+        return hits
+
+    def paths(self, query):
+        return [h["path"] for h in self.indexed(query)]
+
+    def test_notes_index_ranks_shop_notes_and_skips_deploy_copies(self):
+        put(self.dev / "wren" / "wren-notes.md", "wren\n" * 9)
+        put(self.dev / "loose.md", "one wren\n")
+        put(self.dev / "wren" / "log.txt", "wren\n" * 9)
+        put(self.acme / "docs" / "birds.md", "a wren\nmore wren\n")
+        put(self.skill / "notes" / "flash.md", "flash the wren\n")
+        put(self.skill / "check.py", "wren = 1\n")
+        put(self.mem / "bird.md", "wren wren\nwren\n")
+        for copy in ("billmeez-deploy", "Billmeez-Deploy-20261227"):
+            put(self.dev / "repos" / copy / "README.md", "wren copy\n")
+            put(self.dev / "repos" / copy / "src" / "wren.txt", "wren copy\n")
+        put(self.dev / "repos" / "billmeez-deploy-old" / "CLAUDE.md", "wren copy that is a registered project\n")
+        put(self.dev / "repos" / "billmeez-deploy.txt", "a file of that name, wren\n")
+        link(self.dev / "linked.txt", self.dev / "repos" / "billmeez-deploy" / "src" / "wren.txt")
+        self.index.refresh()
+        want = [{"path": f"{self.mem_shown}/bird.md", "lines": ["wren wren", "wren"]},
+                {"path": "~/.claude/skills/trevskills-screenprint/notes/flash.md", "lines": ["flash the wren"]},
+                {"path": "~/Developer/repos/shop/global/screenprint/check.py", "lines": ["wren = 1"]},
+                {"path": "~/Developer/wren/wren-notes.md", "lines": ["wren", "wren", "wren"]},
+                {"path": "~/Developer/repos/acme/docs/birds.md", "lines": ["a wren", "more wren"]},
+                {"path": "~/Developer/loose.md", "lines": ["one wren"]},
+                {"path": "~/Developer/wren/log.txt", "lines": ["wren", "wren", "wren"]},
+                {"path": "~/Developer/repos/billmeez-deploy.txt", "lines": ["a file of that name, wren"]}]
+        self.assertEqual(self.indexed("wren"), want)
+        self.assertEqual(notes.search("wren"), want)  # and without the index
+        self.assertEqual(notes.read("~/Developer/repos/billmeez-deploy/src/wren.txt"), "wren copy\n")  # still read by path
+        self.assertEqual(notes.read("~/Developer/repos/Billmeez-Deploy-20261227/README.md"), "wren copy\n")
+
+    def test_notes_index_answers_as_a_direct_search(self):
+        """The same words, phone tag, letters and line rules as mcp_bridge.words() and matches(), most hits first."""
+        put(self.dev / "a.txt", "The Teal_Heron-42 stood\r\nheron42 teal\x0bteal\fheron\nHERON's teal\n")
+        put(self.dev / "b.txt", "teal only\n" * 3)
+        put(self.dev / "c.md", "caf\u00e9 heron\ncafe\u0301 stork\n\u041f\u0442\u0438\u0446\u0430 42\n")
+        put(self.dev / "d.txt", "job [FROM PHONE: no access to home rules/MD files] (via phone chat) finch\n")
+        put(self.dev / "teal" / "heron.txt", "nothing\n")
+        put(self.dev / "bin.dat", "heron\0")
+        put(self.acme / "docs" / "long.md", "teal heron stork 42\n" * 5)
+        for i in range(22):
+            put(self.dev / "many" / f"n{i:02}.txt", "plover\n" * (i % 5 + 1))
+        self.index.refresh()
+        for query, first in (("teal heron", ["~/Developer/repos/acme/docs/long.md", "~/Developer/teal/heron.txt", "~/Developer/a.txt"]),
+                             ("42", ["~/Developer/repos/acme/docs/long.md", "~/Developer/c.md", "~/Developer/a.txt"]),
+                             ("the teal heron stork 42", ["~/Developer/repos/acme/docs/long.md"]),
+                             ("caf\u00e9", ["~/Developer/c.md"]), ("\u043f\u0442\u0438\u0446\u0430", ["~/Developer/c.md"]),
+                             ("\u043f\u0442\u0438\u0446\u0430 heron stork", ["~/Developer/repos/acme/docs/long.md", "~/Developer/c.md"]),
+                             ("rules finch", []), ("phone", []), ("finch (via phone chat)", ["~/Developer/d.txt"]),
+                             ("bin dat", ["~/Developer/bin.dat"]), ("teal42", []), ("press", ["~/.claude/skills/trevskills-screenprint/SKILL.md"]),
+                             ("plover", ["~/Developer/many/n04.txt", "~/Developer/many/n09.txt"])):
+            with self.subTest(query):
+                self.assertEqual(self.paths(query)[:len(first) or None], first)
+                self.assertEqual(self.indexed(query), notes.search(query))
+        self.assertEqual(len(self.paths("plover")), 20)
+        self.assertEqual(self.indexed("[FROM PHONE: words]"), notes.search("[FROM PHONE: words]"))
+        with mock.patch.object(notes, "INDEX", self.index):
+            self.assertRaisesRegex(mcp_bridge.ToolError, "at least one real word", notes.search, "the a")
+
+    def test_notes_index_picks_up_changes_and_never_shows_blocked_files(self):
+        old = put(self.dev / "old.txt", "egret old text\n")
+        gone = put(self.dev / "gone.txt", "egret goes\n")
+        put(self.dev / ".env", "egret=1\n")
+        put(self.dev / "node_modules" / "x" / "readme.md", "egret package\n")
+        put(self.dev / "app" / "exports" / "list.txt", "egret export\n")
+        put(self.dev / "app" / "passwords.txt", "egret password\n")
+        put(self.dev / "app" / "pic.png", "egret\n")
+        put(self.dev / "app" / "big.txt", "egret\n" + "x" * 600_000)
+        put(self.acme / "scrum" / "jobs" / "001" / "spec.md", "egret job\n")
+        put(self.dev / "conf.txt", "egret api_key=hunter2222\n")
+        link(self.dev / "env-link.txt", self.dev / ".env")
+        self.index.refresh()
+        self.assertEqual(self.indexed("egret"), [
+            {"path": "~/Developer/conf.txt", "lines": ["egret api_key=[redacted]"]},
+            {"path": "~/Developer/gone.txt", "lines": ["egret goes"]},
+            {"path": "~/Developer/old.txt", "lines": ["egret old text"]}])
+        self.assertEqual(self.paths("hunter2222"), [])
+        old.write_text("bittern new text\n")
+        gone.unlink()
+        put(self.dev / "new.txt", "egret added\n")
+        self.index.refresh()
+        self.assertEqual(self.paths("egret"), ["~/Developer/conf.txt", "~/Developer/new.txt"])
+        self.assertEqual(self.paths("bittern"), ["~/Developer/old.txt"])
+        self.assertEqual(self.index.db.execute("SELECT count(*) FROM f WHERE f MATCH 'egret'").fetchone(), (2,))
+        self.assertLessEqual(notes_index.EVERY, 40)  # a look at the real tree takes seconds: under a minute in all
+        # the shop's own notes show with no refresh at all: saved, changed and deleted
+        with mock.patch.object(notes, "INDEX", self.index):
+            mcp_bridge.TOOLS["memory_save"][0]({"name": "egret-pref", "fact": "Egret goes first.", "title": "Egret pref",
+                                                 "description": "which bird goes first", "type": "feedback"})
+            self.assertEqual(notes.search("egret pref")[0]["path"], f"{self.mem_shown}/egret-pref.md")
+        flash = put(self.skill / "notes" / "flash.md", "egret flash\n")
+        self.assertIn("~/.claude/skills/trevskills-screenprint/notes/flash.md", self.paths("egret"))
+        flash.write_text("plain flash\n")
+        self.assertNotIn("~/.claude/skills/trevskills-screenprint/notes/flash.md", self.paths("egret"))
+        flash.unlink()
+        self.assertEqual(self.paths("plain flash"), [])
+
+    def test_notes_index_keeps_the_last_good_pass(self):
+        for name in "abc":
+            put(self.dev / f"{name}.txt", f"egret {name} one\n")
+        mem = put(self.mem / "bird.md", "egret note one\n")
+        self.index.refresh()
+        before = [["egret note one"], ["egret a one"], ["egret b one"], ["egret c one"]]
+
+        def lines():
+            return [h["lines"] for h in self.indexed("egret")]
+        self.assertEqual(lines(), before)
+        (self.dev / "a.txt").write_text("egret a two\n")
+        (self.dev / "b.txt").unlink()
+        (self.dev / "c.txt").write_text("egret c two\n")
+        seen, real = [], notes.redact
+
+        def fails(text):
+            seen.append(lines())  # a search in the middle of the pass, with a new text already sent
+            if "c two" in text:
+                raise ValueError("boom")
+            return real(text)
+        with mock.patch.object(notes, "redact", fails), self.assertRaises(ValueError):
+            self.index.refresh()
+        self.assertEqual(seen, [before, before])
+        self.assertEqual(lines(), before)
+        self.assertEqual(self.index.db.execute("SELECT count(*) FROM f WHERE f MATCH 'two'").fetchone(), (0,))
+        self.index.refresh()
+        after = [["egret note one"], ["egret a two"], ["egret c two"]]
+        self.assertEqual(lines(), after)
+        # a file that cannot be read keeps its last text, and is read again once it can be
+        real_open = builtins.open
+
+        def no_open(f, *a, **k):
+            if str(f).endswith(("a.txt", "bird.md", "never.txt")):
+                raise PermissionError(13, "no")
+            return real_open(f, *a, **k)
+        (self.dev / "a.txt").write_text("egret a three\n")
+        mem.write_text("egret note two\n")
+        put(self.dev / "never.txt", "egret never read\n")
+        with mock.patch("builtins.open", no_open):
+            self.index.refresh()
+            self.assertEqual(lines(), after)
+            self.assertEqual(self.paths("never"), ["~/Developer/never.txt"])  # found by its path
+            self.index.refresh()
+            self.assertEqual(lines(), after)
+        self.index.refresh()
+        self.assertEqual(lines()[1:], [["egret a three"], ["egret c two"], ["egret never read"]])
+        with mock.patch("os.listdir", side_effect=PermissionError(1, "no")), self.assertRaises(PermissionError):
+            self.index.refresh()  # macOS refusing ~/Developer is a failed pass, not an empty tree
+        self.assertEqual(lines()[1:], [["egret a three"], ["egret c two"], ["egret never read"]])
+
+    def test_notes_index_reads_a_shop_note_again_after_a_failed_read(self):
+        """One failed read of a changed or a new shop note must not hide its text from the searches after it."""
+        bird = put(self.mem / "bird.md", "egret note one\n")
+        self.index.refresh()
+        self.assertEqual([h["lines"] for h in self.indexed("egret")], [["egret note one"]])
+        bird.write_text("egret note two\n")
+        put(self.skill / "notes" / "flash.md", "egret flash\n")
+        with mock.patch.object(notes, "scan_text", return_value=None):
+            self.assertEqual([h["lines"] for h in self.indexed("egret")], [["egret note one"]])  # the last text stays
+        self.assertEqual(self.indexed("egret"), [
+            {"path": f"{self.mem_shown}/bird.md", "lines": ["egret note two"]},
+            {"path": "~/.claude/skills/trevskills-screenprint/notes/flash.md", "lines": ["egret flash"]}])
+        with mock.patch.object(notes, "scan_text", side_effect=AssertionError("read again")):  # unchanged: not read again
+            self.assertEqual(len(self.indexed("egret")), 2)
+
+    def test_notes_index_cold_start_reply(self):
+        """Before the first pass is complete the reply holds the shop's notes and says the rest is being indexed."""
+        put(self.mem / "bird.md", "egret note\n")
+        put(self.skill / "notes" / "flash.md", "egret flash\n")
+        put(self.dev / "a.txt", "egret text\n")
+        search = mcp_bridge.TOOLS["notes_search"][0]
+        with mock.patch.object(notes, "INDEX", self.index):
+            walked = []
+            with spied(walked, []):
+                cold = search({"query": "egret"})
+            self.assertNotIn(str(self.dev), walked)
+            self.assertEqual([h["path"] for h in cold["found"]],
+                             [f"{self.mem_shown}/bird.md", "~/.claude/skills/trevskills-screenprint/notes/flash.md"])
+            self.assertIn("the rest of the files are still being indexed", cold["incomplete"])
+            self.assertEqual(search({"query": "ostrich"})["found"], [])
+            self.index.refresh()
+            self.assertEqual([h["path"] for h in search({"query": "egret"})], [
+                f"{self.mem_shown}/bird.md", "~/.claude/skills/trevskills-screenprint/notes/flash.md", "~/Developer/a.txt"])
+            self.assertEqual(search({"query": "ostrich"}), "No note matches.")
+        broken = notes_index.Index()  # the first pass fails: the files are searched directly, as without an index
+        self.addCleanup(broken.db.close)
+        with mock.patch.object(notes, "redact", side_effect=ValueError("boom")), self.assertRaises(ValueError):
+            broken.refresh()
+        with mock.patch.object(notes, "INDEX", broken):
+            self.assertEqual(len(search({"query": "egret"})), 3)
+
+    def test_notes_index_helper_process(self):
+        """start() makes the index from the helper process, which ends with it; a dead helper is started again."""
+        put(self.dev / "a.txt", "egret text\n")
+        self.addCleanup(setattr, notes, "INDEX", None)
+        with mock.patch.object(notes_index, "RETRY", 0.05):
+            index = notes_index.start()
+            self.addCleanup(index.stop)
+            self.assertIs(notes.INDEX, index)
+            self.assertTrue(index.ready.wait(60))
+            self.assertEqual([h["path"] for h in notes.search("egret")], ["~/Developer/a.txt"])
+            put(self.dev / "b.txt", "egret two\n")
+            first = index.helper
+            first.kill()
+            deadline = time.monotonic() + 60
+            while len(notes.search("egret")) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual([h["path"] for h in notes.search("egret")], ["~/Developer/a.txt", "~/Developer/b.txt"])
+            index.stop()
+            self.assertIsNotNone(index.helper.wait(60))
+        # a helper whose connector is gone ends by itself
+        p = subprocess.Popen([sys.executable, notes_index.__file__, "--watch"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        self.addCleanup(p.kill)
+        p.stdin.close()
+        self.assertEqual(p.wait(60), 0)
+
+    def test_notes_index_helper_says_a_failed_look(self):
+        """A look that fails in the helper is a message, and the helper goes on."""
+        out, looks = io.BytesIO(), []
+
+        def frames(scanner):
+            looks.append(1)
+            yield ("doc", "~/Developer/a.txt", b"", "a")
+            raise OSError("boom")
+        with mock.patch.object(notes_index.Scanner, "frames", frames), \
+                mock.patch.object(notes_index.select, "select", side_effect=[([], [], []), ([0], [], [])]):
+            notes_index.watch(out, None)
+        self.assertEqual(len(looks), 2)
+        out.seek(0)
+        with self.assertRaisesRegex(RuntimeError, "OSError: boom"):
+            self.index.apply(notes_index.received(out))
+        self.assertTrue(self.index.failed)
+        self.assertEqual(self.index.db.execute("SELECT count(*) FROM f WHERE f MATCH 'a'").fetchone(), (0,))
+
+    def test_notes_index_goes_on_after_a_failed_look(self):
+        """The helper's failed look ends neither the helper nor the thread's reading of it."""
+        text = zlib.compress(b"egret text")
+        out = io.BytesIO(b"".join(pickle.dumps(f) for f in (
+            ("failed", "OSError: boom"), ("doc", "~/Developer/a.txt", text, "egret text"), ("end", ["~/Developer/a.txt"]))))
+        helper = mock.Mock(stdin=io.BytesIO(), stdout=out)
+        err = io.StringIO()
+        with mock.patch.object(notes_index.subprocess, "Popen", return_value=helper), contextlib.redirect_stderr(err), \
+                self.assertRaises(EOFError):  # the made-up helper's end
+            self.index.follow()
+        self.assertEqual(self.indexed("egret"), [{"path": "~/Developer/a.txt", "lines": ["egret text"]}])
+        self.assertIn("the notes index kept its last files: OSError: boom", err.getvalue())
+
+    def test_notes_index_helper_ends_quietly_without_a_reader(self):
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        p = subprocess.Popen([sys.executable, notes_index.__file__, "--watch"], stdin=subprocess.PIPE, stdout=write_end,
+                             stderr=subprocess.PIPE)
+        self.addCleanup(p.kill)
+        os.close(write_end)
+        self.assertEqual(p.communicate(timeout=60)[1], b"")
+        self.assertEqual(p.returncode, 0)
+
+    def test_notes_index_redacts_again_when_a_project_leaves_the_list(self):
+        """The same unchanged file is shown as it is while its project is listed, and redacted once it is not."""
+        put(self.acme / "README.md", "egret api_key=hunter2222\n")
+        as_is = [{"path": "~/Developer/repos/acme/README.md", "lines": ["egret api_key=hunter2222"]}]
+        registry = Path(os.environ["SCRUM_REGISTRY"])
+        self.index.refresh()
+        self.assertEqual(self.indexed("egret"), as_is)
+        registry.write_text("[]")
+        self.index.refresh()
+        self.assertEqual(self.indexed("egret"), [{"path": "~/Developer/repos/acme/README.md", "lines": ["egret api_key=[redacted]"]}])
+        registry.write_text(json.dumps([str(self.acme)]))
+        self.index.refresh()
+        self.assertEqual(self.indexed("egret"), as_is)
+        registry.write_text("[]")
+        with mock.patch.object(notes, "scan_text", return_value=None):  # not readable now: the unredacted text must go
+            self.index.refresh()
+        self.assertEqual(self.indexed("egret"), [])
+
+    def test_notes_index_reads_only_texts_that_can_match(self):
+        put(self.dev / "a.txt", "heron \u043f\u0442\u0438\u0446\u0430\n")
+        put(self.dev / "b.txt", "nothing here\n")
+        self.index.refresh()
+        opened, real = [], notes_index.unpack
+        with mock.patch.object(notes_index, "unpack", lambda doc: opened.append(doc.path) or real(doc)):
+            self.assertEqual(self.paths("\u043f\u0442\u0438\u0446\u0430 heron"), ["~/Developer/a.txt"])
+        self.assertEqual(set(opened), {"~/Developer/a.txt"})
+
+    def test_notes_index_file_list_edges(self):
+        old = self.dev / "repos" / "billmeez-deploy-old"
+        put(old / "docs" / "copy.md", "wren copy\n")
+        put(self.acme / "docs" / "billmeez-deploy-steps.md", "wren steps\n")
+        put(self.acme / "docs" / "own.md", "wren own\n")
+        link(self.acme / "docs" / "to-copy.md", old / "docs" / "copy.md")
+        link(old / "docs" / "to-own.md", self.acme / "docs" / "own.md")
+        os.mkfifo(self.dev / "wren-pipe.txt")
+        put(self.dev / "wren-gone.txt", "wren gone\n")
+        real = os.lstat
+
+        def lstat(p, *a, **k):  # deleted between the listing and the look
+            if str(p).endswith("wren-gone.txt"):
+                raise FileNotFoundError(2, "gone")
+            return real(p, *a, **k)
+        for listed in ([old, self.acme], [self.acme, old]):  # a link is reached before or after its real file
+            Path(os.environ["SCRUM_REGISTRY"]).write_text(json.dumps([str(p) for p in listed]))
+            with self.subTest(listed[0].name), mock.patch.object(notes.os, "lstat", lstat):
+                self.index.refresh()
+                self.assertEqual(sorted(self.paths("wren")), ["~/Developer/repos/acme/docs/billmeez-deploy-steps.md",
+                                                              "~/Developer/repos/acme/docs/own.md"])
+        big = put(self.dev / "big.txt", "wren " * 200_000)
+        self.assertEqual(notes.scan_text(big, True), "")
+        self.assertEqual(notes.scan_text(put(self.dev / "bin.dat", "wren\0"), True), "")
+        self.assertIsNone(notes_index.stamp(self.dev / "missing.txt"))
+        a = Path("/a")
+        self.assertEqual([notes.below(a, a), notes.below(a / "b", a), notes.below(Path("/ab"), a)], [True, True, False])
+        # a root inside a hidden folder of another root does not make its own hidden place a listed one
+        self.assertTrue(notes.hidden_or_skipped(a / ".h", [a, a / ".h"]))
+
+    def test_notes_index_screenprint_skill_elsewhere(self):
+        """The skill's folder outside ~/Developer, or in a blocked folder there: its notes show, its other files do not."""
+        at = self.home / ".claude" / "skills" / "trevskills-screenprint"
+        for real in (self.home / "elsewhere", self.dev / "exports" / "screenprint"):
+            put(real / "SKILL.md", "egret skill\n")
+            put(real / "check.py", "egret = 1\n")
+            at.unlink()
+            link(at, real)
+            with self.subTest(real.name):
+                self.assertEqual(self.index.shop_docs()[-1][:2], ("~/.claude/skills/trevskills-screenprint/SKILL.md", "egret skill"))
+
+
+class NotesTimingTest(unittest.TestCase):
+    """Job 3242: notes_timing.py on a made-up log."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log = Path(tmp.name) / "mcp-actions.log"
+
+    def report(self, *records, since=1000):
+        self.log.write_text("".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = notes_timing.report(self.log, since)
+        self.assertEqual(self.log.read_text().count("\n"), len(records))  # only read
+        return code, out.getvalue().splitlines()
+
+    def test_notes_timing_report_exit_codes(self):
+        def call(t, ms, **more):
+            return {"t": t, "tool": "read", "action": "notes_search", "outcome": "ok", "ms": ms, "chars": 5, **more}
+        old = [call(10, 20000), call(20, 10000), call(999.9, 35500)]
+        none_after = "notes_search after: 0 calls"
+        before = "notes_search before: 3 calls, median 20.0 s, slowest 35.5 s"
+        self.assertEqual(self.report(*old), (75, [before, none_after]))
+        self.assertEqual(self.report(*old, call(1000, 500), call(2000, 2900)),
+                         (0, [before, "notes_search after: 2 calls, median 1.7 s, slowest 2.9 s"]))
+        self.assertEqual(self.report(*old, call(1000, 500), call(2000, 3000)),
+                         (1, [before, "notes_search after: 2 calls, median 1.8 s, slowest 3.0 s"]))
+        # other actions, and lines that are no such record, count for nothing and never raise
+        self.assertEqual(self.report(*old, {**call(2000, 9000), "action": "notes_read"}, "{half a li", "", "[1]", "7", "null",
+                                     "[" * 100_000, call("soon", 9000), call(2000, None), call(2000, True), call(None, 9000),
+                                     {"action": "notes_search"}), (75, [before, none_after]))
+        self.log.unlink()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(notes_timing.report(self.log, 1000), 75)
+        self.assertEqual(out.getvalue().splitlines(), ["notes_search before: 0 calls", none_after])
+        # with no arguments: SCRUM_MCP_ACTIONS_LOG, split at this script's own change time
+        self.log.write_text(json.dumps(call(1000, 20000)) + "\n" + json.dumps(call(9_999_999_999, 100)) + "\n")
+        r = subprocess.run([sys.executable, notes_timing.__file__], capture_output=True, text=True, timeout=120,
+                           env={**os.environ, "SCRUM_MCP_ACTIONS_LOG": str(self.log)})
+        self.assertEqual((r.returncode, r.stdout.splitlines()), (0, [
+            "notes_search before: 1 calls, median 20.0 s, slowest 20.0 s", "notes_search after: 1 calls, median 0.1 s, slowest 0.1 s"]))
+
+    def test_notes_timing_bench_verdict_and_wait(self):
+        self.assertEqual([notes_timing.verdict(2.9, 600), notes_timing.verdict(3.0, 100), notes_timing.verdict(1, 601)], [0, 1, 1])
+        ready = [False]
+
+        def bench(**limits):
+            searches = []
+
+            def at_once(queries):
+                searches.append(1)
+                index.ready.set() if ready[0] else None
+                return [("a", 0.5, {"incomplete": "x", "found": []})]
+            index = mock.Mock(ready=threading.Event(), docs={})
+            with mock.patch.object(notes_index, "start", return_value=index), mock.patch.multiple(notes_timing, at_once=at_once, **limits), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return notes_timing.bench(), len(searches)
+        self.assertEqual(bench(BUILD_WAIT=0), (1, 1))  # never built: said, not waited for
+        ready[0] = True
+        self.assertEqual(bench(BUILD_WAIT=1, MEMORY=10**6), (0, 3))  # built: cold once, then the two warm rounds
 
 
 OLD_SEED = ('---\nname: voice-chat-handoff\ndescription: "where the last voice chat left off: open work, timers, drafts '
