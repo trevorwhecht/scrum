@@ -17290,20 +17290,21 @@ def fable_night(now) -> bool:
 def fable_held(now) -> bool:
     """True while the account's fable-hold file (beside its usage.json, one UTC ISO time) names a time after now."""
     try:
-        until = datetime.fromisoformat(usage_path().with_name("fable-hold").read_text().strip())
+        until = free_reset_epoch(usage_path().with_name("fable-hold").read_text())
     except (OSError, ValueError):
         return False
-    return now < (until if until.tzinfo else until.replace(tzinfo=timezone.utc)).timestamp()
+    return until is not None and now < until
 
 
 def fable_marked_overnight(root: Path, job_id: str) -> bool:
-    """True when feature.md's header block carries `Complex: yes ... Fable overnight` (a BigBoy child's ticket line too)."""
+    """True when feature.md's header block carries the marker `Complex: yes — ... Fable overnight` (a BigBoy child's
+    ticket line too); prose that only names the two, with no dash after yes, is no marker."""
     try:
         text = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
     head = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
-    return bool(re.search(r"Complex:\s*yes\b[^\n]*\bFable overnight\b", head, re.I))
+    return bool(re.search(r"Complex:\s*yes\s*[—–-][^\n]*\bFable overnight\b", head, re.I))
 
 
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
