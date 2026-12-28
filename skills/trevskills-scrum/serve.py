@@ -4469,6 +4469,19 @@ def auto_resume_pass(project, root, jobs, timed):
     now, busy, e2e_resumed, check_resumed, build_resumed = time.time(), False, bool(E2E_RESUMED), False, False
     solo_run = False  # a solo job resumed in this call: nothing else resumes after it (job 1361)
 
+    base_timed, launches, heavy_read = timed, 0, [None, None]  # job 3378: heavy_read is [launches at the read, heavy_counted]
+
+    def timed(name, fn, *args, **kw):  # the caller's timer, counting each launch so the heavy count is read again after one
+        nonlocal launches
+        out = base_timed(name, fn, *args, **kw)
+        launches += name in ("resume_job", "answer_job", "resume_held")
+        return out
+
+    def heavy_cap(job):  # board.heavy_cap_reason with the heavy count read once per pass, again only after a launch
+        if heavy_read[0] != launches or heavy_read[1] is None:
+            heavy_read[:] = [launches, timed("heavy_counted", board.heavy_counted, root)]
+        return board.heavy_cap_reason(root, job, counted=heavy_read[1])
+
     def check_job(j):
         return j.get("stage") == "check" and not j.get("paused") and not board.stalled(j) and not limit_held(j) \
             and not board.queue_waiting(j)
@@ -4572,7 +4585,7 @@ def auto_resume_pass(project, root, jobs, timed):
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
             note_stall_hold(root, job["id"], "cool_down")  # job 1994: held at its column while the flag is on, no try spent
             continue
-        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and board.heavy_cap_reason(root, job):
+        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and heavy_cap(job):
             note_stall_hold(root, job["id"], "heavy_cap")  # job 3172: waits for a heavy slot, no try spent, never parked as spent
             continue
         if str(job.get("reason") or "").startswith(board.STALL + board.CI_BILLING_WAIT):  # no try spent, never spent
