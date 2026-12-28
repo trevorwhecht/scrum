@@ -180,6 +180,15 @@ class Cross:
                        "a blank line, then the exact message", "a changed wording is written to the same file"):
             self.assertIn(phrase, bullet, phrase)
 
+    def test_phone_rule_sanmar_notice(self):
+        """Job 3245: a reply carrying a SanMar notice is said first, and it grants no new yes."""
+        lines = (SKILL_DIR / "phone-chat-rules.md").read_text().splitlines()
+        rule = next((ln for ln in lines if ln.startswith("- When a reply carries a SanMar notice")), "")
+        for phrase in ("say it first, before anything else", "read what went out word for word",
+                       "It adds no new yes: the vendor reply exception above stands"):
+            self.assertIn(phrase, rule, phrase)
+        self.assertLess(len(lines), 150)
+
     def test_phone_rule_reads_a_waiting_draft(self):
         """Job 3104: the chat reads a waiting draft aloud at once and never approves the job too."""
         rules = (SKILL_DIR / "phone-chat-rules.md").read_text()
