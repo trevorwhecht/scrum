@@ -267,7 +267,7 @@ class TypeTest(Base):
             ("label printing", "Reprint the shipping label for the blue hoodies"),
             ("label printing", "Print two labels for the ink shelf"),
             ("saving a shop note", "Lane: simple \u2014 knowledge save. Red ink needs a second flash"),
-            ("saving a shop note", "Mixing tip: stir the base first"),
+            ("saving a shop note", "Mixing tip, stir the base first"),
             ("film and print files", "Make the gang sheet for Friday"),
             ("film and print files", "VectorCraft the logo"),
             ("sending a text", "Send Sam a text that the shirts are ready"),
@@ -307,7 +307,7 @@ class TypeTest(Base):
         self.add_project("beta")
         self.job("1-a", "Play some music tonight please", wait=1, run=60, tokens=100)
         self.job("2-b", "Put a song on", project="beta", wait=1, run=60, tokens=900)
-        self.job("3-c", "Mixing tip: stir", wait=1, run=600, tokens=500)
+        self.job("3-c", "Mixing tip, stir", wait=1, run=600, tokens=500)
         self.job("4-d", "Make the gang sheet", wait=1, run=30, tokens=500)
         self.job("5-e", "Print the label", wait=1, run=30, tokens=500)
         self.job("6-f", "Put it on the live board", wait=1, run=10, tokens=20)

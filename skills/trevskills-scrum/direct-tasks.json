@@ -2,7 +2,7 @@
   {
     "name": "print-ink-label-tub",
     "patterns": [
-      "print (?:(?P<copies>[1-5]) (?:copies of )?)?(?:the |an? )?(?:ink )?labels? (?:for )?tub #?(?P<tub>[0-9]+)(?: (?:on|to) (?:the )?(?P<printer>upstairs|downstairs)(?: printer)?)?"
+      "(?:re)?print (?:(?P<copies>[1-5]) (?:copies of )?)?(?:the |an? )?(?:ink )?labels? (?:for )?tub #?(?P<tub>[0-9]+)(?: (?:on|to) (?:the )?(?P<printer>upstairs|downstairs)(?: printer)?)?"
     ],
     "command": ["{python}", "{here}/task_size.py", "tool", "print_ink_label", "tub={tub}", "copies={copies?}", "printer={printer?}"],
     "timeout": 15
@@ -10,9 +10,39 @@
   {
     "name": "print-ink-label",
     "patterns": [
-      "print (?:(?P<copies>[1-5]) (?:copies of )?)?(?:the |an? )?ink labels?(?: (?:for )?(?P<ink>(?!(?:for|on|to|tub)\\b)[^,]+?))?(?: (?:on|to) (?:the )?(?P<printer>upstairs|downstairs)(?: printer)?)?"
+      "(?:re)?print (?:(?P<copies>[1-5]) (?:copies of )?)?(?:the |an? )?ink labels?(?: (?:for )?(?P<ink>(?!(?:for|on|to|tub)\\b)[^,]+?))?(?: (?:on|to) (?:the )?(?P<printer>upstairs|downstairs)(?: printer)?)?"
     ],
     "command": ["{python}", "{here}/task_size.py", "tool", "print_ink_label", "ink={ink}", "copies={copies?}", "printer={printer?}"],
+    "timeout": 15
+  },
+  {
+    "name": "take-note",
+    "patterns": [
+      "(?:(?:save|take|add) (?:a |this )?)?(?:shop|(?:ink )?mixing) (?:note|tip):\\s*(?P<text>.+)"
+    ],
+    "command": [
+      "{python}",
+      "{here}/task_size.py",
+      "tool",
+      "take_note",
+      "text={text}"
+    ],
+    "timeout": 15
+  },
+  {
+    "name": "owa-orders",
+    "patterns": [
+      "(?:(?:list|show)(?: me)? )?(?:the )?(?P<column>needs review|print ready|pick up ready) orders",
+      "what(?:['’]s| is)(?: in)? (?:the )?(?P<column>needs review|print ready|pick up ready)",
+      "(?:list|show)(?: me)? (?:the |my |our )?open orders"
+    ],
+    "command": [
+      "{python}",
+      "{here}/task_size.py",
+      "tool",
+      "owa_orders",
+      "column={column?}"
+    ],
     "timeout": 15
   },
   {
@@ -21,6 +51,19 @@
       "(?:open|pull up|bring up) (?:the )?order(?: (?:for |number |#)?(?P<order>(?!on\\b)[^,]+?))?(?: on (?:the )?(?P<mac>main|shop) mac)?"
     ],
     "command": ["{python}", "{here}/task_size.py", "tool", "open_order", "order={order}", "mac={mac}"],
+    "timeout": 15
+  },
+  {
+    "name": "open-film",
+    "patterns": [
+      "open (?:the )?film(?: file)? for (?P<name>(?!(?:the|an?|my|this|that)(?: on (?:the )?main mac)?$)(?:(?! on (?:the )?(?:shop|main) mac)[^,])+?)(?: on (?:the )?main mac)?",
+      "open (?:the )?(?P<name>(?!(?:the|an?|my|this|that) film(?: file)?(?: on (?:the )?main mac)?$)(?:(?! on (?:the )?(?:shop|main) mac)[^,])+?) film(?: file)?(?: on (?:the )?main mac)?"
+    ],
+    "command": [
+      "{python}",
+      "{here}/open_film.py",
+      "--name={name}"
+    ],
     "timeout": 15
   },
   {

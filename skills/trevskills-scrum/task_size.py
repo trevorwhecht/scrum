@@ -198,7 +198,7 @@ def record_direct(root, entry_name: str, seconds: float, ok: bool) -> None:
 def run_tool(name: str, pairs: list[str]) -> int:
     """Run one connector tool's own function from `key=value` pairs; 0 done, 1 a ToolError, 2 a refused call."""
     import mcp_bridge  # here, not at the top: only a registry command needs the connector
-    allowed = name in ("print_ink_label", "open_order") or name.startswith(("sonos_", "spotify_"))
+    allowed = name in ("print_ink_label", "open_order", "take_note", "owa_orders") or name.startswith(("sonos_", "spotify_"))
     if not allowed or name not in mcp_bridge.TOOLS or not all("=" in p for p in pairs):
         print(f"task_size.py cannot run {name!r} with those arguments", file=sys.stderr)
         return 2
