@@ -31962,6 +31962,26 @@ class MachineAddTest(_OwnServer, unittest.TestCase):
             code, later = self.add("Fix it later", urgency="later", replaces=again["id"])
             self.assertEqual(code, 200, later)
 
+    def test_add_now_machine_keeps_the_task_text(self):
+        """Job 3235: the picked tag replaces the request's own `Runs on:` clause and drops no other word of it."""
+        for text, kept in (
+                ("Runs on: any. Fix the checkout button Lane: fast", "Fix the checkout button Lane: fast\n"),
+                ("Runs on: the phone, the header overlaps Lane: fast", "Runs on: the phone, the header overlaps Lane: fast\n"),
+                ("Runs on: any.py crashes at start Lane: fast", "Runs on: any.py crashes at start Lane: fast\n"),
+                ("Runs on: shop page is cut off Lane: fast", "Runs on: shop page is cut off Lane: fast\n"),
+                ("## Fix the cart Lane: fast", "## Fix the cart Lane: fast\n")):
+            for machine, tag in (("mac2", "shop"), ("main", "main")):
+                with self.subTest(text, machine=machine):
+                    code, out = self.add(text, machine=machine)
+                    self.assertEqual((code, out.get("machine")), (202, machine), out)
+                    feature = self.feature(out["id"])
+                    self.assertIn("\n" + kept, "\n" + feature)
+                    self.assertEqual(self.serve.board.header_in(feature, "Runs on", ("any", "main", "shop")), tag, feature)
+                    self.assertNotIn("Runs on: any\n", feature)
+        with self.subTest("a clause alone on its line goes with the line"):
+            self.assertEqual(self.serve.tag_machine("Fix it\nRuns on: any\nLane: fast\n", "main"),
+                             "Fix it\nLane: fast\nRuns on: main\n")
+
     def test_waiting_shop_job_shows_its_shop_hold(self):
         """Job 3235: the board names why the shop passed a queued job over, for the phone's "Queued for" reply."""
         code, out = self.add("Fix the header Lane: fast", machine="mac2")

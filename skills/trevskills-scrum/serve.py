@@ -2576,8 +2576,13 @@ def worker_refusal(root, text, size, approval) -> str | None:
 
 
 def tag_machine(feature: str, tag: str) -> str:
-    """feature.md text with one `Runs on: <tag>` header line, replacing any it had (job 3235: the picked machine wins)."""
-    return re.sub(r"^Runs on:.*\n", "", feature, flags=re.M | re.I) + f"Runs on: {tag}\n"
+    """feature.md text with a `Runs on: <tag>` header line (job 3235: the picked machine wins). A `Runs on: <word>` line,
+    or that clause opening a line, is dropped; any other words stay. The tag goes last, or first when header_in would
+    not read it there (prose such as `Runs on: shop page is cut off`, or a `## ` heading above it)."""
+    line = f"Runs on: {tag}\n"
+    kept = re.sub(rf"^Runs on:[ \t]*(?:{'|'.join(board.RUNS_ON)})(?:[.;]?[ \t]*(?:\n|\Z)|[.;][ \t]+)", "", feature,
+                  flags=re.M | re.I)
+    return kept + line if board.header_in(kept + line, "Runs on", board.RUNS_ON) == tag else line + kept
 
 
 def pin_gates(root, jobs, pins, rooms, heavy, why):
