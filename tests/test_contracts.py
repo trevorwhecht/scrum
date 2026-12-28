@@ -1827,6 +1827,31 @@ class Cross:
             self.assertNotIn(banned, task, banned)
         self.assertLess(task.index("**Read report.md first.**"), task.index("**Do the task.**"))
 
+    def test_task_lane_send_card_contract(self):
+        """Job 3251: the dashboard card edits, sends or redrafts a Message Helper draft: stop.md holds one Draft id line,
+        the ask always offers Send these words, a resume with a card approval sends, a rework note revises."""
+        task = self.lane("task")
+        send = next(l for l in task.splitlines() if "**Send approval.**" in l)
+        for phrase in ("holding exactly one `- Draft id: <id>` line (the current draft), `- Person:`, `- Channel:` and the exact words",
+                       '`--a "Send these words=resume $ID"` always offered',
+                       "a question that quotes the words only whole, else says they are on the job's card, never cut and never \"in the stop.md tab\"",
+                       "counts as Trevor's yes by itself only when the question quoted the words whole",
+                       'on a resume with `approval.json` (the card\'s Send, `"via": "card"`, whatever the draft\'s age)',
+                       "runs `approval-check` with its person and message and sends the returned draft",
+                       "repeating `--subject`, `--cc` and `--attach` from the draft",
+                       "stops again with the same draft id, so the card returns with those words",
+                       "A rework note on a send-approval stop runs `message_helper revise <stop.md draft id> --facts='<the note>'`",
+                       "asks again with the new draft",
+                       "when `revise` refuses (the draft is Trevor's own words), it runs `message_helper draft` with those words and the note",
+                       "nothing is sent on a rework"):
+            self.assertIn(phrase, send, phrase)
+        later = next(l for l in task.splitlines() if "**For later.**" in l)
+        for phrase in ("`stop.md` has exactly one `- Draft id: <id>` line (the current draft)",
+                       'the ask always offers `--a "Send these words=resume $ID"`, then `--b "Approve=approve $ID"',
+                       "the session then sends the draft as **Send approval.** says"):
+            self.assertIn(phrase, later, phrase)
+        self.assertNotIn("in the stop.md tab", task.replace('never "in the stop.md tab"', ""))
+
     def test_task_lane_home_save_push_failure_finishes(self):
         """Job 3049: a rejected push of a saved ~/Developer/home note keeps the commit local and finishes, never parks."""
         task = self.lane("task")
@@ -1860,7 +1885,7 @@ class Cross:
             self.assertIn(phrase, rule, phrase)  # job 3143
         for phrase in ("writes each entry's recipient, channel, draft id and exact words to the job's `stop.md`",
                        "overwritten or deleted together with `pending-send.json`",
-                       "quotes the words, person and channel of each message when they fit, else says they are in the stop.md tab"):
+                       "quotes the words, person and channel of each message only whole, else says they are on the card"):
             self.assertIn(phrase, rule, phrase)  # job 3143: Trevor can read the words before he approves them
         self.assertLess(rule.index("the job's `stop.md`"), rule.index("`B ask $ID"))
         self.assertLess(rule.index("pending-send.json"), rule.index("`B ask $ID"))
