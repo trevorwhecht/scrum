@@ -15517,6 +15517,16 @@ class GuardMutantsTest(unittest.TestCase):
             self.assertEqual(board.guard_mutants(self.repo, "main"), [])
         self.assertEqual(board.guard_cases(self.repo, ["tests/test_mod.py"], "ok", {}), ["tests.test_mod.T.test_b"])
 
+    def test_a_case_inherited_from_an_imported_base_runs_under_its_subclass(self):
+        (self.repo / "tests/base_mod.py").write_text(
+            "import unittest\nimport mod\n\n\nclass Base(unittest.TestCase):\n    def test_b(self):\n"
+            "        self.assertEqual(mod.ok(1, 0), 0)\n        self.assertEqual(mod.ok(0, 1), 0)\n")
+        self.long_base("import sys, unittest\nsys.path.insert(0, '.')\nfrom base_mod import Base\n\n\n"
+                       "class T(Base):\n    pass\n")
+        self.commit_mod(self.GUARD)
+        self.assertEqual(board.guard_cases(self.repo, ["tests/test_mod.py"], "ok", {}), ["tests.test_mod.T.test_b"])
+        self.assertEqual(board.guard_cases(self.repo, ["tests/test_mod.py"], "other", {}), [])
+
     def test_an_unmutated_timeout_has_its_own_message(self):
         self.long_base("import sys, time, unittest\nsys.path.insert(0, '.')\nimport mod\n\n\n"
                        "class T(unittest.TestCase):\n    def test_b(self):\n        time.sleep(30)\n")
