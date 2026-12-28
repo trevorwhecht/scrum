@@ -1842,7 +1842,7 @@ class Cross:
                        "makes no change and no commit", "Reading or reporting about money is still done",
                        "a message goes out only under **Send approval.**"):
             self.assertIn(phrase, code, phrase)
-        self.assertIn("It spawns no agent of any kind; a skill that needs one is handled by **Code changes.**", task)
+        self.assertIn("It spawns no agent of any kind; a skill that needs one stops as a code change does.", task)
         for banned in ("scrum-spec-writer", "git worktree add", "gh pr create", "stage=merging", "B review-plan"):
             self.assertNotIn(banned, task, banned)
         self.assertLess(task.index("**Read report.md first.**"), task.index("**Do the task.**"))
@@ -1856,7 +1856,7 @@ class Cross:
                        "`grep -n '^## ' ~/.claude/scrum-map.md` plus the skill list",
                        "only a matching map section and matching skill", "for one app that repo's `CLAUDE.md`",
                        "`~/.claude/trevskills-scrum/projects.json`", "Skip a missing map or no match, never stop",
-                       '"no other lane or SKILL file" allows these', "A message job skips this step (**Message job.**)"):
+                       '"no other lane or SKILL file" allows these', "A message job skips this: its own bullet says what to read."):
             self.assertIn(phrase, topic, phrase)
         self.assertGreater(task.index("**Topic.**"), task.index("3. **Do the task.**"))
         self.assertLess(task.index("**Topic.**"), task.index("**Printer check.**"))
