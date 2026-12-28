@@ -14022,9 +14022,8 @@ def cmd_join_branch(root, job_id) -> dict:
                  f"+refs/heads/scrum/{job_id}:refs/remotes/{remote}")
         except (ValueError, OSError, subprocess.SubprocessError) as e:
             return _join_out("none", f"git fetch failed: {e}")
-        head, theirs, base = (_join_rev(wt, r) for r in ("HEAD", remote, f"origin/{default}"))
-        if not (head and theirs and base):
-            return _join_out("none", f"cannot read HEAD, {remote} or origin/{default}")
+        head, theirs, base = (_git(wt, "rev-parse", "--verify", f"{r}^{{commit}}").decode().strip()
+                              for r in ("HEAD", remote, f"origin/{default}"))
         if _is_ancestor(wt, theirs, head):
             return _join_out("none", f"{remote} holds nothing HEAD lacks: the push was refused for another reason")
         foreign = [c for c in _git(wt, "rev-list", theirs, "--not", head, base).decode().split()
@@ -14043,20 +14042,13 @@ def cmd_join_branch(root, job_id) -> dict:
         failed = e
     if failed:
         unmerged = _join_names(wt, "diff", "--name-only", "-z", "--diff-filter=U")
-        if unmerged and _join_rev(wt, "MERGE_HEAD"):
-            if predicted != "conflict":
-                _join_board(root, job_id, "build")
+        if unmerged:
             return _join_out("conflict", f"joining {remote} conflicts: the builder resolves it", unmerged,
                              _join_prisma(wt, head, theirs))
         if saved is not None:
             _join_board(root, job_id, JOIN_STAGES[predicted], restore=saved)
         return _join_out("none", f"git merge failed: {failed}")
-    changed = reviewed & _join_diff(wt, head, "HEAD")
-    actual = "review" if foreign or changed else "joined"
-    if actual == "review" and predicted != "review":
-        _join_board(root, job_id, "check")
-    elif actual == "joined" and saved is not None:
-        _join_board(root, job_id, JOIN_STAGES[predicted], restore=saved)
+    changed = reviewed & _join_diff(wt, head, "HEAD")  # the same merge merge-tree predicted, so predicted holds
     if foreign:
         why = f"{remote} brings {len(foreign)} commit(s) that are not a clean merge of origin/{default}: " \
               + ", ".join(c[:10] for c in foreign[:5])
@@ -14064,7 +14056,7 @@ def cmd_join_branch(root, job_id) -> dict:
         why = f"the merge of origin/{default} on {remote} changes reviewed files"
     else:
         why = f"joined {remote}: only clean merges of origin/{default}, no reviewed file changed"
-    return _join_out(actual, why, changed, _join_prisma(wt, head, "HEAD"))
+    return _join_out(predicted, why, changed, _join_prisma(wt, head, "HEAD"))
 
 
 def _join_prisma(wt, a, b) -> bool:

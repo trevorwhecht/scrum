@@ -146,6 +146,20 @@ class BranchJoinTest(unittest.TestCase):
         self.assertEqual(out["outcome"], "joined", out)
         self.assertEqual(git(self.a, "rev-parse", "origin/dev"), git(self.main, "rev-parse", "dev"))
 
+    def test_no_default_branch_is_none(self):
+        self.shop_merges_main()
+        before = self.head()
+        (self.root / "project.md").write_text("# p\n- Base branch: -main\n")  # never a git option
+        out = self.join()
+        self.assertEqual((out["outcome"], out["why"]), ("none", "no default branch at origin"))
+        (self.root / "project.md").write_text("# p\n")
+        git(self.a, "remote", "set-head", "origin", "-d")
+        git(self.a, "update-ref", "-d", "refs/remotes/origin/main")
+        out = self.join()
+        self.assertEqual((out["outcome"], out["why"]), ("none", "no default branch at origin"))
+        self.assertEqual(self.head(), before)
+        self.assertEqual(self.stage_limit(), ("merging", 2))
+
     # --- criterion 2 ---
     def test_base_merge_without_reviewed_change_joins(self):
         self.land_on_main("lib.txt", "lib 2\n")
