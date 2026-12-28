@@ -74,10 +74,10 @@ OPTIONS = [{"key": "a", "label": "Keep my changes and carry on", "command": "res
 
 
 class DashboardRepro(unittest.TestCase):
-    def test_stop_box_hides_options_when_queued(self):
+    def test_stop_box_keeps_resume_options_when_queued(self):
         job = {**ASKED, "options": OPTIONS}
         queued, plain = js(f"out(stopBox({json.dumps({**job, 'play_queued': T1})})); out(stopBox({json.dumps(job)}));")
-        self.assertNotIn("data-answer", queued)
+        self.assertEqual(queued.count("data-answer="), 2, queued)
         self.assertEqual(plain.count("data-answer="), 2, plain)
 
     def test_show_ignores_job_git_base(self):
