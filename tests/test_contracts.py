@@ -1898,6 +1898,21 @@ class Cross:
                        "`separateQuoteReason` is only for a different ask."):
             self.assertIn(phrase, section, phrase)
 
+    def test_quote_rules_customer_art(self):
+        """Job 3389: customer art comes only from the customer's own art."""
+        section = self.h2(self.lane("quotes"), "## Customer art")
+        for phrase in ("Before building a quote or mockup, open every print (front, back and sleeves) on that customer's "
+                       "last quotes and orders (`GET /api/quotes/agent/lines?orderId=<id>` and the order page's mockups), "
+                       "and reuse the real vector pieces, size and placement.",
+                       "Never typeset, redraw or substitute a font for customer art.",
+                       "If a piece is not there after that search, say which piece and stop the art work.",
+                       "No stand-in goes on a quote: the quote is created or kept with that print's art left off.",
+                       "Before it is called done, compare the new mockup beside the customer's last one for art, font, "
+                       "placement, garment and sleeve length",
+                       "run the existing mockup check (`GET /api/quotes/agent/link?orderId=<id>&mockups=1`) before a "
+                       "link goes out."):
+            self.assertIn(phrase, section, phrase)
+
     def test_lilguy_for_later_rule(self):
         """Job 2987: a `For later: yes` task preps only, parks at needs-human, and Approve runs the held action once."""
         task = self.lane("task")

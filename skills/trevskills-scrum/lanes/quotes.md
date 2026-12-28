@@ -12,3 +12,9 @@ Read this before any One With Arts quote or mockup is built or changed.
   - Before the create call, save the request body to `$F/jobs/$ID/quote-request.json`. Send it with `Idempotency-Key: job-$ID`. A retry with no order number in `report.md` sends that saved body and key unchanged.
   - Append `Quote <number> <link>` to `report.md` as soon as the reply arrives.
   - A 409 that names an `orderId` (the open quote made today) means read that quote and change it if it is the same ask. `separateQuoteReason` is only for a different ask.
+
+## Customer art
+
+- **Look first.** Before building a quote or mockup, open every print (front, back and sleeves) on that customer's last quotes and orders (`GET /api/quotes/agent/lines?orderId=<id>` and the order page's mockups), and reuse the real vector pieces, size and placement.
+- **Their art only.** Never typeset, redraw or substitute a font for customer art. If a piece is not there after that search, say which piece and stop the art work. No stand-in goes on a quote: the quote is created or kept with that print's art left off.
+- **Compare before done.** Before it is called done, compare the new mockup beside the customer's last one for art, font, placement, garment and sleeve length, and run the existing mockup check (`GET /api/quotes/agent/link?orderId=<id>&mockups=1`) before a link goes out.
