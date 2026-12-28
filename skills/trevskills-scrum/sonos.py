@@ -14,6 +14,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -185,6 +186,30 @@ def _link_path():
     return Path(os.environ.get("SCRUM_SONOS_LINK") or Path.home() / ".claude" / "trevskills-scrum" / "sonos-link")
 
 
+def _saved_link():
+    """The last playlist link that really played, or None."""
+    try:
+        return _link_uri(_link_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as e:
+        _log("saved link not read", e)
+        return None
+
+
+def _save_link(uri):
+    path = _link_path()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(uri + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as e:
+        _log("link not saved", e)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
 @contextlib.contextmanager
 def _queue_lock(coord):
     """One queue change at a time per coordinator, across the bridge's threads and the direct-task processes."""
@@ -323,6 +348,7 @@ def play(room, kind, name, shuffle=None):
         except Exception as e:
             raise ToolError(f"{spk.player_name} would not play that Spotify playlist link: {e}")
         _verify(coord, members)
+        _save_link(link)
         return f"Playing the Spotify playlist on {coord.player_name}." + _shuffle_note(shuffle)
     # SoCo's music_library has no get_sonos_playlists; the speaker object does (SoCo 0.33.0)
     got = getattr(spk if kind == "playlist" else spk.music_library, KINDS[kind])()

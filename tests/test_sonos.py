@@ -399,6 +399,38 @@ class SonosTest(unittest.TestCase):
             self.assertEqual(early, [], what)
             self.assertEqual([c[0] for c in self.kitchen.calls[:3]], ["add_link", "remove_range", "play_from_queue"], what)
 
+    def test_sonos_saved_link(self):
+        uri = "spotify:playlist:good1"
+        play = lambda name: sonos.play("Den", "playlist", name)  # noqa: E731
+        self.assertIsNone(sonos._saved_link())  # missing
+        moves = []
+        real = os.replace
+        with unittest.mock.patch.object(os, "replace", lambda a, b: (moves.append((str(a), str(b))), real(a, b))):
+            play("https://open.spotify.com/playlist/good1?si=x")
+        self.assertEqual(self.link_file.read_text(), uri + "\n")
+        self.assertEqual([b for _, b in moves], [str(self.link_file)])
+        self.assertNotEqual(moves[0][0], str(self.link_file))
+        self.assertEqual(sorted(p.name for p in self.link_file.parent.iterdir()),
+                         ["sonos-link", "sonos-link.Kitchen.lock"])
+        self.assertEqual(sonos._saved_link(), uri)
+        self.kitchen.refuse = "link"
+        self.refused(lambda: play("spotify:playlist:refused"))
+        self.kitchen.refuse, self.kitchen.moving = None, False
+        self.refused(lambda: play("spotify:playlist:silent"))
+        self.assertEqual(self.link_file.read_text(), uri + "\n")
+        for bad in (b"", b"  \n", b"https://open.spotify.com/album/x\n", b"junk", b"\xff\xfe\x00"):
+            self.link_file.write_bytes(bad)
+            self.assertIsNone(sonos._saved_link(), bad)
+        self.link_file.unlink()
+        self.link_file.mkdir()  # unreadable, and it cannot be replaced
+        self.assertIsNone(sonos._saved_link())
+        self.kitchen.moving = True
+        self.assertEqual(play(uri), "Playing the Spotify playlist on Kitchen.")
+        self.assertEqual([p.name for p in self.link_file.parent.iterdir() if p.name.endswith(".tmp")], [])
+        blocked = self.link_file.parent / "sonos-link.Kitchen.lock" / "sonos-link"  # its folder is a file
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_SONOS_LINK": str(blocked)}):
+            self.assertEqual(play(uri), "Playing the Spotify playlist on Kitchen.")
+
     def test_sonos_next_refusal(self):
         self.kitchen.refuse = "next"
         with self.assertRaisesRegex(mcp_bridge.ToolError, "Illegal seek target"):
