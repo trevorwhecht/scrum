@@ -2439,7 +2439,6 @@ def t_status(_a):
     if stamps and time.time() - max(stamps) > PULSE_FRESH_S:  # job 3237: the watchdog is down: no gate or guard from its file
         gates = [{"gate": "watchdog", "text": f"scrum watchdog down since {pacific(datetime.fromtimestamp(max(stamps)).astimezone().isoformat())}"}]
     else:
-        lines = [l for l in lines if num(l.get("t")) is None or time.time() - l["t"] <= PULSE_FRESH_S]
         gates = pulse_gates(lines)
         if isinstance(last.get("guard"), str) and last["guard"]:
             gates = [{**g, "guard": last["guard"]} for g in gates] if gates else [{"gate": "guard", "held_for_min": 0, "guard": last["guard"]}]

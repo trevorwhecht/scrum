@@ -3454,12 +3454,13 @@ class BridgeTest(unittest.TestCase):
                                         {"gate": "claim_hold", "project": "alpha", "text": "cooling down"}])
         self.assertEqual((out["usage"]["u5h"], out["usage"]["u7d"]), (61, 22))
 
-    def test_status_fresh_pulse_takes_only_lines_at_most_300_s_old(self):
+    def test_status_fresh_pulse_keeps_a_gate_held_30_minutes(self):
+        """Job 3237: a fresh newest line reads the whole tail, so a gate held 30 minutes says 30, not 5."""
         now = int(time.time())
-        out = self.pulse_status([{"t": now - 1000, "gates": ["cpu_busy"]}, {"t": now - 290, "gates": ["cpu_busy"]},
-                                 {"t": now - 10, "gates": ["cpu_busy"], "guard": "CPU busy"}])
+        rows = [{"t": now - 2400, "gates": []}] + [{"t": now - 1800 + 60 * i, "gates": ["cpu_busy"]} for i in range(30)]
+        out = self.pulse_status(rows + [{"t": now, "gates": ["cpu_busy"], "guard": "CPU busy"}])
         g = out["gates"][0]
-        self.assertEqual((g["gate"], g["held_for_min"], g["guard"]), ("cpu_busy", 4, "CPU busy"))
+        self.assertEqual((g["gate"], g["held_for_min"], g["guard"]), ("cpu_busy", 30, "CPU busy"))
 
     def test_stalled_job_listed_as_stalled(self):
         """Job 3237: a stalled job (either shape) is no running job; scrum_status lists it as stalled, scrum_waiting flags it."""
