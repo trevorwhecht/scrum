@@ -1294,6 +1294,35 @@ class ServeTest(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: [f"/trevskills-scrum resume {a}"] in [x[1:2] for x in self.calls()]))
         self.assertEqual(self.wait_until(lambda: self.stage_of(c), lambda j: j["stage"] == "waiting")["stage"], "waiting")
 
+    def test_play_task_job_reruns_task_lane(self):
+        """Job 3179: Play on a paused task job and Resume on a stalled one spawn `resume`; a click the machine guard
+        queued starts once it clears."""
+        b = self.serve.board
+        self.calm_machine()
+        made = {}
+        for name, fields in (("paused", {"paused": True}), ("stalled", {"stalled": True}), ("queued", {"paused": True})):
+            made[name] = b.cmd_new(self.root, f"Task {name}")
+            self.edit_job(made[name], lane="task", stage="build", reason=None, runlog="runs/x.log", **fields)
+        path = lambda j: f"/api/p/repo/jobs/{j}/resume"
+        want = lambda j: ("repo", self.root, j, "resume", f"/trevskills-scrum resume {j}")
+        with mock.patch.object(self.serve, "spawn") as spawn:
+            for name in ("paused", "stalled"):
+                with self.subTest(name):
+                    spawn.reset_mock()
+                    self.assertEqual(self.raw_post(path(made[name]), {"manual": True}),
+                                     (202, {"id": made[name], "action": "resume"}))
+                    self.assertEqual([c.args for c in spawn.call_args_list], [want(made[name])])
+            queued = made["queued"]
+            spawn.reset_mock()
+            with mock.patch.object(b, "free_ram_pct", return_value=5):
+                code, out = self.raw_post(path(queued), {"manual": True})
+            self.assertEqual((code, out.get("queued")), (202, True))
+            spawn.assert_not_called()
+            self.assertTrue(self.stage_of(queued)["play_queued_manual"])
+            self.serve.play_queue_tick("repo", self.root, [self.stage_of(queued)])
+            self.assertEqual([c.args for c in spawn.call_args_list], [want(queued)])
+        self.assertNotIn("play_queued", self.stage_of(queued))
+
     def test_resume_endpoint_only_for_stalled_jobs(self):
         b = self.serve.board
         stalled, blocked, active = (b.cmd_new(self.root, t) for t in ("Resume me", "Blocked one", "Active one"))
@@ -2187,6 +2216,14 @@ class ServeTest(unittest.TestCase):
         """The session cap and RAM estimate read ps with board.SESSION_RE, so a slim resume must match it."""
         _, _, prompt = self.resume_prompt_run({})
         self.assertTrue(self.serve.board.SESSION_RE.match(f"/usr/local/bin/claude -p {prompt} --model sonnet"))
+
+    def test_a_task_session_still_counts_as_a_session(self):
+        """Job 3179: a task job's start or resume is counted by board.SESSION_RE, and LEFTOVER_SESSION_RE reads its job id."""
+        for action in ("start", "resume"):
+            with self.subTest(action):
+                cmd = f"/usr/local/bin/claude -p {self.serve.board.task_prompt(self.root, '001-text-nick', action)} --model sonnet"
+                self.assertEqual(self.serve.LEFTOVER_SESSION_RE.search(cmd)[1], "001-text-nick")
+                self.assertTrue(self.serve.board.SESSION_RE.match(cmd))
 
     def test_a_non_start_action_keeps_the_full_prompt(self):
         """An approve of a simple-fit job keeps the /trevskills-scrum prompt (the start branch lives in board.simple_prompt)."""
@@ -11733,6 +11770,31 @@ class AutoResumeTest(unittest.TestCase):
         ops = s.resume_refusal("p", self.root, {"id": "o", "lane": "ops", "stage": "needs-human", "options": resume}, manual=True)
         self.assertIn("ops job", ops)
 
+    def test_task_resume_refusal_paused_or_stalled(self):
+        """Job 3179: only Trevor's click (manual) takes a paused or stalled task job to the gates; automatic callers and
+        ops jobs are refused."""
+        s = self.serve
+        (self.root / "jobs" / "h").mkdir(parents=True)
+        (self.root / "jobs" / "h" / "feature.md").write_text("Text Nick\nLane: task\n\nText Nick\n")
+        resume = [{"key": "a", "label": "Go", "command": "resume t"}]
+        held = {"paused": {"id": "t", "lane": "task", "stage": "build", "paused": True},
+                "paused with a resume option": {"id": "t", "lane": "task", "stage": "needs-human", "paused": True, "options": resume},
+                "header only": {"id": "h", "stage": "build", "paused": True},
+                "stalled flag": {"id": "t", "lane": "task", "stage": "build", "stalled": True},
+                "legacy stall": {"id": "t", "lane": "task", "stage": "needs-human", "reason": "stalled in build: no live session"}}
+        for name, job in held.items():
+            with self.subTest(name):
+                with mock.patch.object(s.board, "resume_gate", return_value=None):
+                    self.assertIsNone(s.resume_refusal("p", self.root, job, manual=True))
+                    self.assertTrue(s.resume_refusal("p", self.root, job, manual=False)
+                                    .startswith("task job: a Lilguy lane task has no worktree"))
+                with mock.patch.object(s.board, "resume_gate", return_value="free RAM 5% (< 20%)"):
+                    self.assertTrue(s.resume_refusal("p", self.root, job, manual=True).startswith("waiting: free RAM 5%"))
+        for name, fields in (("paused", {"paused": True}), ("stalled", {"stalled": True})):
+            with self.subTest("ops " + name):
+                self.assertIn("ops job", s.resume_refusal("p", self.root, {"id": "o", "lane": "ops", "stage": "build", **fields},
+                                                          manual=True))
+
     def test_ops_resume_refusal(self):
         s = self.serve
         self.assertIn("ops job", s.resume_refusal("p", self.root, {"id": "o", "lane": "ops", "stage": "build"}))
@@ -16583,6 +16645,30 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.weekly_window_tick("seven_day")
         self.assertNotIn("play_queued", self.job("002-kid"))
         self.assertNotIn("autoPlayed", self.job("002-kid"))
+
+    def test_auto_plays_skip_paused_task_job(self):
+        """Job 3179: no automatic Play starts a paused task job, with or without a resume option; another job still plays."""
+        s = self.serve
+        task = {"id": "010-task", "stage": "build", "lane": "task", "paused": True, "reason": self.PAUSED,
+                "updatedAt": "2026-10-25T08:00:00+00:00"}
+        asked = {"id": "012-asked", "stage": "needs-human", "lane": "task", "paused": True, "reason": self.PAUSED,
+                 "updatedAt": "2026-10-25T08:30:00+00:00", "options": [{"key": "a", "label": "Go", "command": "resume 012-asked"}]}
+        other = {"id": "011-new", "stage": "build", "paused": True, "reason": self.PAUSED,
+                 "updatedAt": "2026-10-25T09:00:00+00:00"}
+        self.queue_board(task, asked, other)
+        jobs = self.board.read_board(self.root)["jobs"]
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(s.weekly_reset_play("repo", self.root, jobs), ["011-new"])
+        for jid in ("010-task", "012-asked"):
+            self.assertNotIn("play_queued", self.job(jid))
+            self.assertNotIn("autoPlayed", self.job(jid))
+        self.queue_board(task, asked, other)
+        jobs = self.board.read_board(self.root)["jobs"]
+        with mock.patch.object(s.board, "resume_gate", return_value=None), \
+                mock.patch.object(s.board, "pick_account", return_value=("main", None)), \
+                mock.patch.object(s, "resume_job") as resume:
+            self.assertTrue(s.auto_play([("repo", self.root, j, jobs) for j in jobs]))
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["011-new"])
 
     def test_watchdog_tick_no_auto_play_of_held_pause(self):
         self.queue_board({"id": "010-old", "stage": "build", "paused": True, "reason": self.PAUSED,
@@ -30676,6 +30762,15 @@ class AutoAnswerTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertFalse(self.candidate(self.ask(command=command)))
         for command in ('rework {id} "fix it, width < 5 and > 2"', 'rework {id} "fix it"'):
+            with self.subTest(command=command):
+                self.assertTrue(self.candidate(self.ask(command=command)))
+
+    def test_placeholder_rework_note_is_not_a_candidate(self):
+        """Job 3179: a rework note that is only a `<...>` placeholder is never auto-picked."""
+        for command in ('rework {id} "<file name or width in inches>"', 'rework {id} "  <file name or width in inches>  "'):
+            with self.subTest(command=command):
+                self.assertFalse(self.candidate(self.ask(command=command)))
+        for command in ('rework {id} "use the second file, 11 inches wide"', "resume {id}"):
             with self.subTest(command=command):
                 self.assertTrue(self.candidate(self.ask(command=command)))
 
