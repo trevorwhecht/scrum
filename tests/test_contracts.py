@@ -1925,7 +1925,19 @@ class Cross:
                        '--b "Approve as it is=approve $ID" --c "Remove this job=abort $ID --cascade" '
                        "--title BUILDER_BLOCKED --recommend a '<why>'`",
                        "no URL in the question",
-                       "The rework changes that same quote."):
+                       "The rework changes that same quote"):
+            self.assertIn(phrase, rule, phrase)
+        # Round 1: Approve on a For later job sends its held drafts, so the quote ask is never used while one waits.
+        for phrase in ("This ask is only for a job with no message or draft waiting (no `pending-send.json` and no "
+                       "`- Draft id:` line in `stop.md`), where it takes the place of the For later ask and its "
+                       "Approve sends nothing.",
+                       "When one is waiting, the job runs the For later ask (or, without `For later: yes`, the "
+                       "**Send approval.** ask) instead, with `Send these words` offered",
+                       "a question that holds the quote number, total and open question and quotes the message words "
+                       "whole, else says they are on the card",
+                       "The `- Quote: <link>` line then sits beside the one `- Draft id:` line",
+                       "is written again whenever `stop.md` is rewritten or its draft lines are removed",
+                       "a waiting draft the answer makes wrong is drafted and asked again"):
             self.assertIn(phrase, rule, phrase)
         self.assertLess(task.index("**Do the task.**"), task.index("**Quotes.**"))
         self.assertLess(task.index("**Quotes.**"), task.index("**For later.**"))
@@ -1960,6 +1972,7 @@ class Cross:
                        "quotes the words, person and channel of each message only whole, else says they are on the card"):
             self.assertIn(phrase, rule, phrase)  # job 3143: Trevor can read the words before he approves them
         self.assertIn("with one exception: creating or changing the unsent quote (**Quotes.**) is allowed", rule)  # job 3389
+        self.assertIn("(only its `- Quote:` line stays, **Quotes.**)", rule)  # job 3389: the quote's link outlives the draft
         self.assertLess(rule.index("the job's `stop.md`"), rule.index("`B ask $ID"))
         self.assertLess(rule.index("pending-send.json"), rule.index("`B ask $ID"))
         self.assertLess(rule.index("B approve-sends $ID"), rule.index("runs the held action once"))
