@@ -128,9 +128,41 @@ class SonosTest(unittest.TestCase):
         self.assertTrue(sonos._check([(quiet, [quiet, loud])], 8, started=False)[0]["playing"])
 
     def test_sonos_rooms(self):
-        self.assertEqual(sonos.rooms(), [
-            {"room": "Den", "state": "PLAYING", "volume": 30, "group": "Kitchen"},
-            {"room": "Kitchen", "state": "PLAYING", "volume": 15, "group": "Kitchen"}])
+        row = {"state": "PLAYING", "group": "Kitchen", "muted": False, "playing": True, "track": "Song", "artist": "Band"}
+        self.assertEqual(sonos.rooms(), [{"room": "Den", "volume": 30, **row}, {"room": "Kitchen", "volume": 15, **row}])
+        self.assertEqual(list(sonos.rooms()[0]),
+                         ["room", "state", "volume", "group", "muted", "playing", "track", "artist"])
+        self.kitchen.moving, self.den.mute, self.clock.slept = False, True, 0.0
+        frozen = sonos.rooms()
+        self.assertEqual([(r["state"], r["playing"], r["muted"]) for r in frozen],
+                         [("PLAYING", False, True), ("PLAYING", False, False)])
+        self.assertEqual(self.clock.slept, 8.0)
+        solo = Spk("Office", 10)  # a second frozen group shares the one wait
+        solo.moving = False
+        self.found.add(solo)
+        self.clock.slept = 0.0
+        sonos.rooms()
+        self.assertEqual(self.clock.slept, 8.0)
+        for spk in self.found:
+            spk.state = "STOPPED"
+        self.clock.slept, self.kitchen.title, self.kitchen.artist = 0.0, "", ""
+        stopped = sonos.rooms()
+        self.assertEqual(self.clock.slept, 0.0)
+        self.assertEqual((stopped[1]["playing"], stopped[1]["track"], stopped[1]["artist"]), (False, "", ""))
+
+        class Dropped(Spk):
+            @property
+            def volume(self):
+                raise OSError("gone")
+
+            @volume.setter
+            def volume(self, level):
+                pass
+
+        self.found = {self.kitchen, self.den, Dropped("Attic")}
+        rows = sonos.rooms()
+        self.assertEqual(rows[0], {"room": "Attic", "error": "OSError: gone"})
+        self.assertEqual([r["room"] for r in rows], ["Attic", "Den", "Kitchen"])
 
     def test_sonos_rooms_none_found(self):
         self.found = None

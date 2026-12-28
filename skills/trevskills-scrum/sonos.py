@@ -175,13 +175,37 @@ def _room(name):
     return spk[_pick(name, sorted(spk), "room")]
 
 
+def _members(speakers, coord):
+    """The rooms grouped under coordinator `coord`."""
+    members = []
+    for s in speakers.values():
+        try:
+            if s.group.coordinator.player_name == coord.player_name:
+                members.append(s)
+        except Exception as e:
+            _log("group not read", e)
+    return members
+
+
 @_tool_errors
 def rooms():
+    speakers = _speakers()
+    coords = {}
+    for s in speakers.values():
+        try:
+            coords.setdefault(s.group.coordinator.player_name, s.group.coordinator)
+        except Exception as e:  # its row below carries the error
+            _log("group not read", e)
+    judged = _check([(c, _members(speakers, c)) for c in coords.values()], BUDGET, started=False)
+    heard = dict(zip(coords, judged))
     out = []
-    for name, s in sorted(_speakers().items()):
+    for name, s in sorted(speakers.items()):
         try:
             state = s.get_current_transport_info().get("current_transport_state")
-            out.append({"room": name, "state": state, "volume": s.volume, "group": s.group.coordinator.player_name})
+            group = s.group.coordinator.player_name
+            out.append({"room": name, "state": state, "volume": s.volume, "group": group, "muted": s.mute,
+                        "playing": heard[group]["playing"], "track": heard[group]["title"],
+                        "artist": heard[group]["artist"]})
         except Exception as e:  # a speaker that dropped off mid-listing
             out.append({"room": name, "error": f"{e.__class__.__name__}: {e}"})
     return out
