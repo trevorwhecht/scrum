@@ -1874,7 +1874,7 @@ def parked_resume_tick() -> set[str]:
     for project, repo in board.projects().items():
         root = repo / "scrum"
         try:
-            jobs = board.read_board(root)["jobs"]
+            jobs = cached_board(root)["jobs"]  # job 3435: parsed again only when board.json changed
         except (SystemExit, OSError, ValueError, KeyError):
             continue
         found += [(j.get("updatedAt") or "", project, j["id"], root, j, jobs) for j in jobs

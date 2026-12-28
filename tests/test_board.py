@@ -8478,6 +8478,33 @@ class BoardTest(unittest.TestCase):
         self.scorecard("seven_day-3000.json", later, wasted_pct=5.0)  # a good window
         self.assertEqual(self.cli("digest-due"), {"due": False, "undigested": 3, "questionsGrowth": 0, "reason": None})
 
+    def test_early_window_reads_no_windows_txt_without_a_newer_bad_window(self):
+        later = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
+        earlier = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+        for n in ("001", "002", "003"):
+            d = self.root / "digests" / n
+            d.mkdir(parents=True)
+            (d / "windows.txt").write_text("five_hour-1000.json\n")
+        self.scorecard("five_hour-1000.json", earlier)  # bad, but written before the newest digest
+        self.scorecard("five_hour-2000.json", later, wasted_pct=5.0)  # newer, good
+        reads, real = [], Path.read_text
+
+        def spy(path, *a, **k):
+            reads.append(path.name)
+            return real(path, *a, **k)
+        with mock.patch.object(Path, "read_text", spy):
+            self.assertIsNone(board.early_window(self.root))
+        self.assertEqual([n for n in reads if n == "windows.txt"], [])
+
+    def test_early_window_listed_newer_bad_window_is_none(self):
+        later = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
+        (self.root / "digests" / "001").mkdir(parents=True)
+        (self.root / "digests" / "001" / "windows.txt").write_text("five_hour-1000.json\n")
+        self.scorecard("five_hour-1000.json", later)
+        self.assertIsNone(board.early_window(self.root))
+        self.scorecard("five_hour-2000.json", later)
+        self.assertEqual(board.early_window(self.root), "five_hour-2000.json")
+
     def test_digest_due_bad_window_ignores_junk(self):
         self.done_jobs(3)
         self.assertEqual(self.cli("digest-due")["reason"], None)  # no windows/ folder

@@ -2620,20 +2620,20 @@ def early_window(root) -> str | None:
     """The first (by name) bad windows/<window>-<resets_at>.json no digests/*/windows.txt lists, written after the
     newest NNN digest folder was created (st_birthtime, else st_mtime); None when there is none. Junk is skipped."""
     root = Path(root)
-    listed, newest = set(), None
+    newest = None
     d = root / "digests"
-    for p in d.iterdir() if d.is_dir() else []:
+    entries = list(d.iterdir()) if d.is_dir() else []
+    for p in entries:
         try:
             if DIGEST_RE.fullmatch(p.name):
                 st = p.stat()
                 newest = max(newest or 0, getattr(st, "st_birthtime", st.st_mtime))
-            if (p / "windows.txt").is_file():
-                listed |= {x.strip() for x in (p / "windows.txt").read_text().splitlines() if x.strip()}
-        except (OSError, UnicodeDecodeError):
+        except OSError:
             pass
+    bad = []  # bad window files written after the newest digest, by name; windows.txt is read only if one is left
     w = root / "windows"
     for p in sorted(w.iterdir()) if w.is_dir() else []:
-        if not WINDOW_FILE_RE.fullmatch(p.name) or p.name in listed:
+        if not WINDOW_FILE_RE.fullmatch(p.name):
             continue
         try:
             card = json.loads(p.read_text())
@@ -2641,8 +2641,17 @@ def early_window(root) -> str | None:
             continue
         at = _epoch(card.get("written_at")) if isinstance(card, dict) else None
         if at is not None and (newest is None or at > newest) and bad_window(card):
-            return p.name
-    return None
+            bad.append(p.name)
+    if not bad:
+        return None
+    listed = set()
+    for p in entries:
+        try:
+            if (p / "windows.txt").is_file():
+                listed |= {x.strip() for x in (p / "windows.txt").read_text().splitlines() if x.strip()}
+        except (OSError, UnicodeDecodeError):
+            pass
+    return next((n for n in bad if n not in listed), None)
 
 
 def digests_last_day(root, now=None) -> int:
