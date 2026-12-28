@@ -264,6 +264,8 @@
                                    it also moves its dependents' `depends_on` to the batch
   board.py claude-migrate [--dry-run]  move every job parked on the old 3c question into the Terminal batch (abort an
                                    only job, stall the rest in spec), print [{"id","batch","only"}] (serve.py watchdog)
+  board.py db-unrun <id>           print {"unrun","file","do"} when the newest check.md passed with `Test: environment` or
+                                   `Can't reach database server` outside fenced blocks, else {"unrun": null} (Check gate step 5)
   board.py route-check <id> [--check-fails N] [--clean-start]  print {"promote","clean_round","approver_sonnet"} (+"recheck": true): the
                                    Fast or Simple scrum Worktree mode promotion trigger (or null), whether a PASS round is a clean round, and
                                    whether scrum-approver gets Sonnet (SKILL.md Fast lane 1, Review 5, Approve 1)
@@ -7872,6 +7874,44 @@ def _simple_test_skipped(root, check_dir, names, job=None) -> str | None:
         return "test skipped" if job and job.get("worktree") and simple_tests(job["worktree"], job["base"]) else None
     except (SystemExit, KeyError):
         return None
+
+
+DB_UNRUN_RE = re.compile(r"Test: environment(?![A-Za-z])|Can['\u2019]?t reach database server", re.I)
+DB_UNRUN_DO = (
+    "Database suites never ran, so this pass is not proof. 1. Run Check gate step 2's `db-up`. 2. On `{\"up\": false}` ask "
+    "step 2's `Build check could not run: local database down` question and stop. 3. Otherwise re-run the suites every `unrun` "
+    "line names, each whole (the full `Test:` command when it names none), through the check lock, and rewrite that check.md "
+    "with what they did, without the words `Test: environment` or `Can't reach database server` outside fenced output. "
+    "A suite that still cannot reach the database asks the same question and stops, leaving check.md as it was; any other "
+    "failure follows step 2's Test rules, and a `CHECK: FAIL` goes to step 4.")
+
+
+def _db_unrun(check_dir) -> str | None:
+    """Job 3445: every line of a passed check.md, outside fenced blocks, saying a database suite never ran
+    (billmeez job 1329: `Test: environment`; job 1531: `Cant reach database server`), each stripped to 200 characters
+    and joined by newlines, so a second flagged suite is never lost."""
+    path = Path(check_dir) / "check.md"
+    if first_word(path, ("PASS", "FAIL")) != "PASS":
+        return None
+    fenced = False
+    hits = []
+    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced and DB_UNRUN_RE.search(line):
+            hits.append(line.strip()[:200])
+    return "\n".join(hits) or None
+
+
+def cmd_db_unrun(root, job_id: str) -> dict:
+    """{"unrun", "file", "do"} when the job's newest check.md (round-N, else jobs/<id>/check.md) passed with database
+    suites unrun, else {"unrun": None}."""
+    find(read_board(root), job_id)
+    d = Path(root) / "jobs" / check_id(job_id)
+    rounds = sorted((int(p.name[6:]) for p in d.iterdir() if p.is_dir() and re.fullmatch(r"round-\d+", p.name))) if d.is_dir() else []
+    folder = d / f"round-{rounds[-1]}" if rounds else d
+    line = _db_unrun(folder)
+    return {"unrun": line, "file": str(folder / "check.md"), "do": DB_UNRUN_DO} if line else {"unrun": None}
 
 
 def reviewer_specs(job_dir) -> set[str]:
@@ -17194,6 +17234,7 @@ def main(argv=None):
     s.add_argument("pairs", nargs="+")
     sub.add_parser("sync").add_argument("id")
     sub.add_parser("raise-red").add_argument("id")
+    sub.add_parser("db-unrun").add_argument("id")
     ak = sub.add_parser("ask")
     ak.add_argument("id")
     ak.add_argument("question")
@@ -17420,6 +17461,8 @@ def main(argv=None):
         cmd_set(a.dir, a.id, a.pairs, unpause=a.unpause, park=True)
     elif a.cmd == "sync":
         print(json.dumps(cmd_sync(a.dir, a.id)))
+    elif a.cmd == "db-unrun":
+        print(json.dumps(cmd_db_unrun(a.dir, a.id)))
     elif a.cmd == "raise-red":
         cmd_raise_red(a.dir, a.id)
     elif a.cmd == "ask":

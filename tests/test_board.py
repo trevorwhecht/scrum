@@ -26526,3 +26526,81 @@ class LightOnlyReadyTest(unittest.TestCase):
         self.assertEqual(self.stages()["001-par"], parked, "a light pass that claims nothing leaves the parent's reason")
         self.assertEqual(self.stages()["002-code"][0], "waiting")
         self.assertEqual(self.stages()["001-par"][0], "running", "a light pass that claims nothing leaves the parent running")
+
+
+class DbUnrunTest(unittest.TestCase):
+    """Job 3445: `board.py db-unrun <id>` flags a passed check.md whose database suites never ran."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "scrum"
+        (self.root / "jobs" / "001-a").mkdir(parents=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "001-a", "stage": "check", "lane": "standard"}]}))
+        self.job = self.root / "jobs" / "001-a"
+
+    def put(self, text, rnd=None):
+        d = self.job / f"round-{rnd}" if rnd is not None else self.job
+        d.mkdir(exist_ok=True)
+        (d / "check.md").write_text(text)
+        return d / "check.md"
+
+    def run_cmd(self):
+        r = run_board("--dir", str(self.root), "db-unrun", "001-a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_db_unrun_flags_passed_check_with_environment_line(self):
+        f = self.put("CHECK: PASS\nTest: 3 passed, Test: environment for orderStepMoves.test.ts\nLint: ok\n", 2)
+        got = self.run_cmd()
+        self.assertEqual(got["unrun"], "Test: 3 passed, Test: environment for orderStepMoves.test.ts")
+        self.assertEqual(got["file"], str(f))
+        for word in ("db-up", "local database down", "Test:", "check.md"):
+            self.assertIn(word, got["do"])
+        # a line starting `Test: environment, `
+        self.put("CHECK: PASS\nTest: environment, crossShopLeak.test.ts\n", 2)
+        self.assertEqual(self.run_cmd()["unrun"], "Test: environment, crossShopLeak.test.ts")
+        # mid-line
+        self.put("CHECK: PASS\nTest: 40 passed; Test: environment for leak.test.ts\n", 3)
+        self.assertIn("leak.test.ts", self.run_cmd()["unrun"])
+        # newest round is 10 (numeric, not round-9), long line cut at 200
+        long = "x" * 250 + " Can't reach database server"
+        self.put("CHECK: PASS\n  " + long + "\n", 10)
+        self.put("CHECK: PASS\nclean\n", 9)
+        self.assertEqual(self.run_cmd()["unrun"], "x" * 200)
+
+    def test_db_unrun_reports_every_flagged_line(self):
+        self.put("CHECK: PASS\nTest: environment, a.test.ts\nok\n```\nCan't reach database server\n```\nCan't reach database server for b.test.ts\n", 1)
+        got = self.run_cmd()
+        self.assertEqual(got["unrun"], "Test: environment, a.test.ts\nCan't reach database server for b.test.ts")
+        self.assertIn("every `unrun` line", got["do"])
+
+    def test_db_unrun_fallback_and_reused_copy(self):
+        self.put("CHECK: PASS\nTest: environment, a.test.ts\n")
+        got = self.run_cmd()
+        self.assertEqual(got["file"], str(self.job / "check.md"))
+        self.put("CHECK: PASS\nCheck: reused from round 1\nTest: environment, a.test.ts\n", 2)
+        self.assertEqual(self.run_cmd()["unrun"], "Test: environment, a.test.ts")
+
+    def test_db_unrun_passes_clean_check(self):
+        self.assertEqual(self.run_cmd(), {"unrun": None})  # missing check.md
+        self.put("CHECK: PASS\nTest: 5 passed\n", 1)
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+        self.put("CHECK: FAIL\nTest: environment, a.test.ts\nCan't reach database server\n", 1)
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+        self.put("CHECK: PASS\nTest: environment, a.test.ts\n", 1)
+        self.put("CHECK: PASS\nTest: ok\n", 2)  # older round has it, newest does not
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+        self.put("CHECK: PASS\n```\nCan't reach database server\nTest: environment\n```\nok\n", 2)
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+        self.put("CHECK: PASS\nTest: environmental, flaky\n", 2)
+        self.assertEqual(self.run_cmd(), {"unrun": None})
+
+    def test_db_unrun_flags_apostrophe_variants(self):
+        for line in ("Cant reach database server", "Can’t reach database server", "Can't reach database server"):
+            self.put(f"CHECK: PASS\n{line} at 127.0.0.1:5434\n", 1)
+            self.assertEqual(self.run_cmd()["unrun"], f"{line} at 127.0.0.1:5434")
+
+    def test_db_unrun_unknown_job_fails(self):
+        r = run_board("--dir", str(self.root), "db-unrun", "999-nope")
+        self.assertNotEqual(r.returncode, 0)
