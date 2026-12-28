@@ -25250,11 +25250,27 @@ class ItemStatusTest(unittest.TestCase):
 
     def test_open_item_prints_latest_guard_line(self):
         self.files("- [ ] Waiting thing {#cd34}\n")
-        self.pulse.write_text(json.dumps({"t": 1, "guard": "old reason"}) + "\n"
-                              + json.dumps({"t": 2, "guard": "ram_room(free=3)"}) + "\n"
-                              + json.dumps({"t": 3, "guard": None}) + "\n" + "not json\n")
+        now = int(time.time())  # job 3237: only lines at most 300 s old are read
+        self.pulse.write_text(json.dumps({"t": now - 30, "guard": "old reason"}) + "\n"
+                              + json.dumps({"t": now - 20, "guard": "ram_room(free=3)"}) + "\n"
+                              + json.dumps({"t": now - 10, "guard": None}) + "\n" + "not json\n")
         out = run_board("--dir", str(self.root), "item-status", "#cd34")
-        self.assertEqual(out.stdout.splitlines(), ["item #cd34: open", "guard: ram_room(free=3) (t=2)"])
+        self.assertEqual(out.stdout.splitlines(), ["item #cd34: open", f"guard: ram_room(free=3) (t={now - 20})"])
+
+    def test_item_status_stale_pulse_says_watchdog_down(self):
+        self.files("- [ ] Waiting thing {#cd34}\n")
+        self.pulse.write_text(json.dumps({"t": 1_699_999_000, "guard": "old reason"}) + "\n"
+                              + json.dumps({"t": 1_700_000_000, "guard": "ram_room(free=3)"}) + "\n")
+        out = run_board("--dir", str(self.root), "item-status", "#cd34")
+        self.assertEqual(out.stdout.splitlines(), ["item #cd34: open", "guard: scrum watchdog down since 2023-11-14 2:13 pm PST"])
+
+    def test_item_status_fresh_pulse_ignores_guards_older_than_300_s(self):
+        self.files("- [ ] Waiting thing {#cd34}\n")
+        now = int(time.time())
+        self.pulse.write_text(json.dumps({"t": now - 1000, "guard": "old reason"}) + "\n"
+                              + json.dumps({"t": now - 5, "guard": None}) + "\n")
+        out = run_board("--dir", str(self.root), "item-status", "#cd34")
+        self.assertEqual(out.stdout.splitlines(), ["item #cd34: open", "guard: none"])
 
     def test_open_item_with_no_guard_line(self):
         self.files("- [ ] Waiting thing {#cd34}\n")

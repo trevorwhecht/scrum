@@ -2262,6 +2262,99 @@ class ServeTest(unittest.TestCase):
         self.assertIn("queued_launch", self.stage_of(job_id))
         self.assertTrue(self.stage_of(job_id)["play_queued"])
 
+    # --- job 3237: a failed claude start queues a board job; it never leaves it with no session and no flag ---
+    def start_failing(self, job_id, error, manual=False):
+        """serve.spawn of a start whose real board.spawn reaches subprocess.Popen, which raises `error`; threading.Thread is
+        a double, so urgent_missing_text's send thread never runs. Returns (spawn's result, the Thread double)."""
+        b = self.serve.board
+        with mock.patch.dict(self.serve.RUNS, {}, clear=True), mock.patch.object(b, "ram_room", return_value=1), \
+                mock.patch.object(b, "cpu_load_pct", return_value=0.0), \
+                mock.patch.object(self.serve, "net_down", return_value=False), \
+                mock.patch.object(self.serve.threading, "Thread") as thread, \
+                mock.patch.object(b, "session_alive_fn", return_value=lambda job: False), \
+                mock.patch.object(b.subprocess, "Popen", side_effect=error):
+            return self.serve.spawn("repo", self.root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=manual), thread
+
+    def test_start_with_claude_missing_queues_the_job(self):
+        job_id = self.gate_job("Missing CLI", stage="spec")
+        before = self.stage_of(job_id)
+        out, _ = self.start_failing(job_id, FileNotFoundError(2, "No such file or directory", "claude"), manual=True)
+        self.assertIsNone(out)
+        job = self.stage_of(job_id)
+        self.assertEqual(job["queued_launch"]["action"], "start")
+        self.assertTrue(job["play_queued"])
+        self.assertTrue(job["play_queued_manual"])
+        self.assertEqual(self.serve.gate_entries(self.root, {"id": job_id}), {"claude_missing": "claude CLI missing"})
+        self.assertNotIn("pid", job)
+        self.assertEqual(job.get("runlog"), before.get("runlog"))
+        self.assertFalse(self.serve.running("repo", job_id))
+
+    def test_start_failed_other_error_queues_with_its_text(self):
+        job_id = self.gate_job("Disk full start", stage="spec")
+        out, thread = self.start_failing(job_id, OSError(28, "No space left on device"))
+        self.assertIsNone(out)
+        self.assertEqual(self.serve.gate_entries(self.root, {"id": job_id}),
+                         {"start_failed": "start failed: [Errno 28] No space left on device"})
+        self.assertFalse(self.stage_of(job_id).get("play_queued_manual"))
+        thread.assert_not_called()  # only a missing CLI texts at once
+
+    def test_urgent_start_with_claude_missing_asks_for_its_text(self):
+        urgent = self.gate_job("Urgent missing", stage="spec")
+        self.edit_job(urgent, urgent=True)
+        plain = self.gate_job("Plain missing", stage="spec")
+        _, thread = self.start_failing(urgent, FileNotFoundError(2, "x"))
+        self.assertEqual([(c.kwargs["target"], c.kwargs["args"][2]["id"]) for c in thread.call_args_list],
+                         [(self.serve.urgent_missing_text, urgent)])
+        _, thread = self.start_failing(plain, FileNotFoundError(2, "x"))
+        thread.assert_not_called()
+
+    def test_queued_claude_missing_launch_starts_when_cli_returns(self):
+        s, b = self.serve, self.serve.board
+        by_hand = self.gate_job("CLI returns by hand", stage="spec")  # hand_queue_tick's
+        queued = self.gate_job("CLI returns queued", stage="spec")  # play_queue_tick's
+        self.edit_job(queued, started_by="backlog")
+        for job_id in (by_hand, queued):
+            self.start_failing(job_id, FileNotFoundError(2, "x"), manual=job_id == by_hand)
+            self.assertIn("claude_missing", s.gate_entries(self.root, {"id": job_id}))
+        ps, fake = self.launch_ps()
+        with mock.patch.dict(os.environ, SCRUM_FREE_RAM="60", SCRUM_SWAP_PCT="0", SCRUM_PS=str(ps)), \
+                mock.patch.dict(s.RUNS, {}, clear=True), \
+                mock.patch.object(b, "spawn", side_effect=fake) as spawn, mock.patch.object(s, "net_down", return_value=False), \
+                mock.patch.object(b, "free_disk_gb", return_value=500), mock.patch.object(b, "solo_hold", return_value=None), \
+                mock.patch.object(b, "machine_ok", return_value=None), \
+                mock.patch.object(b, "session_ages", return_value=[]), mock.patch.object(b, "session_alive_fn", return_value=lambda job: False), \
+                mock.patch.object(b, "cooling_down", return_value=False):
+            self.assertIn("repo", s.hand_queue_tick())
+            mine = [self.stage_of(queued)]
+            self.assertTrue(s.play_queue_tick("repo", self.root, mine))
+        self.assertEqual(sorted(c.args[1] for c in spawn.call_args_list), sorted([by_hand, queued]))
+        for job_id in (by_hand, queued):
+            job = self.stage_of(job_id)
+            self.assertNotIn("queued_launch", job)
+            self.assertNotIn("play_queued", job)
+
+    def post_json(self, path, body):
+        """(status, parsed JSON body) of a POST, error statuses included."""
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method="POST", data=json.dumps(body).encode(),
+                                   headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r) as res:
+                return res.status, json.loads(res.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_post_oserror_replies_json_error(self):
+        due = mock.patch.object(self.serve.board, "cmd_digest_due", return_value={"undigested": 3, "due": True})
+        due.start()
+        self.addCleanup(due.stop)
+        with mock.patch.object(self.serve, "spawn", side_effect=FileNotFoundError(2, "No such file or directory", "claude")):
+            code, out = self.post_json("/api/p/repo/digest", {})
+        self.assertEqual((code, out), (500, {"error": "did not start: [Errno 2] No such file or directory: 'claude'"}))
+        with mock.patch.object(self.serve, "spawn", side_effect=OSError(28, "No space left on device")):
+            code, out = self.post_json("/api/p/repo/digest", {})
+        self.assertEqual((code, out), (500, {"error": "did not start: [Errno 28] No space left on device"}))
+
     # --- job 820: ram-holds.txt records the reading at each RAM hold ---
     def test_ram_hold_appends_ram_holds_line(self):
         job_id = self.gate_job("RAM holds")
@@ -27755,7 +27848,8 @@ class WatchdogSlowLogTest(unittest.TestCase):
 
         with mock.patch.object(self.serve, "watchdog_tick", side_effect=tick), \
                 mock.patch.object(self.serve.board, "log_process") as lp, mock.patch("sys.stderr", new=io.StringIO()), \
-                mock.patch.object(self.serve, "reload_if_changed", side_effect=Stop):
+                mock.patch.object(self.serve, "reload_if_changed"), \
+                mock.patch.object(self.serve.time, "sleep", side_effect=Stop):
             with self.assertRaises(Stop):
                 self.serve.watchdog_loop(clock=lambda: next(ticks))
         return lp

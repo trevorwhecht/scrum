@@ -414,9 +414,10 @@ class MessageJobTextTest(MessageJobBase):
     def test_told_when_claude_is_missing(self):
         root, job_id = self.job()
         self.claude_missing = True
-        with mock.patch.object(serve, "claude_missing_note"), self.assertRaises(OSError):
-            self.spawn(root, job_id, manual=True)
+        with mock.patch.object(serve, "claude_missing_note"):  # job 3237: queued, never raised out of spawn
+            self.assertIsNone(self.spawn(root, job_id, manual=True))
         self.settle()
+        self.assertTrue(board.find(board.read_board(root), job_id).get("play_queued"))
         self.assertEqual(len(self.sent), 1)
         self.assertIn("the claude CLI is missing on this Mac", self.sent[0])
 

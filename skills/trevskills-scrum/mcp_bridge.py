@@ -309,8 +309,9 @@ def with_missed(found, missed, empty):
 def waiting_on_you(names, wait=None):
     """(the needs-human jobs that are not paused, as brief() with their project, across `names`; a line for each board
     that did not answer). A paused job is one a replace holds (job 3134). scrum_waiting and the opening text share it."""
-    got, missed = each_board(names, lambda n: [{"project": n, **brief(j)} for j in jobs_of(n)
-                                               if j.get("stage") == "needs-human" and not j.get("paused")], wait)
+    got, missed = each_board(names, lambda n: [{"project": n, **brief(j), **({"stalled": True} if job_stalled(j) else {})}
+                                               for j in jobs_of(n)
+                                               if (j.get("stage") == "needs-human" or job_stalled(j)) and not j.get("paused")], wait)
     return [j for jobs in got for j in jobs], missed
 
 
@@ -2403,12 +2404,23 @@ def pulse_gates(lines):
     return out
 
 
+PULSE_FRESH_S = 300  # job 3237: a pulse.log line older than this is no live reading
+
+
+def job_stalled(job):
+    """board.stalled(job): a stalled, not paused job (either shape)."""
+    import board  # beside this file
+    return board.stalled(job)
+
+
 def t_status(_a):
     machine = ok_or_raise(*call_dashboard("GET", "/api/machine"))
     machine = machine if isinstance(machine, dict) else {}
     got, missed = each_board(project_names(), lambda n: (n, board_of(n)))
     running = [{"project": n, "id": j.get("id"), "title": j.get("title"), "stage": j.get("stage"), "mac": mac_of(j)}
-               for n, b in got for j in b.get("jobs", []) if isinstance(j, dict) and is_running(j)]
+               for n, b in got for j in b.get("jobs", []) if isinstance(j, dict) and is_running(j) and not job_stalled(j)]
+    stalled = [{"project": n, "id": j.get("id"), "title": j.get("title"), "stage": j.get("stage"), "reason": j.get("reason")}
+               for n, b in got for j in b.get("jobs", []) if isinstance(j, dict) and job_stalled(j)]
     holds = [{"gate": "claim_hold", "project": n, "text": b["claimHold"]} for n, b in got
              if isinstance(b.get("claimHold"), str) and b["claimHold"].strip()]
     main = {"name": "main", **{k: num(machine.get(k)) for k in ("cpu_load_pct", "free_ram_pct", "swap_pct", "cpu_busy_pct",
@@ -2423,9 +2435,13 @@ def t_status(_a):
                          "cooldown": bool(sh.get("cooldown")), "cooldown_eta_at": sh.get("eta_at")})
     lines = read_pulse_tail()
     last = lines[-1] if lines else {}
-    gates = pulse_gates(lines)
-    if isinstance(last.get("guard"), str) and last["guard"]:
-        gates = [{**g, "guard": last["guard"]} for g in gates] if gates else [{"gate": "guard", "held_for_min": 0, "guard": last["guard"]}]
+    stamps = [l["t"] for l in lines if num(l.get("t")) is not None]
+    if stamps and time.time() - max(stamps) > PULSE_FRESH_S:  # job 3237: the watchdog is down: no gate or guard from its file
+        gates = [{"gate": "watchdog", "text": f"scrum watchdog down since {pacific(datetime.fromtimestamp(max(stamps)).astimezone().isoformat())}"}]
+    else:
+        gates = pulse_gates(lines)
+        if isinstance(last.get("guard"), str) and last["guard"]:
+            gates = [{**g, "guard": last["guard"]} for g in gates] if gates else [{"gate": "guard", "held_for_min": 0, "guard": last["guard"]}]
     usage = {"u5h": num(last.get("u5h")), "u7d": num(last.get("u7d"))}
     mu = machine.get("usage")
     if isinstance(mu, dict):
@@ -2436,7 +2452,7 @@ def t_status(_a):
                 usage[k] = mu[k]
     elif isinstance(mu, str):
         usage["machine"] = mu
-    out = {"macs": macs, "gates": gates + holds, "usage": usage, "running": running,
+    out = {"macs": macs, "gates": gates + holds, "usage": usage, "running": running, "stalled": stalled,
            "shop_workers_with_room": read_shop_room()}
     if missed:
         out["not answered"] = missed

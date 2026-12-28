@@ -2584,7 +2584,8 @@ class Cross:
         block = block[:block.index("For `## Trevor asked`")]
         rules = "\n".join(l for l in block.splitlines() if l.startswith("- Leave out"))
         # real waits (an outage, a failed shop step) the reader reports on purpose; `setup` (a Human setup wait on Trevor) is by plan, left out
-        kept = {"other", "unnamed", "hard_stop", "spec_not_home", "net_down", "shop_step_failed"}
+        # job 3237: a missing claude CLI or a failed start (`claude_missing`, `start_failed`) is an outage too
+        kept = {"other", "unnamed", "hard_stop", "spec_not_home", "net_down", "shop_step_failed", "claude_missing", "start_failed"}
         missing = sorted(t for t in tokens - kept if not re.search(rf"`{t}(?=[`:(<])", rules))
         self.assertEqual(missing, [])
         self.assertIn("with a `held:` prefix", rules)
