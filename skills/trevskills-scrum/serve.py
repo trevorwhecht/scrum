@@ -2489,6 +2489,74 @@ def now_size(root, raw, approved):
     return size, entry, args
 
 
+def place_add(root, raw, machine, approval):
+    """Job 3235: (target, size) for an urgency Now add with `machine` (`best`, `main`, or a workers.txt alias; `shop` is
+    shopmac). target is "main", a worker alias, or "shop" (any worker: a `best` pick), size is now_size's answer. Raises
+    SystemExit, before anything is made, for an unknown machine or a worker alias for a job no worker may run; `best`
+    takes "main" for such a job, for an ops job, and when no worker has room (board.shop_room)."""
+    aliases = [w.alias for w in shop.workers()]
+    name = shop.ALIAS if machine == "shop" else machine
+    if name not in ("best", "main", *aliases):
+        raise SystemExit(f"unknown machine {machine!r}: name {', '.join(['best', 'main', *aliases])}")
+    board.check_item_length(raw)
+    text = board.clean(raw, board.ITEM_MAX)
+    if not text:
+        raise SystemExit("backlog item text is empty")
+    size = now_size(root, raw, approval)
+    if name == "main":
+        return "main", size
+    why = worker_refusal(root, text, size[0], approval)
+    if name == "best":
+        home = why or board.ops_home({}, board.feature_text(text)) or not board.shop_room(root)
+        return ("main" if home else "shop"), size
+    if why:
+        raise SystemExit(f"cannot send this to {name}: {why}")
+    return name, size
+
+
+def worker_refusal(root, text, size, approval) -> str | None:
+    """Job 3235: why no shop worker may run a new urgency Now job of `text` (now_size said `size`), else None. A stale
+    database tunnel alone is no reason: the job waits for it."""
+    feature = board.feature_text(text)
+    lane = board.header_in(feature, "Lane", board.LANES)
+    if approval:
+        return "it carries approved_by_trevor, whose send only the main Mac makes"
+    if board.shop_project_excluded(root, shop=True, tunnel=True):
+        return "the shop does not take this project"
+    if lane == "task" or size == "direct" or size == "quick" and not lane:
+        return "it is a one-off task, which runs only on the main Mac"
+    if board.DIGEST_PROPOSALS_RE.search(feature):
+        return "it expands a digest's proposals, which only the main Mac does"
+    if board.needs_live_chat(feature):
+        return "it asks Trevor questions one at a time, which only the main Mac can do"
+    if board.edit_kind(feature):
+        return "edit jobs drive apps on the main Mac"
+    if board.header_in(feature, "Runs on", board.RUNS_ON) == "main":
+        return "it says Runs on: main"
+    term = next((t for t in board.main_only_terms() if board.names_main_only(text, [t])), None)
+    return f"it names {term}, which only the main Mac can run" if term else None
+
+
+def tag_machine(feature: str, tag: str) -> str:
+    """feature.md text with one `Runs on: <tag>` header line, replacing any it had (job 3235: the picked machine wins)."""
+    return re.sub(r"^Runs on:.*\n", "", feature, flags=re.M | re.I) + f"Runs on: {tag}\n"
+
+
+def pin_gates(root, jobs, pins, why):
+    """Job 3235: the queue gate of each pinned job in `jobs` its own worker (pins[id]) passed over, naming that worker
+    only: a failed step's hold (shop_unheld), else shop_full, else shop_unready with `why`'s text (shop_worker's) or its
+    cool down."""
+    for job in jobs:
+        alias = pins[job["id"]]
+        if not shop_unheld(root, [job], alias):
+            continue
+        if alias in shop_full(quick=board.quick_job(root, job)):
+            passed_over(root, [job], [f"shop_full:{alias}"])
+        elif reason := why.get(alias) or ("cooled down" if board.cooling_down(alias) else None):
+            gate = f"shop_unready:{alias}"
+            passed_over(root, [job], [gate], {gate: f"{gate} ({reason})"})
+
+
 def refused(root, job_id, refusal):
     """The 409 for a resume_refusal text, logged to questions.log as a `refused` stop."""
     # the board's flock, not locked_board: that rewrites board.json and migrates a legacy paused job, and a refusal
@@ -5267,7 +5335,7 @@ def offload_held(project, root, jobs, left=None):
         child = job.get("stage") == "waiting"  # held_work's other kind (job 1947): a Run-all child, no queued launch
         if not child and (launch.get("action") != "start" or job.get("stage") != "spec") or job.get("paused") \
                 or job.get("setup") == "pending" \
-                or job.get("cloudClaim") or shop_may_send(project, job) \
+                or job.get("cloudClaim") or shop_may_send(project, job) or board.pinned_worker(job) \
                 or not any(g in OFFLOAD_GATES or g.startswith(("shop_full:", "shop_heavy:")) for g in gate_heads(root, job)):
             continue
         spec, feature = jobs_dir / job["id"] / "spec.md", jobs_dir / job["id"] / "feature.md"
@@ -6385,26 +6453,47 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
 
     port, w, account, plain = board.shop_tunnel_port(root), None, None, True
     quick = [j for j in pool if board.quick_job(root, j) and board.stored_runs_on(root, j) != "main"]
+    pins = {j["id"]: alias for j in pool if (alias := board.pinned_worker(j))}  # job 3235
+
+    def heavy_full(worker):  # job 3098: it already fills its heavy slots, half its shop limit (one at a limit of 1 or 2)
+        return board.shop_heavy_by_worker()[worker.alias] >= shoplimit.heavy_slots(
+            shoplimit.effective(shop_limits().get(worker.alias), worker.max))
+
+    def takes(worker, plain):  # job 3235: a pool job this worker may be sent now, so a pinned job's worker is reached
+        busy_heavy = heavy_full(worker)
+        return any(pins.get(j["id"]) in (None, worker.alias) and (plain or j in quick)
+                   and board.stored_runs_on(root, j) != "main"
+                   and SHOP_JOB_HOLD.get((worker.alias, j["id"]), (0,))[0] <= time.time()
+                   and not (busy_heavy and heavy[j["id"]] and not board.shop_task(root, j)) for j in pool)
+
+    spare = None  # job 3235: the first ready worker with no pool job for it, kept for new work
     probing = timed_iter(calls, project, "shop_worker", shop_worker, quick=bool(quick))
     for w, account in probing:  # the first with room, ready and an account
         if port is None or board.shop_tunnel_fresh(port, w.alias):  # job 2278: a tunnel project needs that worker's own tunnel
             plain = not quick or w.alias not in shop_full()  # job 3106: room beside the reserved quick slot
+            if pins and not takes(w, plain):
+                spare = spare or (w, account, plain)
+                continue
             if plain or shop_unheld(root, quick, w.alias):
                 break
         else:
             SHOP_WHY[w.alias] = f"no shop tunnel {port}"
     else:
-        w, account = None, None
+        w, account, plain = spare or (None, None, plain)
     probing.close()  # at once, so its one `shop_worker` entry is in calls
     why = dict(SHOP_WHY)  # job 1801: only this thread fills SHOP_WHY, so no lock
     if w is None:  # job 1558: each job passed over names every full worker; job 1568: else every unready one
         unready = [f"shop_unready:{x.alias}" for x in shop.workers()]
-        passed_full(root, pool, unready, {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
+        passed_full(root, [j for j in pool if j["id"] not in pins], unready,
+                    {f"shop_unready:{a}": f"shop_unready:{a} ({r})" for a, r in why.items()})  # job 1611
+        pin_gates(root, [j for j in pool if j["id"] in pins], pins, why)
         return False
     alias, mains = w.alias, 0
+    if away := [j for j in pool if pins.get(j["id"]) not in (None, alias)]:  # job 3235: only its own worker takes it
+        pool = [j for j in pool if j not in away]
+        pin_gates(root, away, pins, why)
     pool = shop_unheld(root, pool, alias)  # job 2195: a job whose clone or copy step failed here waits; the next one (or new work) goes
-    # job 3098: this worker already fills its heavy slots, half its shop limit (one at a limit of 1 or 2)
-    full = board.shop_heavy_by_worker()[alias] >= shoplimit.heavy_slots(shoplimit.effective(shop_limits().get(alias), w.max))
+    full = heavy_full(w)
     heavy_held, reserved = [], []
     reads = {}  # job 3355: cmd_ready's file reads, shared by this pass's claim calls
     for job in pool:  # the first that claims; a main job (never sent) or a child held on an overlap tries the next
@@ -15954,6 +16043,8 @@ def board_with_activity(root, project):
                 if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                                 or (job.get("queued_launch") or {}).get("action") == "start"):
                     job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
+                    if hold := [t for g, t in sorted(gate_entries(root, job).items()) if g.startswith("shop_")]:
+                        job["shopHold"] = "; ".join(hold)  # job 3235: the phone's "Queued for <machine>" reason
                 if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", cached_main_only,
                                                                                   root, job, cached.get("jobs", []))):
                     job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
@@ -18778,9 +18869,12 @@ class Handler(BaseHTTPRequestHandler):
             if op == "add":  # points picked by hand skip the paid estimate
                 if why := board.chat_only_reason(body.get("text") or ""):  # job 3014: a Messages or Gmail read goes to a chat, at any urgency
                     raise SystemExit(why)
-                urgency = "later" if body.get("urgency") is None else body["urgency"]
+                machine = body.get("machine")  # job 3235
+                urgency = ("now" if machine is not None else "later") if body.get("urgency") is None else body["urgency"]
                 if urgency not in ("now", "next", "later"):
                     raise SystemExit("urgency must be now, next or later")
+                if machine is not None and urgency != "now":
+                    raise SystemExit("machine needs urgency now: a backlog line is not sent to a machine")
                 customer = body.get("customer_waiting", False)  # job 3158: the phone files customer work urgent
                 if not isinstance(customer, bool):
                     raise SystemExit("customer_waiting must be true or false")
@@ -18789,9 +18883,11 @@ class Handler(BaseHTTPRequestHandler):
                     approval = board.approval_record(body["approved_by_trevor"])
                     if urgency != "now":
                         raise SystemExit("approved_by_trevor needs urgency now")
+                target, sized = place_add(root, str(body.get("text") or ""), machine, approval) if machine is not None else (None, None)
+                away = target not in (None, "main")  # job 3235: a worker runs it, so this Mac's cool down never refuses it
                 replaced = None
                 if body.get("replaces") is not None:  # job 3134: every check that can refuse the add runs first, then the old job stops
-                    if urgency == "now" and (why := cooldown_refusal(body, body.get("text"))):
+                    if urgency == "now" and not away and (why := cooldown_refusal(body, body.get("text"))):
                         return 409, {"error": why}
                     board.check_item_length(body.get("text") or "")
                     if not board.clean(body.get("text") or "", board.ITEM_MAX):
@@ -18805,14 +18901,14 @@ class Handler(BaseHTTPRequestHandler):
                         return code, out
                     return code, ({"items": out, "replaced": replaced} if isinstance(out, list) else {**out, "replaced": replaced})
                 if urgency == "now":  # start a job at once, like Run now, with no backlog line
-                    if why := cooldown_refusal(body, body.get("text")):
+                    if not away and (why := cooldown_refusal(body, body.get("text"))):
                         return 409, {"error": why}
                     board.check_item_length(body.get("text") or "")
                     text = board.clean(body.get("text") or "", board.ITEM_MAX)
                     if not text:
                         raise SystemExit("backlog item text is empty")
-                    size, entry, args = now_size(root, str(body.get("text")), approval)
-                    failed = {}
+                    size, entry, args = sized or now_size(root, str(body.get("text")), approval)
+                    failed, landed = {}, {"machine": target} if target else {}
                     if size == "direct":  # job 3168: the registry command itself, no job and no session
                         ok, output, seconds = task_size.run_direct(entry, args)
                         try:
@@ -18833,12 +18929,29 @@ class Handler(BaseHTTPRequestHandler):
                     feature = board.feature_text(text)
                     if size == "quick" and not board.header_in(feature, "Lane", board.LANES):
                         feature += "Lane: task\n"
-                    (root / "jobs" / job_id / "feature.md").write_text(f"{feature}Size: {size}\n")
+                    feature = f"{feature}Size: {size}\n"
+                    tag = "shop" if away else "main" if machine == "main" else None  # a `best` fallback to main adds none
+                    if tag:
+                        feature = tag_machine(feature, tag)
+                    (root / "jobs" / job_id / "feature.md").write_text(feature)
+                    if tag:
+                        with board.locked_board(root) as b:
+                            live = board.find(b, job_id)
+                            live["runs_on"] = tag
+                            if target not in ("main", "shop"):
+                                live["runs_on_worker"] = target
                     if board.CONFIRM_RE.search(text):  # job 3087: its {confirm:} tag raises its card now
                         board.confirm_scan_quiet(root)
                     if approval:  # its own file, never feature.md, so job text alone grants no send approval
                         (root / "jobs" / job_id / board.APPROVAL_FILE).write_text(json.dumps(approval, indent=2) + "\n")
                     board.pin_main_only(root, job_id)  # job 3106: before the start queues, so no shop pass meets it untagged
+                    if away:  # job 3235: never a session here; queued for the shop, with a pass at once
+                        board.queue_start(root, job_id)
+                        try:
+                            shop_tick_bg([(name, repo, repo / "scrum") for name, repo in board.projects().items()])
+                        except (Exception, SystemExit) as e:
+                            print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
+                        return replied(202, {"id": job_id, "feature": text, **landed})
                     if spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True) is None:
                         ents = gate_entries(root, {"id": job_id})  # job 3100: say a queued start is held, and by what
                         printing = board.print_task(root, {"id": job_id}, True)  # job 3247: it prints on this Mac, never the shop's
@@ -18848,7 +18961,7 @@ class Handler(BaseHTTPRequestHandler):
                                 shop_tick_bg([(name, repo, repo / "scrum") for name, repo in board.projects().items()])  # none while one runs: the tick sends it
                             except (Exception, SystemExit) as e:
                                 print(f"watchdog: {project}: shop: {e}", file=sys.stderr, flush=True)
-                        out = {"id": job_id, "feature": text, **failed,
+                        out = {"id": job_id, "feature": text, **failed, **landed,
                                "held": "; ".join(ents[g] for g in sorted(ents)) or "queued, not started",
                                "heads": sorted(ents)}  # job 3158: the connector names a load gate from these, not the prose
                         only = None if printing else board.main_only_reason(root, job_id)  # job 3106: say at once that no shop slot helps; a print task's hold names its own reason
@@ -18856,7 +18969,7 @@ class Handler(BaseHTTPRequestHandler):
                             out["note"] = f"Main Mac only: {only}. It starts when this Mac has room."
                             board.note_queue_gate(root, job_id, "main_only", reason=only)
                         return replied(202, out)
-                    return replied(202, {"id": job_id, "feature": text, **failed})
+                    return replied(202, {"id": job_id, "feature": text, **failed, **landed})
                 top = urgency == "next" or customer  # job 3158: customer work goes first with {p:5}
                 if body.get("async") is True:  # answer now; a drain thread runs backlog_op under the board lock
                     board.check_item_length(body.get("text") or "")

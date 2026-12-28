@@ -974,6 +974,41 @@ class ShopTickTest(unittest.TestCase):
         self.assertEqual(self.tick(), self.started("060-q"))
         self.assertEqual(self.job(root, "050-b")["stage"], "spec")
 
+    def test_shop_tick_honours_worker_pin(self):
+        """Job 3235: a job a phone send pinned to a worker (runs_on_worker) goes only there; a pin whose alias left
+        workers.txt is ignored."""
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        with self.subTest("an earlier worker with room is passed over"):
+            self.project("mm", [self.fast("050-q", urgent=True, runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), self.started("050-q", "mac2"))
+        with self.subTest("a pinned simple job is not under the simple hold"):
+            self.project("mm", [self.queued("051-s", lane="simple", runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), self.started("051-s", "mac2"))
+        with self.subTest("unpinned work still goes to the first worker"):
+            root = self.project("mm", [self.fast("052-p", urgent=True, runs_on_worker="mac2"),
+                                       self.fast("053-u", urgent=True)])
+            self.serve.SHOP_JOB_HOLD[("mac2", "052-p")] = (time.time() + 600, "clone")
+            self.assertEqual(self.tick(), self.started("053-u"))
+            self.assertEqual((root / "jobs" / "052-p" / "queue-gates.txt").read_text(), "shop_step_failed:mac2:clone\n")
+        with self.subTest("its worker full: it waits, naming that worker only"):
+            self.serve.SHOP_JOB_HOLD.clear()
+            self.workers("shopmac 8 owa,main\nmac2 1 owa,main\n")
+            self.running_builds(1, worker="mac2")
+            root = self.project("mm", [self.fast("054-p", runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual((root / "jobs" / "054-p" / "queue-gates.txt").read_text(), "shop_full:mac2\n")
+        with self.subTest("its worker unready: the reason names it"):
+            self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+            self.project("aa", [])
+            self.sh.ready.side_effect = lambda alias=None, **kw: {**READY, "ready": alias != "mac2", "gh": alias != "mac2"}
+            root = self.project("mm", [self.fast("055-p", urgent=True, runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), (False, "", ""))
+            self.assertEqual((root / "jobs" / "055-p" / "queue-gates.txt").read_text(), "shop_unready:mac2\n")
+            self.sh.ready.side_effect = None
+        with self.subTest("an alias that left workers.txt is ignored"):
+            self.project("mm", [self.fast("056-p", urgent=True, runs_on_worker="gone")])
+            self.assertEqual(self.tick(), self.started("056-p"))
+
     def test_quick_slot_holds_new_backlog_work(self):
         self.running_builds(1)  # limit 2: the free slot is the quick one
         root = self.project("mm", [], profile=AUTO)
