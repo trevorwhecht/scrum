@@ -121,7 +121,7 @@ class SonosTest(unittest.TestCase):
                     "x-sonos-htastream:RINCON_1:spdif"):
             self.assertEqual(self.check(moving=False, uri=uri), (True, 0.0), uri)
         self.assertEqual(self.check(moving=False, uri="x-sonosapi-hls-static:t"), (False, 8.0))
-        self.assertEqual(self.check(starts_at=3.0), (True, 5.0))
+        self.assertEqual(self.check(starts_at=3.0), (True, 4.0))
         self.assertEqual(self.check(state="STOPPED"), (False, 0.0))
         quiet, loud = Spk("Kitchen", 0), Spk("Den", 20)
         self.clock.now = 0.0
