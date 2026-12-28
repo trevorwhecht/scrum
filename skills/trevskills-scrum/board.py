@@ -51,7 +51,7 @@
   board.py stuck-start <id>        serve.py stuck_tick: on a needs-human job under 2 unblocks and never unblocked for
                                    `stuck`, count a `stuck` unblock, set `stuck` (needs-human column, marked Stuck),
                                    print {"unblock": true, "n": N}; else escalate as stuck-escalate and print
-                                   {"unblock": false} (not needs-human: no write; edit lane: refused)
+                                   {"unblock": false} (not needs-human, or play_queued/queued_launch held: no write; edit lane: refused)
   board.py stuck-escalate <id>     the stuck pass failed (lanes/unblock.md Stuck stops): keep the job needs-human with
                                    `stuck` set and add one --top backlog item "Fix at its source: stop <TITLE> on job <id>
                                    parked as stuck (...)" to trevskills-scrum (none while that one is open), print
@@ -2620,20 +2620,20 @@ def early_window(root) -> str | None:
     """The first (by name) bad windows/<window>-<resets_at>.json no digests/*/windows.txt lists, written after the
     newest NNN digest folder was created (st_birthtime, else st_mtime); None when there is none. Junk is skipped."""
     root = Path(root)
-    listed, newest = set(), None
+    newest = None
     d = root / "digests"
-    for p in d.iterdir() if d.is_dir() else []:
+    entries = list(d.iterdir()) if d.is_dir() else []
+    for p in entries:
         try:
             if DIGEST_RE.fullmatch(p.name):
                 st = p.stat()
                 newest = max(newest or 0, getattr(st, "st_birthtime", st.st_mtime))
-            if (p / "windows.txt").is_file():
-                listed |= {x.strip() for x in (p / "windows.txt").read_text().splitlines() if x.strip()}
-        except (OSError, UnicodeDecodeError):
+        except OSError:
             pass
+    bad = []  # bad window files written after the newest digest, by name; windows.txt is read only if one is left
     w = root / "windows"
     for p in sorted(w.iterdir()) if w.is_dir() else []:
-        if not WINDOW_FILE_RE.fullmatch(p.name) or p.name in listed:
+        if not WINDOW_FILE_RE.fullmatch(p.name):
             continue
         try:
             card = json.loads(p.read_text())
@@ -2641,8 +2641,17 @@ def early_window(root) -> str | None:
             continue
         at = _epoch(card.get("written_at")) if isinstance(card, dict) else None
         if at is not None and (newest is None or at > newest) and bad_window(card):
-            return p.name
-    return None
+            bad.append(p.name)
+    if not bad:
+        return None
+    listed = set()
+    for p in entries:
+        try:
+            if (p / "windows.txt").is_file():
+                listed |= {x.strip() for x in (p / "windows.txt").read_text().splitlines() if x.strip()}
+        except (OSError, UnicodeDecodeError):
+            pass
+    return next((n for n in bad if n not in listed), None)
 
 
 def digests_last_day(root, now=None) -> int:
@@ -3893,6 +3902,69 @@ def _real_review(p):
 FIT_PR_CACHE = {}  # PR url -> _fit_diff result of a merged PR, which never changes (job 2510)
 
 
+def fit_cache_path() -> Path:
+    """fit-pr-cache.json beside registry_path(): the disk copy of FIT_PR_CACHE (job 3348), so a restart keeps it."""
+    return registry_path().with_name("fit-pr-cache.json")
+
+
+def _fit_cache_real() -> bool:
+    """True under unittest when fit_cache_path() is the real ~/.claude/trevskills-scrum file: no test reads or writes it."""
+    return "unittest" in sys.modules and fit_cache_path() == Path.home() / ".claude" / "trevskills-scrum" / "fit-pr-cache.json"
+
+
+def _fit_cache_entry(v):
+    """A FIT_PR_CACHE value (added, deleted, files, paths) from one JSON entry, None when malformed."""
+    isint = lambda x: type(x) is int  # noqa: E731
+    if not (isinstance(v, list) and len(v) == 4 and all(isint(x) for x in v[:3])):
+        return None
+    if v[3] is None:
+        return (*v[:3], None)
+    if not (isinstance(v[3], list) and len(v[3]) == 2 and all(isinstance(x, list) for x in v[3])):
+        return None
+    rows, names = v[3]
+    if not all(isinstance(r, list) and len(r) == 3 and isint(r[0]) and isint(r[1]) and isinstance(r[2], str)
+               for r in rows) or not all(isinstance(n, str) for n in names):
+        return None
+    return (*v[:3], ([tuple(r) for r in rows], list(names)))
+
+
+def fit_cache_load() -> dict:
+    """url -> FIT_PR_CACHE value from fit_cache_path(). A missing or unreadable file, invalid JSON, a non-object top level
+    or a malformed entry is a miss (never raises)."""
+    if _fit_cache_real():
+        return {}
+    try:
+        data = json.loads(fit_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for url, v in data.items():
+        entry = _fit_cache_entry(v)
+        if entry is not None:
+            out[url] = entry
+    return out
+
+
+def fit_cache_save() -> None:
+    """Merge FIT_PR_CACHE into fit_cache_path(): under an flock on fit-pr-cache.json.lock, re-read the file (another
+    process may have added entries), add ours and write it with _write_json. A failure prints one `fit cache: <error>`
+    stderr line and never raises; the entries stay in FIT_PR_CACHE for the next save."""
+    if _fit_cache_real():
+        return
+    path = fit_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_name(path.name + ".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            merged = {**fit_cache_load(), **FIT_PR_CACHE}
+            _write_json(path, {u: [a, d, f, p and [[list(r) for r in p[0]], list(p[1])]]
+                               for u, (a, d, f, p) in merged.items()})
+    except (OSError, ValueError, TypeError) as e:
+        print(f"fit cache: {e}", file=sys.stderr)
+
+
 def _fit_diff(root, job):
     """(added, deleted, files, paths) from the worktree, else the PR's REST totals; paths is the (rows, names) pair
     _promote_trigger takes, None when unreadable. (None, None, None, None) when the diff is unreadable. A merged PR's
@@ -3911,6 +3983,10 @@ def _fit_diff(root, job):
     if url in FIT_PR_CACHE:
         added, deleted, files, paths = FIT_PR_CACHE[url]
         return added, deleted, files, paths and (list(paths[0]), list(paths[1]))
+    if url in (disk := fit_cache_load()):
+        FIT_PR_CACHE[url] = disk[url]
+        added, deleted, files, paths = disk[url]
+        return added, deleted, files, paths and (list(paths[0]), list(paths[1]))
     try:
         pr = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}")
         out = tuple(pr[k] for k in ("additions", "deletions", "changed_files"))
@@ -3922,6 +3998,7 @@ def _fit_diff(root, job):
     if out[0] + out[1] > FAST_MAX_LINES or out[2] > FAST_MAX_FILES:
         if merged:
             FIT_PR_CACHE[url] = (*out, None)
+            fit_cache_save()
         return *out, None  # too big to be over-routed: no files call
     try:  # one page is enough: at most FAST_MAX_FILES files
         listed = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}/files")
@@ -3933,6 +4010,7 @@ def _fit_diff(root, job):
         and all(type(n) is str for n in names)
     if ok and merged:
         FIT_PR_CACHE[url] = (*out, (list(rows), list(names)))
+        fit_cache_save()
     return *out, ((rows, names) if ok else None)
 
 
@@ -5861,10 +5939,21 @@ def _band_split(fits, jobs) -> dict:
     return {"band": band, "rest": rest, "worse": worse}
 
 
+SCORECARD_SLOW_S = 30  # _scorecard logs its slowest part as a Watchdog `slow step` when one call takes longer (job 3348)
+
+
 def _scorecard(root, e, t, board, questions, acc=None):
     """The scorecard dict for one remembered window entry `e` (resets_at <= t) of account `acc` (default: the first).
     Only that account's jobs (a job with no `account` is the first account's) and transcripts are counted."""
     root = Path(root)
+    began = last = time.monotonic()
+    parts = {}
+
+    def mark(part):  # the seconds since the last mark go to `part`, so the parts cover the whole call
+        nonlocal last
+        now = time.monotonic()
+        parts[part] = now - last
+        last = now
     first = accounts()[0]
     acc = acc or first
     end = e["resets_at"]
@@ -5887,8 +5976,10 @@ def _scorecard(root, e, t, board, questions, acc=None):
         pts = [it["points"] for it in items if it["job"] == i and it["points"] is not None]
         done_jobs.append({"id": i, "points": sum(pts) if pts else None})
     points_done = sum(d["points"] or 0 for d in done_jobs)
+    mark("done_jobs")
     globs = ui_globs(root)
     fits = [_fit_job(root, i, jobs[i], globs) for i in done if jobs[i].get("lane") not in ("bigboy", "runall")]
+    mark("fit_jobs")
     # tokens: only this project's rows
     me = root.resolve().parent
     name = next((n for n, p in projects().items() if p.resolve() == me), None)
@@ -5930,6 +6021,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
             wasted.add(q["job"])
     wasted = sorted(wasted)
     over = [f["id"] for f in fits if f["over_routed"]]
+    mark("transcripts")
     # reviewer yield
     findings = 0
     for p in root.glob("jobs/*/round-*/review-*.md"):
@@ -5941,9 +6033,11 @@ def _scorecard(root, e, t, board, questions, acc=None):
             continue
         findings += len(re.findall(r"^\d+\. \[", body, re.M))
     review_tokens = rows and sum(tok(r) for r in rows if str(r["agent"]).startswith("scrum-review"))
+    mark("review_yield")
     # local routing
     routed = [d for p in root.glob("jobs/*/routing.log")
               if p.parent.name in jobs for d in _json_lines(p) if within(_epoch(d.get("ts")))]
+    mark("routing")
     # escapes: merged-with-gaps bigboy parents, and done jobs a later debug-lane job names
     escaped, escapes = set(), 0
     for i in done:  # one per parent from board.json; step 7 files the gaps, so no questions.log line
@@ -5965,6 +6059,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
         if named:
             escapes += 1
             escaped.update(named)
+    mark("escapes")
     # needs-human time: each ask line's span until the job's next questions.log line, clipped to the window; a Discuss
     # note leaves the job waiting, so it ends no span
     needs_human = 0
@@ -5979,7 +6074,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
             nxt = end
         needs_human += max(0, min(nxt, end) - max(q["_ts"], start))
     label = dict(WINDOWS)[e["window"]]
-    return {
+    result = {
         "account": acc.name, "window": e["window"], "label": label, "resets_at": end, "start": start, "end": end,
         "written_at": datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds"),
         "budget": budget, "headline": round(points_done / used, 3) if is_num(used) and used else None,
@@ -5997,6 +6092,13 @@ def _scorecard(root, e, t, board, questions, acc=None):
         "escapes": escapes, "escaped_jobs": sorted(x for x in escaped if isinstance(x, str)),
         "idle": {"ready_idle_secs": e.get("idle_secs") or 0, "needs_human_secs": round(needs_human)},
     }
+    mark("needs_human")
+    total_s = time.monotonic() - began
+    if total_s > SCORECARD_SLOW_S:
+        slowest = max(parts, key=parts.get)
+        log_process("Watchdog", "slow step", step="window_tick", call=f"_scorecard.{slowest}",
+                    project=name or root.resolve().parent.name, secs=round(parts[slowest]), total=round(total_s))
+    return result
 
 
 def _write_text(path, text):
@@ -13932,12 +14034,14 @@ def cmd_stuck_start(root, job_id, expect=None):
     unblocks are under UNBLOCK_MAX and `stuck` is not in its unblockKinds, count the unblock, set `stuck` (the job stays
     in the dashboard's needs-human column, marked Stuck), log it to questions.log and return {"unblock": True, "n": N}; the job stays parked,
     question and all. Already unblocked for `stuck`, or at UNBLOCK_MAX: cmd_stuck_escalate at once and {"unblock": False}.
-    A job not at needs-human, or (given `expect`) whose updatedAt changed since the caller read it, gets {"unblock": False}
+    A job not at needs-human, holding play_queued or queued_launch (an answer already queued: job 3427, never wiped or
+    escalated), or (given `expect`) whose updatedAt changed since the caller read it, gets {"unblock": False}
     and no write. An edit-lane job is refused (SystemExit)."""
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
         _stuck_refusal(job, job_id, "stuck-start")
-        if job["stage"] != "needs-human" or (expect is not None and job.get("updatedAt") != expect):
+        if job["stage"] != "needs-human" or (expect is not None and job.get("updatedAt") != expect) \
+                or job.get("play_queued") or job.get("queued_launch"):
             return {"unblock": False}
         kinds = job.get("unblockKinds", [])
         if job.get("unblocks", 0) < UNBLOCK_MAX and STUCK_KIND not in kinds:

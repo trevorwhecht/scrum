@@ -17375,6 +17375,100 @@ class AutoContinueTest(unittest.TestCase):
         self.tick(alive=lambda job: True)  # ps unreadable: always-True fn keeps parked .next
         self.assertTrue((wt("human") / ".next/cache").is_dir())
 
+    def prune(self, repo, jobs):
+        """prune_worktrees for `jobs`, with no live session; the stderr it printed."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.serve.prune_worktrees(repo, jobs, "a", alive=lambda: lambda job: False)
+        return err.getvalue()
+
+    def test_prune_frees_reinstall_lock_while_deleting(self):
+        """Job 3348: the delete runs after REINSTALL_LOCK is released; inside it each folder is only renamed into its
+        own subfolder of .claude/worktrees/.trash/; a skipped worktree keeps its folders."""
+        s = self.serve
+        repo = self.base / "a"
+        wt = lambda name: repo / ".claude" / "worktrees" / name
+        for name in ("done", "check", "busy"):
+            for sub in ("node_modules/pkg", ".next/cache"):
+                (wt(name) / sub).mkdir(parents=True)
+        jobs = [{"id": "001-done", "stage": "done", "worktree": str(wt("done"))},
+                {"id": "002-check", "stage": "check", "worktree": str(wt("check"))},
+                {"id": "003-busy", "stage": "done", "worktree": str(wt("busy"))}]
+        real, got, trash_names = shutil.rmtree, [], []
+
+        def rmtree(path, *a, **kw):
+            free = s.REINSTALL_LOCK.acquire(blocking=False)
+            got.append(free)
+            if free:
+                s.REINSTALL_LOCK.release()
+            trash_names.append(Path(path).relative_to(repo / ".claude" / "worktrees" / ".trash").parts)
+            return real(path, *a, **kw)
+        s.REINSTALLING.add(wt("busy").resolve())
+        self.addCleanup(s.REINSTALLING.discard, wt("busy").resolve())
+        with mock.patch.object(s.shutil, "rmtree", side_effect=rmtree):
+            self.assertEqual(self.prune(repo, jobs), "")
+        self.assertEqual(got, [True, True])
+        self.assertEqual(len(trash_names), 2)
+        self.assertEqual(len({n[0] for n in trash_names}), 2, "one subfolder each")
+        self.assertTrue(all(n[0].startswith("done-") and len(n) == 1 for n in trash_names), trash_names)
+        self.assertFalse((wt("done") / "node_modules").exists())
+        self.assertFalse((wt("done") / ".next").exists())
+        self.assertEqual(list((repo / ".claude" / "worktrees" / ".trash").iterdir()), [])
+        for name in ("check", "busy"):  # an active stage and a reinstalling worktree keep both
+            self.assertTrue((wt(name) / "node_modules/pkg").is_dir(), name)
+            self.assertTrue((wt(name) / ".next/cache").is_dir(), name)
+
+    def test_prune_removes_leftover_trash(self):
+        """Job 3348: every pass deletes what a killed pass left in .trash/, even with no job to prune."""
+        repo = self.base / "a"
+        trash = repo / ".claude" / "worktrees" / ".trash"
+        (trash / "x-1" / "node_modules" / "pkg").mkdir(parents=True)
+        (trash / "stray.txt").write_text("x")
+        self.prune(repo, [])
+        self.assertTrue(trash.is_dir())
+        self.assertEqual(list(trash.iterdir()), [])
+
+    def test_prune_trash_leaves_symlinks_and_failed_renames(self):
+        s = self.serve
+        repo = self.base / "a"
+        worktrees = repo / ".claude" / "worktrees"
+        outside = self.base / "outside"
+        (outside / "keep").mkdir(parents=True)
+        (outside / "keep2").mkdir(parents=True)
+        for name in ("link", "plain", "gone"):
+            (worktrees / name).mkdir(parents=True)
+        (worktrees / "link" / "node_modules").symlink_to(outside)
+        (worktrees / "link" / ".next").mkdir()
+        (worktrees / "plain" / "node_modules").mkdir()
+        (worktrees / "plain" / ".next").mkdir()
+        job = lambda name: {"id": f"1-{name}", "stage": "done", "worktree": str(worktrees / name)}
+        # a symlinked node_modules stays and its target is untouched; a missing folder prints nothing and makes no subfolder
+        self.assertEqual(self.prune(repo, [job("link"), job("gone")]), "")
+        self.assertTrue((worktrees / "link" / "node_modules").is_symlink())
+        self.assertTrue((outside / "keep").is_dir())
+        self.assertFalse((worktrees / "link" / ".next").exists())
+        self.assertEqual(list((worktrees / ".trash").iterdir()), [])
+        # a symlink inside .trash is unlinked, not followed
+        (worktrees / ".trash" / "ln").symlink_to(outside)
+        self.prune(repo, [])
+        self.assertFalse((worktrees / ".trash" / "ln").is_symlink())
+        self.assertTrue((outside / "keep2").is_dir())
+        # a rename that fails leaves the folder and prints one line
+        with mock.patch.object(s.os, "rename", side_effect=OSError("busy")):
+            err = self.prune(repo, [job("plain")])
+        self.assertEqual(err.splitlines(), [f"prune: {worktrees / 'plain' / 'node_modules'}: busy",
+                                            f"prune: {worktrees / 'plain' / '.next'}: busy"])
+        self.assertTrue((worktrees / "plain" / "node_modules").is_dir())
+        self.assertEqual(list((worktrees / ".trash").iterdir()), [], "no empty subfolder left")
+        # .trash itself a symlink: nothing is moved or deleted through it
+        shutil.rmtree(worktrees / ".trash")
+        (worktrees / ".trash").symlink_to(outside)
+        err = self.prune(repo, [job("plain")])
+        self.assertEqual(len(err.splitlines()), 2)
+        self.assertIn("prune: ", err)
+        self.assertTrue((worktrees / "plain" / "node_modules").is_dir())
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["keep", "keep2"])
+
     def test_prune_e2e_builds(self):
         """A parked or finished job loses every .next-e2e-* folder (and node_modules, job 2552); a running
         job keeps its own; a symlinked one is left in place."""
@@ -28833,6 +28927,72 @@ class ParkedResumeTickTest(unittest.TestCase):
     def put(self, project, *jobs):
         (self.roots[project] / "board.json").write_text(json.dumps({"jobs": list(jobs)}))
 
+    def passes(self, n=1):
+        s = self.serve
+        for r in self.roots.values():
+            self.addCleanup(s.BOARD_CACHE.pop, str(r), None)
+            s.BOARD_CACHE.pop(str(r), None)
+        out = []
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume:
+            for _ in range(n):
+                s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
+                out.append(s.parked_resume_tick())
+        return out, resume
+
+    def test_unchanged_boards_parse_once_and_a_changed_board_is_read_again(self):
+        s = self.serve
+        texts = {n: (r / "board.json").read_text() for n, r in self.roots.items()}
+        real, seen = json.loads, []
+
+        def spy(text, *a, **k):
+            seen.append(text)
+            return real(text, *a, **k)
+        for r in self.roots.values():
+            self.addCleanup(s.BOARD_CACHE.pop, str(r), None)
+            s.BOARD_CACHE.pop(str(r), None)
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log") as resume, \
+                mock.patch.object(s.json, "loads", spy):
+            for _ in range(2):
+                s.RESUME_ROOM, s.CLAIM_OFF_BY = 0, []
+                s.parked_resume_tick()
+            self.assertEqual([seen.count(t) for t in texts.values()], [1, 1])
+            self.put("billmeez", dict(self.parked, id="111-new", updatedAt="2026-12-10T20:00:00+00:00"))
+            new_text = (self.roots["billmeez"] / "board.json").read_text()
+            s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
+            s.parked_resume_tick()
+            self.assertEqual((seen.count(new_text), seen.count(texts["onewitharts"])), (1, 1))
+        self.assertIn("111-new", [c.args[2]["id"] for c in resume.call_args_list])
+
+    def test_bad_board_is_skipped(self):
+        for bad in ("{not json", None, "{}"):
+            if bad is None:
+                (self.roots["billmeez"] / "board.json").unlink()
+            else:
+                (self.roots["billmeez"] / "board.json").write_text(bad)
+            outs, resume = self.passes()
+            self.assertEqual(outs, [{"onewitharts"}])
+            self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["2967-parked"])
+            self.serve.AUTO_RESUME.clear()
+
+    def test_pass_leaves_cached_jobs_unchanged(self):
+        import copy
+        s = self.serve
+        outs, resume = self.passes()
+        self.assertEqual(len(resume.call_args_list), 1)
+        root = self.roots["onewitharts"]
+        before = copy.deepcopy(s.cached_board(root))
+        s.AUTO_RESUME.clear()
+        with mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "machine_ok", return_value=None), \
+                mock.patch.object(s, "resume_job", return_value="log"):
+            s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
+            s.parked_resume_tick()
+        self.assertEqual(s.cached_board(root), before)
+
     def test_parked_job_resumes_before_first_projects_queued_start(self):
         s = self.serve
         s.RESUME_ROOM, s.CLAIM_OFF_BY = 1, []
@@ -30942,7 +31102,7 @@ class StuckTickTest(unittest.TestCase):
         next(j for j in data["jobs"] if j["id"] == jid).update(fields)
         path.write_text(json.dumps(data))
 
-    def tick(self, sweep=None, running=(), spawned="runs/x.log"):
+    def tick(self, sweep=None, running=(), spawned="runs/x.log", jobs=None):
         """stuck_tick at NOW with auto-answer.json lastSweep `sweep` (none when None), serve.running True for the ids in
         `running`, spawn mocked to return `spawned`; returns the spawn mock."""
         if sweep is not None:
@@ -30952,7 +31112,7 @@ class StuckTickTest(unittest.TestCase):
                 mock.patch.object(self.serve, "running", side_effect=lambda p, jid: jid in running), \
                 mock.patch.object(self.serve.board, "projects", return_value={}), \
                 mock.patch.object(self.serve.board, "log_process"), mock.patch("sys.stderr", new=io.StringIO()):
-            self.serve.stuck_tick("reg", self.root, self.jobs(), self.NOW)
+            self.serve.stuck_tick("reg", self.root, self.jobs() if jobs is None else jobs, self.NOW)
         return sp
 
     def items(self):
@@ -30965,6 +31125,19 @@ class StuckTickTest(unittest.TestCase):
         self.assertFalse(self.serve.stuck_eligible(self.root, self.job(jid), self.NOW, "reg", self.NOW))
         self.tick(sweep=self.NOW).assert_not_called()
         self.assertNotIn("stuck", self.job(jid))
+        self.assertEqual(self.items(), [])
+
+    def test_a_stale_job_list_never_wipes_a_queued_rework(self):
+        """Job 3427: a job list read before the pick, while the live row holds a queued rework, starts no pass."""
+        jid = self.ask(title="DATABASE_CHANGE")
+        self.log_picks(jid, self.job(jid)["question"], 2, title="DATABASE_CHANGE")
+        stale = self.jobs()
+        self.edit(jid, play_queued="2026-01-01T00:00:00Z", queued_launch={"action": "rework"})
+        sp = self.tick(jobs=stale)
+        sp.assert_not_called()
+        job = self.job(jid)
+        self.assertEqual((job["play_queued"], job["queued_launch"], job.get("stuck")),
+                         ("2026-01-01T00:00:00Z", {"action": "rework"}, None))
         self.assertEqual(self.items(), [])
 
     def test_blocked_stop_gets_one_pass(self):
