@@ -12,9 +12,10 @@ applies), CLAUDE.md, AGENTS.md, README.md, .claude/, docs/, skills/ and agents/.
 once; a file whose real name is not .md (a secrets file), a hidden file, a file under a project's scrum/
 and a link whose real file is outside every root never are.
 The ~/Developer tier adds, read-only, any other text file under ~/Developer, by its ~/... path: search() finds it
-(.md files first; the walk prunes skipped, blocked and scrum/ folders), read() returns it and list_dir() lists a
-folder. Never listed, searched or read there: a BLOCK name (secrets, keys, logins, dumps, exports, .git) or a DEV_SKIP
-folder anywhere in the path, by the name used or the real target, in any case and case-folded as APFS opens names
+(the walk prunes skipped, blocked and scrum/ folders and the billmeez-deploy* copies), read() returns it and list_dir()
+lists a folder. search() puts the memory notes and the screenprint skill's notes first, then .md files. In the running
+connector it asks an index kept in memory (notes_index.py); anywhere else it walks and reads the files.
+Never listed, searched or read there: a BLOCK name (secrets, keys, logins, dumps, exports, .git) or a DEV_SKIP folder anywhere in the path, by the name used or the real target, in any case and case-folded as APFS opens names
 (paßwords.txt is passwords.txt); a path with a .. part; a link whose real target is outside the real ~/Developer and
 not a note on the list; a media file, a file with a NUL in its first PEEK bytes and a file over SIZE_MAX bytes
 (checked before it is opened). Secret values in what comes back are redacted.
@@ -33,6 +34,9 @@ import claude_map  # noqa: E402
 import mcp_bridge  # noqa: E402
 from mcp_bridge import ToolError  # noqa: E402
 
+INDEX = None  # the connector's notes_index.Index (notes_index.start sets it); None: search() reads the files itself
+SHOP_SKILL = "trevskills-screenprint"  # the skill whose notes rank first in a search, with the memory notes
+DEPLOY_COPY = "billmeez-deploy"  # folders named like this are deploy copies of a repo: readable by path, never searched
 SEARCH_MAX = 20  # notes in one search reply
 LINES_MAX = 3  # matching lines shown for each note
 PROJECT_ENTRIES = ("CLAUDE.md", "AGENTS.md", "README.md", ".claude", "docs", "skills", "agents")
@@ -133,26 +137,33 @@ def walk(folder):
     return out
 
 
+def below(path, folder):
+    """claude_map.under() for two whole paths, without building a Path for each folder on the way."""
+    return path == folder or str(path).startswith(str(folder).rstrip(os.sep) + os.sep)
+
+
 def hidden_or_skipped(real, reals):
     """True when `real` sits under a hidden or skipped folder, or is a hidden file, inside the root it is under (a link
     named like a plain note must not list what walk() would skip)."""
-    inside = [real.relative_to(r).parts for r in reals if claude_map.under(real, r) and r != real]
+    inside = [real.relative_to(r).parts for r in reals if below(real, r) and r != real]
     return bool(inside) and all(any(x.startswith(".") or x in claude_map.SKIP_DIRS for x in parts) for parts in inside)
 
 
-def note_files():
-    """{~/... path: real file} of every note a chat may search or read."""
+def note_files(only=None):
+    """{~/... path: real file} of every note a chat may search or read; `only` keeps those listed from these roots."""
     rs = [(p, d) for p, d in roots() if (p.is_dir() if d else p.is_file())]
     reals = [claude_map.realpath(p) for p, _d in rs]
     scrum = [claude_map.realpath(p / "scrum") for p in projects()]
     out, seen = {}, set()
     for p, d in rs:
+        if only is not None and p not in only:
+            continue
         for f in walk(p) if d else [p]:
             real = claude_map.realpath(f)
             if d and f != real and hidden_or_skipped(real, reals):
                 continue
             if (real in seen or real.suffix != ".md" or not real.is_file()
-                    or not any(claude_map.under(real, r) for r in reals) or any(claude_map.under(real, s) for s in scrum)):
+                    or not any(below(real, r) for r in reals) or any(below(real, s) for s in scrum)):
                 continue
             seen.add(real)
             out[shown(f)] = real
@@ -260,20 +271,84 @@ def dev_path(path, folder=False, listed=frozenset):
     return shown(p), real
 
 
-def dev_files():
-    """[(~/... path, real file)] of every file under ~/Developer a chat may search, in walk order, links to a file
-    last (so a file reached both ways is found by its own path); blocked and skipped folders, and the projects'
-    scrum/ folders (jobs and digests, well over half the files, which scrum_find reaches), are pruned before they are
-    entered, and links to folders are not followed."""
+@functools.lru_cache(maxsize=65536)
+def kept_name(name, folder):
+    """True for the name of a file or `folder` under ~/Developer that search() may enter or show (refusal() by name)."""
+    if folder:
+        return not refusal((name,), True) and name.casefold() != "scrum" and not deploy_copy(name)
+    return not refusal((name,), False)
+
+
+def deploy_copy(folder):
+    return folder.casefold().startswith(DEPLOY_COPY)
+
+
+def in_deploy_copy(path):
+    """True when a folder above the file `path` is a deploy copy."""
+    return f"/{DEPLOY_COPY}" in str(path).casefold().rpartition("/")[0]
+
+
+def dev_files(top=None):
+    """[(~/... path, real file)] of every file under ~/Developer (or its folder `top`) a chat may search, in walk order,
+    links to a file last (so a file reached both ways is found by its own path); blocked and skipped folders, the
+    projects' scrum/ folders (jobs and digests, well over half the files, which scrum_find reaches) and the deploy
+    copies are pruned before they are entered, and links to folders are not followed. A plain file is checked by its
+    own name and size alone, as every folder above it was checked on the way down; a link goes through dev_check."""
     plain, linked = [], []
-    for dirpath, dirs, files in os.walk(dev_root()):
-        dirs[:] = sorted(d for d in dirs if not blocked(d) and d.casefold() not in DEV_SKIP | {"scrum"})
+    top = top or dev_root()
+    real_top = str(claude_map.realpath(top))
+    for dirpath, dirs, files in os.walk(top):
+        dirs[:] = sorted(d for d in dirs if kept_name(d, True))
+        folder, real_folder = shown(Path(dirpath)), real_top + dirpath[len(str(top)):]
         for name in sorted(files):
-            f = Path(dirpath) / name
-            real, _why = dev_check(f, False)
-            if real is not None:
-                (linked if f.is_symlink() else plain).append((shown(f), real))
+            if not kept_name(name, False):
+                continue
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                real, _why = dev_check(Path(dirpath) / name, False)
+                if real is not None and not in_deploy_copy(real):
+                    linked.append((f"{folder}/{name}", real))
+            elif stat.S_ISREG(st.st_mode) and st.st_size <= SIZE_MAX:
+                plain.append((f"{folder}/{name}", Path(real_folder, name)))
     return plain + linked
+
+
+def shop_roots():
+    return [memory_dir(), home() / ".claude" / "skills" / SHOP_SKILL]
+
+
+def shop_files():
+    """[(~/... path, real file, to be redacted)] of the notes a search shows first: the memory notes and the notes of the
+    screenprint skill, then the skill folder's other text files when it lies under ~/Developer."""
+    listed = note_files(only=shop_roots())
+    out, seen = [(p, r, False) for p, r in listed.items()], set(listed.values())
+    skill, dev = claude_map.realpath(shop_roots()[1]), claude_map.realpath(dev_root())
+    if below(skill, dev) and all(kept_name(x, True) for x in skill.relative_to(dev).parts):
+        out += [(p, r, True) for p, r in dev_files(dev_root() / skill.relative_to(dev)) if r not in seen]
+    return out
+
+
+def scan_files():
+    """[(~/... path, real file, to be redacted)] of every other file a search may show, in search order, once each: the
+    notes on the list as they are, then the ~/Developer tier."""
+    seen = {r for _p, r, _secret in shop_files()}
+    every = [(p, r, False) for p, r in note_files().items() if not (in_deploy_copy(p) or in_deploy_copy(r))]
+    listed = {r for _p, r, _secret in every}
+    every += [(p, r, True) for p, r in dev_files() if r not in listed]
+    return [f for f in every if not (f[1] in seen or seen.add(f[1]))]
+
+
+def scan_text(real, secret):
+    """The text of one of those files as a search may show it ("" for a binary or a big one), None when it cannot be read."""
+    if not secret:
+        return claude_map.read(real)
+    data = head(real, SIZE_MAX + 1)
+    if data is None:
+        return None
+    return "" if len(data) > SIZE_MAX or binary(data) else redact(data.decode("utf-8", errors="replace"))
 
 
 def list_dir(path, part=1):
@@ -324,26 +399,33 @@ def is_md(path):
 
 def search(query):
     """At most SEARCH_MAX notes and ~/Developer files matching `query` (mcp_bridge.matches on the path and text), each
-    with up to LINES_MAX lines holding a query word: .md files first, then by how many query words the path holds,
-    then by matching lines. A file reached by two paths is searched once, by its note_files() path when it has one;
-    a ~/Developer file is matched redacted, and the other files are not read when the .md files fill the reply."""
+    with up to LINES_MAX lines holding a query word: the memory and screenprint notes first (shop_files), then .md files
+    first, then by how many query words the path holds, then by matching lines. A file reached by two paths is searched
+    once, by its note_files() path when it has one; a ~/Developer file is matched redacted, and a lower rank's files are
+    not read when the ranks above fill the reply."""
+    return find(query)[0]
+
+
+def find(query):
+    """(search()'s hits, True when files are missing from them because the connector's index is not built yet)."""
     q = mcp_bridge.words(query)
     if not q:
         raise ToolError("query needs at least one real word")
-    listed, seen = note_files(), set()
-    files = [(p, r) for p, r in list(listed.items()) + dev_files() if not (r in seen or seen.add(r))]
+    if INDEX is not None and not INDEX.failed:
+        return INDEX.search(query)
     hits = []
-    for md in (True, False):
-        if not md and len(hits) >= SEARCH_MAX:
-            break  # every place already holds a .md file, which ranks first
-        for path, real in files:
-            if is_md(path) != md:
-                continue
-            text = (claude_map.read(real) if path in listed else text_of(real)) or ""
-            if hit := search_hit(query, q, path, text, secret=path not in listed):
-                hits.append(((not md, *hit[0]), hit[1]))
-    hits.sort(key=lambda h: h[0])
-    return [h[1] for h in hits[:SEARCH_MAX]]
+    for files in (shop_files, functools.cache(scan_files)):
+        for md in (True, False):
+            if len(hits) >= SEARCH_MAX:
+                break  # every place already holds a file that ranks before these
+            rank = []
+            for path, real, secret in files():
+                if is_md(path) == md:
+                    text = (text_of(real) if secret else claude_map.read(real)) or ""
+                    if hit := search_hit(query, q, path, text, secret=secret):
+                        rank.append(hit)
+            hits += [h[1] for h in sorted(rank, key=lambda h: h[0])]
+    return hits[:SEARCH_MAX], False
 
 
 def read(path, part=1):

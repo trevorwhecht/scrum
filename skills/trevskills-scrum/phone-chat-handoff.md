@@ -19,6 +19,7 @@ Live from `mcp_bridge.py`, so it needs no paste. `opening_text` builds the instr
 3. The open part of the left off note, the memory note `voice-chat-handoff` that the act action `handoff` keeps; of its already sent lines only the newest show, with a count of the older ones. Parts 1 to 3 end by `OPENING_KEEP` characters, because claude.ai cuts the text near character 4,000.
 4. The Know this already part, then the "Waiting on you" line.
 5. The tool hints and the list of actions.
-6. After those, the open orders, whole.
+6. The press cheat sheet (`cheat_sheet`): the on-press sections and the LSA and HSA lines of the screenprint skill's `onboarding.md` and `notes/`, at most 60 lines, with a line saying so when it is cut or cannot be read.
+7. After those, the open orders, whole.
 
 A rule or left off line reaches the next new chat as soon as the file on the Mac changes. A change to `mcp_bridge.py` does once it merges and `bridge_restart.py` restarts the connector.
