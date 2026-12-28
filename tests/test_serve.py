@@ -2929,6 +2929,33 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([c.args[2:5] for c in spawn.call_args_list],
                          [(job_id, "resume", f"/trevskills-scrum resume {job_id}")])
 
+    def test_answer_resume_passes_typed_note(self):
+        """Job 3380: the typed Answer note goes into the resume command, whether it starts now or is queued."""
+        s, b = self.serve, self.serve.board
+        said = "Trevor's typed answer (add it to this job's feature.md before you re-run the step): Phase 6, not now"
+        for gate in (None, "swap used 80% (limit 70%)"):
+            with self.subTest(queued=bool(gate)):
+                job_id = self.asked("resume 77", lane="task")
+                self.edit_job(job_id, options=[{"key": "a", "label": "Answer", "command": f"resume {job_id}"}])
+                self.calm_machine()
+                with mock.patch.object(b, "resume_gate", return_value=gate), \
+                        mock.patch.object(b, "cooling_down", return_value=False), \
+                        mock.patch.object(s, "running", return_value=False), \
+                        mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+                    code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer",
+                                              {"key": "a", "note": "Phase 6, not now"})
+                self.assertEqual((code, out.get("queued")), (202, True if gate else None), out)
+                if gate:
+                    spawn.assert_not_called()
+                    jobs = [self.stage_of(job_id)]
+                    with mock.patch.object(b, "resume_gate", return_value=None), \
+                            mock.patch.object(s, "take_room", return_value=True), \
+                            mock.patch.object(s, "running", return_value=False), \
+                            mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+                        s.play_queue_tick("repo", self.root, jobs)
+                self.assertEqual([c.args[4] for c in spawn.call_args_list],
+                                 [f"/trevskills-scrum resume {job_id} {json.dumps(said)}"])
+
     def test_task_lane_option_commands_are_accepted(self):
         """Job 3122: every `--a/--b/--c <Label>=<command>` lanes/task.md writes is answerable on a needs-human task job."""
         text = (Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum" / "lanes" / "task.md").read_text()
