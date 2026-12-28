@@ -933,7 +933,7 @@ def cmd_phase_set(root, ref, n, why=None) -> str:
     with locked_board(root) as board:
         lines, items = read_backlog(root)
         item = next((i for i in items if re.fullmatch(r"[a-z0-9]{4}", item_id) and i["id"] == item_id), None)
-        job = None if item or key.startswith("#") else next((j for j in board["jobs"] if j.get("id") == key), None)
+        job = None if item else next((j for j in board["jobs"] if j.get("id") == key), None)
         if item:
             item.update(phase=n, phaseWhy=why)
             lines[item["line"]] = format_item(item)
