@@ -1211,7 +1211,6 @@ class NotesIndexTest(unittest.TestCase):
         put(self.acme / "docs" / "own.md", "wren own\n")
         link(self.acme / "docs" / "to-copy.md", old / "docs" / "copy.md")
         link(old / "docs" / "to-own.md", self.acme / "docs" / "own.md")
-        Path(os.environ["SCRUM_REGISTRY"]).write_text(json.dumps([str(old), str(self.acme)]))
         os.mkfifo(self.dev / "wren-pipe.txt")
         put(self.dev / "wren-gone.txt", "wren gone\n")
         real = os.lstat
@@ -1220,10 +1219,12 @@ class NotesIndexTest(unittest.TestCase):
             if str(p).endswith("wren-gone.txt"):
                 raise FileNotFoundError(2, "gone")
             return real(p, *a, **k)
-        with mock.patch.object(notes.os, "lstat", lstat):
-            self.index.refresh()
-            self.assertEqual(sorted(self.paths("wren")), ["~/Developer/repos/acme/docs/billmeez-deploy-steps.md",
-                                                          "~/Developer/repos/acme/docs/own.md"])
+        for listed in ([old, self.acme], [self.acme, old]):  # a link is reached before or after its real file
+            Path(os.environ["SCRUM_REGISTRY"]).write_text(json.dumps([str(p) for p in listed]))
+            with self.subTest(listed[0].name), mock.patch.object(notes.os, "lstat", lstat):
+                self.index.refresh()
+                self.assertEqual(sorted(self.paths("wren")), ["~/Developer/repos/acme/docs/billmeez-deploy-steps.md",
+                                                              "~/Developer/repos/acme/docs/own.md"])
         big = put(self.dev / "big.txt", "wren " * 200_000)
         self.assertEqual(notes.scan_text(big, True), "")
         self.assertEqual(notes.scan_text(put(self.dev / "bin.dat", "wren\0"), True), "")
