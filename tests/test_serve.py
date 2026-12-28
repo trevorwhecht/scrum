@@ -2217,6 +2217,14 @@ class ServeTest(unittest.TestCase):
         _, _, prompt = self.resume_prompt_run({})
         self.assertTrue(self.serve.board.SESSION_RE.match(f"/usr/local/bin/claude -p {prompt} --model sonnet"))
 
+    def test_a_task_session_still_counts_as_a_session(self):
+        """Job 3179: a task job's start or resume is counted by board.SESSION_RE, and LEFTOVER_SESSION_RE reads its job id."""
+        for action in ("start", "resume"):
+            with self.subTest(action):
+                cmd = f"/usr/local/bin/claude -p {self.serve.board.task_prompt(self.root, '001-text-nick', action)} --model sonnet"
+                self.assertEqual(self.serve.LEFTOVER_SESSION_RE.search(cmd)[1], "001-text-nick")
+                self.assertTrue(self.serve.board.SESSION_RE.match(cmd))
+
     def test_a_non_start_action_keeps_the_full_prompt(self):
         """An approve of a simple-fit job keeps the /trevskills-scrum prompt (the start branch lives in board.simple_prompt)."""
         job_id, prompt = self.slim_prompt_run("Slim approve", "# x\nLane: simple\n\nChange README.md\n", "approve")

@@ -25479,7 +25479,7 @@ class TaskLaneTest(unittest.TestCase):
         for name, fields in (("header only", {}), ("board lane", {"lane": "task"})):
             with self.subTest(name):
                 prompt = board.simple_resume_prompt(self.root, {"id": self.id, "stage": "build", "paused": True, **fields})
-                self.assertIn(f"Lilguy lane session for /trevskills-scrum resume {self.id}.", prompt)
+                self.assertIn(f"Lilguy lane session for /trevskills-scrum resume {self.id} ", prompt)
                 self.assertIn(str(board.LANE_DIR / "task.md"), prompt)
                 self.assertIn("begin at its step 1", prompt)
                 self.assertIn("never read SKILL.md", prompt)
