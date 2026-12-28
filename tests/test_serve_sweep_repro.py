@@ -53,6 +53,7 @@ class SweepReproTest(unittest.TestCase):
                 mock.patch.object(self.board, "session_alive_fn", return_value=alive), \
                 mock.patch.object(s, "running", return_value=False), mock.patch.object(s, "spawn") as spawn, \
                 mock.patch.object(s, "shop_tick_bg"), mock.patch.object(s, "shop_stats", return_value=[]), \
+                mock.patch.object(s, "write_shop_room"), \
                 mock.patch.object(s.shop, "run") as ssh:  # no real shop pass
             s.watchdog_tick()
             for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
