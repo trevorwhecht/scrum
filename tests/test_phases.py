@@ -143,6 +143,18 @@ class AddPhaseTest(PhaseBase):
                          ("Theme picker, with the spec's extra words", 3, "set by hand"))
         self.choice.assert_not_called()
 
+    def test_requeue_of_a_direct_job_keeps_its_phase(self):
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 1", 0.2)
+        job_id = board.cmd_new(self.root, "Fork the repo")
+        board.cmd_phase_set(self.root, job_id, 4, "billing first")
+        calls = self.choice.call_count
+        board.cmd_abort(self.root, job_id, requeue=True, reason="requeue: try later")
+        item = [i for i in board.read_backlog(self.root)[1] if not i["done"]][0]
+        self.assertEqual((item["phase"], item["phaseWhy"]), (4, "billing first"))
+        self.assertEqual(board.assign_phases(self.root), [])  # a second pass finds nothing to mark
+        self.assertEqual(self.choice.call_count, calls)
+
     def test_backlog_spec_followup_gets_phase(self):
         self.choice.side_effect = None
         self.choice.return_value = picked("Phase 4")
