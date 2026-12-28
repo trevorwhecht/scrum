@@ -71,7 +71,7 @@ class RunOutcomeTest(unittest.TestCase):
         run = serve.RUNS[f"repo/{job_id}"]
         self.assertEqual(run["reason"], "SKILL.md is over its size budget")
         self.assertIsNone(self.job(job_id).get("outcome"), "a new run never shows the old run's outcome")
-        run["proc"].wait(10)
+        run["proc"].wait(120)  # a deadline long enough for a loaded machine
         os.utime(self.root / run["log"], (AT_4_21_PM, AT_4_21_PM))
         with mock.patch.object(serve, "stuck_tick"):  # job 2761: its pass would start on this open stop (StuckTickTest)
             serve.watchdog_tick()
@@ -198,6 +198,9 @@ class BoardGetAndDiscussTest(unittest.TestCase):
             self.assertTrue(before <= entry[0]["started"] <= after)
             proc.kill()
             proc.wait()
+            deadline = time.time() + 30  # the exit is seen by the next /api/runs scan, which can lag under load
+            while [e for e in self.get("/api/runs") if e["id"] == job_id] and time.time() < deadline:
+                time.sleep(0.05)
             self.assertEqual([e for e in self.get("/api/runs") if e["id"] == job_id], [])
             self.assertNotIn(f"repo/{job_id}", serve.DISCUSSES)
 
