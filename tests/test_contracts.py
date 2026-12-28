@@ -1913,6 +1913,23 @@ class Cross:
                        "link goes out."):
             self.assertIn(phrase, section, phrase)
 
+    def test_task_lane_reads_quote_rules(self):
+        """Job 3389: a quote job reads the quote rules and asks its open question after the quote exists."""
+        task = self.lane("task")
+        rule = next(l for l in task.splitlines() if "**Quotes.**" in l)
+        for phrase in ("A job that builds or changes a One With Arts quote or mockup reads "
+                       "`$HOME/.claude/skills/trevskills-scrum/lanes/quotes.md` first.",
+                       "a `- Quote: <link>` line in `stop.md`, kept even when there is no draft",
+                       "`B ask $ID 'Quote <number>, total <total>, not sent. <question>' "
+                       '--a "Answer with a note=rework $ID \\"<your answer>\\"" '
+                       '--b "Approve as it is=approve $ID" --c "Remove this job=abort $ID --cascade" '
+                       "--title BUILDER_BLOCKED --recommend a '<why>'`",
+                       "no URL in the question",
+                       "The rework changes that same quote."):
+            self.assertIn(phrase, rule, phrase)
+        self.assertLess(task.index("**Do the task.**"), task.index("**Quotes.**"))
+        self.assertLess(task.index("**Quotes.**"), task.index("**For later.**"))
+
     def test_lilguy_for_later_rule(self):
         """Job 2987: a `For later: yes` task preps only, parks at needs-human, and Approve runs the held action once."""
         task = self.lane("task")
@@ -1933,6 +1950,7 @@ class Cross:
                        "overwritten or deleted together with `pending-send.json`",
                        "quotes the words, person and channel of each message only whole, else says they are on the card"):
             self.assertIn(phrase, rule, phrase)  # job 3143: Trevor can read the words before he approves them
+        self.assertIn("with one exception: creating or changing the unsent quote (**Quotes.**) is allowed", rule)  # job 3389
         self.assertLess(rule.index("the job's `stop.md`"), rule.index("`B ask $ID"))
         self.assertLess(rule.index("pending-send.json"), rule.index("`B ask $ID"))
         self.assertLess(rule.index("B approve-sends $ID"), rule.index("runs the held action once"))
