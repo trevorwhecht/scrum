@@ -18832,6 +18832,88 @@ class PipelineFitTest(unittest.TestCase):
         self.assertEqual(first, want)
         self.assertEqual(second, want)
 
+    def fit_cache_env(self):
+        """A temp registry (so fit-pr-cache.json lands beside it) and an empty in-memory FIT_PR_CACHE; the cache file."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for patch in (mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(d / "projects.json")}),
+                      mock.patch.dict(board.FIT_PR_CACHE, clear=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return d / "fit-pr-cache.json"
+
+    FIT_JOB = {"id": "1-a", "pr": "https://github.com/acme/app/pull/3348"}
+
+    def test_fit_diff_of_a_merged_pr_survives_a_restart(self):
+        file = self.fit_cache_env()
+        small = {"repos/acme/app/pulls/3348": {"additions": 20, "deletions": 5, "changed_files": 1, "merged": True},
+                 "repos/acme/app/pulls/3348/files": [{"filename": "src/a.py", "additions": 20, "deletions": 5}]}
+        big = {"repos/acme/app/pulls/3348": {"additions": 900, "deletions": 5, "changed_files": 30, "merged": True}}
+        for answers, want in ((small, (20, 5, 1, ([(20, 5, "src/a.py")], ["src/a.py"]))), (big, (900, 5, 30, None))):
+            with self.subTest(size=want[0]):
+                board.FIT_PR_CACHE.clear()
+                file.unlink(missing_ok=True)
+                with mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: answers[ep]):
+                    self.assertEqual(board._fit_diff(self.root, self.FIT_JOB), want)
+                self.assertTrue(file.is_file())
+                board.FIT_PR_CACHE.clear()  # a restart
+                with mock.patch.object(board, "gh_api", side_effect=AssertionError("gh read after a restart")):
+                    self.assertEqual(board._fit_diff(self.root, self.FIT_JOB), want)
+        # an open PR, a failed read and a partial read are never written
+        file.unlink()
+        board.FIT_PR_CACHE.clear()
+        openpr = {"repos/acme/app/pulls/3348": {"additions": 20, "deletions": 5, "changed_files": 1, "merged": False},
+                  "repos/acme/app/pulls/3348/files": small["repos/acme/app/pulls/3348/files"]}
+        with mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: openpr[ep]):
+            board._fit_diff(self.root, self.FIT_JOB)
+        partial = {"repos/acme/app/pulls/3348": {"additions": 20, "deletions": 5, "changed_files": 1, "merged": True}}
+        with mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: partial[ep]):  # the files read raises KeyError
+            board._fit_diff(self.root, self.FIT_JOB)
+        with mock.patch.object(board, "gh_api", side_effect=board.GhError("down")):
+            board._fit_diff(self.root, self.FIT_JOB)
+        self.assertFalse(file.exists())
+
+    def test_fit_cache_bad_or_unwritable_file(self):
+        file = self.fit_cache_env()
+        good = ["20", 5, 1, None]
+        small = {"repos/acme/app/pulls/3348": {"additions": 20, "deletions": 5, "changed_files": 1, "merged": True},
+                 "repos/acme/app/pulls/3348/files": [{"filename": "src/a.py", "additions": 20, "deletions": 5}]}
+        want = (20, 5, 1, ([(20, 5, "src/a.py")], ["src/a.py"]))
+        url = self.FIT_JOB["pr"]
+        for label, text in (("missing", None), ("invalid", "{nope"), ("list", "[]"), ("bad entry", json.dumps({url: good})),
+                            ("bad rows", json.dumps({url: [20, 5, 1, [[[1, 2]], []]]}))):
+            with self.subTest(label):
+                board.FIT_PR_CACHE.clear()
+                file.unlink(missing_ok=True)
+                if text is not None:
+                    file.write_text(text)
+                with mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: small[ep]) as gh:
+                    self.assertEqual(board._fit_diff(self.root, self.FIT_JOB), want)
+                self.assertEqual(gh.call_count, 2)
+        # an unwritable cache: one stderr line, the value still returned, a later save writes it
+        board.FIT_PR_CACHE.clear()
+        file.unlink()
+        err = io.StringIO()
+        with mock.patch.object(board, "_write_json", side_effect=OSError("disk full")), \
+                mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: small[ep]), contextlib.redirect_stderr(err):
+            self.assertEqual(board._fit_diff(self.root, self.FIT_JOB), want)
+        self.assertEqual(err.getvalue(), "fit cache: disk full\n")
+        self.assertFalse(file.exists())
+        board.fit_cache_save()
+        self.assertEqual(board.fit_cache_load(), {url: (20, 5, 1, ([(20, 5, "src/a.py")], ["src/a.py"]))})
+
+    def test_fit_cache_save_keeps_other_entries(self):
+        file = self.fit_cache_env()
+        file.write_text(json.dumps({"https://github.com/acme/app/pull/1": [1, 2, 3, None]}))
+        board.FIT_PR_CACHE["https://github.com/acme/app/pull/2"] = (4, 5, 6, ([(4, 5, "b.py")], ["b.py"]))
+        with mock.patch.object(board.fcntl, "flock") as flock:
+            board.fit_cache_save()
+        self.assertEqual(flock.call_args.args[1], board.fcntl.LOCK_EX)
+        self.assertEqual(json.loads(file.read_text()), {
+            "https://github.com/acme/app/pull/1": [1, 2, 3, None],
+            "https://github.com/acme/app/pull/2": [4, 5, 6, [[[4, 5, "b.py"]], ["b.py"]]]})
+        self.assertTrue(file.with_name("fit-pr-cache.json.lock").exists())
+
     def test_fit_diff_of_an_open_pr_reads_gh_again(self):
         job = {"id": "1-a", "pr": "https://github.com/acme/app/pull/2511"}
         answers = {"repos/acme/app/pulls/2511": {"additions": 900, "deletions": 5, "changed_files": 1, "merged": False}}
@@ -20026,6 +20108,41 @@ class WindowReportTest(unittest.TestCase):
         with mock.patch.object(board, "transcript_tokens", wraps=board.transcript_tokens) as tt:
             board._scorecard(self.root, e, R + 60, {"jobs": []}, [])
         self.assertEqual([c.kwargs.get("keep") for c in tt.call_args_list], [True])
+
+    def test_scorecard_logs_its_slowest_part(self):
+        """A _scorecard call over SCORECARD_SLOW_S logs the part with most seconds, once; a quick one logs nothing."""
+        clock = [1000.0]
+        loose = self.base / "loose" / "scrum"
+        loose.mkdir(parents=True)
+        e = {"window": "five_hour", "resets_at": self.R}
+        real_backlog, real_globs = board.read_backlog, board.ui_globs
+
+        def run(root, backlog_s, globs_s):
+            def backlog(r):
+                clock[0] += backlog_s
+                return real_backlog(r)
+
+            def globs(r):
+                clock[0] += globs_s
+                return real_globs(r)
+            with mock.patch.object(board.time, "monotonic", side_effect=lambda: clock[0]), \
+                    mock.patch.object(board, "read_backlog", backlog), mock.patch.object(board, "ui_globs", globs), \
+                    mock.patch.object(board, "log_process") as log:
+                card = board._scorecard(root, e, self.R + 60, {"jobs": []}, [])
+            return card, log
+
+        card, log = run(self.root, 10, 35)
+        log.assert_called_once_with("Watchdog", "slow step", step="window_tick", call="_scorecard.fit_jobs",
+                                    project="repo", secs=35, total=45)
+        self.assertEqual(card["points_done"], 0)
+        _, log = run(self.root, 40, 5)
+        log.assert_called_once_with("Watchdog", "slow step", step="window_tick", call="_scorecard.done_jobs",
+                                    project="repo", secs=40, total=45)
+        _, log = run(loose, 31, 0)  # unregistered: the repo folder's name
+        log.assert_called_once_with("Watchdog", "slow step", step="window_tick", call="_scorecard.done_jobs",
+                                    project="loose", secs=31, total=31)
+        _, log = run(self.root, 20, 10)  # exactly 30 s: not slow
+        log.assert_not_called()
 
     def test_window_report_cost_usd_null_without_tokens(self):
         self.scoring_fixture()

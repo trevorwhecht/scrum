@@ -17375,6 +17375,100 @@ class AutoContinueTest(unittest.TestCase):
         self.tick(alive=lambda job: True)  # ps unreadable: always-True fn keeps parked .next
         self.assertTrue((wt("human") / ".next/cache").is_dir())
 
+    def prune(self, repo, jobs):
+        """prune_worktrees for `jobs`, with no live session; the stderr it printed."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.serve.prune_worktrees(repo, jobs, "a", alive=lambda: lambda job: False)
+        return err.getvalue()
+
+    def test_prune_frees_reinstall_lock_while_deleting(self):
+        """Job 3348: the delete runs after REINSTALL_LOCK is released; inside it each folder is only renamed into its
+        own subfolder of .claude/worktrees/.trash/; a skipped worktree keeps its folders."""
+        s = self.serve
+        repo = self.base / "a"
+        wt = lambda name: repo / ".claude" / "worktrees" / name
+        for name in ("done", "check", "busy"):
+            for sub in ("node_modules/pkg", ".next/cache"):
+                (wt(name) / sub).mkdir(parents=True)
+        jobs = [{"id": "001-done", "stage": "done", "worktree": str(wt("done"))},
+                {"id": "002-check", "stage": "check", "worktree": str(wt("check"))},
+                {"id": "003-busy", "stage": "done", "worktree": str(wt("busy"))}]
+        real, got, trash_names = shutil.rmtree, [], []
+
+        def rmtree(path, *a, **kw):
+            free = s.REINSTALL_LOCK.acquire(blocking=False)
+            got.append(free)
+            if free:
+                s.REINSTALL_LOCK.release()
+            trash_names.append(Path(path).relative_to(repo / ".claude" / "worktrees" / ".trash").parts)
+            return real(path, *a, **kw)
+        s.REINSTALLING.add(wt("busy").resolve())
+        self.addCleanup(s.REINSTALLING.discard, wt("busy").resolve())
+        with mock.patch.object(s.shutil, "rmtree", side_effect=rmtree):
+            self.assertEqual(self.prune(repo, jobs), "")
+        self.assertEqual(got, [True, True])
+        self.assertEqual(len(trash_names), 2)
+        self.assertEqual(len({n[0] for n in trash_names}), 2, "one subfolder each")
+        self.assertTrue(all(n[0].startswith("done-") and len(n) == 1 for n in trash_names), trash_names)
+        self.assertFalse((wt("done") / "node_modules").exists())
+        self.assertFalse((wt("done") / ".next").exists())
+        self.assertEqual(list((repo / ".claude" / "worktrees" / ".trash").iterdir()), [])
+        for name in ("check", "busy"):  # an active stage and a reinstalling worktree keep both
+            self.assertTrue((wt(name) / "node_modules/pkg").is_dir(), name)
+            self.assertTrue((wt(name) / ".next/cache").is_dir(), name)
+
+    def test_prune_removes_leftover_trash(self):
+        """Job 3348: every pass deletes what a killed pass left in .trash/, even with no job to prune."""
+        repo = self.base / "a"
+        trash = repo / ".claude" / "worktrees" / ".trash"
+        (trash / "x-1" / "node_modules" / "pkg").mkdir(parents=True)
+        (trash / "stray.txt").write_text("x")
+        self.prune(repo, [])
+        self.assertTrue(trash.is_dir())
+        self.assertEqual(list(trash.iterdir()), [])
+
+    def test_prune_trash_leaves_symlinks_and_failed_renames(self):
+        s = self.serve
+        repo = self.base / "a"
+        worktrees = repo / ".claude" / "worktrees"
+        outside = self.base / "outside"
+        (outside / "keep").mkdir(parents=True)
+        (outside / "keep2").mkdir(parents=True)
+        for name in ("link", "plain", "gone"):
+            (worktrees / name).mkdir(parents=True)
+        (worktrees / "link" / "node_modules").symlink_to(outside)
+        (worktrees / "link" / ".next").mkdir()
+        (worktrees / "plain" / "node_modules").mkdir()
+        (worktrees / "plain" / ".next").mkdir()
+        job = lambda name: {"id": f"1-{name}", "stage": "done", "worktree": str(worktrees / name)}
+        # a symlinked node_modules stays and its target is untouched; a missing folder prints nothing and makes no subfolder
+        self.assertEqual(self.prune(repo, [job("link"), job("gone")]), "")
+        self.assertTrue((worktrees / "link" / "node_modules").is_symlink())
+        self.assertTrue((outside / "keep").is_dir())
+        self.assertFalse((worktrees / "link" / ".next").exists())
+        self.assertEqual(list((worktrees / ".trash").iterdir()), [])
+        # a symlink inside .trash is unlinked, not followed
+        (worktrees / ".trash" / "ln").symlink_to(outside)
+        self.prune(repo, [])
+        self.assertFalse((worktrees / ".trash" / "ln").is_symlink())
+        self.assertTrue((outside / "keep2").is_dir())
+        # a rename that fails leaves the folder and prints one line
+        with mock.patch.object(s.os, "rename", side_effect=OSError("busy")):
+            err = self.prune(repo, [job("plain")])
+        self.assertEqual(err.splitlines(), [f"prune: {worktrees / 'plain' / 'node_modules'}: busy",
+                                            f"prune: {worktrees / 'plain' / '.next'}: busy"])
+        self.assertTrue((worktrees / "plain" / "node_modules").is_dir())
+        self.assertEqual(list((worktrees / ".trash").iterdir()), [], "no empty subfolder left")
+        # .trash itself a symlink: nothing is moved or deleted through it
+        shutil.rmtree(worktrees / ".trash")
+        (worktrees / ".trash").symlink_to(outside)
+        err = self.prune(repo, [job("plain")])
+        self.assertEqual(len(err.splitlines()), 2)
+        self.assertIn("prune: ", err)
+        self.assertTrue((worktrees / "plain" / "node_modules").is_dir())
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["keep", "keep2"])
+
     def test_prune_e2e_builds(self):
         """A parked or finished job loses every .next-e2e-* folder (and node_modules, job 2552); a running
         job keeps its own; a symlinked one is left in place."""
