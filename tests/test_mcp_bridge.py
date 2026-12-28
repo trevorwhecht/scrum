@@ -117,6 +117,10 @@ def by_action(tools):
 # the test client's deadline for one bridge reply: longer than the bridge's own BOARDS_WAIT, so a loaded full run
 # waits for the reply instead of raising TimeoutError
 REPLY_DEADLINE = 30
+# job 3481: a hung handler stays blocked (until cleanup releases it) longer than any retry of until_answered
+HANG_SECONDS = 120
+RETRY_DEADLINE = 60
+UNBOUNDED = 25  # one read taking longer had no bound: under the 30 s HTTP timeout and HANG_SECONDS, far above load noise
 
 
 class FakeDashboard(BaseHTTPRequestHandler):
@@ -147,7 +151,7 @@ class FakeDashboard(BaseHTTPRequestHandler):
         if self.path in ("/p/alpha/board.json", "/p/beta/board.json"):
             return self.send_json(200, STATUS_BOARDS[self.path.split("/")[2]])
         if self.path == "/p/slow/board.json":
-            FakeDashboard.hang.wait(10)
+            FakeDashboard.hang.wait(HANG_SECONDS)
         if self.path == "/p/nope/board.json":
             return self.send_json(404, {"error": "no such project"})
         if self.path.endswith("/board.json"):
@@ -221,6 +225,20 @@ class BridgeTest(unittest.TestCase):
         code, r = self.post({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args or {}}})
         self.assertEqual(code, 200)
         return r["result"]
+
+    def until_answered(self, name, wait, read, answered):
+        """(read(), its seconds) with mcp_bridge.<name> = wait, doubled until answered(result): a healthy board slowed by
+        load is waited for, a hung one stays unread."""
+        deadline = time.monotonic() + RETRY_DEADLINE
+        while True:
+            mcp_bridge.WAITING_CACHE.update(at=None, line="")
+            with unittest.mock.patch.object(mcp_bridge, name, wait):
+                started = time.monotonic()
+                result = read()
+                took = time.monotonic() - started
+            if answered(result) or time.monotonic() > deadline:
+                return result, took
+            wait = min(wait * 2, 16)  # stays under REPLY_DEADLINE
 
     def test_secret_file_is_private_and_stable(self):
         p = Path(os.environ["SCRUM_MCP_SECRET_FILE"])
@@ -825,9 +843,10 @@ class BridgeTest(unittest.TestCase):
     def test_waiting_answers_from_the_boards_that_replied_and_names_the_slow_one(self):
         FakeDashboard.hang.clear()
         self.addCleanup(FakeDashboard.hang.set)
-        with unittest.mock.patch.object(mcp_bridge, "project_names", return_value=["slow", "vanguard"]), \
-                unittest.mock.patch.object(mcp_bridge, "BOARDS_WAIT", 1):
-            out = json.loads(self.call("scrum_waiting")["content"][0]["text"])
+        with unittest.mock.patch.object(mcp_bridge, "project_names", return_value=["slow", "vanguard"]):
+            out, _ = self.until_answered("BOARDS_WAIT", 1,
+                                         lambda: json.loads(self.call("scrum_waiting")["content"][0]["text"]),
+                                         lambda out: out["found"])
         self.assertEqual([j["id"] for j in out["found"]], ["101"])
         self.assertEqual(out["not answered"], ["slow did not answer in time, ask again"])
 
@@ -2670,20 +2689,18 @@ class BridgeTest(unittest.TestCase):
         self.addCleanup(FakeDashboard.hang.set)
         FakeDashboard.projects = [{"name": "slow"}, {"name": "vanguard"}]
         FakeDashboard.boards = {"vanguard": self.waiting_boards(1)}
-        mcp_bridge.WAITING_CACHE.update(at=None, line="")
-        with unittest.mock.patch.object(mcp_bridge, "WAITING_WAIT", 0.5):
-            started = time.monotonic()
-            line = self.after_know(self.init_text(waiting=True))
-        self.assertLess(time.monotonic() - started, 3)
+        line, took = self.until_answered("WAITING_WAIT", 0.5, lambda: self.after_know(self.init_text(waiting=True)),
+                                         lambda line: "vanguard Waiting job" in line)
+        self.assertLess(took, UNBOUNDED)
         self.assertTrue(line.startswith("Waiting on you: 1 (vanguard Waiting job number 0"), line)
         self.assertTrue(line.endswith("some boards unread"), line)
         # the whole read is bounded, even for a dashboard that hangs on the project list
         mcp_bridge.WAITING_CACHE.update(at=None, line="")
         with unittest.mock.patch.object(mcp_bridge, "WAITING_WAIT", 0.3), \
-                unittest.mock.patch.object(mcp_bridge, "project_names", side_effect=lambda: FakeDashboard.hang.wait(5) and []):
+                unittest.mock.patch.object(mcp_bridge, "project_names", side_effect=lambda: FakeDashboard.hang.wait(HANG_SECONDS) and []):
             started = time.monotonic()
             self.assertNotIn("Waiting on you", self.init_text(waiting=True))
-        self.assertLess(time.monotonic() - started, 3)
+        self.assertLess(time.monotonic() - started, UNBOUNDED)
 
     SEND_TEXTS = ('text Nick Poma "Your order is ready for pickup."',
                   'Task, run right away: text Wesley "Hi Wesley, the quote is attached."',
@@ -3514,8 +3531,7 @@ class BridgeTest(unittest.TestCase):
         FakeDashboard.hang.clear()
         self.addCleanup(FakeDashboard.hang.set)
         self.env(SCRUM_PULSE=str(Path(self.tmp.name) / "none.log"), SCRUM_REGISTRY=str(Path(self.tmp.name) / "p.json"))
-        with unittest.mock.patch.object(mcp_bridge, "BOARDS_WAIT", 1):
-            out = self.status(("slow", "alpha"))
+        out, _ = self.until_answered("BOARDS_WAIT", 1, lambda: self.status(("slow", "alpha")), lambda out: out["running"])
         self.assertEqual(out["not answered"], ["slow did not answer in time, ask again"])
         self.assertEqual(len(out["running"]), 3)
 
