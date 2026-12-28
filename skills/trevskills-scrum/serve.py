@@ -9712,13 +9712,14 @@ def mark_auto_played(root, job):
 
 def weekly_reset_play(project, root, jobs) -> list[str]:
     """An account's weekly (seven_day) usage window reset: mark every paused job the auto-play filter lets through
-    (not done or aborted, not running, no holdPause, parent not paused) auto-played and queue it as an automatic Play
+    (not done or aborted, not running, no holdPause, parent not paused, not a task job) auto-played and queue it as an automatic Play
     (play_queued, never play_queued_manual), so play_queue_tick starts each when the machine guard allows. Returns the ids."""
     by_id = {j["id"]: j for j in jobs}
     played = []
     for job in jobs:
         if not (job.get("paused") and job["stage"] not in ("done", "aborted") and not running(project, job["id"])
-                and not job.get("holdPause") and not by_id.get(job.get("parent"), {}).get("paused")):
+                and not job.get("holdPause") and not by_id.get(job.get("parent"), {}).get("paused")) \
+                or board.job_lane(root, job) == "task":  # job 3179: only Trevor's click re-runs a task job
             continue
         with board.locked_board(root) as b:  # re-read the live job: it may have finished or resumed since the jobs list was read
             live = board.find(b, job["id"])

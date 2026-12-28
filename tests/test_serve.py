@@ -16638,6 +16638,30 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.assertNotIn("play_queued", self.job("002-kid"))
         self.assertNotIn("autoPlayed", self.job("002-kid"))
 
+    def test_auto_plays_skip_paused_task_job(self):
+        """Job 3179: no automatic Play starts a paused task job, with or without a resume option; another job still plays."""
+        s = self.serve
+        task = {"id": "010-task", "stage": "build", "lane": "task", "paused": True, "reason": self.PAUSED,
+                "updatedAt": "2026-10-25T08:00:00+00:00"}
+        asked = {"id": "012-asked", "stage": "needs-human", "lane": "task", "paused": True, "reason": self.PAUSED,
+                 "updatedAt": "2026-10-25T08:30:00+00:00", "options": [{"key": "a", "label": "Go", "command": "resume 012-asked"}]}
+        other = {"id": "011-new", "stage": "build", "paused": True, "reason": self.PAUSED,
+                 "updatedAt": "2026-10-25T09:00:00+00:00"}
+        self.queue_board(task, asked, other)
+        jobs = self.board.read_board(self.root)["jobs"]
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertEqual(s.weekly_reset_play("repo", self.root, jobs), ["011-new"])
+        for jid in ("010-task", "012-asked"):
+            self.assertNotIn("play_queued", self.job(jid))
+            self.assertNotIn("autoPlayed", self.job(jid))
+        self.queue_board(task, asked, other)
+        jobs = self.board.read_board(self.root)["jobs"]
+        with mock.patch.object(s.board, "resume_gate", return_value=None), \
+                mock.patch.object(s.board, "pick_account", return_value=("main", None)), \
+                mock.patch.object(s, "resume_job") as resume:
+            self.assertTrue(s.auto_play([("repo", self.root, j, jobs) for j in jobs]))
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["011-new"])
+
     def test_watchdog_tick_no_auto_play_of_held_pause(self):
         self.queue_board({"id": "010-old", "stage": "build", "paused": True, "reason": self.PAUSED,
                           "holdPause": True, "autoPlayed": True})
