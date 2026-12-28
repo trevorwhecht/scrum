@@ -417,5 +417,71 @@ class PhaseTickTest(PhaseBase):
         self.assertTrue('("phase tick", lambda: phase_tick(project, repo, root))' in src, "slow_ticks_bg has no phase tick step")
 
 
+class PhaseCommandTest(PhaseBase):
+    # criterion 5
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                code = board.main(["--dir", str(self.root), *args])
+        except SystemExit as e:
+            code = e.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_phase_set(self):
+        self.write_backlog("- [ ] Theme picker {#ab12} {p:4} {phase:3 closest: no phase clearly covers it} <!-- small -->",
+                           "- [ ] Unmarked {#cd34}")
+        code, out, _ = self.run_cli("phase-set", "#ab12", "5")
+        self.assertIn(code, (0, None))
+        self.assertIn("Phase 5: AI builder", out)
+        self.assertEqual(self.lines()[1], "- [ ] Theme picker {#ab12} {p:4} {phase:5} <!-- small -->")  # closest note removed
+        self.run_cli("phase-set", "cd34", "2", "--why", "Trevor said {so} in chat")
+        self.assertEqual(self.lines()[2], "- [ ] Unmarked {#cd34} {phase:2 closest: Trevor said so in chat}")
+        self.assertEqual(board.read_backlog(self.root)[1][1]["phaseWhy"], "Trevor said so in chat")
+        # a job made directly
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 1", 0.2)
+        job_id = board.cmd_new(self.root, "Fork the repo")
+        self.run_cli("phase-set", job_id, "0")
+        row = board.find(board.read_board(self.root), job_id)
+        self.assertEqual((row["phase"], row["phaseWhy"]), (0, ""))
+        self.run_cli("phase-set", job_id, "4", "--why", "billing first")
+        row = board.find(board.read_board(self.root), job_id)
+        self.assertEqual((row["phase"], row["phaseWhy"]), (4, "billing first"))
+        # refusals write nothing
+        backlog, jobs = (self.root / "backlog.md").read_text(), (self.root / "board.json").read_text()
+        for args, words in ((("#ab12", "7"), "0 to 6"), (("#ab12", "-1"), "0 to 6"), (("#zz99", "2"), "no backlog item or job"),
+                            (("999-nope", "2"), "no backlog item or job")):
+            with self.subTest(args):
+                code, out, err = self.run_cli("phase-set", *args)
+                self.assertNotIn(code, (0, None))
+                self.assertIn(words, f"{code} {err}")
+        (self.root / "project.md").write_text("# Project\n")
+        code, _, err = self.run_cli("phase-set", "#ab12", "2")
+        self.assertNotIn(code, (0, None))
+        self.assertIn("not phased", f"{code} {err}")
+        self.assertEqual(((self.root / "backlog.md").read_text(), (self.root / "board.json").read_text()), (backlog, jobs))
+
+    def test_phase_check_exit_codes(self):
+        self.write_backlog("- [ ] One {#aa01} {phase:1}", "- [x] Done unmarked → 001-x", "- [ ] Two {#aa02} {phase:2 closest: why}")
+        before = (self.root / "backlog.md").read_text()
+        code, out, _ = self.run_cli("phase-check")
+        self.assertEqual(code, 0)
+        self.write_backlog("- [ ] One {#aa01} {phase:1}", "- [ ] Lacks one {#aa03}", "- [ ] Lacks too")
+        before = (self.root / "backlog.md").read_text()
+        code, out, _ = self.run_cli("phase-check")
+        self.assertEqual(code, 1)
+        self.assertIn("#aa03 Lacks one", out)
+        self.assertIn("Lacks too", out)
+        self.assertNotIn("One", out)
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+        (self.root / "project.md").write_text("# Project\n")
+        code, out, err = self.run_cli("phase-check")
+        self.assertEqual(code, 75)
+        self.assertIn("not phased", out + err)
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+        self.choice.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

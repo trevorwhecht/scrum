@@ -110,6 +110,10 @@
   board.py rank-backlog [--all]    Jev rates each open backlog item with no {p:N} marker, or every open item with --all
                                    (jev-gate.py rank, plus critical for an agent "Critical:" item, logged to jev.log), writes
                                    the source-capped {p:N} where it changed, print {"rated","unrated","skipped"}
+  board.py phase-set <#id | job id> <0-6> [--why TEXT]
+                                   a phased project (project.md `- Phases: <plan>`): set a backlog item's {phase:N} marker or
+                                   a job's phase, --why as its closest note (none removes it); print the phase
+  board.py phase-check             list open backlog lines with no {phase:N} marker: exit 1, 0 when none, 75 when not phased
   board.py port-sweep [--dry-run]  for each project whose project.md has `- Port to: <dir>` and `- Port since: <sha>`,
                                    file the Merge port item in <dir>'s backlog for every merged PR after since that no
                                    Port line or <dir> commit covers, print one line per item filed (--dry-run: writes nothing)
@@ -911,6 +915,48 @@ def assign_phases(root, ids=None, limit=PHASE_TICK_LIMIT) -> list[dict]:
         if out:
             write_backlog(root, lines)
     return out
+
+
+NOT_PHASED = "this project is not phased: its project.md has no `- Phases:` line naming a plan with `## Phase N` headings"
+
+
+def cmd_phase_set(root, ref, n, why=None) -> str:
+    """Set the phase of backlog item `#<id>` (the `#` optional) or board job `ref` to n (0-6), with `why` as its closest
+    note (`{` and `}` stripped); no why removes the note. Refuses, writing nothing, a number outside 0-6, an unknown id
+    and an unphased project. Returns the phase words (phase_words)."""
+    if isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 6:
+        raise SystemExit(f"phase must be a number from 0 to 6, got {n!r}")
+    if not (plan := phase_plan(root)):
+        raise SystemExit(NOT_PHASED)
+    why, key = phase_why(why), str(ref).strip()
+    item_id = key.removeprefix("#")
+    with locked_board(root) as board:
+        lines, items = read_backlog(root)
+        item = next((i for i in items if re.fullmatch(r"[a-z0-9]{4}", item_id) and i["id"] == item_id), None)
+        job = None if item or key.startswith("#") else next((j for j in board["jobs"] if j.get("id") == key), None)
+        if item:
+            item.update(phase=n, phaseWhy=why)
+            lines[item["line"]] = format_item(item)
+            write_backlog(root, lines)
+        elif job:
+            job.update(phase=n, phaseWhy=why)
+        else:
+            raise SystemExit(f"no backlog item or job {key!r}: give #<item id> or a job id")
+    return phase_words(phase_label(root, n, plan), why)
+
+
+def cmd_phase_check(root) -> int:
+    """Print each open, unclaimed backlog line with no phase marker (`#<id> <text>`) and return 1, else say all have one
+    and return 0; 75 for an unphased project. Writes nothing."""
+    if not phase_plan(root):
+        print(NOT_PHASED, file=sys.stderr)
+        return 75
+    missing = [i for i in read_backlog(root)[1] if not i["done"] and not i["job"] and "phase" not in i]
+    for i in missing:
+        print(f"#{i['id']} {i['text']}" if i["id"] else i["text"])
+    if not missing:
+        print("every open backlog line has a phase")
+    return 1 if missing else 0
 
 
 def new_item_id(items):
@@ -17791,6 +17837,11 @@ def main(argv=None):
     sub.add_parser("manual-add").add_argument("items", nargs="+")
     sub.add_parser("port-sweep").add_argument("--dry-run", action="store_true")
     sub.add_parser("rank-backlog").add_argument("--all", action="store_true", dest="all_items")
+    ps = sub.add_parser("phase-set", help="set a backlog item's (#id) or a job's master plan phase")
+    ps.add_argument("ref", help="#<item id> or a job id")
+    ps.add_argument("phase", type=int, help="0-6")
+    ps.add_argument("--why", help="closest note; left out, any closest note is removed")
+    sub.add_parser("phase-check", help="list open backlog lines with no phase: exit 1, 0 when none, 75 when not phased")
     sub.add_parser("roadmap-show")
     rl = sub.add_parser("roadmap-link")
     rl.add_argument("p", type=int)
@@ -18204,6 +18255,10 @@ def main(argv=None):
             raise SystemExit("port-sweep files into other projects' backlogs, which a shop or cloud worker never syncs "
                              "home; nothing filed")
         cmd_port_sweep(a.dry_run, estimate=True)
+    elif a.cmd == "phase-set":
+        print(cmd_phase_set(a.dir, a.ref, a.phase, a.why))
+    elif a.cmd == "phase-check":
+        return cmd_phase_check(a.dir)
     elif a.cmd == "backlog-spec":
         out = cmd_backlog_spec(a.dir, a.id)
         print(json.dumps(out))
