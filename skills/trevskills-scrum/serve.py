@@ -1674,11 +1674,15 @@ def queued_now(root, job) -> bool:
 
 
 def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str:
-    """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's."""
+    """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's.
+    A non-manual `start` board.cpu_ahead allows (behind pace, a heavy spec start, job 3343) may spend the budget a CPU
+    refusal saved (take_room(pace_light=True), read only while CPU_ROOM has some)."""
     timed = timed or board.untimed
     now = launch["action"] == "start" and board.now_task(root, job, manual)
     prints = print_launch(root, job, launch["action"], manual)  # job 3247: waits behind no budget, solo run or machine refusal
-    took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"])
+    ahead = launch["action"] == "start" and not manual and not prints and bool(CPU_ROOM) \
+        and timed("launch_queued.cpu_ahead", board.cpu_ahead, root, job)
+    took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"], **({"pace_light": True} if ahead else {}))
     machine = now_machine_hold(root) if now and not took else MACHINE_WHY
     past = not took and not prints and past_ceiling(root, job, manual)  # job 3398: customer work, held by the session ceiling alone
     if not took and not prints and not past and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):

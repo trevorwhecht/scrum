@@ -18143,6 +18143,33 @@ class IdleClaimTest(unittest.TestCase):
                 elif room:
                     self.assertEqual(gates, "cpu_load(600%)\n")
 
+    def test_launch_reserved_behind_pace_heavy_spec_spends_cpu_room(self):
+        """Job 3343: a queued heavy spec start behind pace spends the one session a CPU refusal saved (CPU_ROOM) and
+        launches; a second finds none left; a budget a RAM refusal zeroed, or not behind pace, stops it."""
+        s = self.serve
+        cpu, ram = "CPU load 600% of 8 cores (> 300%)", "free RAM 14% (< 20%)"
+        launch = {"action": "start", "prompt": "/trevskills-scrum start 005-heavy", "stage": "spec"}
+        self.addCleanup(setattr, s, "MACHINE_WHY", None)
+        rows = (("control", True, cpu, ["started", "stop"], 0), ("RAM zeroed the budget", True, ram, ["stop"], 0),
+                ("not behind pace", False, cpu, ["stop"], 1))
+        for name, behind, why, want, left in rows:
+            with self.subTest(name):
+                job = {"id": "005-heavy", "stage": "spec", "lane": "standard", "updatedAt": self.board.now(),
+                       "play_queued": self.board.now(), "queued_launch": launch}
+                (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
+                self.files("005-heavy", ["a.py"])
+                self.tick_budget(1, why)
+                s.MACHINE_WHY = why
+                got = []
+                with mock.patch.object(self.board, "pace_behind", return_value=behind), \
+                        mock.patch.object(self.board, "machine_ok", return_value=why), \
+                        mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+                    for _ in want:
+                        got.append(s.launch_reserved("ic", self.root, job, [job], launch, False))
+                self.assertEqual(got, want)
+                self.assertEqual(spawn.call_count, want.count("started"))
+                self.assertEqual(s.CPU_ROOM, left)
+
     def test_idle_claim_holds_at_hot_load(self):
         """Job 899: idle_claim re-reads CPU load right before claiming; over MAX_LAUNCH_CPU_LOAD_PCT the held job stays
         held, except a manual queued launch."""
