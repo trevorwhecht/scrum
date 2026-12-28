@@ -12191,6 +12191,7 @@ def claude_missing_tick(now: float, probe=None, send=None, background=None) -> s
 URGENT_WAIT_S = 900  # urgent_wait_tick: an urgent or now job queued or stalled with no session this long texts once
 URGENT_SENDING: set = set()  # (path, project/job) with an urgent_missing_text send in flight
 URGENT_TEXTED: set = set()  # (urgent-wait.json path, project/job) texted by urgent_missing_text, kept when the file cannot be written
+URGENT_SEEN: dict = {}  # urgent-wait.json path -> urgent_wait_tick's last record, merged over the file so a full disk keeps it
 
 
 def urgent_path() -> Path:
@@ -12275,10 +12276,12 @@ def urgent_wait_tick(now: float, send=None) -> list:
     (board.stalled) with no live session for URGENT_WAIT_S. The text names the project and job, what holds it (its gate_entries
     texts, else its reason) and one fix (urgent_fix). Done, aborted, paused, running and needs-human jobs that are not stalled
     are never texted. The first-seen time and the sent mark live in urgent-wait.json, so a reload keeps them; a failed send
-    is tried again next pulse. Returns the keys texted."""
+    is tried again next pulse. URGENT_SEEN holds the same record in memory and wins over the file, so a write that fails
+    (a full disk) neither restarts the wait nor loses the sent mark. Returns the keys texted."""
     if claude_missing_skip() and send is None:
         return []
-    rec, seen, texted = urgent_read(), {}, []
+    path = str(urgent_path())
+    rec, seen, texted = {**urgent_read(), **URGENT_SEEN.get(path, {})}, {}, []
     alive = None
     for project, repo in board.projects().items():
         root = repo / "scrum"
@@ -12314,7 +12317,8 @@ def urgent_wait_tick(now: float, send=None) -> list:
                 if loop_text_send(text, send):
                     seen[key]["sent"] = now
                     texted.append(key)
-    if seen != rec:
+    URGENT_SEEN[path] = seen
+    if seen != urgent_read():
         urgent_write(seen)
     return texted
 

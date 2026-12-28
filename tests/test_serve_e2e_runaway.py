@@ -584,6 +584,22 @@ class UrgentWaitTest(AlertBase):
         self.assertEqual(len(self.sent), 2)  # the failed try and the retry
         self.assertEqual(serve.urgent_wait_tick(2020.0, send=self.send), [])  # a restarted serve.py reads the mark from the file
 
+    def test_urgent_wait_full_disk_texts_once(self):
+        self.write_board([{"id": "1-urgent-queued", "urgent": True}])
+        full = OSError(28, "No space left on device")
+        with mock.patch.object(serve.board, "_write_json", side_effect=full):  # the disk is full from the first sight
+            self.assertEqual(serve.urgent_wait_tick(1000.0, send=self.send), [])
+            self.assertEqual(serve.urgent_wait_tick(1960.0, send=self.send), ["p/1-urgent-queued"])  # the wait is kept in memory
+            self.assertEqual(serve.urgent_wait_tick(2020.0, send=self.send), [])  # the sent mark too
+        self.assertEqual(len(self.sent), 1)
+        self.write_board([{"id": "2-urgent-queued", "urgent": True}])
+        serve.urgent_wait_tick(3000.0, send=self.send)  # the first sight is saved, then the disk fills
+        with mock.patch.object(serve.board, "_write_json", side_effect=full):
+            self.assertEqual(serve.urgent_wait_tick(3960.0, send=self.send), ["p/2-urgent-queued"])
+            for t in (4020.0, 4080.0, 4140.0):
+                self.assertEqual(serve.urgent_wait_tick(t, send=self.send), [])
+        self.assertEqual(len(self.sent), 2)
+
     def test_urgent_wait_fix_by_gate(self):
         heads = {"claude_missing": "reinstall the claude CLI with npm install -g @anthropic-ai/claude-code",
                  "cool_down": "turn off Cool down", "ram_room": "close a Claude session or app on the main Mac",
