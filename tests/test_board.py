@@ -25613,3 +25613,14 @@ class PrintTaskTest(unittest.TestCase):
             with self.assertRaises(board.HeldStart):
                 board.spawn(self.root, other, "start", now_task=True)
             self.assertEqual(sub.Popen.call_count, 1)
+
+    def test_printer_ask_keeps_resume_and_abort_options(self):
+        """Job 3247: lanes/task.md's printer stop offers only resume and abort, which B ask accepts for it alone."""
+        job_id = self.job("Lane: task\nprint the black film")
+        ask = lambda q: board.main(["--dir", str(self.root), "ask", job_id, q, "--a", f"Printer is on, print it=resume {job_id}",
+                                    "--b", f"Remove this job=abort {job_id} --cascade", "--title", "BUILDER_BLOCKED"])
+        with redirect_stdout(io.StringIO()):
+            ask("blocked: printer POLONO_PL60 is off or unreachable, nothing printed")
+            with self.assertRaises(SystemExit) as refused:
+                ask("the printer is off")
+        self.assertIn("ask refused", str(refused.exception))

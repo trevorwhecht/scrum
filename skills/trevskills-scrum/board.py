@@ -4548,7 +4548,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
     A job's first ask titled DIGEST is planned too, as is one titled PICK or PRODUCT_QUESTION when its feature.md says
     "stop at needs-human" (not right after "never" or "not"): no stops_per_job hit.
     An ask repeating the job's previous stopTitle and question with no pick between adds no second stops_per_job hit.
-    A macOS permission ask (MAC_PERMISSION), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
+    A macOS permission ask (MAC_PERMISSION), a printer ask (PRINTER_BLOCKED), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
     A message job's send approval (message_send_ask) is no waiting_on_job_stops, resume_abort_stops or unreadable_asks hit.
     A questions.log line of a job an earlier digest listed, dated at or before the previous digest's Since (cmd_digest_trevor's), is skipped.
     Writes digests/<NNN>/health.json."""
@@ -4647,7 +4647,7 @@ def cmd_process_health(root, digest_id: str) -> dict:
             continue
         opts = q.get("options") if isinstance(q.get("options"), list) else []
         question = str(q.get("question") or "")
-        if not question.startswith(("auto-resume spent in ", MAC_PERMISSION)) and q.get("stopTitle") not in RESUME_ANSWER_TITLES and \
+        if not question.startswith(("auto-resume spent in ", MAC_PERMISSION, PRINTER_BLOCKED)) and q.get("stopTitle") not in RESUME_ANSWER_TITLES and \
                 resume_abort_only([str(o.get("command") or "") if isinstance(o, dict) else None for o in opts]):
             hits["resume_abort_stops"].append(job)  # serve.py SPENT: a retry-limit ask is a stop, not a resume/abort one; a macOS permission ask only a person at the Mac clears
         if unreadable_question(question):
@@ -15217,6 +15217,7 @@ def _load_ask(question, title) -> bool:
     return q.startswith(QUIET_PREFIX) or bool(LOAD_BLOCK_RE.search(question) and not NOT_LOAD_RE.search(question) and (q.startswith("debug: blocked") or title in LOAD_ASK_TITLES))
 
 
+PRINTER_BLOCKED = "blocked: printer "  # job 3247: task lane's printer check stop; Printer is on=resume is the right option, like MAC_PERMISSION
 MAC_PERMISSION = "blocked: macOS permission: "  # task lane: only a person at the Mac can clear it, so Carry on=resume is the right option
 MAIN_WAIT = "waiting on main:"  # the Check gate's Typecheck or Build fails on the base too; serve.py auto_resume waits for a new main commit
 QUIET_CHECK_WAIT = f"{QUIET_PREFIX}: the checks ran at load5"  # serve.py auto_resume re-runs them at cpu_load_pct <= 100
@@ -16928,7 +16929,7 @@ def main(argv=None):
         q = a.question.strip()  # cmd_ask stores it stripped
         # the automatic asks process_health already ignores keep Carry on=resume / Remove this job=abort
         exempt = is_guard_ask(q) or QUEUE_ASK_RE.match(q) or CI_BILLING_RE.search(q) or AGENT_TYPES_RE.search(q) \
-            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) or q.startswith(MAC_PERMISSION) \
+            or q.lower().startswith((QUIET_PREFIX, MAIN_WAIT)) or q.startswith((MAC_PERMISSION, PRINTER_BLOCKED)) \
             or a.title in RESUME_ANSWER_TITLES or send_ask
         if resume_abort_only(commands) and not exempt:
             raise SystemExit('ask refused: add a followup <id> "<fix>" option, or run B wait-on <id> <blocker> '

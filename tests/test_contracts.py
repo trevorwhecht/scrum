@@ -4121,6 +4121,7 @@ class Cross:
         import shlex
         exempt = ("Unpushed commits in ", " main checkout is on ", "waiting on the E2E queue", "failed account payments", "waiting on a quiet machine",
                   "Before the spec: ", "PICK: ", "blocked: macOS permission: ",  # job 2494: Answer carries the answer as its note
+                  "blocked: printer ",  # job 3247: lanes/task.md's printer check offers Printer is on=resume
                   "Send to <person> by <channel>: ")  # job 3109: board.message_send_ask
         spans = self.ask_spans()
         self.assertGreaterEqual(len(spans), 30)  # spans split over lines are read too ([^`]+ crosses newlines)

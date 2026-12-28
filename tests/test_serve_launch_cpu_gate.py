@@ -581,7 +581,7 @@ class LaunchCpuGate(ServeBase):
         at = lambda m: (datetime.now(timezone.utc) - timedelta(minutes=m)).isoformat(timespec="seconds")
         queued = dict(stage="spec", started_by="hand", play_queued_manual=True,
                       queued_launch={"action": "start", "prompt": "p", "stage": "spec"})
-        old = self.print_job("Lane: task\nsend Sam a text", play_queued=at(30), **queued)
+        self.print_job("Lane: task\nsend Sam a text", play_queued=at(30), **queued)
         printing = self.print_job(play_queued=at(5), **queued)
         launched = []
         with mock.patch.object(b, "projects", return_value={"repo": self.root.parent}), \
@@ -596,7 +596,7 @@ class LaunchCpuGate(ServeBase):
         self.hot()
         s = self.serve
         job_id = self.print_job(stage="needs-human", started_by="hand",
-                                options=[{"key": "a", "label": "Printer is on, print it", "command": f"resume {{id}}"}])
+                                options=[{"key": "a", "label": "Printer is on, print it", "command": "resume 0"}])
         self.edit_job(job_id, options=[{"key": "a", "label": "Printer is on, print it", "command": f"resume {job_id}"}])
         job = self.stage_of(job_id)
         self.assertIsNone(s.resume_refusal("repo", self.root, job, manual=True))
