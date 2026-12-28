@@ -19600,6 +19600,19 @@ class CloudTickSlowStepTest(unittest.TestCase):
         with self.subTest("a tick that returns before any timed call logs nothing"):
             self.assertEqual(self.tick(jobs, cooling=self.costs(40.0, True)), [])
 
+    def test_slow_shop_crawl_check_names_it(self):
+        """Job 3456: shop_crawl_check runs through timed(), so a slow one is the call the slow step line names."""
+        jobs = [{"id": "001-a", "stage": "cloud", "shop": "42"}]
+        slow = self.tick(jobs, ended=self.costs(0.1, None))
+        self.assertEqual(slow, [])
+        self.serve.CLOUD_LAST.clear()
+        self.serve.SHOP_PROBE_LAST.clear()
+        with mock.patch.object(self.serve, "shop_crawl_check", self.costs(40.0)) as crawl:
+            slow = self.tick(jobs, ended=self.costs(0.1, None))
+        crawl.assert_called_once()
+        self.assertEqual(slow, [mock.call("Watchdog", "slow step", step="cloud_tick", call="shop_crawl_check", project="p",
+                                          secs=40, n=1, total=40)])
+
     def test_raising_call_still_logs(self):
         slow = self.tick([{"id": "001-a", "stage": "cloud"}], sync=self.costs(45.0, error=RuntimeError("boom")))
         self.assertEqual(self.err, "cloud-sync: p: boom\n")
