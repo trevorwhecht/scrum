@@ -4064,6 +4064,24 @@ class BoardTest(unittest.TestCase):
                 self.assertEqual((job.get("stalled"), job.get("reason"), killed is not None),
                                  (True, board.STALL + why, True) if why else (None, None, False))
                 self.assertNotIn("cpu_ahead", job, "cpu_ahead leaves with stage spec")
+        self.heavy_cap_full(0)
+        with self.subTest("a cool-down park that began after the pre-lock read wins"):
+            job_id = self.spec_job("race", cpu_ahead=True)
+            with mock.patch.dict(os.environ, hot), mock.patch.object(board, "park_caller", return_value=True):
+                job, killed = self.park_set(job_id, ["stage=build", "reason="])
+            self.assertEqual(job.get("reason"), board.STALL + board.COOLDOWN_PARK)
+        with self.subTest("another session owns the job under the lock"):
+            job_id = self.spec_job("owner", cpu_ahead=True, pid=999)
+            with mock.patch.object(board, "cpu_park", return_value=True):
+                job, killed = self.park_set(job_id, ["stage=build", "reason="])
+            self.assertEqual((job.get("stalled"), killed), (None, None))
+        with self.subTest("cpu_park needs a move out of spec into a watched stage"):
+            job = {"id": "x", "stage": "spec", "lane": "standard", "cpu_ahead": True}
+            with mock.patch.dict(os.environ, hot):
+                self.assertIs(board.cpu_park(self.root, job, "build", 4242), True)
+                self.assertIs(board.cpu_park(self.root, job, "spec", 4242), False)
+                self.assertIs(board.cpu_park(self.root, job, "done", 4242), False)
+                self.assertIs(board.cpu_park(self.root, dict(job, stage="build"), "check", 4242), False)
         with self.subTest("a write that stays in spec keeps cpu_ahead"):
             job_id = self.spec_job("stays", cpu_ahead=True)
             with mock.patch.dict(os.environ, hot):
@@ -11104,10 +11122,12 @@ print("stub err", file=sys.stderr)
             ("disk", dict(hot, SCRUM_FREE_DISK_GB="6"), True, "standard", False, False),
             ("not behind pace", hot, False, "standard", False, False),
             ("fast lane", hot, True, "fast", False, False),
-            ("pace-light docs job", hot, True, "standard", True, False))
+            ("pace-light docs job", hot, True, "standard", True, False),
+            ("no-git project: not heavy", hot, True, "standard", False, False))
         for name, env, behind, lane, docs, launches in rows:
             with self.subTest(name):
                 self.out.unlink(missing_ok=True)
+                (self.root / "project.md").write_text("- Git: none\n" if name.startswith("no-git") else "")
                 job_id = self.hot_job("916-ahead", lane=lane)
                 (self.root / "jobs" / job_id / "spec.md").write_text(
                     "# x\n## Likely files\n- `" + ("docs/a.md" if docs else "src/a.py") + "`\n")
@@ -11122,6 +11142,25 @@ print("stub err", file=sys.stderr)
                 row = self.board_row(job_id)
                 self.assertEqual((row.get("cpu_ahead"), "queued_launch" in row), (True, False) if launches else (None, True))
                 self.assertEqual(len(self.records()) if launches else self.out.exists(), 1 if launches else False)
+        with self.subTest("a now task launches unmarked"):
+            self.out.unlink(missing_ok=True)
+            (self.root / "project.md").write_text("")
+            job_id = self.hot_job("918-now", lane="standard")
+            (self.root / "jobs" / job_id / "spec.md").write_text("# x\n## Likely files\n- `src/a.py`\n")
+            with mock.patch.dict(os.environ, hot), mock.patch.object(board, "pace_behind", return_value=True), \
+                    mock.patch.object(board, "live_sessions", return_value=0), mock.patch.object(board, "projects", return_value={}):
+                proc, _ = board.spawn(self.root, job_id, "start", "/p", model="sonnet", now_task=True)
+            proc.wait(timeout=self.WAIT_S)
+            self.assertNotIn("cpu_ahead", self.board_row(job_id))
+        with self.subTest("a hot rework never marks cpu_ahead"):
+            self.out.unlink(missing_ok=True)
+            job_id = self.hot_job("919-rework", lane="standard")
+            (self.root / "jobs" / job_id / "spec.md").write_text("# x\n## Likely files\n- `src/a.py`\n")
+            with mock.patch.dict(os.environ, hot), mock.patch.object(board, "pace_behind", return_value=True), \
+                    mock.patch.object(board, "live_sessions", return_value=0), mock.patch.object(board, "projects", return_value={}):
+                proc, _ = board.spawn(self.root, job_id, "rework", "/p", model="sonnet")
+            proc.wait(timeout=self.WAIT_S)
+            self.assertNotIn("cpu_ahead", self.board_row(job_id))
         for action in ("start", "rework"):
             with self.subTest(f"calm {action} drops cpu_ahead"):
                 self.out.unlink(missing_ok=True)
@@ -26286,7 +26325,11 @@ class LightOnlyReadyTest(unittest.TestCase):
         self.assertEqual((out["ready"], out["held"]), (["003-docs", "004-notes"], None))
         got = self.stages()
         self.assertEqual((got["002-code"][0], got["003-docs"][0], got["004-notes"][0]), ("waiting", "spec", "spec"))
+        board.cmd_ready(self.root, "001-par")  # the code child is still held: the parent waits on the CPU again
+        parked = self.stages()["001-par"]
+        self.assertEqual(parked[1], board.MACHINE_WAIT + plain["held"])
         again = board.cmd_ready(self.root, "001-par", pace_light=True, light_only=True)
         self.assertEqual(again["ready"], [])
+        self.assertEqual(self.stages()["001-par"], parked, "a light pass that claims nothing leaves the parent's reason")
         self.assertEqual(self.stages()["002-code"][0], "waiting")
         self.assertEqual(self.stages()["001-par"][0], "running", "a light pass that claims nothing leaves the parent running")

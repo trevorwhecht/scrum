@@ -11825,12 +11825,12 @@ class AutoResumeTest(unittest.TestCase):
         for name, env, cap, want, noted in rows:
             with self.subTest(name), mock.patch.dict(os.environ, env), \
                     mock.patch.object(b, "pace_behind", return_value=True), mock.patch.object(b, "pace_light", return_value=True), \
-                    mock.patch.object(s, "resume_refusal", return_value=None) as refusal:
+                    mock.patch.object(s, "take_room", wraps=s.take_room) as room:
                 s.AUTO_RESUME.clear()
                 stalls.unlink(missing_ok=True)
                 self.assertEqual(self.heavy_park_pass(job, cap), want)
                 self.assertEqual(stalls.read_text() if stalls.exists() else "", noted)
-                self.assertNotIn(True, [c.kwargs.get("pace_light") for c in refusal.call_args_list])
+                self.assertEqual([c.kwargs for c in room.call_args_list], [{}] * len(want[0]), "no pace-light bypass")
 
     def test_auto_resume_behind_pace_resumes_pace_light_past_cpu(self):
         """Job 3343: behind pace, a stalled pace-light job resumes (pace_light=True to resume_job) while only CPU load or
@@ -11889,6 +11889,23 @@ class AutoResumeTest(unittest.TestCase):
                     mock.patch.object(s, "running", return_value=False):
                 s.auto_resume("p", self.root, self.jobs)
             self.assertEqual([(c.args[2]["id"], c.kwargs.get("pace_light")) for c in resume.call_args_list], [("lh", True)])
+        guard = {"id": "ga", "stage": "needs-human", "reason": "Uncommitted change in /tmp/x", "updatedAt": "t1",
+                 "options": [{"key": "a", "label": "Try again", "command": "resume ga"}]}
+        for name, job in (("E2E queue wait", {"id": "qw", "stage": "check", "lane": "standard", "reason": b.E2E_QUEUE_WAIT + " since 1"}),
+                          ("needs-human guard ask", guard)):
+            with self.subTest(name):
+                s.AUTO_RESUME.clear(); s.GUARD_RETRIED.clear()
+                s.RESUME_ROOM = s.CPU_ROOM = None
+                self.jobs = [job]
+                with mock.patch.dict(os.environ, mac), mock.patch.object(b, "pace_behind", return_value=True), \
+                        mock.patch.object(b, "pace_light", return_value=True), mock.patch.object(b, "live_sessions", return_value=0), \
+                        mock.patch.object(b, "pick_account", return_value=("main", None)), \
+                        mock.patch.object(s, "queue_free", return_value=True), mock.patch.object(s, "main_guard_clear", return_value=True), \
+                        mock.patch.object(s, "answer_job") as answer, \
+                        mock.patch.object(s, "resume_job", return_value="runs/x.log") as resume, \
+                        mock.patch.object(s, "running", return_value=False):
+                    s.auto_resume("p", self.root, self.jobs)
+                self.assertEqual((resume.call_args_list, answer.call_args_list), ([], []), "CPU load still holds it")
 
     def test_heavy_park_hold_notes_one_gate(self):
         """Job 3172: the numbers of the cap text move between passes; stall-holds.txt keeps the one token `heavy_cap`."""
@@ -18244,11 +18261,14 @@ class IdleClaimTest(unittest.TestCase):
                         mock.patch.object(self.board, "shop_room", return_value=False), \
                         mock.patch.object(s, "note_held", side_effect=lambda root, reason, ids, text=None, timed=None:
                                           [self.board.note_queue_gate(root, i, reason, reason=text) for i in ids]), \
+                        mock.patch.object(self.board, "cmd_ready", wraps=self.board.cmd_ready) as ready, \
                         mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
                     s.start_ready("ic", self.root, "001-par")
                     s.start_ready("ic", self.root, "001-par")
                 self.assertEqual([(c.args[2], c.kwargs.get("pace_light")) for c in spawn.call_args_list],
                                  [(k, True) for k in want])
+                if name == "free RAM low":
+                    self.assertEqual(ready.call_count, 2, "a RAM hold is no CPU hold: one cmd_ready per call")
                 self.assertEqual((self.stage("002-code"), self.stage("003-docs")), ("waiting", "spec" if want else "waiting"))
                 if gate:
                     self.assertIn(gate, self.gates("002-code"))
@@ -18261,6 +18281,8 @@ class IdleClaimTest(unittest.TestCase):
         cpu = f"CPU load 400% of {os.cpu_count()} cores (> 300%)"
         rows = (("no stored wait", True, None, ["003-docs", "005-docs"]),
                 ("stored CPU wait", True, b.MACHINE_WAIT + cpu, ["003-docs", "005-docs"]),
+                ("stored CPU wait, session ceiling behind it", True, b.MACHINE_WAIT + cpu, []),
+                ("stored CPU wait, the light children already started", True, b.MACHINE_WAIT + cpu, []),
                 ("not behind pace", False, None, []))
         self.addCleanup(s.SWEEP_TURN.clear)
         for name, behind, reason, want in rows:
@@ -18269,7 +18291,8 @@ class IdleClaimTest(unittest.TestCase):
                 kids = {"002-code": ["c.py"], "003-docs": ["a.md"], "005-docs": ["b.md"]}
                 jobs = [{"id": "001-par", "stage": "running", "lane": "runall", "children": ["002-code", "003-docs"]},
                         {"id": "004-par", "stage": "running", "lane": "runall", "children": ["005-docs"]}]
-                jobs += [{"id": k, "stage": "waiting", "parent": "004-par" if k == "005-docs" else "001-par"} for k in kids]
+                jobs += [{"id": k, "stage": "spec" if "already" in name and k != "002-code" else "waiting",
+                          "parent": "004-par" if k == "005-docs" else "001-par"} for k in kids]
                 for j in jobs:
                     j.update(updatedAt=b.now(), reason=reason if j.get("children") else None)
                 for k, paths in kids.items():
@@ -18279,9 +18302,15 @@ class IdleClaimTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0", "SCRUM_VM_PRESSURE": "1",
                                                   "SCRUM_FREE_DISK_GB": "500", "SCRUM_CPU_BUSY_PCT": "10",
                                                   "SCRUM_COOLDOWN": str(self.repo / "no-cooldown")}), \
-                        mock.patch.object(b, "live_sessions", return_value=0), mock.patch.object(b, "shop_room", return_value=False), \
-                        mock.patch.object(s, "note_held"), mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+                        mock.patch.object(b, "live_sessions", return_value=b.MAX_SESSIONS if "ceiling" in name else 0), \
+                        mock.patch.object(b, "shop_room", return_value=False), mock.patch.object(s, "note_held"), \
+                        mock.patch.object(s, "start_ready", wraps=s.start_ready) as start, \
+                        mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
                     s.sweep_parents("ic", self.root, self.jobs())
+                if "ceiling" in name or "already" in name:
+                    self.assertEqual(start.call_count, 0, "only the CPU, and only for a waiting pace-light child")
+                if not behind:
+                    self.assertEqual(start.call_count, 1, "the second parent notes the first one's CPU hold")
                 self.assertEqual([(c.args[2], c.kwargs.get("pace_light")) for c in spawn.call_args_list],
                                  [(k, True) for k in want])
                 self.assertEqual(self.stage("002-code"), "waiting")
@@ -18294,8 +18323,9 @@ class IdleClaimTest(unittest.TestCase):
         launch = {"action": "start", "prompt": "/trevskills-scrum start 005-heavy", "stage": "spec"}
         self.addCleanup(setattr, s, "MACHINE_WHY", None)
         rows = (("control", True, cpu, ["started", "stop"], 0), ("RAM zeroed the budget", True, ram, ["stop"], 0),
-                ("not behind pace", False, cpu, ["stop"], 1))
+                ("not behind pace", False, cpu, ["stop"], 1), ("a queued resume", True, cpu, ["stop"], 1))
         for name, behind, why, want, left in rows:
+            launch = dict(launch, action="resume" if name == "a queued resume" else "start")
             with self.subTest(name):
                 job = {"id": "005-heavy", "stage": "spec", "lane": "standard", "updatedAt": self.board.now(),
                        "play_queued": self.board.now(), "queued_launch": launch}
@@ -18312,6 +18342,13 @@ class IdleClaimTest(unittest.TestCase):
                 self.assertEqual(got, want)
                 self.assertEqual(spawn.call_count, want.count("started"))
                 self.assertEqual(s.CPU_ROOM, left)
+        with self.subTest("a budget with room never reads cpu_ahead"):
+            s.RESUME_ROOM, s.CPU_ROOM = 1, None
+            launch = dict(launch, action="start")
+            job = {"id": "005-heavy", "stage": "spec", "lane": "standard", "queued_launch": launch}
+            with mock.patch.object(self.board, "cpu_ahead", side_effect=AssertionError("read with room left")), \
+                    mock.patch.object(s, "spawn", return_value="runs/x.log"):
+                self.assertEqual(s.launch_reserved("ic", self.root, job, [job], launch, False), "started")
 
     def test_idle_claim_holds_at_hot_load(self):
         """Job 899: idle_claim re-reads CPU load right before claiming; over MAX_LAUNCH_CPU_LOAD_PCT the held job stays

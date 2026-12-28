@@ -12767,7 +12767,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             pairs = ["lane=fast" if p == "lane=standard" else p for p in pairs]
         parks = park_caller(job, given["stage"], park_pid, feature_at) if park_pid is not None and not heavy_why else False
         heavy_parks = bool(heavy_why) and was == "spec" and job.get("pid") in (None, park_pid)
-        cpu_parks = bool(cpu_why) and not parks and not heavy_parks and was == "spec" and job.get("pid") in (None, park_pid)
+        cpu_parks = bool(cpu_why) and not parks and job.get("pid") in (None, park_pid)  # a cool-down park that began meanwhile wins
         for pair in pairs:
             key, sep, value = pair.partition("=")
             if not sep or key not in FIELDS:
@@ -18128,7 +18128,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         note_queue_gate(root, job_id, "disk", reason=why)
         raise HeldStart(why)
     # job 3343: behind pace a heavy, not pace-light spec start skips CPU load as a now task does (cpu_ahead)
-    ahead = bool(job) and action == "start" and not printing and not now_task and not pace_light and cpu_ahead(root, job)
+    ahead = action == "start" and not now_task and cpu_ahead(root, job)  # never a now task: it would park after its spec
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") and not printing \
             and (why := hand_hold(root, now_task=now_task or pace_light or ahead, ceiling=not job.get("customer_waiting"))) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take

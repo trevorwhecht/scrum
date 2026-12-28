@@ -938,10 +938,9 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             young = ram_head == "start_gap"  # the young-session limit is part of the gap: any other hold is named first
             ram_short = ram_short and not young
             # job 3343: behind pace a heavy, not pace-light spec start over the launch limit writes its spec anyway
-            ahead = (action == "start" and not manual and not now and not prints and not pace_light and cpu is not None
-                     and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and timed("launch_queued.spawn.cpu_ahead", board.cpu_ahead, root, job))
             # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
-            exempt = pace_light or ahead or (not manual and not now and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
+            exempt = pace_light or (action == "start" and cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
+                                    and timed("launch_queued.spawn.cpu_ahead", board.cpu_ahead, root, job)) or (not manual and not now and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
                                                                  or action == "start")
                                     and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
             cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt and not now
@@ -1276,13 +1275,13 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     runs light_ready instead: the pace-light waiting children still claim and start, past the CPU gates only."""
     timed = timed or board.untimed
     if timed("start_ready.cpu_hot", cpu_hot, manual):
-        if not manual and timed("start_ready.pace_behind", board.pace_behind, time.time()):
+        if timed("start_ready.pace_behind", board.pace_behind, time.time()):  # cpu_hot is never True for a manual call
             return light_ready(project, root, parent_id, cpu_token(), cpu_text(), timed)
         timed("start_ready.note_held", note_held, root, cpu_token(), ready_waiting(root, parent_id), cpu_text(), timed=timed)
         return {"ready": []}
     out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), manual=manual, timed=timed)
-    if not manual and (held := out.get("held")) and held_gate(held) in CPU_GATES and not out["ready"] \
-            and timed("start_ready.pace_behind", board.pace_behind, time.time()):
+    if (held := out.get("held")) and held_gate(held) in CPU_GATES \
+            and timed("start_ready.pace_behind", board.pace_behind, time.time()):  # a manual call skips the CPU checks
         return light_ready(project, root, parent_id, held_token(held), held, timed)
     if held := out.get("held"):
         timed("start_ready.note_held", note_held, root, held_token(held), ready_waiting(root, parent_id), held, timed=timed)
@@ -1700,13 +1699,12 @@ def queued_now(root, job) -> bool:
 
 def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str:
     """launch_queued's gates and spawn once reserve_launch holds the job (job 1932); same return values. timed as launch_queued's.
-    A non-manual `start` board.cpu_ahead allows (behind pace, a heavy spec start, job 3343) may spend the budget a CPU
+    A `start` board.cpu_ahead allows (behind pace, a heavy spec start, job 3343) may spend the budget a CPU
     refusal saved (take_room(pace_light=True), read only while CPU_ROOM has some)."""
     timed = timed or board.untimed
     now = launch["action"] == "start" and board.now_task(root, job, manual)
     prints = print_launch(root, job, launch["action"], manual)  # job 3247: waits behind no budget, solo run or machine refusal
-    ahead = launch["action"] == "start" and not manual and not prints and bool(CPU_ROOM) \
-        and timed("launch_queued.cpu_ahead", board.cpu_ahead, root, job)
+    ahead = launch["action"] == "start" and bool(CPU_ROOM) and timed("launch_queued.cpu_ahead", board.cpu_ahead, root, job)
     took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"], **({"pace_light": True} if ahead else {}))
     machine = now_machine_hold(root) if now and not took else MACHINE_WHY
     past = not took and not prints and past_ceiling(root, job, manual)  # job 3398: customer work, held by the session ceiling alone
@@ -7183,9 +7181,9 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     past_cpu = once(lambda: not timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True))
 
     def cpu_light(p, held):  # job 3343: only the CPU holds, behind pace, and p has a pace-light waiting child
-        return bool(held) and held_gate(held) in CPU_GATES and behind() and past_cpu() and any(
-            by_id[k].get("stage") == "waiting" and all(by_id.get(d, {}).get("stage") == "done" for d in by_id[k].get("depends_on") or [])
-            and timed("pace_light", board.pace_light, root, by_id[k]) for k in p["children"] if k in by_id)
+        return held_gate(held) in CPU_GATES and behind() and past_cpu() and any(
+            by_id[k].get("stage") == "waiting" and timed("pace_light", board.pace_light, root, by_id[k])
+            for k in p["children"] if k in by_id)
 
     def light_waiting(p):  # job 3171: a waiting child a finish_first hold on heavy work may still let through
         return any(by_id[k].get("stage") == "waiting" and timed("light_job", board.light_job, root, by_id[k])
