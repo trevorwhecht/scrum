@@ -32136,6 +32136,14 @@ class MachineAddTest(_OwnServer, unittest.TestCase):
                 self.assertNotIn("Runs on: main", self.feature(out["id"]))
                 self.assertEqual(self.spawn.call_count, had + 1)
 
+    def test_add_now_machine_task_logs_ask(self):
+        """Jobs 3239 and 3235: a task sent to the main Mac keeps its tag and gets its ASK line."""
+        with mock.patch.object(self.serve, "now_size", return_value=("quick", None, None)):
+            code, out = self.add("check the printer queue", machine="main")
+        self.assertEqual((code, self.jobs()[out["id"]]["runs_on"]), (202, "main"), out)
+        self.assertEqual((self.root / "little-guy.log").read_text().splitlines()[0].split(" ", 1)[1],
+                         f"ASK {out['id']} check the printer queue")
+
     def test_add_now_machine_guards(self):
         with self.subTest("a quick size under a lane header goes to the worker, sized once"), \
                 mock.patch.object(self.serve, "now_size", return_value=("quick", None, None)) as sized:

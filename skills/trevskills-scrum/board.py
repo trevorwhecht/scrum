@@ -505,6 +505,66 @@ def read_board(root):
     return board
 
 
+TASK_LOG = "little-guy.log"  # job 3239: <scrum>/little-guy.log, one ASK and each RESULT per Lilguy lane ask
+TASK_LOG_MAX = 2000
+TASK_STOP_STAGES = ("done", "needs-human", "aborted")
+
+
+def _ask_text(text) -> str:
+    """text without the phone tag."""
+    return PHONE_MARK_RE.sub("", text).strip().removesuffix(PHONE_TAG_END).strip()
+
+
+def _append_task_log(root, rows) -> None:
+    """Append one `<ISO time> <kind> <who> <text>` line per (kind, who, text) row, the text on one line and cut to
+    TASK_LOG_MAX. Caller holds the board lock."""
+    with open(Path(root) / TASK_LOG, "a", encoding="utf-8", errors="replace") as f:
+        f.write("".join(f"{now()} {kind} {who} {' '.join(str(text or '').split())[:TASK_LOG_MAX]}\n"
+                        for kind, who, text in rows))
+
+
+def log_task(root, job: dict, was: str | None) -> None:
+    """For a Lilguy lane job (job_lane task): append its ASK line if the log has none, and a RESULT line when its stage
+    is a stop stage other than `was`. Caller holds the board lock. Never raises."""
+    try:
+        if job_lane(root, job) != "task":
+            return
+        job_id, stage = job["id"], job.get("stage")
+        try:
+            logged = (Path(root) / TASK_LOG).read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            logged = ""
+        rows = []
+        if not any(line.split(" ", 3)[1:3] == ["ASK", job_id] for line in logged.split("\n")):
+            rows.append(("ASK", job_id, _ask_text(_size_ask(Path(root), job_id)) or job.get("title")))
+        if stage != was and stage in TASK_STOP_STAGES:
+            if stage == "done":
+                try:
+                    report = (Path(root) / "jobs" / job_id / "report.md").read_text(encoding="utf-8", errors="replace")
+                except FileNotFoundError:
+                    report = ""
+                text = next((ln.strip() for ln in reversed(report.split("\n")) if ln.strip().startswith("Done:")), "")
+            else:
+                text = job.get("question") if stage == "needs-human" else None
+                text = text or job.get("reason")
+            rows.append(("RESULT", f"{job_id} {stage}:", text))
+        if rows:
+            _append_task_log(root, rows)
+    except (Exception, SystemExit) as e:
+        print(f"{TASK_LOG}: {job.get('id')}: {' '.join(str(e).split())}", file=sys.stderr)
+
+
+def log_direct(root, ask: str, ok: bool, output: str) -> None:
+    """The ASK and RESULT lines of a direct run (job 3168: no job), under the board lock. Never raises."""
+    try:
+        with open(Path(root) / ".board.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _append_task_log(root, [("ASK", "direct", _ask_text(ask)),
+                                    ("RESULT", f"direct {'done' if ok else 'failed'}:", output)])
+    except (Exception, SystemExit) as e:
+        print(f"{TASK_LOG}: direct: {' '.join(str(e).split())}", file=sys.stderr)
+
+
 @contextmanager
 def locked_board(root):
     """Exclusive lock across processes; writes only if the body didn't raise; atomic replace."""
@@ -516,6 +576,7 @@ def locked_board(root):
         board = read_board(root)
         migrate_paused(board)
         clear_heavy_wait(board)
+        before = {j.get("id"): (j.get("stage"), j.get("lane")) for j in board["jobs"]}
         yield board
         for job in board["jobs"]:  # a question lives only while its job waits on Trevor, whoever moved it on
             if job.get("stage") != "needs-human":
@@ -528,6 +589,10 @@ def locked_board(root):
         tmp = path.with_name("board.json.tmp")
         tmp.write_text(json.dumps(board, indent=2) + "\n")
         os.replace(tmp, path)
+        for job in board["jobs"]:  # job 3239: every board writer's Lilguy lane move is logged
+            was = before.get(job.get("id"))
+            if was and was != (job.get("stage"), job.get("lane")):
+                log_task(root, job, was[0])
 
 
 def check_id(job_id):
@@ -18378,7 +18443,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     the UI sweep passes 19). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
     whose job_lane is not simple or task, and every message job (message_job), runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1
     and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS (a message job also
-    MESSAGE_UNUSED_TOOLS). A message job runs on message_account's account whatever `account` says, past every reserve
+    MESSAGE_UNUSED_TOOLS, any other task-lane job also Agent). A message job runs on message_account's account whatever `account` says, past every reserve
     and hard_stop; HardStop only when every account is used up. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
     reason (with `now_task`, serve.spawn's now task, no CPU load reason; for a customer_waiting job no session ceiling, job
@@ -18470,7 +18535,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
             *(("--mcp-config", str(mcp)) if mcp else ()),
             *(() if "--settings" in flags else ("--settings", spawn_settings(acc.dir, root.parent, "medium" if band else None))),
             *(() if {"--disallowedTools", "--disallowed-tools"} & set(flags)
-              else ("--disallowedTools", *UNUSED_TOOLS, *(MESSAGE_UNUSED_TOOLS if messages else ())))]  # job 1469
+              else ("--disallowedTools", *UNUSED_TOOLS, *(  # job 1469
+                  MESSAGE_UNUSED_TOOLS if messages else ("Agent",) if job_lane(root, job) == "task" else ())))]  # job 3239
     try:
         with open(log, "w") as fh:
             proc = subprocess.Popen(argv, cwd=root.parent,
