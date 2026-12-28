@@ -15038,6 +15038,94 @@ class GuardMutantsTest(unittest.TestCase):
         self.assertIn("board.py guard-mutants <id>", board.__doc__)
 
 
+class GuardMutantsTsTest(unittest.TestCase):
+    """board.py guard-mutants for .ts/.tsx: an added `&&`/`||` operand, `.filter(...)` or `if (...) return` no related
+    jest test fails without (job 3396; onewitharts jobs 3549 and 3566)."""
+    TYPESCRIPT = Path("/Users/onewithartsonewitharts/scrum-work/onewitharts/node_modules/typescript")
+    # a stand-in for jest: --listTests prints every *.test.ts under cwd, --runTestsByPath runs each file with node
+    FAKE_JEST = ("#!/usr/bin/env node\nconst fs = require('fs'), path = require('path'), cp = require('child_process');\n"
+                 "const a = process.argv.slice(2);\n"
+                 "if (a.includes('--listTests')) { for (const f of fs.readdirSync('.')) if (f.endsWith('.test.ts')) "
+                 "console.log(path.resolve(f)); process.exit(0); }\n"
+                 "const files = a.slice(a.indexOf('--runTestsByPath') + 1);\n"
+                 "for (const f of files) { const r = cp.spawnSync('node', [f], {stdio: 'inherit'}); "
+                 "if (r.status) process.exit(1); }\n")
+    BASE = "export const isObj = (x: unknown) => typeof x === 'object' && x !== null;\n"
+    HEAD = "import assert from 'node:assert';\nimport { %s } from './mod.ts';\n"
+
+    def setUp(self):
+        if not (self.TYPESCRIPT / "lib" / "typescript.js").exists():
+            self.skipTest("no typescript package on this machine")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        (self.repo / "node_modules" / ".bin").mkdir(parents=True)
+        (self.repo / "node_modules" / "typescript").symlink_to(self.TYPESCRIPT)
+        jest = self.repo / "node_modules" / ".bin" / "jest"
+        jest.write_text(self.FAKE_JEST)
+        jest.chmod(0o755)
+        (self.repo / "mod.ts").write_text(self.BASE)
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A", "-f")
+        self.git("commit", "-q", "-m", "base")
+        self.git("checkout", "-q", "-b", "work")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def change(self, mod, test):
+        (self.repo / "mod.ts").write_text(self.BASE + mod)
+        (self.repo / "mod.test.ts").write_text(test)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+
+    FILTER = "export function hasObj(xs: unknown[]): boolean {\n  return xs\n    .filter(isObj).length > 0;\n}\n"
+    CLOSEST = "export function run(t: { closest(s: string): boolean }, log: number[]) {\n" \
+              "  if (t.closest('a')) return;\n  log.push(1);\n}\n"
+
+    def test_lists_a_filter_whose_only_case_is_not_null(self):
+        self.change(self.FILTER, self.HEAD % "hasObj" + "assert.equal(hasObj([{}]), true);\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.ts:4 dropped `.filter(...)`"])
+
+    def test_a_filter_with_a_null_case_is_not_listed(self):
+        self.change(self.FILTER, self.HEAD % "hasObj" + "assert.equal(hasObj([{}]), true);\n"
+                    "assert.equal(hasObj([null]), false);\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+
+    def test_lists_an_early_return_no_test_needs_and_not_a_tested_one(self):
+        self.change(self.CLOSEST, self.HEAD % "run" + "const log: number[] = [];\n"
+                    "run({ closest: () => false }, log);\nassert.deepEqual(log, [1]);\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.ts:3 dropped `if (...) return`"])
+        (self.repo / "mod.test.ts").write_text((self.repo / "mod.test.ts").read_text() +
+                                               "const l2: number[] = [];\nrun({ closest: () => true }, l2);\n"
+                                               "assert.deepEqual(l2, []);\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "test the return")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+
+    def test_lists_an_untested_and_operand(self):
+        mod = "export const both = (a: number, b: number) => a > 0 &&\n  b > 0;\n"
+        self.change(mod, self.HEAD % "both" + "assert.equal(both(1, 1), true);\nassert.equal(both(0, 1), false);\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.ts:3 dropped operand of `&&`"])
+
+    def test_stops_after_20_changes_and_counts_the_rest(self):
+        mod = "".join(f"export const f{i} = (xs: number[]) => xs\n  .filter((x) => x > 0);\n" for i in range(22))
+        self.change(mod, "")
+        missed, left_out = board.guard_mutants_report(self.repo, "main")
+        self.assertEqual((len(missed), left_out), (20, 2))
+
+    def test_the_cli_prints_the_left_out_count(self):
+        with mock.patch.object(board, "cmd_guard_mutants", return_value=(["mod.ts:3 dropped `.filter(...)`"], 1)):
+            with redirect_stdout(io.StringIO()) as out:
+                board.main(["--dir", self.tmp.name, "guard-mutants", "1"])
+        self.assertEqual(out.getvalue().splitlines(), ["mod.ts:3 dropped `.filter(...)`",
+                                                       "guard-mutants: 1 changes left out"])
+
+    def test_usage_names_the_ts_changes(self):
+        self.assertIn("`.filter(...)` call or `if (...) return`", board.__doc__)
+
+
 class SimpleTestsTest(unittest.TestCase):
     """board.py simple-tests: the test files a simple Check runs, mechanically (job 2073)."""
 

@@ -13090,6 +13090,25 @@ def drop_closed_chat(row, reason, project=None, item=None) -> bool:
         return _drop_locked(row, reason, project, item)
 
 
+def notes_log() -> tuple[int, dict]:
+    """GET /api/notes (job 3311): the note log's newest 100 changes with their state, from note_filing.changes."""
+    import note_filing  # here, not at the top: it imports mcp_bridge
+    try:
+        return 200, note_filing.changes()
+    except (ValueError, OSError) as e:
+        return 503, {"error": f"Couldn't read the note log: {' '.join(str(e).split())}"}
+
+
+def notes_undo(change_id) -> tuple[int, dict]:
+    """POST /api/notes/undo (job 3311): note_filing.undo_change. Its refusals are 409 with the one-line reason; do_POST
+    would read a ValueError as a bad body."""
+    import note_filing
+    try:
+        return 200, note_filing.undo_change(change_id)
+    except (ValueError, OSError) as e:
+        return 409, {"error": " ".join(str(e).split()) or "couldn't undo that change"}
+
+
 def dismiss_closed_chat(session) -> tuple[int, dict]:
     """POST /api/closed-chats/dismiss: drop the entry (logged as `Dismissed by request`) and list the session in continue-done.txt."""
     with CLOSED_CHATS_LOCK:
@@ -18344,6 +18363,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "claude": claude_usage(t), "jev": jev_usage(board.projects().values(), t)})
         if path == "/api/closed-chats":
             return self.send_json(200, read_closed_chats())
+        if path == "/api/notes":
+            return self.send_json(*notes_log())
         if path == "/api/machine":
             stamp = dashboard_stamp()
             note_stale_tab(stamp, (parse_qs(urlparse(self.path).query).get("stamp") or [""])[0])
@@ -18607,6 +18628,8 @@ class Handler(BaseHTTPRequestHandler):
                 code, obj = dismiss_closed_chat(body.get("session"))
             elif path == "/api/closed-chats/restore":
                 code, obj = restore_closed_chat(body.get("session"))
+            elif path == "/api/notes/undo":
+                code, obj = notes_undo(body.get("id"))
             elif path == "/api/volume":
                 code, obj = set_volume(body.get("level"), body.get("muted"))
             elif path == "/api/projects/rank":

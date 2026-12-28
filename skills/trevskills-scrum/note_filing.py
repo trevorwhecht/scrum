@@ -319,6 +319,102 @@ def apply(plan: dict, today: str | None = None) -> list[str]:
         return finish(batch["id"])
 
 
+CHANGES_MAX = 100  # changes the dashboard's Notes dialog lists
+
+
+def _job_stage(project: str, job: str, boards: dict) -> str | None:
+    """The stage of a job on a project's board; None when the job or the project is gone, "?" when the board is unreadable."""
+    if project not in boards:
+        try:
+            boards[project] = {j["id"]: j for j in board.read_board(board.projects()[project] / "scrum")["jobs"]}
+        except KeyError:
+            boards[project] = {}
+        except (OSError, SystemExit, TypeError):
+            boards[project] = None
+    jobs = boards[project]
+    return "?" if jobs is None else (jobs.get(job) or {}).get("stage")
+
+
+def _judge(row: dict, rows: list[dict], boards: dict) -> tuple[str, str | None, str]:
+    """(state, undo job, why it can't be undone) of one logged change; state is none, undone, sent, can_undo or gone."""
+    if row.get("action") == "already had it" or not row.get("after"):
+        return "none", None, "that note changed nothing, so there is nothing to undo"
+    if undo := next((u for u in reversed(rows) if u.get("undo") == row["id"]), None):
+        job = undo.get("job")
+        stage = _job_stage(str(undo.get("project")), job, boards) if job else None
+        if stage != "aborted":  # an aborted undo job is judged again like no undo
+            if stage in (None, "done"):
+                return "undone", job, "that change was already undone"
+            return "sent", job, f"an undo job ({job}) is already on its way"
+    try:
+        path, _ = home_of(str(row.get("file")))
+        n = sum(x.rstrip() == row["after"].rstrip() for x in path.read_text(encoding="utf-8").split("\n"))
+    except (ValueError, OSError) as e:
+        return "gone", None, str(e) if isinstance(e, ValueError) else "the file can't be read; nothing was changed"
+    if n == 1:
+        return "can_undo", None, ""
+    return "gone", None, ("the file no longer holds that line" if not n else f"the file holds that line {n} times") + "; nothing was changed"
+
+
+def _log_rows() -> list[dict]:
+    rows = note_queue.read_lines(note_queue.notes_dir() / "log.jsonl")
+    if not all(isinstance(r, dict) for r in rows):
+        raise ValueError("the note log has a line that is not a change")
+    return rows
+
+
+def changes(limit: int = CHANGES_MAX) -> dict:
+    """{"changes": the newest `limit` logged changes, newest first, each with its state, "total": all of them}. Undo lines
+    are not changes. ValueError when a log line is unreadable."""
+    rows = _log_rows()
+    every = [r for r in rows if "id" in r and "undo" not in r]
+    boards: dict = {}
+    out = []
+    for r in reversed(every[-limit:]):
+        state, job, _ = _judge(r, rows, boards)
+        out.append({**{k: r.get(k) for k in ("id", "at", "text", "file", "before", "after", "action")}, "state": state, "job": job})
+    return {"changes": out, "total": len(every)}
+
+
+def undo_change(change_id: str) -> dict:
+    """Take one logged change back and return {"job": the job id, or None}. A home memory note is put back at once; a
+    line in a registered project is changed by a knowledge save job, never in place. ValueError with a one-line reason,
+    and nothing changed, when the change can't be undone."""
+    row = next((r for r in _log_rows() if r.get("id") == change_id and "undo" not in r), None) if isinstance(change_id, str) else None
+    if row is None:
+        raise ValueError(f"no change {change_id!r} in the log")
+    path, project = home_of(str(row.get("file")))
+    if project is None:
+        if not path.is_file():
+            raise ValueError(f"no such file: {path}; nothing was changed")
+        with notes.locked(path.parent):  # the lock save_memory holds
+            note_queue.undo(change_id)
+        return {"job": None}
+    with note_queue.locked():  # the check, the job and the log line are one step
+        rows = _log_rows()
+        row = next(r for r in rows if r.get("id") == change_id and "undo" not in r)
+        state, _, why = _judge(row, rows, {})
+        if state != "can_undo":
+            raise ValueError(why)
+        repo = board.projects()[project]
+        root = repo / "scrum"
+        title = f"Undo taught fact ({change_id})"
+        job = next((j["id"] for j in board.read_board(root)["jobs"] if j.get("title") == title and j.get("stage") != "aborted"), None) \
+            or board.cmd_new(root, title, started_by="serve")
+        feature = root / "jobs" / job / "feature.md"
+        if not feature.exists():
+            rel = path.relative_to(repo.resolve())
+            do = (f"replace this line:\n\n    {row['after']}\n\nwith\n\n    {row['before']}" if row["before"]
+                  else f"remove this line:\n\n    {row['after']}")
+            note_queue.write(feature, f"Undo one fact Trevor taught by phone.\n\nLane: simple — knowledge save\n\nFiled by serve.py, change "
+                             f"{change_id}. Make exactly this edit and no other: in `{rel}`, {do}\n")
+        board.pin_main_only(root, job)
+        board.queue_start(root, job)
+        note_queue.write_lines(note_queue.notes_dir() / "log.jsonl",
+                               [*rows, {"undo": change_id, "job": job, "project": project, "at": time.time()}])
+    return {"job": job}
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_subparsers(dest="cmd", required=True).add_parser("apply").add_argument("plan")

@@ -802,5 +802,195 @@ class CutShortTest(FilingCase):
         self.assertEqual(self.jobs(), [])
 
 
+class ChangeLogTest(FilingCase):
+    """note_filing.changes and undo_change (job 3311): the dashboard's view of the log and its undo."""
+
+    def setUp(self):
+        super().setUp()
+        self.batch("red ink flashes 40 s")
+        self.after = "- Red ink: 2 passes, 40 s flash"
+
+    def change(self, file=None, before="- Red ink: 2 passes", after=None, action="updated"):
+        return note_queue.log_change(self.b["id"], str(file or self.doc), before, self.after if after is None else after, action)
+
+    def put(self, text):
+        self.doc.write_text(text)
+
+    def stage(self, job, stage):
+        with board.locked_board(self.repo / "scrum") as b:
+            next(j for j in b["jobs"] if j["id"] == job)["stage"] = stage
+
+    def state(self, change):
+        return next(c for c in note_filing.changes()["changes"] if c["id"] == change)["state"]
+
+    def test_changes_newest_first_with_state(self):
+        self.put("# Press\n- Red ink: 2 passes, 40 s flash\n- Blue ink: 1 pass\n")
+        can = self.change()
+        had = self.change(before="- Blue ink: 1 pass", after="- Blue ink: 1 pass", action="already had it")
+        gone = self.change(after="- Green ink: 9 passes")
+        empty = self.change(before="- Blue ink: 1 pass", after="", action="needs question")
+        self.fact_file.write_text("- Hats go out Friday by noon\n")
+        home = self.change(self.fact_file, "- Hats go out Friday", "- Hats go out Friday by noon")
+        other = self.tmp / "other.md"
+        other.write_text(self.after + "\n")
+        outside = self.change(other)
+        self.put("# Press\n- Red ink: 2 passes, 40 s flash\n- Blue ink: 1 pass\n- Mesh 230\n")
+        done = self.change(before="", after="- Mesh 230")
+        note_queue.undo(done)
+        got = note_filing.changes()
+        self.assertEqual([c["id"] for c in got["changes"]], [done, outside, home, empty, gone, had, can])
+        self.assertEqual([c["state"] for c in got["changes"]], ["undone", "gone", "can_undo", "none", "gone", "none", "can_undo"])
+        self.assertEqual(got["total"], 7)
+        first = got["changes"][-1]
+        self.assertEqual({k: first[k] for k in ("text", "file", "before", "after", "action", "job")},
+                         {"text": "red ink flashes 40 s", "file": str(self.doc), "before": "- Red ink: 2 passes",
+                          "after": self.after, "action": "updated", "job": None})
+        self.assertIsInstance(first["at"], float)
+        self.put("# Press\n" + self.after + "\n" + self.after + "\n")
+        self.assertEqual(self.state(can), "gone")  # a line that is there twice
+        many = [self.change(after=f"- Line {i}") for i in range(103)]
+        capped = note_filing.changes()
+        self.assertEqual((len(capped["changes"]), capped["total"], capped["changes"][0]["id"]), (100, 110, many[-1]))
+
+    def test_changes_missing_and_unreadable_log(self):
+        self.assertEqual(note_filing.changes(), {"changes": [], "total": 0})
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "log.jsonl").write_text('{"id": "a"}\n{oops\n')
+        with self.assertRaises(ValueError):
+            note_filing.changes()
+        self.assertEqual(serve.notes_log()[0], 503)
+        self.assertIn("error", serve.notes_log()[1])
+
+    def test_undo_change_memory_note(self):
+        self.fact_file.write_text("- Hats go out Friday by noon\n")
+        c = self.change(self.fact_file, "- Hats go out Friday", "- Hats go out Friday by noon")
+        added = self.change(self.fact_file, "", "- Hats go out Friday by noon")
+        held = []
+        real = note_queue.undo
+
+        def undo(*a, **k):
+            fd = os.open(self.memory, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append("free")
+            except BlockingIOError:
+                held.append("held")
+            finally:
+                os.close(fd)
+            return real(*a, **k)
+        with mock.patch.object(note_queue, "undo", undo):
+            self.assertEqual(note_filing.undo_change(c), {"job": None})
+        self.assertEqual(held, ["held"])
+        self.assertEqual(self.fact_file.read_text(), "- Hats go out Friday\n")
+        self.assertEqual((self.state(c), self.jobs()), ("undone", []))
+        self.fact_file.write_text("- Hats go out Friday by noon\n")
+        note_filing.undo_change(added)  # no before: the line is removed
+        self.assertEqual(self.fact_file.read_text(), "")
+        self.assertEqual(serve.notes_undo(added)[0], 409)
+
+    def test_undo_change_project_file_raises_one_job(self):
+        self.put("# Press\n- Red ink: 2 passes, 40 s flash\n")
+        c = self.change()
+        with mock.patch.object(board, "pin_main_only", wraps=board.pin_main_only) as pin:
+            out = note_filing.undo_change(c)
+        (job,) = self.jobs()
+        pin.assert_called_once_with(self.repo / "scrum", job["id"])
+        self.assertEqual(out, {"job": job["id"]})
+        self.assertEqual(job["title"], f"Undo taught fact ({c})")
+        self.assertEqual(self.doc.read_text(), "# Press\n- Red ink: 2 passes, 40 s flash\n")
+        text = self.feature(job)
+        top, blank, lane = text.split("\n")[:3]
+        self.assertTrue(top and not blank and lane == "Lane: simple — knowledge save", text)
+        self.assertIn("in `press.md`, replace this line:\n\n    - Red ink: 2 passes, 40 s flash\n\nwith\n\n    - Red ink: 2 passes", text)
+        self.assertEqual(job["queued_launch"]["action"], "start")
+        self.assertEqual(self.log()[-1]["undo"], c)
+        self.assertEqual((self.log()[-1]["job"], self.log()[-1]["project"]), (job["id"], "shop"))
+
+    def test_undo_change_removes_added_line_job(self):
+        self.put("# Press\n- Blue ink: 1 pass\n- Mesh 230\n")
+        c = self.change(before="", after="- Mesh 230")
+        note_filing.undo_change(c)
+        text = self.feature(self.jobs()[0])
+        self.assertIn("in `press.md`, remove this line:\n\n    - Mesh 230\n", text)
+        self.assertNotIn("with", text.split("remove this line")[1])
+
+    def test_undo_change_job_states(self):
+        self.put("# Press\n" + self.after + "\n")
+        c = self.change()
+        self.assertEqual(self.state(c), "can_undo")
+        job = note_filing.undo_change(c)["job"]
+        got = next(x for x in note_filing.changes()["changes"] if x["id"] == c)
+        self.assertEqual((got["state"], got["job"]), ("sent", job))
+        self.stage(job, "needs-human")
+        self.assertEqual(self.state(c), "sent")
+        self.stage(job, "done")
+        got = next(x for x in note_filing.changes()["changes"] if x["id"] == c)
+        self.assertEqual((got["state"], got["job"]), ("undone", job))
+        self.stage(job, "aborted")
+        self.assertEqual(self.state(c), "can_undo")
+        second = note_filing.undo_change(c)["job"]
+        self.assertNotEqual(second, job)
+        self.assertEqual(len(self.jobs()), 2)
+        with board.locked_board(self.repo / "scrum") as b:
+            b["jobs"] = [j for j in b["jobs"] if j["id"] != second]
+        self.assertEqual(self.state(c), "undone")  # gone from the board
+
+    def test_undo_change_refusals(self):
+        self.put("# Press\n" + self.after + "\n")
+        had = self.change(after=self.after, action="already had it")
+        sent = self.change()
+        note_filing.undo_change(sent)
+        self.put("# Press\n- Other\n")
+        missing = self.change(after="- Not there")
+        self.put("# Press\n" + self.after + "\n" + self.after + "\n")
+        twice = self.change()
+        other = self.tmp / "other.md"
+        other.write_text(self.after + "\n")
+        outside = self.change(other)
+        self.fact_file.write_text("- Hats go out Friday by noon\n")
+        home = self.change(self.fact_file, "- Hats go out Friday", "- Hats go out Friday by noon")
+        note_filing.undo_change(home)
+        before = (self.doc.read_text(), other.read_text(), self.fact_file.read_text(), len(self.jobs()), len(self.log()))
+        for ref in ("nope", None, had, sent, missing, twice, outside, home):
+            with self.subTest(ref), self.assertRaises(ValueError) as cm:
+                note_filing.undo_change(ref)
+            self.assertNotIn("\n", str(cm.exception))
+            code, obj = serve.notes_undo(ref)
+            self.assertEqual(code, 409, ref)
+            self.assertTrue(obj["error"] and "\n" not in obj["error"])
+        self.assertEqual((self.doc.read_text(), other.read_text(), self.fact_file.read_text(), len(self.jobs()), len(self.log())), before)
+
+    def test_undo_change_twice_at_once(self):
+        self.put("# Press\n" + self.after + "\n")
+        c = self.change()
+        start, results = threading.Barrier(2), []
+
+        def go():
+            start.wait(30)
+            try:
+                results.append(note_filing.undo_change(c))
+            except ValueError as e:
+                results.append(e)
+        threads = [threading.Thread(target=go) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(sorted(type(r).__name__ for r in results), ["ValueError", "dict"])
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(len([r for r in self.log() if r.get("undo") == c]), 1)
+
+    def test_undo_change_retry_reuses_job(self):
+        self.put("# Press\n" + self.after + "\n")
+        c = self.change()
+        with mock.patch.object(note_queue, "write_lines", side_effect=OSError("disk")), self.assertRaises(OSError):
+            note_filing.undo_change(c)
+        (first,) = self.jobs()
+        self.assertEqual(self.state(c), "can_undo")
+        self.assertEqual(note_filing.undo_change(c), {"job": first["id"]})
+        self.assertEqual([j["id"] for j in self.jobs()], [first["id"]])
+        self.assertEqual(self.state(c), "sent")
+
+
 if __name__ == "__main__":
     unittest.main()
