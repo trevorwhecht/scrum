@@ -213,13 +213,17 @@
   board.py guard-tests <id>        print each tracked test file whose text names `.baseline.json`, plus the simple-tests
                                    files for the job's base, one per line (the jest fast-lane Test adds them to its
                                    related files)
-  board.py guard-mutants <id>      for each changed non-test .py file, drop one added `and`/`or` operand or added `except`
+  board.py guard-mutants <id>      for each changed non-test .py file, drop one added `and`/`or` operand, added `except`,
+                                   half of an added chained comparison (`0 <= x < 5`) or bare call (replaced by `pass`)
                                    at a time in a temp copy, and for each changed non-test .ts/.tsx file one added `&&`/
                                    `||` operand, `.filter(...)` call or `if (...) return` (parsed with the worktree's
                                    typescript; node_modules linked, related jest files run; first 20 changes, then
                                    `guard-mutants: N changes left out`); run the job's related tests there (gh, git push,
-                                   osascript stubbed), and print each change no test failed on, one `file:line what` per
-                                   line (removed lines are not covered)
+                                   osascript stubbed; a related .py test module over 1 MB is not run whole: a change runs
+                                   only the cases naming its function or holding an added line; a jest run with only a
+                                   TypeScript compile error is no catch), and print each change no test failed on, one
+                                   `file:line what` per line, and `file:line what (unknown: tests timed out after N s)`
+                                   for a timeout (removed lines are not covered)
   board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
                                    nothing printed for an .md-only diff (lanes/simple.md step 3)
@@ -264,6 +268,8 @@
                                    it also moves its dependents' `depends_on` to the batch
   board.py claude-migrate [--dry-run]  move every job parked on the old 3c question into the Terminal batch (abort an
                                    only job, stall the rest in spec), print [{"id","batch","only"}] (serve.py watchdog)
+  board.py db-unrun <id>           print {"unrun","file","do"} when the newest check.md passed with `Test: environment` or
+                                   `Can't reach database server` outside fenced blocks, else {"unrun": null} (Check gate step 5)
   board.py route-check <id> [--check-fails N] [--clean-start]  print {"promote","clean_round","approver_sonnet"} (+"recheck": true): the
                                    Fast or Simple scrum Worktree mode promotion trigger (or null), whether a PASS round is a clean round, and
                                    whether scrum-approver gets Sonnet (SKILL.md Fast lane 1, Review 5, Approve 1)
@@ -6905,41 +6911,65 @@ def _added_lines(wt, base: str, path: str) -> set:
     return lines
 
 
+def _swap_node(tree, old, new) -> None:
+    """Replace old by new in whichever parent field or list of tree holds it."""
+    import ast
+    for parent in ast.walk(tree):
+        for field, val in ast.iter_fields(parent):
+            if val is old:
+                setattr(parent, field, new)
+            elif isinstance(val, list):
+                for j, x in enumerate(val):
+                    if x is old:
+                        val[j] = new
+
+
 def guard_mutations(source: str, added: set) -> list:
-    """[(line, what, mutated source)]: one per added `and`/`or` operand (dropped) and per added `except` handler
-    (dropped) in source, an operand or handler counting as added when its first line is in `added`. A try left
-    with no handler and no `finally` is replaced by its body. Removed lines are not covered (job 3269)."""
+    """[(line, what, mutated source)]: one per added `and`/`or` operand (dropped), per added `except` handler
+    (dropped), per half of an added chained comparison (`a <= b < c`: each half dropped in turn, the others kept; a
+    half counts as added when either operand starts on an added line, and is reported on the right operand's line when
+    that is added, else the left's) and per added statement that is only a call (`f(x)`, `obj.f(x)`, `await f(x)`,
+    replaced by `pass`), in source, an operand, handler or statement counting as added when its first line is in
+    `added`. A try left with no handler and no `finally` is replaced by its body. Removed lines are not covered
+    (job 3269)."""
     import ast
     tree = ast.parse(source)
     sites = []
-    for node in ast.walk(tree):
+    for idx, node in enumerate(ast.walk(tree)):
         if isinstance(node, ast.BoolOp):
-            sites += [(v.lineno, f"dropped operand {i + 1} of `{type(node.op).__name__.lower()}`", node, i)
+            sites += [(v.lineno, f"dropped operand {i + 1} of `{type(node.op).__name__.lower()}`", idx, i)
                       for i, v in enumerate(node.values) if v.lineno in added]
         elif isinstance(node, ast.Try):
-            sites += [(h.lineno, "dropped `except`", node, i) for i, h in enumerate(node.handlers) if h.lineno in added]
+            sites += [(h.lineno, "dropped `except`", idx, i) for i, h in enumerate(node.handlers) if h.lineno in added]
+        elif isinstance(node, ast.Compare) and len(node.ops) >= 2:
+            operands = [node.left, *node.comparators]
+            for i in range(len(node.ops)):
+                left, right = operands[i], operands[i + 1]
+                if left.lineno in added or right.lineno in added:
+                    sites.append((right.lineno if right.lineno in added else left.lineno,
+                                  f"dropped half {i + 1} of a chained comparison", idx, i))
+        elif isinstance(node, ast.Expr):
+            call = node.value.value if isinstance(node.value, ast.Await) else node.value
+            if isinstance(call, ast.Call) and node.lineno in added:
+                sites.append((node.lineno, f"dropped call `{ast.unparse(call.func)}`", idx, 0))
     out = []
-    for line, what, target, idx in sites:
+    for line, what, idx, k in sorted(sites, key=lambda x: x[0]):
         t = ast.parse(source)
-        hit = None
-        for node in ast.walk(t):
-            if type(node) is type(target) and node.lineno == target.lineno and node.col_offset == target.col_offset:
-                hit = node
-                break
+        hit = list(ast.walk(t))[idx]
         if isinstance(hit, ast.BoolOp):
-            del hit.values[idx]
+            del hit.values[k]
             if len(hit.values) == 1:
-                keep = hit.values[0]
-                for parent in ast.walk(t):
-                    for field, val in ast.iter_fields(parent):
-                        if val is hit:
-                            setattr(parent, field, keep)
-                        elif isinstance(val, list):
-                            for j, x in enumerate(val):
-                                if x is hit:
-                                    val[j] = keep
+                _swap_node(t, hit, hit.values[0])
+        elif isinstance(hit, ast.Compare):
+            operands = [hit.left, *hit.comparators]
+            halves = [ast.Compare(left=operands[i], ops=[hit.ops[i]], comparators=[operands[i + 1]])
+                      for i in range(len(hit.ops))]
+            del halves[k]
+            _swap_node(t, hit, halves[0] if len(halves) == 1 else ast.BoolOp(op=ast.And(), values=halves))
+        elif isinstance(hit, ast.Expr):
+            _swap_node(t, hit, ast.Pass())
         else:
-            del hit.handlers[idx]
+            del hit.handlers[k]
             if not hit.handlers and not hit.finalbody:
                 for parent in ast.walk(t):
                     for field, val in ast.iter_fields(parent):
@@ -6948,6 +6978,73 @@ def guard_mutations(source: str, added: set) -> list:
                             val[j:j + 1] = hit.body + hit.orelse
         out.append((line, what, ast.unparse(ast.fix_missing_locations(t))))
     return out
+
+
+GUARD_LONG_TEST_BYTES = 1_000_000
+
+
+def _guard_scope(tree, line: int):
+    """The name of the outermost function or method of tree holding `line` (the class name for `__init__`), None
+    at module or class level."""
+    import ast
+
+    def find(node, cls):
+        for child in ast.iter_child_nodes(node):
+            if not (getattr(child, "lineno", None) and child.lineno <= line <= (child.end_lineno or child.lineno)):
+                continue
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return cls if child.name == "__init__" and cls else child.name
+            return find(child, child.name if isinstance(child, ast.ClassDef) else cls)
+        return None
+    return find(tree, None)
+
+
+def guard_cases(wt, tests: list, name, added: dict) -> list:
+    """The unittest ids (`tests.test_x.Class.test_y`) of the test cases in the .py files `tests` (relative to wt) that
+    name the function `name` as a whole word in their own source (decorators included) or hold a line of `added`
+    (test file -> added line numbers); with `name` None only the added ones. A test method a
+    class inherits from a base class defined in the same module runs under each class that inherits it, and a
+    class with no base outside its module chain (a mixin) is never run itself."""
+    import ast
+    out = []
+    for f in tests:
+        try:
+            src = (Path(wt) / f).read_text(encoding="utf-8")
+            tree = ast.parse(src)
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            continue
+        lines = src.splitlines()
+        mod = ".".join(Path(f).with_suffix("").parts)
+        classes = {c.name: c for c in tree.body if isinstance(c, ast.ClassDef)}
+        fadded = set(added.get(f, ()))
+
+        def methods(c, seen=()):
+            found = {}
+            for b in c.bases:
+                if isinstance(b, ast.Name) and b.id in classes and b.id not in seen:
+                    found.update(methods(classes[b.id], (*seen, c.name)))
+            found.update({m.name: m for m in c.body
+                          if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test")})
+            return found
+
+        def runnable(c, seen=()):
+            for b in c.bases:
+                if isinstance(b, ast.Name) and b.id in classes:
+                    if b.id not in seen and runnable(classes[b.id], (*seen, c.name)):
+                        return True
+                elif not (isinstance(b, ast.Name) and b.id == "object"):
+                    return True
+            return False
+
+        for c in classes.values():
+            if not runnable(c):
+                continue
+            for mname, m in methods(c).items():
+                start = min([d.lineno for d in m.decorator_list] + [m.lineno])
+                seg = "\n".join(lines[start - 1:m.end_lineno])
+                if (name and re.search(rf"\b{re.escape(name)}\b", seg)) or not fadded.isdisjoint(range(start, m.end_lineno + 1)):
+                    out.append(f"{mod}.{c.name}.{mname}")
+    return sorted(set(out))
 
 
 def _stub_bin(d: Path, log: Path) -> None:
@@ -7042,15 +7139,19 @@ def _jest_tests(wt, files: list) -> list:
 
 
 def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
-    """(missed, left_out): each added `and`/`or` operand or `except` in the diff base...HEAD's non-test .py files, and
-    each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in its non-test .ts/.tsx files (the first 20
-    such TS changes; `left_out` counts the rest), that no test caught, as `file:line what`, sorted. Every mutation is
-    written into a temp copy of wt (node_modules linked, not copied) and the job's related tests (`related_tests` for
-    .py, jest `--findRelatedTests` for .ts/.tsx) run there with gh, osascript and `git push` stubbed (job 3162's
-    mutation run reached the real gh); a non-zero exit or a timeout means a test caught it. SystemExit when the
-    unmutated copy's tests already fail."""
+    """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half or bare call in the diff
+    base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in
+    its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
+    `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
+    the job's related tests (`related_tests` for .py, jest `--findRelatedTests` for .ts/.tsx) run there with gh,
+    osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit means a test
+    caught it, except a jest run with a TypeScript compile error (`error TS<n>:`) and no failed test. A run that
+    times out is listed as `file:line what (unknown: tests timed out after <timeout> s)`. When a related .py test
+    module is over GUARD_LONG_TEST_BYTES no module runs whole: a mutant runs only the cases `guard_cases` picks
+    (one with no case is listed as missed). SystemExit when the unmutated copy's tests already fail or time out."""
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
+    import ast
     wt = Path(wt)
     changed = _names(wt, f"{base}...HEAD") or ()
     names = sorted(f for f in changed if f.endswith(".py") and not is_test_path(Path(f).name) and (wt / f).is_file())
@@ -7062,7 +7163,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
         added = _added_lines(wt, base, f)
         src = (wt / f).read_text(encoding="utf-8")
         try:
-            work += [(f, *m) for m in guard_mutations(src, added)]
+            tree = ast.parse(src)
+            work += [(f, *m, _guard_scope(tree, m[0])) for m in guard_mutations(src, added)]
         except SyntaxError:
             continue
     ts_work = ts_mutations(wt, base, ts_names) if ts_names else []
@@ -7072,10 +7174,28 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
         return [], left_out
     ts_tests = _jest_tests(wt, [f for f in changed if f.endswith((".ts", ".tsx")) and (wt / f).is_file()]) if ts_work else []
     # a guard with no related test at all is untested in every half
-    missed = [f"{f}:{line} {what}" for f, line, what, _ in work] if not tests else []
+    missed = [f"{f}:{line} {what}" for f, line, what, *_ in work] if not tests else []
     missed += [f"{f}:{line} {what}" for f, line, what, _ in ts_work] if not ts_tests else []
     work = work if tests else []
     ts_work = ts_work if ts_tests else []
+    if not work and not ts_work:
+        return sorted(missed), left_out
+    py_whole = [sys.executable, "-m", "unittest", *tests]
+    py_cmds = {}  # a .py mutant's index in work -> its command
+    unmutated = {"py": py_whole if work else None}
+    if work and any((wt / t).stat().st_size > GUARD_LONG_TEST_BYTES for t in tests if (wt / t).is_file()):
+        tadded = {t: _added_lines(wt, base, t) for t in tests}
+        kept, union = [], set()
+        for w in work:
+            cases = guard_cases(wt, tests, w[4], tadded)
+            if not cases:
+                missed.append(f"{w[0]}:{w[1]} {w[2]}")
+                continue
+            py_cmds[len(kept)] = [sys.executable, "-m", "unittest", *cases]
+            kept.append(w)
+            union.update(cases)
+        work = kept
+        unmutated["py"] = [sys.executable, "-m", "unittest", *sorted(union)] if work else None
     if not work and not ts_work:
         return sorted(missed), left_out
     with tempfile.TemporaryDirectory() as tmp:
@@ -7092,25 +7212,40 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
                # a test module may `import test_serve` by bare name, as CLAUDE.md says
                "PYTHONPATH": os.pathsep.join(filter(None, [str(copy / "tests"), os.environ.get("PYTHONPATH", "")]))}
 
-        def passes(cmd: list) -> bool:
+        def run(cmd: list) -> tuple:
+            """(exit code or None when it timed out, stdout and stderr text)."""
             try:
-                return subprocess.run(cmd, cwd=copy, env=env, capture_output=True, timeout=timeout).returncode == 0
+                r = subprocess.run(cmd, cwd=copy, env=env, capture_output=True, timeout=timeout)
             except subprocess.TimeoutExpired:
-                return False
-        py_cmd = [sys.executable, "-m", "unittest", *tests]
+                return None, ""
+            return r.returncode, (r.stdout + r.stderr).decode(errors="replace")
+
+        def compile_only(out: str) -> bool:
+            """True when jest's output holds a TypeScript compile error and no failed test."""
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
+            return bool(re.search(r"error TS\d+:", plain)) and not re.search(r"Tests:[^\n]*\b\d+ failed", plain)
         ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath", *ts_tests]
-        for items, cmd in ((work, py_cmd), (ts_work, ts_cmd)):
-            if items and not passes(cmd):
-                raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-        for items, cmd in ((work, py_cmd), (ts_work, ts_cmd)):
-            for f, line, what, mutated in items:
-                orig = (copy / f).read_text(encoding="utf-8")
-                (copy / f).write_text(mutated, encoding="utf-8")
-                try:
-                    if passes(cmd):
-                        missed.append(f"{f}:{line} {what}")
-                finally:
-                    (copy / f).write_text(orig, encoding="utf-8")
+        for cmd in (unmutated["py"], ts_cmd if ts_work else None):
+            if cmd:
+                rc, _ = run(cmd)
+                if rc is None:
+                    raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
+                                     "unmutated copy")
+                if rc:
+                    raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
+        runs = [(w[:4], py_cmds.get(i, py_whole), False) for i, w in enumerate(work)] + \
+               [(w, ts_cmd, True) for w in ts_work]
+        for (f, line, what, mutated), cmd, is_ts in runs:
+            orig = (copy / f).read_text(encoding="utf-8")
+            (copy / f).write_text(mutated, encoding="utf-8")
+            try:
+                rc, out = run(cmd)
+                if rc is None:
+                    missed.append(f"{f}:{line} {what} (unknown: tests timed out after {timeout} s)")
+                elif rc == 0 or (is_ts and compile_only(out)):
+                    missed.append(f"{f}:{line} {what}")
+            finally:
+                (copy / f).write_text(orig, encoding="utf-8")
     return sorted(missed), left_out
 
 
@@ -7872,6 +8007,44 @@ def _simple_test_skipped(root, check_dir, names, job=None) -> str | None:
         return "test skipped" if job and job.get("worktree") and simple_tests(job["worktree"], job["base"]) else None
     except (SystemExit, KeyError):
         return None
+
+
+DB_UNRUN_RE = re.compile(r"Test: environment(?![A-Za-z])|Can['\u2019]?t reach database server", re.I)
+DB_UNRUN_DO = (
+    "Database suites never ran, so this pass is not proof. 1. Run Check gate step 2's `db-up`. 2. On `{\"up\": false}` ask "
+    "step 2's `Build check could not run: local database down` question and stop. 3. Otherwise re-run the suites every `unrun` "
+    "line names, each whole (the full `Test:` command when it names none), through the check lock, and rewrite that check.md "
+    "with what they did, without the words `Test: environment` or `Can't reach database server` outside fenced output. "
+    "A suite that still cannot reach the database asks the same question and stops, leaving check.md as it was; any other "
+    "failure follows step 2's Test rules, and a `CHECK: FAIL` goes to step 4.")
+
+
+def _db_unrun(check_dir) -> str | None:
+    """Job 3445: every line of a passed check.md, outside fenced blocks, saying a database suite never ran
+    (billmeez job 1329: `Test: environment`; job 1531: `Cant reach database server`), each stripped to 200 characters
+    and joined by newlines, so a second flagged suite is never lost."""
+    path = Path(check_dir) / "check.md"
+    if first_word(path, ("PASS", "FAIL")) != "PASS":
+        return None
+    fenced = False
+    hits = []
+    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced and DB_UNRUN_RE.search(line):
+            hits.append(line.strip()[:200])
+    return "\n".join(hits) or None
+
+
+def cmd_db_unrun(root, job_id: str) -> dict:
+    """{"unrun", "file", "do"} when the job's newest check.md (round-N, else jobs/<id>/check.md) passed with database
+    suites unrun, else {"unrun": None}."""
+    find(read_board(root), job_id)
+    d = Path(root) / "jobs" / check_id(job_id)
+    rounds = sorted((int(p.name[6:]) for p in d.iterdir() if p.is_dir() and re.fullmatch(r"round-\d+", p.name))) if d.is_dir() else []
+    folder = d / f"round-{rounds[-1]}" if rounds else d
+    line = _db_unrun(folder)
+    return {"unrun": line, "file": str(folder / "check.md"), "do": DB_UNRUN_DO} if line else {"unrun": None}
 
 
 def reviewer_specs(job_dir) -> set[str]:
@@ -12666,6 +12839,7 @@ def no_pr_job(job: dict, root=None) -> bool:
 
 
 NO_PR_REFUSAL = "not done: no PR recorded"
+DONE_GH_TIMEOUT = 15  # seconds for merge_refusal's gh call
 
 
 def merge_refusal(job: dict) -> str | None:
@@ -12681,7 +12855,7 @@ def merge_refusal(job: dict) -> str | None:
     try:  # REST, not `gh pr view`: cloud sessions block GitHub GraphQL (SKILL.md Cloud lane)
         r = subprocess.run(["gh", "api", f"repos/{m[1]}/{m[2]}/pulls/{m[3]}", "--jq",
                             'if .merged then "MERGED" else (.state | ascii_upcase) end'],
-                           capture_output=True, text=True, timeout=15)
+                           capture_output=True, text=True, timeout=DONE_GH_TIMEOUT)
     except subprocess.TimeoutExpired:
         why = "timed out"
     except OSError as e:  # FileNotFoundError names the missing executable
@@ -17194,6 +17368,7 @@ def main(argv=None):
     s.add_argument("pairs", nargs="+")
     sub.add_parser("sync").add_argument("id")
     sub.add_parser("raise-red").add_argument("id")
+    sub.add_parser("db-unrun").add_argument("id")
     ak = sub.add_parser("ask")
     ak.add_argument("id")
     ak.add_argument("question")
@@ -17420,6 +17595,8 @@ def main(argv=None):
         cmd_set(a.dir, a.id, a.pairs, unpause=a.unpause, park=True)
     elif a.cmd == "sync":
         print(json.dumps(cmd_sync(a.dir, a.id)))
+    elif a.cmd == "db-unrun":
+        print(json.dumps(cmd_db_unrun(a.dir, a.id)))
     elif a.cmd == "raise-red":
         cmd_raise_red(a.dir, a.id)
     elif a.cmd == "ask":
