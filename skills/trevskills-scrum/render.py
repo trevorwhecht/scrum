@@ -277,7 +277,9 @@ def _free_port() -> int:
 def _start_chrome(chrome: str, tmp: str):
     """(process, page websocket URL); raises OSError when Chrome does not come up within 20 s."""
     port = _free_port()
+    # Without MacAppCodeSignClone off, every Chrome.app launch leaves a com.google.Chrome.code_sign_clone folder.
     proc = subprocess.Popen([chrome, "--headless=new", f"--remote-debugging-port={port}",
+                             "--disable-features=MacAppCodeSignClone",
                              f"--user-data-dir={tmp}/profile", "--no-first-run", "--no-default-browser-check",
                              "--disable-gpu", "--hide-scrollbars", "--disable-extensions", "--mute-audio",
                              "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

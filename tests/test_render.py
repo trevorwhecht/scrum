@@ -433,6 +433,15 @@ def timed_chrome(argv, **caps):
     return code, err, took
 
 
+class RenderChromeArgsTest(unittest.TestCase):
+    def test_launch_turns_code_sign_clone_off(self):
+        """Without this flag every Chrome.app launch leaves a com.google.Chrome.code_sign_clone folder."""
+        with mock.patch.object(render.subprocess, "Popen") as popen:
+            popen.return_value.poll.return_value = 1
+            render._start_chrome("/chrome", "/tmp/x")
+        self.assertIn("--disable-features=MacAppCodeSignClone", popen.call_args.args[0])
+
+
 class RenderChromeSkipTest(unittest.TestCase):
     """run_chrome's skip rule, with run_main mocked (needs no Chrome)."""
 
