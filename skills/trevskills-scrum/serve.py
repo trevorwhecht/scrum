@@ -7256,7 +7256,18 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
         log_slowest("auto_continue_tick", calls, started)
 
 
-def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None) -> None:
+def files_open(path: Path) -> bool:
+    """True when a process has a file under `path` open (`lsof -t +D`, 30 s). lsof missing, failing or timing out counts
+    as open, so a caller that cannot tell deletes nothing (job 3255)."""
+    try:
+        out = subprocess.run(["lsof", "-t", "+D", str(path)], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(out.strip())
+
+
+def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, alive=None, enough=None,
+                    removed: list | None = None) -> None:
     """Delete node_modules and .next in the worktree of every done or aborted job, and of a parked job (needs-human,
     paused or stalled) or a waiting one with no live session (dashboard-spawned or any other, per the `once` handle
     `alive`, scanned lazily); job 2552: its next launch reinstalls (reinstall_pruned, a ~18 s clone), and a worktree in
@@ -7264,7 +7275,9 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
     play_queue_tick starts in that worktree, so reinstall_async's install for it is not pruned and redone each tick. Only under
     repo/.claude/worktrees/ (never a simple job's main checkout). Errors are ignored, and a symlinked folder is left
     in place. Both also lose every `.next-e2e-*` folder in the worktree root (the per-shard dev builds a killed
-    `next dev` E2E run leaves behind, GiBs each), never following a symlink."""
+    `next dev` E2E run leaves behind, GiBs each), never following a symlink. Job 3255: with `enough` (a callable) it
+    stops once enough() is true, re-reading it before each folder, skips a folder a process has open (files_open), skips
+    a delete that raises, and appends each folder it removed to `removed`."""
     base = (repo / ".claude" / "worktrees").resolve()
     alive = alive or once(lambda: board.session_alive_fn())
     for job in jobs:
@@ -7287,10 +7300,35 @@ def prune_worktrees(repo: Path, jobs: list[dict], project: str | None = None, al
             if parked and ((project and running(project, job["id"])) or alive()(job)):
                 continue
             for name in names:
-                shutil.rmtree(wt / name, ignore_errors=True)
+                if enough is None:
+                    shutil.rmtree(wt / name, ignore_errors=True)
+                elif enough():
+                    return
+                else:
+                    prune_folder(wt / name, removed)
         for d in wt.glob(".next-e2e-*"):
-            if d.is_dir() and not d.is_symlink():
-                shutil.rmtree(d, ignore_errors=True)
+            if enough is None:
+                if d.is_dir() and not d.is_symlink():
+                    shutil.rmtree(d, ignore_errors=True)
+            elif enough():
+                return
+            elif d.is_dir():
+                prune_folder(d, removed)
+
+
+def prune_folder(folder: Path, removed: list | None) -> bool:
+    """Job 3255: delete `folder` for the disk reclaim: never a symlink or a missing folder, never one a process has open,
+    and a delete that raises is skipped. Appends it to `removed` when it is gone. True when removed."""
+    if folder.is_symlink() or not folder.is_dir() or files_open(folder):
+        return False
+    try:
+        shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        return False
+    gone = not folder.exists()
+    if gone and removed is not None:
+        removed.append(str(folder))
+    return gone
 
 
 PRUNE_WORKTREES_LOCK = threading.Lock()  # job 2115: held while prune_worktrees_bg's thread runs; one at a time
@@ -7319,28 +7357,70 @@ def prune_worktrees_bg(prunes) -> bool:
     return start_bg(PRUNE_WORKTREES_LOCK, PRUNE_WORKTREES_THREADS, "prune-worktrees", run)
 
 
+RECLAIM_LOCK = threading.Lock()  # job 3255: held while reclaim_regenerable's thread runs; one reclaim at a time
+RECLAIM_THREADS: list[threading.Thread] = []  # reclaim_disk's stage 2 threads still alive at the last start (tests join them)
+RECLAIM_KEEP = 1  # job 3255: shared node_modules cache keys kept per project when the disk is under the floor
+
+
+def reclaim_regenerable(repo: Path, jobs: list[dict], worktrees: int = 0) -> list[str]:
+    """Job 3255, stage 2 of reclaim_disk: while free disk on repo's volume is under board.MIN_FREE_DISK_GB, delete the
+    regenerable files the scrum's own jobs leave: shared node_modules cache keys beyond RECLAIM_KEEP per project (never a
+    project whose install lock is held, board.reclaim_node_cache), then node_modules, .next and .next-e2e-* in the
+    worktrees prune_worktrees may prune (never a live, queued or reinstalling job's), re-reading board.free_disk_gb after
+    each folder and stopping at the floor. An unknown reading removes nothing. Writes one `Disk reclaim` line when it, or
+    stage 1 (`worktrees` folders), removed anything, with the free GB after. Returns the paths removed here."""
+    floor = board.MIN_FREE_DISK_GB
+
+    def enough():
+        free = board.free_disk_gb(repo)
+        return free is None or free >= floor
+    removed: list[str] = []
+    if not enough():
+        removed += board.reclaim_node_cache(enough, keep=RECLAIM_KEEP, in_use=files_open)
+        project = next((n for n, r in board.projects().items() if Path(r) == repo), None)
+        prune_worktrees(repo, jobs, project, enough=enough, removed=removed)
+    if removed or worktrees:
+        free = board.free_disk_gb(repo)
+        board.log_process("Disk reclaim", "freed", repo=str(repo), removed=worktrees, files=len(removed),
+                          paths=removed[:10], free_gb=None if free is None else round(free, 1))
+    return removed
+
+
 def reclaim_disk(repo: Path, jobs: list[dict]) -> int:
-    """Free disk on a machine_ok free-disk refusal: `git worktree remove --force` the worktree of every done or aborted
+    """Free disk when a repo's volume is under board.MIN_FREE_DISK_GB (watchdog_tick, whatever else refuses the tick).
+    Stage 1: `git worktree remove --force` the worktree of every done or aborted
     job that resolves strictly inside repo/.claude/worktrees/ and exists as a folder, then `git worktree prune` once.
     Never a symlinked folder, a path outside that base (a simple job's main checkout) or a path a job not done or
     aborted also names. A failed remove (a locked worktree) is skipped. Branches stay. Returns the folders removed.
-    A no-git project (board.no_git, job 1362) has no worktrees: 0, with no git call."""
-    if board.no_git(repo / "scrum"):
-        return 0
-    base = (repo / ".claude" / "worktrees").resolve()
-    final = ("done", "aborted")
-    keep = {Path(j["worktree"]).resolve() for j in jobs if j.get("worktree") and j.get("stage") not in final}
+    A no-git project (board.no_git, job 1362) has no worktrees: stage 1 is skipped, with no git call.
+    Job 3255, stage 2: when free disk is still under the floor, reclaim_regenerable runs on a daemon thread (one at a
+    time, RECLAIM_LOCK non-blocking, so the watchdog is never held) and writes the `Disk reclaim` line; otherwise stage 1
+    writes it when it removed a folder."""
     removed = 0
-    for job in jobs:
-        if job.get("stage") not in final or not job.get("worktree"):
-            continue
-        wt = Path(job["worktree"]).resolve()
-        if Path(job["worktree"]).is_symlink() or wt in keep or base not in wt.parents or not wt.is_dir():
-            continue
-        if not git_run(repo, "worktree", "remove", "--force", "--", str(wt)).returncode:
-            removed += 1
-    git_run(repo, "worktree", "prune")
-    if removed:
+    if not board.no_git(repo / "scrum"):
+        base = (repo / ".claude" / "worktrees").resolve()
+        final = ("done", "aborted")
+        keep = {Path(j["worktree"]).resolve() for j in jobs if j.get("worktree") and j.get("stage") not in final}
+        for job in jobs:
+            if job.get("stage") not in final or not job.get("worktree"):
+                continue
+            wt = Path(job["worktree"]).resolve()
+            if Path(job["worktree"]).is_symlink() or wt in keep or base not in wt.parents or not wt.is_dir():
+                continue
+            if not git_run(repo, "worktree", "remove", "--force", "--", str(wt)).returncode:
+                removed += 1
+        git_run(repo, "worktree", "prune")
+    free = board.free_disk_gb(repo)
+    if free is not None and free < board.MIN_FREE_DISK_GB and RECLAIM_LOCK.acquire(blocking=False):
+        def run():
+            try:
+                reclaim_regenerable(repo, jobs, removed)
+            except (Exception, SystemExit) as e:
+                print(f"watchdog: reclaim: {e}", file=sys.stderr, flush=True)
+            finally:
+                RECLAIM_LOCK.release()
+        start_bg(RECLAIM_LOCK, RECLAIM_THREADS, "disk-reclaim", run)
+    elif removed:
         board.log_process("Disk reclaim", "freed", repo=str(repo), removed=removed)
     return removed
 
@@ -9725,10 +9805,13 @@ def watchdog_tick():
                 seen.append((project, repo, root, jobs, flagged))
                 # disk_short: a free-disk refusal keeps checking later projects, so each reclaims its own worktrees
                 refused = board.machine_ok(root) if RESUME_ROOM or disk_short else None
-                if refused and refused.startswith("free disk"):
+                disk_refused = bool(refused and refused.startswith("free disk"))
+                free = board.free_disk_gb(repo)  # job 3255: read here, so a RAM or swap refusal or no room never hides it
+                if disk_refused or (free is not None and free < board.MIN_FREE_DISK_GB):
                     reclaim_disk(repo, jobs)
-                    refused = board.machine_ok(root)
-                    disk_short = bool(refused and refused.startswith("free disk"))
+                    if disk_refused:
+                        refused = board.machine_ok(root)
+                        disk_short = bool(refused and refused.startswith("free disk"))
                 if refused:
                     zero_room(refused)  # no room on this machine: nothing resumes this tick
                     MACHINE_WHY = refused  # job 1540: a queued launch launch_queued stops names it (machine_hold)

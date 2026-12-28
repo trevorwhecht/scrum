@@ -19905,12 +19905,17 @@ class ReclaimDiskTest(unittest.TestCase):
         reclaim, room, gate, _ = self.tick(["free disk 8.1 GB (< 10 GB)", "free disk 9.0 GB (< 10 GB)"])
         self.assertEqual(reclaim.call_count, 1)
         self.assertEqual(room, 0, "still short of disk: nothing resumes")
-        reclaim, room, gate, _ = self.tick(["free RAM 14% (< 20%)"])
-        reclaim.assert_not_called()
-        self.assertEqual((room, len(gate)), (0, 1))
-        reclaim, room, _, _ = self.tick([])
-        reclaim.assert_not_called()
-        self.assertEqual(room, 3)
+        with mock.patch.object(self.serve.board, "free_disk_gb", return_value=50.0):
+            reclaim, room, gate, _ = self.tick(["free RAM 14% (< 20%)"])
+            reclaim.assert_not_called()
+            self.assertEqual((room, len(gate)), (0, 1))
+            reclaim, room, _, _ = self.tick([])
+            reclaim.assert_not_called()
+            self.assertEqual(room, 3)
+        with mock.patch.object(self.serve.board, "free_disk_gb", return_value=2.0):  # job 3255: RAM refuses first, disk is short
+            reclaim, room, gate, _ = self.tick(["free RAM 14% (< 20%)"])
+            self.assertEqual(reclaim.call_count, 1)
+            self.assertEqual((room, len(gate)), (0, 1), "the RAM refusal still zeroes the room and is not re-asked")
 
 
 class WeeklyTest(unittest.TestCase):
