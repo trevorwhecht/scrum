@@ -974,8 +974,8 @@ class BridgeTest(unittest.TestCase):
         lines = PHONE_RULES_FILE.read_text().splitlines()
         self.assertLess(len(lines), 150)
         rules = [ln for ln in lines if re.match(r"\d+\. ", ln)]
-        self.assertEqual([ln.split(". ", 1)[0] for ln in rules], [str(n) for n in range(1, 28)])
-        self.assertEqual(len({ln.split(". ", 1)[1] for ln in rules}), 27)
+        self.assertEqual([ln.split(". ", 1)[0] for ln in rules], [str(n) for n in range(1, 29)])
+        self.assertEqual(len({ln.split(". ", 1)[1] for ln in rules}), 28)
         found = []
         for ln in lines:
             if ln.startswith("## "):
@@ -983,7 +983,7 @@ class BridgeTest(unittest.TestCase):
             elif re.match(r"\d+\. ", ln):
                 found[-1][1] += 1
         self.assertEqual(found, [["## Your job", 3], ["## Messages", 5], ["## The truth", 3], ["## While he prints", 6],
-                                 ["## Notes, timers, where we left off", 4], ["## Deciding", 6], ["## Newer than the 27", 0]])
+                                 ["## Notes, timers, where we left off", 4], ["## Deciding", 7], ["## Newer than the 27", 0]])
         for n, phrase in enumerate((
                 '"You\'re my communication to Scrum. And Scrum handles things."',
                 'never a second.',
@@ -1166,7 +1166,7 @@ class BridgeTest(unittest.TestCase):
     def test_rules_file_keeps_newer_corrections(self):
         """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 13)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 14)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1187,6 +1187,7 @@ class BridgeTest(unittest.TestCase):
                  "only sending it needs his yes", "A change goes on that same quote, never a second",
                  "(Trevor 2026-12-27)"),
                 ("Answer what he just asked first",),
+                ("when he asks to empty the Trash", "`empty_trash`"),
                 (VENDOR_BULLET,)), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
@@ -2285,7 +2286,8 @@ class BridgeTest(unittest.TestCase):
         self.assertLessEqual(at[0], 3999)
         self.assertEqual(init.count("\nFlood one.\n"), 1)
         note = self.call("scrum_map", {"note": "phone rules"})["content"][0]["text"]
-        self.assertTrue(note.startswith(PHONE_RULES_FILE.read_text() + "\n\nPress cheat sheet"))
+        self.assertTrue(note.startswith(PHONE_RULES_FILE.read_text() + "\n\nRouting guide ("))
+        self.assertIn("\n\nPress cheat sheet", note)
         self.assertTrue(note.endswith("\n- An HSA screen is washed first.\n\n" + open_order.orders_digest_text()), note[-300:])
 
     def test_opening_text_know_this_part(self):
@@ -2325,14 +2327,15 @@ class BridgeTest(unittest.TestCase):
         return notes.memory_dir() / "voice-chat-handoff.md"
 
     def test_opening_text_starts_with_rules_and_open_part_before_4000(self):
-        """Job 3156: claude.ai cuts these instructions near character 4,000, so the 27 rules, the pointer to the newer ones
+        """Job 3156: claude.ai cuts these instructions near character 4,000, so rules 1 to 27, the pointer to the newer ones
         and what was left open all sit before it, on every chat the same."""
         self.assertEqual(mcp_bridge.OPENING_KEEP, 3999)
         self.left_off_note(self.LEFT_OFF)
         init = self.init_text(waiting=True)
         self.assertTrue(init.startswith("1. You are Trevor's line to Scrum"), init[:80])
         rules = [ln for ln in PHONE_RULES_FILE.read_text().splitlines() if re.match(r"\d+\. ", ln)]
-        self.assertEqual(len(rules), 27)
+        self.assertEqual(len(rules), 28)
+        rules = rules[:27]  # job 3235: rule 28 comes with the note only
         start = "\n".join(rules) + (
             '\n\nRead action scrum_map note "phone rules" now: newer rules and the open orders.\n\n'
             "Left off:\nTimers: Panda hoodies (order 102): paused at 11:05 PM 1-2\n"
@@ -2656,13 +2659,176 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("{recipient, message}", line)
         self.assertIn("sends that draft after his yes, or when he said right away; a reply to a vendor's email needs no yes", line)
 
+    def routing_env(self, workers, room=None, notes=None, root=None):
+        """A registry folder with workers.txt, shop-room.json and machine notes, patched into the bridge."""
+        folder = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        (folder / "workers.txt").write_text(workers)
+        if room is not None:
+            (folder / "shop-room.json").write_text(room if isinstance(room, str) else
+                                                   json.dumps({"at": time.time(), "workers": room}))
+        for alias, text in (notes or {}).items():
+            (folder / f"machine-notes-{alias}.md").write_text(text)
+        for patch in (unittest.mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(folder / "projects.json")}),
+                      unittest.mock.patch.object(board, "SHOP_NOTES", folder)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return folder
+
+    def phone_note(self):
+        return self.call("scrum_map", {"note": "phone rules"})["content"][0]["text"]
+
+    def guide(self, note):
+        import open_order
+        rules = PHONE_RULES_FILE.read_text()
+        self.assertTrue(note.startswith(rules + "\n\n"), note[:200])
+        self.assertTrue(note.endswith("\n\n" + open_order.orders_digest_text()), note[-200:])
+        return note[len(rules) + 2:-len(open_order.orders_digest_text()) - 2]
+
+    def test_routing_guide_in_phone_rules(self):
+        folder = self.routing_env("shopmac 4 owa,main\nmac2 2 main\n", ["mac2"], {
+            "shopmac": "## Cannot run\n- Photoshop, iMessage\n", "mac2": "## Cannot run\n- Photoshop\n"})
+        self.assertEqual(self.guide(self.phone_note()), (
+            "Routing guide (the machine input of scrum_add):\n"
+            "- main: the main Mac; it runs every job.\n"
+            "- shopmac: up to 4 jobs, accounts owa, main, no room now.\n"
+            "- mac2: up to 2 jobs, accounts main, has room now.\n"
+            "Only the main Mac can run: Photoshop, iMessage\n"
+            "best picks a worker with room when the job can run there, else the main Mac. shop means shopmac. "
+            "One-off tasks, edit jobs and approved sends stay on main."))
+        (folder / "machine-notes-shopmac.md").write_text(
+            "## Cannot run\n- " + ", ".join(f"tool number {n}" for n in range(300)) + "\n")
+        guide = self.guide(self.phone_note())
+        self.assertLessEqual(len(guide), 1500)
+        self.assertRegex(guide, r"Only the main Mac can run: tool number 0, .*, tool number \d+ \+\d+ more\n")
+        for line in ("- main: the main Mac; it runs every job.", "- shopmac: up to 4 jobs", "- mac2: up to 2 jobs"):
+            self.assertIn(line, guide)
+
+    def test_routing_guide_follows_workers_file(self):
+        folder = self.routing_env("shopmac 4 owa,main\n", ["shopmac"])
+        self.assertNotIn("mac3", self.guide(self.phone_note()))
+        (folder / "workers.txt").write_text("shopmac 4 owa,main\nmac3 1 main\n")
+        self.assertIn("\n- mac3: up to 1 jobs, accounts main, no room now.\n", self.guide(self.phone_note()))
+        FakeDashboard.seen.clear()
+        self.call("scrum_add", {"project": "vanguard", "text": "Fix it Lane: fast", "machine": "mac3"})
+        self.assertEqual([b["machine"] for m_, _, _, b in FakeDashboard.seen if m_ == "POST"], ["mac3"])
+        for name, room in (("missing", None), ("stale", json.dumps({"at": time.time() - 9999, "workers": ["shopmac"]})),
+                           ("unreadable", "{")):
+            with self.subTest(name):
+                self.routing_env("shopmac 4 owa,main\n", room)
+                guide = self.guide(self.phone_note())
+                self.assertIn("- main: the main Mac", guide)
+                self.assertNotIn("has room now", guide)
+        with self.subTest("an empty worker list"):
+            self.routing_env("# none\n", ["shopmac"])
+            guide = self.guide(self.phone_note())
+            self.assertIn("- main: the main Mac", guide)
+            self.assertNotIn("up to", guide)
+
+    def machine_add(self, reply, board_jobs=(), **args):
+        self.forget_adds()
+        FakeDashboard.add_reply = reply
+        self.addCleanup(setattr, FakeDashboard, "add_reply", None)
+        FakeDashboard.boards = {"vanguard": {"jobs": list(board_jobs)}}
+        for name, value in (("MACHINE_WAIT_S", 0.3), ("MACHINE_POLL_S", 0.05)):
+            patch = unittest.mock.patch.object(mcp_bridge, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        r = self.call("scrum_add", {"project": "vanguard", "text": "Fix it Lane: fast", **args})
+        self.assertFalse(r["isError"], r["content"][0]["text"])
+        return r["content"][0]["text"]
+
+    def test_add_machine_reports_where_and_started(self):
+        add = {"id": "300-x", "feature": "Fix it", "machine": "mac2"}
+        out = json.loads(self.machine_add(add, [{"id": "300-x", "stage": "cloud", "worker": "mac2"}], machine="mac2"))
+        self.assertEqual((out["started"], out["machine"], out["say"].split(" At ")[0]), (True, "mac2", "Started on mac2."))
+        hold = "shop_full:mac2 (its free slot is reserved for a quick job)"
+        out = json.loads(self.machine_add(add, [{"id": "300-x", "stage": "spec", "shopHold": hold}], machine="mac2"))
+        self.assertEqual((out["started"], out["machine"]), (False, "mac2"))
+        self.assertTrue(out["say"].startswith("Queued for mac2, not started: mac2 has no free slot."), out["say"])
+        out = json.loads(self.machine_add({**add, "machine": "shop"}, [], machine="best"))
+        self.assertTrue(out["say"].startswith("Queued for a shop worker, not started."), out["say"])
+        out = json.loads(self.machine_add({**add, "machine": "main"}, [], machine="main"))
+        self.assertEqual((out["started"], out["machine"]), (True, "main"))
+        self.assertTrue(out["say"].startswith("Started on the main Mac."), out["say"])
+        out = json.loads(self.machine_add({**add, "machine": "main", "held": "ram", "heads": ["ram"]}, [], machine="main"))
+        self.assertEqual(out["started"], False)
+        self.assertTrue(out["say"].startswith("On the main Mac. "), out["say"])
+
+    def test_add_machine_messages_and_notes(self):
+        FakeDashboard.seen.clear()
+        r = self.call("scrum_add", {"project": "vanguard", "text": "send a text to Bob saying hi", "machine": "mac2"})
+        self.assertEqual((r["isError"], r["content"][0]["text"]),
+                         (True, "a message is sent from the main Mac, so it cannot go to mac2; nothing was filed"))
+        self.assertEqual(FakeDashboard.seen, [])
+        FakeDashboard.projects = [{"name": "vanguard"}, {"name": "messageManager"}]
+        for machine, who in ((None, "Ann"), ("best", "Bob"), ("main", "Cal")):
+            with self.subTest(machine=machine):
+                FakeDashboard.seen.clear()
+                self.call("scrum_add", {"project": "vanguard", "text": f"send a text to {who} saying hi",
+                                        **({"machine": machine} if machine else {})})
+                posts = [(x[1], x[3].get("machine"), x[3]["text"].startswith("Lane: task.")) for x in FakeDashboard.seen
+                         if x[0] == "POST"]
+                self.assertEqual(posts, [("/api/p/messageManager/backlog", machine, True)])
+        r = self.call("scrum_add", {"project": "vanguard", "text": "Fix it", "machine": "mac2", "urgency": "later"})
+        self.assertEqual((r["isError"], r["content"][0]["text"]),
+                         (True, "machine needs urgency now: a backlog line is not sent to a machine; nothing was filed"))
+
+    def test_add_machine_files_its_own_job(self):
+        """Job 3235: a machine send is never merged into an open backlog item or note job."""
+        note = {"id": "nn11", "text": mcp_bridge.KNOWLEDGE_SAVE + " earlier"}
+        FakeDashboard.seen.clear()
+        with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value=note):
+            self.call("scrum_add", {"project": "vanguard", "text": "add a rule to CLAUDE.md about tabs", "machine": "main"})
+        self.assertEqual([(x[3]["op"], x[3].get("machine")) for x in FakeDashboard.seen if x[0] == "POST"], [("add", "main")])
+        with self.subTest("an open backlog item of the same words is named, not edited"):
+            self.forget_adds()
+            FakeDashboard.seen.clear()
+            r = self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle", "machine": "main"})
+            out = json.loads(r["content"][0]["text"])
+            self.assertEqual((out["added"], [x for x in FakeDashboard.seen if x[0] == "POST"]), (False, []))
+
+    def test_add_machine_refuses_a_feature_routed_elsewhere(self):
+        self.owa_world("feature")
+        FakeDashboard.seen.clear()
+        r = self.call("scrum_add", {"project": "vanguard", "text": "add a csv export of the order list", "machine": "mac2"})
+        self.assertEqual((r["isError"], r["content"][0]["text"]),
+                         (True, "a new feature here goes to the billmeez list unstarted, so it cannot be sent to mac2; "
+                                "nothing was filed"))
+        self.assertEqual([x for x in FakeDashboard.seen if x[0] == "POST"], [])
+
+    def test_hold_words_names_each_shop_gate(self):
+        for held, words in (("shop_unready:mac2 (gh is not logged in)", "mac2 is not ready, gh is not logged in"),
+                            ("shop_unready:mac2", "shop_unready:mac2"),
+                            ("shop_full:mac2", "mac2 has no free slot"),
+                            ("shop_heavy:mac2", "the heavy job slot on mac2 is taken"),
+                            ("shop_busy_files:012-a", "job 012-a is changing the same files"),
+                            ("shop_behind:012-a", "job 012-a went first"),
+                            ("shop_no_tunnel:5432", "the database link to the shop is down"),
+                            ("shop_step_failed:mac2:env_copy", "the env_copy step failed on mac2"),
+                            ("shop_full:mac2; shop_heavy:mac2", "mac2 has no free slot, and the heavy job slot on mac2 is taken"),
+                            ("", "")):
+            with self.subTest(held=held):
+                self.assertEqual(mcp_bridge.hold_words(held), words)
+
+    def test_phone_rules_numbers_are_unique_and_merged(self):
+        lines = PHONE_RULES_FILE.read_text().splitlines()
+        self.assertLess(len(lines), 150)
+        numbers = [ln.split(". ", 1)[0] for ln in lines if re.match(r"\d+\. ", ln)]
+        self.assertEqual(numbers, [str(n) for n in range(1, 29)])
+        new = [ln for ln in lines if ln.startswith("28. ")]
+        self.assertEqual(new, ["28. He names a Mac or asks to delegate: read the routing guide, pass `machine`, say where it "
+                               "landed only as the reply says."])
+        self.assertNotIn(new[0], mcp_bridge.opening_rules())
+        self.assertNotIn("Message Helper", new[0])
+
     def test_phone_rules_note_and_instruction_lines(self):
         import open_order
         rules = PHONE_RULES_FILE.read_text()
         for name in ("phone rules", "Phone Rules", "phone-chat-rules"):  # no structure map is needed to serve it
             with unittest.mock.patch.dict(sys.modules, {"claude_map": None}):
                 note = self.call("scrum_map", {"note": name})["content"][0]["text"]
-            self.assertEqual(note, rules + "\n\n" + open_order.orders_digest_text())
+            self.assertTrue(note.startswith(rules + "\n\nRouting guide (the machine input of scrum_add):\n"), note[:200])
+            self.assertTrue(note.endswith("\n\n" + open_order.orders_digest_text()))
             self.assertIn("\n## Newer than the 27\n- Exception to rules 1 and 27: a discount", note)
         init = self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})[1]["result"]["instructions"]
         for phrase in ('scrum_map note "phone rules"', "Never pass a lane to scrum_add", "need his spoken yes"):
@@ -3200,7 +3366,8 @@ class BridgeTest(unittest.TestCase):
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send",
-                   "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo", "handoff", "mistake"}
+                   "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo", "handoff", "mistake",
+                   "empty_trash"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
@@ -3264,19 +3431,7 @@ class BridgeTest(unittest.TestCase):
             "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\ntime.sleep(120)")
         pidfile = folder / "pid"
         seen = {}  # job 3365: the limit counts from when the stand-in worker is up (its pid file), never from Popen, so a slow start on a loaded machine cannot kill it first
-        real_popen = subprocess.Popen
-
-        class Worker(real_popen):
-            def communicate(self, input=None, timeout=None):
-                wait = time.monotonic() + 60  # shorter than the worker's own 120 s sleeps
-                while not pidfile.exists() and time.monotonic() < wait:
-                    time.sleep(0.05)
-                if not pidfile.exists():
-                    seen["never"] = True
-                    os.killpg(self.pid, signal.SIGKILL)
-                    return super().communicate()
-                seen.setdefault("up", time.monotonic())  # _photos calls communicate again in its finally block after a timeout
-                return super().communicate(input, timeout)
+        Worker = popen_timed_from(pidfile, seen)
 
         with unittest.mock.patch.dict(os.environ, PIDFILE=str(pidfile)), \
                 unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 3), \
@@ -4555,6 +4710,249 @@ class CustomerWaitingTest(PhoneStateBase):
         self.forget()
         out = self.reply(self.add(deleted, customer_waiting=True))
         self.assertIn("That work is gone, so nothing was raised.", out["say"])
+
+
+def popen_timed_from(pidfile, seen):
+    """A Popen whose first time limit counts from when pidfile exists (job 3365): a slow start cannot use it up."""
+
+    class Worker(subprocess.Popen):
+        def communicate(self, input=None, timeout=None):
+            wait = time.monotonic() + 60  # shorter than the stand-in's own 120 s sleeps
+            while not pidfile.exists() and time.monotonic() < wait:
+                time.sleep(0.05)
+            if not pidfile.exists():
+                seen["never"] = True
+                os.killpg(self.pid, signal.SIGKILL)
+                return super().communicate()
+            seen.setdefault("up", time.monotonic())  # called again after a timeout, to collect the output
+            return super().communicate(input, timeout)
+
+    return Worker
+
+
+class EmptyTrashTest(unittest.TestCase):
+    """Job 3285: act action empty_trash. Every test points TRASH_SCRIPT at a fake, never the real cleanup script."""
+
+    DONE = ("print('>>> APPLY')\nprint('   removed 4.0K  /t/.Trash/a')\nprint('   removed 1.0G  /t/.Trash/b')\n"
+            "print('2 item(s) removed, 1.00 GB')\nprint('Free: 3.00 GB before, 4.00 GB after')")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        patch = unittest.mock.patch.dict(os.environ, {
+            "HOME": tmp.name, "SCRUM_REGISTRY": str(self.folder / "projects.json"),
+            "SCRUM_MCP_ACTIONS_LOG": str(self.folder / "actions.log"), "SCRUM_DASHBOARD_URL": "http://127.0.0.1:1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.script = self.folder / "cleanup.sh"
+        self.pointed = unittest.mock.patch.object(mcp_bridge, "TRASH_SCRIPT", self.script)
+        self.pointed.start()
+        self.addCleanup(self.pointed.stop)
+
+    def fake(self, body):
+        """The stand-in cleanup script: it notes each run's arguments and settings in runs, then runs body."""
+        self.script.write_text(f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n"
+                               f"open({str(self.folder / 'runs')!r}, 'a').write(json.dumps([sys.argv[1:], "
+                               f"os.environ.get('MAC_CLEANUP_VOLUMES')]) + '\\n')\n{body}\n")
+        self.script.chmod(0o755)
+
+    def runs(self):
+        path = self.folder / "runs"
+        return [json.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
+
+    def empty(self):
+        r = mcp_bridge.call_tool("act", {"action": "empty_trash"})
+        return r["isError"], r["content"][0]["text"]
+
+    def test_empty_trash_runs_the_script_without_the_dashboard(self):
+        self.fake(self.DONE)
+        with unittest.mock.patch.object(board, "machine_ok", side_effect=AssertionError("launch gate read")), \
+                unittest.mock.patch.object(board, "cooling_down", side_effect=AssertionError("cool-down read")):
+            error, text = self.empty()
+        self.assertFalse(error, text)
+        self.assertEqual([argv for argv, _ in self.runs()], [["empty-trash", "--apply"]])
+
+    def test_empty_trash_leaves_external_drives_alone(self):
+        self.fake(self.DONE)
+        self.empty()
+        self.assertEqual([volumes for _, volumes in self.runs()], ["/dev/null"])
+
+    def test_empty_trash_listed_as_an_act_action(self):
+        entry = json.loads(mcp_bridge.t_actions({"name": "empty_trash"}))[0]
+        self.assertEqual((entry["tool"], entry["params"], entry["required"]), ("act", {}, []))
+        self.assertIn("Permanently deletes", entry["description"])
+        self.assertIn("empty_trash", mcp_bridge.__doc__)
+
+    def failed(self):
+        error, text = self.empty()
+        self.assertTrue(error, text)
+        self.assertTrue(text.startswith("Not done:"), text)
+        self.assertEqual(len(self.runs()), 1)  # no retry
+        (self.folder / "runs").unlink()
+        return text
+
+    def test_empty_trash_unreadable_trash(self):
+        self.fake("print('   cannot read /t/.Trash (Operation not permitted): nothing removed from it.')\n"
+                  "print('   Open System Settings > Privacy & Security > Full Disk Access, turn on the app.')\n"
+                  "print('   removed 4.0K  /t/icloud/a')\nprint('1 item(s) removed, 0.50 GB')\nsys.exit(3)")
+        text = self.failed()
+        for part in ("cannot read /t/.Trash (Operation not permitted)", "Full Disk Access",
+                     "Removed in this run: 1 item(s), 0.50 GB", "removed 4.0K  /t/icloud/a"):
+            self.assertIn(part, text)
+        self.assertNotIn("item(s) removed", text)  # the script's own summary line is never passed on as a finish
+        self.fake("print('   cannot read /t/.Trash (Operation not permitted): nothing removed from it.')\n"
+                  "print('0 item(s) removed, 0.00 GB')\nsys.exit(3)")
+        self.assertNotIn("Removed in this run", self.failed())
+
+    def test_empty_trash_item_not_removed(self):
+        self.fake("for i in range(22):\n    print(f'   [not removed] /t/stuck{i:02}')\n"
+                  "sys.stdout.flush()\nsys.stdout.buffer.write(b'   removed 4.0K  /t/odd\\xff\\n')\n"
+                  "print('1 item(s) removed, 0.25 GB')\nsys.exit(1)")
+        text = self.failed()
+        for part in ("[not removed] /t/stuck00", "[not removed] /t/stuck19\nand 2 more",
+                     "Removed in this run: 1 item(s), 0.25 GB", "removed 4.0K  /t/odd\ufffd"):
+            self.assertIn(part, text)
+        self.assertNotIn("stuck20", text)
+        self.assertNotIn("item(s) removed", text)
+
+    def test_empty_trash_other_failures(self):
+        for body, parts in (
+                ("print('boom on stdout')\nsys.exit(2)", ("exit 2", "boom on stdout")),
+                ("sys.exit('Traceback: it broke')", ("exit 1", "Traceback: it broke")),
+                ("print('   removed 4.0K  /t/a')\nsys.stderr.write('killed midway')\nsys.exit(7)",
+                 ("exit 7", "killed midway", "Removed in this run", "removed 4.0K  /t/a")),
+                ("print('>>> APPLY')\nprint('halfway there')", ("no result line", "halfway there"))):
+            with self.subTest(body):
+                self.fake(body)
+                text = self.failed()
+                for part in parts:
+                    self.assertIn(part, text)
+
+    def test_empty_trash_script_missing(self):
+        self.script.write_text("#!/bin/sh\n")  # there, but not executable
+        for name, path in (("not executable", self.script), ("missing", self.folder / "nowhere.sh")):
+            with self.subTest(name), unittest.mock.patch.object(mcp_bridge, "TRASH_SCRIPT", path):
+                error, text = self.empty()
+                self.assertTrue(error, text)
+                self.assertTrue(text.startswith("Not done: nothing was removed."), text)
+                self.assertIn(str(path), text)
+
+    def test_empty_trash_times_out_and_kills_the_children(self):
+        self.assertEqual(mcp_bridge.TRASH_SECONDS, 300)
+        pidfile, seen = self.folder / "pid", {}
+        self.fake("if not os.path.exists(sys.argv[0] + '.ran'):\n    open(sys.argv[0] + '.ran', 'w').close()\n"
+                  "    print('   removed 4.0K  /t/.Trash/a')\n"  # not flushed: only PYTHONUNBUFFERED gets it out
+                  "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                  f"    open({str(pidfile)!r} + '.part', 'w').write(str(child.pid))\n"
+                  f"    os.rename({str(pidfile)!r} + '.part', {str(pidfile)!r})\n    time.sleep(120)\n" + self.DONE)
+        with unittest.mock.patch.object(mcp_bridge, "TRASH_SECONDS", 1), \
+                unittest.mock.patch.dict(os.environ, {"PYTHONUNBUFFERED": ""}), \
+                unittest.mock.patch.object(mcp_bridge.subprocess, "Popen", popen_timed_from(pidfile, seen)):
+            text = self.failed()
+        self.assertNotIn("never", seen)
+        self.assertLess(time.monotonic() - seen["up"], 30)  # not the 120 s sleeps
+        for part in ("took over 5 minutes", "did not finish", "may have removed some items", "removed 4.0K  /t/.Trash/a"):
+            self.assertIn(part, text)
+        child, deadline = int(pidfile.read_text()), time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(child, signal.SIGKILL)
+            self.fail("the script's child was left running")
+        self.assertFalse(self.empty()[0])  # the lock is free again
+
+    def held_script(self):
+        """A fake that runs until the file "release" exists (120 s at most); "up" exists once it runs."""
+        self.fake(f"open({str(self.folder / 'up')!r}, 'w').close()\nend = time.monotonic() + 120\n"
+                  f"while not os.path.exists({str(self.folder / 'release')!r}) and time.monotonic() < end:\n"
+                  "    time.sleep(0.05)\n"
+                  + self.DONE)
+        self.addCleanup((self.folder / "release").touch)  # never left running
+
+    def wait_for(self, check, what):
+        deadline = time.monotonic() + 60
+        while not check():
+            if time.monotonic() > deadline:
+                self.fail(what)
+            time.sleep(0.05)
+
+    def refused(self):
+        error, text = self.empty()
+        self.assertTrue(error, text)
+        self.assertIn("already being emptied", text)
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_empty_trash_refuses_a_second_run(self):
+        self.held_script()
+        first = []
+        thread = threading.Thread(target=lambda: first.append(self.empty()))
+        thread.start()
+        self.wait_for((self.folder / "up").exists, "the script never started")
+        self.refused()
+        (self.folder / "release").touch()
+        thread.join(60)
+        self.assertFalse(first[0][0], first)
+        self.assertFalse(self.empty()[0])
+        self.assertEqual(len(self.runs()), 2)
+        self.fake("sys.exit(1)")
+        self.assertIn("exit 1", self.empty()[1])
+        self.fake(self.DONE)
+        self.assertFalse(self.empty()[0])  # free again after a failure too
+
+    def test_empty_trash_lock_is_held_by_the_script(self):
+        self.held_script()
+        connector = subprocess.Popen([sys.executable, "-c",
+                                      "import pathlib, sys; sys.path.insert(0, sys.argv[1]); import mcp_bridge; "
+                                      "mcp_bridge.TRASH_SCRIPT = pathlib.Path(sys.argv[2]); mcp_bridge.t_empty_trash({})",
+                                      str(Path(mcp_bridge.__file__).parent), str(self.script)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(connector.wait)
+        self.addCleanup(connector.kill)
+        self.wait_for((self.folder / "up").exists, "the script never started")
+        connector.kill()
+        connector.wait(60)
+        self.refused()  # the connector that started it is gone; the script still holds the lock
+        (self.folder / "release").touch()
+        self.wait_for(lambda: not self.empty()[0], "the lock was never freed")
+
+    def test_phone_rules_and_readme_name_empty_trash(self):
+        rules = PHONE_RULES_FILE.read_text()
+        self.assertLess(len(rules.splitlines()), 150)
+        newer = rules.split("\n## Newer than the 27\n", 1)[1]
+        bullet = next((ln for ln in newer.splitlines() if "`empty_trash`" in ln), "")
+        for phrase in ("do it right away", "Trevor asking is the yes", "no dry run and no second yes",
+                       "what the reply says was removed and the GB freed, or that it failed"):
+            self.assertIn(phrase, bullet)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        self.assertIn("`empty_trash` (permanent", readme)
+
+    def test_empty_trash_reports_removed_and_gb(self):
+        self.fake("print('   note: /t/.Trash is a symlink; skipped')\n" + self.DONE)
+        error, text = self.empty()
+        self.assertFalse(error, text)
+        said = json.loads(text)
+        self.assertTrue(said["say"].startswith("2 item(s) removed, 1.00 GB. Free: 3.00 GB before, 4.00 GB after. At "))
+        self.assertEqual(said["reply"], "2 item(s) removed, 1.00 GB. Free: 3.00 GB before, 4.00 GB after\n"
+                                        "note: /t/.Trash is a symlink; skipped\n"
+                                        "removed 4.0K  /t/.Trash/a\nremoved 1.0G  /t/.Trash/b")
+
+    def test_empty_trash_already_empty(self):
+        self.fake("print('>>> APPLY')\nprint('Trash is empty, 0.00 GB')")
+        error, text = self.empty()
+        self.assertFalse(error, text)
+        self.assertTrue(json.loads(text)["say"].startswith("Trash is empty, 0.00 GB. At "), text)
+
+    def test_empty_trash_caps_a_long_list(self):
+        self.fake("for i in range(23):\n    print(f'   removed 1.0K  /t/f{i:02}')\n"
+                  "print('23 item(s) removed, 0.00 GB')\nprint('Free: 3.00 GB before, 3.00 GB after')")
+        lines = json.loads(self.empty()[1])["reply"].splitlines()
+        self.assertEqual(len(lines), 22)
+        self.assertEqual(lines[20:], ["removed 1.0K  /t/f19", "and 3 more"])
 
 
 if __name__ == "__main__":
