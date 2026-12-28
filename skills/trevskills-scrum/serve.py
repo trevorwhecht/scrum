@@ -951,6 +951,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 live.pop("play_queued", None)
                 live.pop("play_queued_manual", None)
                 live.pop("queued_launch", None)
+                live.pop("answer_note", None)  # the started prompt carried it
                 live.pop("ram_hold", None)
                 live.pop("machine_hold", None)  # job 1540: started, so no machine_ok check holds it
                 if manual:  # Trevor's click: this session's cool-down checkpoints let it through
@@ -1327,6 +1328,7 @@ def resume_job(project, root, job, jobs, manual=False, note=None):
                 spawn(project, root, k, "resume", f"/trevskills-scrum resume {k}", manual=manual)
         start_ready(project, root, job_id, manual=manual)
         return True
+    note = " ".join(n for n in (job.get("answer_note"), note) if n)  # answer_note: a queued pick's typed words
     cmd = f"/trevskills-scrum resume {job_id}" + (f" {json.dumps(note)}" if note else "")
     return spawn(project, root, job_id, "resume", cmd, manual=manual)
 
@@ -1495,6 +1497,7 @@ def unqueue(root, job):
             live.pop("play_queued", None)
             live.pop("play_queued_manual", None)
             live.pop("queued_launch", None)
+            live.pop("answer_note", None)
             live.pop("ram_hold", None)
             live.pop("machine_hold", None)
 
@@ -2565,7 +2568,8 @@ PICK_STALE = "the files changed, pick again"
 def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False, by=None, pick=None):
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
-    A non-blank note replaces a rework option's preset text; other options ignore it.
+    A non-blank note replaces a rework option's preset text and goes into a resume or shell: option's command (kept as the job's
+    answer_note while that launch waits); other options ignore it.
     raise_window: Trevor's own click brings the job's Ghostty window to the front; watchdog opens stay in the background.
     auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true.
     cooldown_bypass: the body's {"cooldown_bypass": true} (job 2041): while this Mac cools down, a pick that starts work
@@ -2608,6 +2612,8 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     typed = {"note": n} if (n := board.clean(note or "", board.ITEM_MAX)) else {}  # the pick line keeps what he typed
     typed.update({"auto": True} if auto else {})
     typed.update({"by": by} if by else {})
+    said = f"Trevor's typed answer (add it to this job's feature.md before you re-run the step): {n}" if n else None
+    job.pop("answer_note", None)  # an earlier pick's words; this pick replaces them
     if option_command(opt.get("command"))[0] == "resume" and (refusal := resume_refusal(project, root, job, manual=True)):
         if not refusal.startswith(board.MACHINE_WAIT) and not getattr(refusal, "blocker", None):
             return refused(root, job_id, refusal)
@@ -2617,6 +2623,10 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
             if (live := board.find(b, job_id))["stage"] == "needs-human":
                 live.setdefault("play_queued", board.now())
                 live["play_queued_manual"] = True  # Trevor's pick: play_queue_tick gates it as his click
+                live.pop("queued_launch", None)  # an older launch lacks this pick's note; resume_job rebuilds it
+                live.pop("answer_note", None)
+                if said:
+                    live["answer_note"] = said
         return 202, {"id": job_id, "action": "answer", "command": "resume", "queued": True, "message": PLAY_QUEUED}
     if option_command(opt.get("command"))[0] == "apply":  # writes the global file itself, then records the pick
         return weekly_apply(project, root, job_id, key)
@@ -2645,10 +2655,19 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     elif verb == "rework":
         started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""))
     elif verb == "resume":
-        started = resume_job(project, root, job, jobs, manual=True)
+        prompt = f"/trevskills-scrum resume {job_id}" + (f" {json.dumps(said)}" if said else "")
+        started = resume_job(project, root, job, jobs, manual=True, note=said)
     else:
-        note = f'Trevor picked "{picked.get("label")}": run {arg}, then continue'
-        started = spawn(project, root, job_id, "resume", f"/trevskills-scrum resume {job_id} {json.dumps(note)}", manual=True)
+        note = f'Trevor picked "{picked.get("label")}": run {arg}, then continue' + (f" {said}" if said else "")
+        prompt = f"/trevskills-scrum resume {job_id} {json.dumps(note)}"
+        started = spawn(project, root, job_id, "resume", prompt, manual=True)
+    if verb in ("resume", "shell") and started is None:  # spawn's gate queued it: it kept an older launch and words
+        with board.locked_board(root) as b:
+            if (live := board.find(b, job_id)).get("queued_launch"):
+                live["queued_launch"] = {"action": "resume", "prompt": prompt, "stage": live["stage"]}
+                live.pop("answer_note", None)
+                if said:
+                    live["answer_note"] = said
     return 202, {"id": job_id, "action": "answer", "command": verb, **queued(started)}
 
 
