@@ -2801,8 +2801,8 @@ TOOLS = {
                      {"name": {"type": "string", "description": "Part of a first and last name, or of a company name"}},
                      ["name"], RO),
     "owa_order_detail": (t_owa_order_detail, "One order or quote of One With Arts by its number: state id, when it was made, "
-                         "pieces, total price, final price, sales tax and the customer. Read-only from prod. For more "
-                         "columns use owa_schema and owa_query.",
+                         "pieces, total price, final price, sales tax and the customer, then each line's style, color, sizes "
+                         "and counts. Read-only from prod. For more columns use owa_schema and owa_query.",
                          {"order": {"type": "integer", "description": "The order number"}}, ["order"], RO),
     "owa_recent_quotes": (t_owa_recent_quotes, "The newest One With Arts orders, quotes included (quotes waiting on "
                           "review are in Needs Review, state 1), newest first, with state id, pieces, total price and customer. The "

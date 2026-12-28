@@ -551,6 +551,10 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual((r["isError"], r["content"][0]["text"]),
                              (True, f"{name} is an action of the read tool, not act"))
 
+    def test_owa_order_detail_says_it_lists_sizes(self):
+        entries = {e["action"]: e for e in json.loads(self.call("read", {"action": "actions"})["content"][0]["text"])}
+        self.assertIn("each line's style, color, sizes and counts", entries["owa_order_detail"]["description"])
+
     def test_owa_read_actions_relay_answer_and_errors(self):
         import owa_read
         everything = {"group_by": "business", "sort": "orders", "from": "2026-01-01", "to": "2026-02-01",
