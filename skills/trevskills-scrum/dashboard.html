@@ -1615,7 +1615,8 @@ const reopenForm = job => !["done", "aborted"].includes(job.stage) ? ""
 // first " Fix: ", and every path is cut to its basename (the same rule as serve.py waiting_on).
 const noPaths = text => text.replace(/\S*\/(?!\d+\))/g, "");  // a "(2/2)" count (heavy_cap, session_cap) is no path
 const STOP_PREFIX = /^(stalled in \w+: )?(Hard stop: [^—]+ — |[a-z][\w ]{0,30}: )/;
-const stopIssue = text => noPaths(String(text || "").replace(STOP_PREFIX, "").split(" Fix: ")[0]).trim() || "No reason recorded.";
+const ARTIFACT_LINK = /\s*(?:Pictures:\s*)?https:\/\/claude\.ai\/(?:code\/)?artifact\/[\w-]+/g;  // job 3390: the stop box keeps the link, the one-line status drops it
+const stopIssue = text => noPaths(String(text || "").replace(STOP_PREFIX, "").replace(ARTIFACT_LINK, "").split(" Fix: ")[0]).trim() || "No reason recorded.";
 const VERBS = {spec: "Writing spec", plan: "Planning", build: "Building", check: "Checking", review: "Reviewing", approve: "Approving",
   merging: "Merging", deploying: "Deploying", cloud: "Running in cloud", running: "Running", waiting: "Queued"};
 // One plain line per job, on its card and under the modal title. job.waitingOn is serve.py's {ids, why} field, not the

@@ -4812,10 +4812,31 @@ class Cross:
             ("worktree dirty", "worktree dirty"),
             ("", "No reason recorded."),
             (None, "No reason recorded."),
+            ("DESIGN PICK: 1) red 2) blue Pictures: https://claude.ai/artifact/QJVibbkg7ry2YpQ7iLzQun", "DESIGN PICK: 1) red 2) blue"),
+            ("DESIGN PICK: 1) a 2) b Pictures: https://claude.ai/code/artifact/abc-1_2", "DESIGN PICK: 1) a 2) b"),
+            ("Open https://example.com/x/page now", "Open page now"),
         ]
         out = subprocess.run([node, "-e", f"{src}\nconsole.log(JSON.stringify({json.dumps([c[0] for c in cases])}.map(stopIssue)))"],
                              capture_output=True, text=True, check=True).stdout
         self.assertEqual(json.loads(out), [c[1] for c in cases])
+
+    def test_design_pick_publishes_artifact(self):
+        """Job 3390: the Pick bullet and edit step 6 publish the pictures page first and ask only with its link."""
+        stops = (SKILL_DIR / "lanes" / "stops.md").read_text()
+        pick = next(ln for ln in stops.splitlines() if ln.startswith("- **Pick**"))
+        for phrase in ("publish one private page with the `Artifact` tool", "side by side under its letter",
+                       "stacked only on a narrow screen", "sent through the tool's `files`",
+                       "a page saved only in the job folder does not count", "ends `Pictures: <link>`",
+                       "counts as one word of the 40", "publishes to the same page (the tool's `url`)",
+                       "never ask PICK without the link",
+                       "'blocked: the pictures page could not be published: <why>' --a \"Try again=resume $ID\" "
+                       "--b \"Send back with a note=rework $ID \\\"<what to change>\\\"\" "
+                       "--c \"Remove this job=abort $ID --cascade\" --title BUILDER_BLOCKED --recommend a '<why>'` and stop"):
+            self.assertIn(phrase, pick, phrase)
+        edit = (SKILL_DIR / "lanes" / "edit.md").read_text()
+        step6 = next(ln for ln in edit.splitlines() if ln.startswith("6. **Approval.**"))
+        self.assertIn("publishes it the same way first (`lanes/stops.md` **Pick**, its failure ask included) "
+                      "and ends the kind's question with `Pictures: <link>`", step6)
 
     def test_dashboard_stop_box_and_card_use_stop_issue(self):
         text = DASHBOARD.read_text()

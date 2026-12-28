@@ -1049,7 +1049,8 @@ TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum
               "explaining a problem, check sessions_search for an agent already on it in his terminals (sessions_list "
               "and sessions_read show them), and say so instead of filing it again. To find where a Claude "
               'instruction, rule, skill, agent, hook or memory lives, call scrum_map with note "index" and follow its '
-              "links. Read a job's question and options to him and confirm before scrum_answer, approve or run. Play a "
+              "links. Read a job's question and options to him and confirm before scrum_answer, approve or run. "
+              "A design pick with an artifact link: say only to open it, then wait. Play a "
               "song, album or artist with spotify_play, optionally on a Connect device; a named Spotify playlist plays "
               "with spotify_play, kind playlist, device the room. sonos_play and spotify_play take shuffle true or "
               "false, and sonos_shuffle or spotify_shuffle turns it on or off for what is playing. \"Play music\" with "
