@@ -103,7 +103,8 @@ def read_state() -> dict:
         data = json.loads(path.read_text()) if path else {}
     except (OSError, ValueError):
         data = {}
-    return {"messages": data.get("messages", {}), "notices": data.get("notices", [])}
+    return {"messages": data.get("messages", {}), "notices": data.get("notices", []),
+            "skipped": data.get("skipped", [])}
 
 
 @contextlib.contextmanager
@@ -112,7 +113,7 @@ def locked_state():
     call belongs inside it."""
     path = state_path()
     if path is None:
-        yield {"messages": {}, "notices": []}
+        yield {"messages": {}, "notices": [], "skipped": []}
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(f"{path}.lock", "w") as lock:
@@ -169,8 +170,23 @@ def new_job(root: Path, msg_id: str, thread: str, msgs: list) -> str:
             board.log_task(root, job, job["stage"])
         board.pin_main_only(root, job_id)
     except (Exception, SystemExit) as e:
-        print(f"watchdog: sanmar: job {job_id}: {e}", file=sys.stderr, flush=True)
+        log(f"job {job_id}: {e}")
     return job_id
+
+
+def log(line: str) -> None:
+    print(f"watchdog: sanmar: {line}", file=sys.stderr, flush=True)
+
+
+def log_left_out(state: dict, msgs: list, waiting_ids: set) -> None:
+    """Say once why each of ADDRESS's messages that wants no answer is left out."""
+    for msg in msgs:
+        if not from_sanmar(msg) or msg["id"] in waiting_ids or msg["id"] in state["messages"] \
+                or msg["id"] in state["skipped"]:
+            continue
+        his = any("SENT" in m.get("labelIds", []) for m in msgs)
+        log(f"{msg['id']}: left out, {'he wrote after it' if his else 'no message of his is in its thread'}")
+        state["skipped"] = [*state["skipped"], msg["id"]][-200:]
 
 
 def claim(state: dict, threads: dict, now: float) -> list:
@@ -179,6 +195,7 @@ def claim(state: dict, threads: dict, now: float) -> list:
     claimed = []
     for thread, msgs in threads.items():
         waiting = counting(msgs)
+        log_left_out(state, msgs, {m["id"] for m in waiting})
         if not waiting:
             continue
         newest = waiting[-1]["id"]
@@ -189,6 +206,8 @@ def claim(state: dict, threads: dict, now: float) -> list:
                     "thread": thread, "subject": header(msg, "Subject"), "at": int(msg["internalDate"]), "job": "",
                     "made": now, "replaced": False}
             if msg["id"] != newest:
+                if not entry["replaced"]:
+                    log(f"{msg['id']}: left out, a newer SanMar message replaced it")
                 entry["replaced"] = True
             elif entry["job"] == "" and not entry["replaced"]:
                 entry["job"] = None  # claimed: a crash from here on never makes a second job
@@ -305,6 +324,8 @@ def deliver(now: float, send_text, kinds=("sent", "nothing", "reminder")) -> Non
     a failed part goes again on the next pass."""
     to = alert_handle()
     if not to:
+        if any(n["kind"] in kinds and waiting(n, now) for n in read_state()["notices"]):
+            log("a notice waits and alert-to.txt has no handle")
         return
     chatting = chat_open(now)
     with locked_state() as state:
@@ -318,6 +339,7 @@ def deliver(now: float, send_text, kinds=("sent", "nothing", "reminder")) -> Non
         done = notice.get("done", 0)
         for part in parts(notice["text"])[done:]:
             if not send_text(part, to):
+                log("the text did not send, it goes again next tick")
                 break
             done += 1
         with locked_state() as state:
@@ -363,10 +385,11 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
     try:
         token = gmail_token(repo, fetch)
         if token is None:
+            log("the Gmail keys are missing from .env.local")
             return False
         threads = read_threads(fetch, token, open_threads)
     except Exception as e:
-        print(f"watchdog: sanmar: {_reply_why(e)}", file=sys.stderr, flush=True)
+        log(_reply_why(e))
         deliver(now, send_text, ("sent",))
         return False
     with locked_state() as state:
@@ -376,7 +399,7 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
         try:
             job_id = new_job(root, msg_id, thread, threads[thread])
         except (Exception, SystemExit) as e:
-            print(f"watchdog: sanmar: {e}", file=sys.stderr, flush=True)
+            log(e)
             job_id = ""
         with locked_state() as state:
             state["messages"][msg_id]["job"] = job_id
@@ -384,7 +407,7 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
             try:
                 start_job(job_id)
             except (Exception, SystemExit) as e:
-                print(f"watchdog: sanmar: start {job_id}: {e}", file=sys.stderr, flush=True)
+                log(f"start {job_id}: {e}")
     deliver(now, send_text)
     return True
 

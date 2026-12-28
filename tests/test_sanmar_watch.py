@@ -252,6 +252,40 @@ class Watch(unittest.TestCase):
         self.assertIn("replaced", why)
 
 
+    def test_dropped_message_logs_why_once(self):
+        self.threads = {
+            "b1": [msg("b10")],
+            "d1": [mine("d10"), msg("d11"), mine("d12", at=NOW - 50)],
+            "e1": [mine("e10"), msg("e11", at=NOW - 300), msg("e12", at=NOW - 200)],
+        }
+        self.tick()
+        self.assertEqual(sorted(self.err.splitlines()), [
+            "watchdog: sanmar: b10: left out, no message of his is in its thread",
+            "watchdog: sanmar: d11: left out, he wrote after it",
+            "watchdog: sanmar: e11: left out, a newer SanMar message replaced it"])
+        self.tick(now=NOW + 60)
+        self.assertEqual(self.err, "")
+
+    def test_missing_keys_are_logged(self):
+        (self.repo / ".env.local").write_text("GMAIL_CLIENT_ID=cid-1\n")
+        self.tick()
+        self.assertEqual(self.err, "watchdog: sanmar: the Gmail keys are missing from .env.local\n")
+        self.assertEqual(self.calls, [])
+
+    def test_unsent_text_is_logged(self):
+        self.told_job()
+        self.tick(now=NOW + 40, send_ok=False)
+        self.assertEqual(self.err, "watchdog: sanmar: the text did not send, it goes again next tick\n")
+        (self.tmp / "state" / "alert-to.txt").unlink()
+        self.tick(now=NOW + 100)
+        self.assertEqual(self.err, "watchdog: sanmar: a notice waits and alert-to.txt has no handle\n")
+        self.handle()
+        self.tick(now=NOW + 160)
+        self.assertEqual(self.err, "")
+        (self.tmp / "state" / "alert-to.txt").unlink()
+        self.tick(now=NOW + 220)
+        self.assertEqual(self.err, "")  # nothing waits, so nothing to say
+
     def handle(self):
         (self.tmp / "state" / "alert-to.txt").write_text("+15550001111\n")
 
