@@ -274,7 +274,7 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         for i in ("filter", "laneFilter"):
             self.assertGreaterEqual(got["selects"][i]["clientWidth"], got["selects"][i]["labelWidth"], got)
 
-    CONTROLS = ("checksBtn", "filter", "rankBtn", "laneFilter", "SPAN", "backlogBtn", "digestBtn", "agentsBtn", "aiBtn", "githubBtn")  # at 1440 px and up
+    CONTROLS = ("checksBtn", "filter", "rankBtn", "laneFilter", "SPAN", "backlogBtn", "digestBtn", "notesBtn", "agentsBtn", "aiBtn", "githubBtn")  # at 1440 px and up
     PHONE = ("menuBtn", "filter", "laneFilter")  # at 390 px (job 1225)
 
     def buttons_row(self, got, width):
