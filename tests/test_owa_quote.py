@@ -245,6 +245,67 @@ class QuoteTest(unittest.TestCase):
         out = self.run_ask("art", "--order=598", "--line=all lines", "--location=back", f"--art={self.art}")
         self.assertIn("swap the back art on line 1, line 2", out)
 
+    def test_art_named_by_file_name(self):
+        a, b = self.tmp / "artA", self.tmp / "artB"
+        a.mkdir(), b.mkdir()
+        (a / "Logo.PNG").write_bytes(b"\x89PNG a")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{a}{os.pathsep}{b}"}):
+            for name in ("Logo.PNG", "logo.png", "Logo"):
+                self.assertTrue(owa_quote.art_source(name).startswith("data:image/png;base64,"), name)
+            (b / "logo.png").write_bytes(b"\x89PNG b")
+            self.assertIn("More than one art file is named logo.png", self.run_ask("art", "--order=598", "--art=logo.png", "--yes=yes"))
+            self.assertIn("No art file named zzz.png", self.run_ask("art", "--order=598", "--art=zzz.png", "--yes=yes"))
+        self.assertEqual(self.stub.log, [])  # refused before anything was read
+
+    def test_only_a_bare_name_that_is_not_here_is_looked_up(self):
+        art = self.tmp / "art"
+        art.mkdir()
+        (art / "Logo.png").write_bytes(b"\x89PNG a")
+        (art / "logo.jpg").mkdir()  # a folder is never the art
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": str(art), "HOME": "home"}):
+            self.assertTrue(owa_quote.art_source("Logo").startswith("data:image/png;base64,"))
+            for text in ("sub/nope.png", "~"):
+                with self.subTest(text=text), self.assertRaisesRegex(owa_quote.Refuse, "does not exist"):
+                    owa_quote.art_source(text)
+            self.addCleanup(os.chdir, os.getcwd())
+            os.chdir(self.tmp)
+            self.assertTrue(owa_quote.art_source("new art.png").startswith("data:image/png;base64,"))
+
+    def test_an_empty_art_folder_entry_is_not_the_current_folder(self):
+        art, here = self.tmp / "art", self.tmp / "here"
+        for d, data in ((art, b"\x89PNG art"), (here, b"\x89PNG here")):
+            d.mkdir()
+            (d / "logo.png").write_bytes(data)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(here)
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{art}{os.pathsep}"}):
+            self.assertEqual(owa_quote.art_source("logo"), "data:image/png;base64,iVBORyBhcnQ=")
+
+    def test_the_preview_names_the_art_file_found(self):
+        art = self.tmp / "art"
+        art.mkdir()
+        (art / "logo.jpg").write_bytes(b"old logo")
+        link = "https://cdn.example/a.png"
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": str(art)}):
+            out = self.run_ask("art", "--order=598", "--art=logo")
+            self.assertIn(f"Planned change: swap the front art on line 1 to {art}/logo.jpg. Nothing was saved.", out)
+            out = self.run_ask("version", "--order=598", "--color=Red", "--art=logo")
+            self.assertIn(f"give it the new front art from {art}/logo.jpg; the piece count goes up from 15 to 30.", out)
+            self.assertIn(f"swap the front art on line 1 to {link}.", self.run_ask("art", "--order=598", f"--art={link}"))
+            self.stub.fail_art_change = True
+            self.run_ask("version", "--order=598", "--color=Red", "--art=logo", "--yes=yes")
+            out = self.run_ask("version", "--order=598", "--color=Red", "--art=logo")
+            self.assertIn(f"finish line 2 (Red), added earlier with the old art: give it the new front art from {art}/logo.jpg.", out)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(art)  # a name found in the current folder is shown in full too
+        self.assertIn(f"{os.getcwd()}/logo.jpg.", self.run_ask("art", "--order=598", "--line=1", "--art=logo.jpg"))
+
+    def test_art_folders_default_to_the_home_ones(self):
+        (self.tmp / "Desktop").mkdir()  # no Downloads or Documents here
+        (self.tmp / "Desktop" / "mark.svg").write_bytes(b"<svg/>")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": "", "HOME": str(self.tmp)}):
+            self.assertTrue(owa_quote.art_source("mark").startswith("data:image/svg+xml;base64,"))
+
     def test_bad_input_is_refused(self):
         bad = self.tmp / "x.gif"
         bad.write_bytes(b"GIF")

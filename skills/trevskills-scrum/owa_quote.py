@@ -35,6 +35,7 @@ READ_WAIT = 20
 LOCK_WAIT = 60
 ART_MAX = 3 * 1024 * 1024
 ART_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml"}
+ART_DIRS = ("~/Downloads", "~/Desktop", "~/Documents")  # where a bare art file name is looked for (SCRUM_OWA_ART_DIRS overrides)
 COPY_HOURS = 24
 LOCATIONS = {"front": "front", "back": "back", "leftsleeve": "leftSleeve", "rightsleeve": "rightSleeve"}
 TOKEN_NAME = "AGENT_API_TOKEN"
@@ -209,16 +210,44 @@ def pick_location(targets, want, order):
                  + ". Add front, back, left sleeve or right sleeve to the ask. Nothing was saved.")
 
 
-def art_source(text):
-    """An https link as given, or a png/jpg/svg file of at most 3 MB as a data URL."""
+def find_art(name):
+    """A bare file name (no folder) is looked for in the art folders; one match is the file, none or several is a refusal."""
+    dirs = os.environ.get("SCRUM_OWA_ART_DIRS")
+    dirs = [d for d in dirs.split(os.pathsep) if d] if dirs else list(ART_DIRS)
+    names = [name] if Path(name).suffix.lower() in ART_TYPES else [name + ext for ext in ART_TYPES]
+    found = []
+    for d in dirs:
+        folder = Path(d).expanduser()
+        if folder.is_dir():
+            found += [p for p in sorted(folder.iterdir()) if p.is_file() and p.name.lower() in {n.lower() for n in names}]
+    if len(found) > 1:
+        raise Refuse(f"More than one art file is named {name}: " + ", ".join(str(p) for p in found) + ". Give the full path. Nothing was saved.")
+    if not found:
+        raise Refuse(f"No art file named {name} is in " + ", ".join(str(Path(d).expanduser()) for d in dirs) + ". Nothing was saved.")
+    return found[0]
+
+
+def art_place(text):
+    """The https link as given, or the full path of the art file; a bare file name is found in the art folders."""
     text = (text or "").strip()
     if not text:
-        raise Refuse("No art was given. Name a file path or an https link. Nothing was saved.")
+        raise Refuse("No art was given. Name a file name, a file path or an https link. Nothing was saved.")
     if text.startswith("https://"):
         return text
     if re.match(r"[a-z][a-z0-9+.-]*://", text, re.I):
         raise Refuse("Art links must be https. Nothing was saved.")
     path = Path(text).expanduser()
+    if len(path.parts) == 1 and not text.startswith("~") and not path.exists():
+        path = find_art(text)
+    return str(path.absolute())
+
+
+def art_source(text):
+    """An https link as given, or a png/jpg/svg file of at most 3 MB as a data URL."""
+    place = art_place(text)
+    if place.startswith("https://"):
+        return place
+    path = Path(place)
     mime = ART_TYPES.get(path.suffix.lower())
     if not path.is_file():
         raise Refuse(f"The art file {path} does not exist. Nothing was saved.")
@@ -341,8 +370,8 @@ def plan_version(args, lines, base):
         raise Refuse(f"Line {lines.index(reuse) + 1} ({color}) is already on the quote with different art; nothing to do. "
                      "Nothing was saved.")
     pieces = sum(sizes.values())
-    say = (f"finish line {lines.index(reuse) + 1} ({color}), added earlier with the old art: give it the new {where} art"
-           if reuse else f"add a {color} line like line {n} ({sizes_text(sizes)}) and give it the new {where} art; "
+    say = (f"finish line {lines.index(reuse) + 1} ({color}), added earlier with the old art: give it the new {where} art from {args.art}"
+           if reuse else f"add a {color} line like line {n} ({sizes_text(sizes)}) and give it the new {where} art from {args.art}; "
                          f"the piece count goes up from {sum(x['qty'] for x in lines)} to {sum(x['qty'] for x in lines) + pieces}")
     return {"say": say, "kind": "version", "source": source, "where": where, "artwork": artwork, "reuse": reuse,
             "add": {**base, "addLines": [{"fromLineId": source["lineId"], "color": color, "sizes": sizes}]},
@@ -596,6 +625,7 @@ def execute(args):
     if args.kind == "copy":
         return copy_quote(api, args, base, deadline)
     if args.kind in ("art", "version"):
+        args.art = art_place(args.art)  # looked up once, so the file the preview names is the file that is read
         art_source(args.art)  # a missing or wrong art file is refused before anything is read
     yes = (args.yes or "").lower() == "yes"
     with locked(f"quote-{hashlib.sha256(base.encode()).hexdigest()[:8]}-{args.order}.lock", deadline):
