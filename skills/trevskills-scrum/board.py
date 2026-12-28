@@ -8626,7 +8626,7 @@ def main_only_reason(root, job_id: str, jobs: list | None = None) -> str | None:
     feature = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
     if shop_project_excluded(root, shop=True, tunnel=True):
         return "the shop Mac does not take this project"
-    if shop_excluded(root, job, jobs) and (why := shop_never(root, job, feature)):
+    if why := shop_never(root, job, feature):  # job 3395: shop_excluded is True whenever this gives a reason
         return why
     tag = stored_runs_on(root, job)
     if tag in (None, "main") and edit_kind(feature):

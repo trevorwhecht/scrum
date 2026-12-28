@@ -1720,8 +1720,8 @@ def parked_resume_tick() -> set[str]:
     the pass, as hand_queue_tick does), then resume_refusal (a MACHINE_WAIT refusal ends the pass, a blocker skips the
     job) and one take_room per resume (none left: noted resume_room, the pass ends). Each resume spends one try, as the
     park branch does. A HEAVY_PARK job (job 3172) is held, noted `heavy_cap` and spending no try, while
-    board.heavy_cap_reason(root, job) gives a reason; the cap is read again before each resume, so one free heavy slot
-    resumes one parked job. Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
+    the cap holds (board.heavy_cap_reason's test on one board.heavy_counted read, job 3395: read once per pass and again
+    only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). Returns the projects where it resumed one, so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
         return set()
@@ -1737,15 +1737,20 @@ def parked_resume_tick() -> set[str]:
                   and not j.get("paused") and not board.no_pr_job(j, root) and not board.simple_in_checkout(j)
                   and not (j.get("limitResetAt") and j["stage"] in board.WATCHED)]
     started = set()
+    at_cap = None  # job 3395: None = not read this pass (or a job resumed since); else whether the heavy count is at the cap
     for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
         key = f"{project}/{job_id}"
         tries = AUTO_RESUME.get(key, [0, 0.0])[0]
         if solo_only(root, job_id) or running(project, job_id) or tries >= AUTO_RESUME_MAX \
                 or (board.stall_stage(job) in board.WATCHED and billing_in(run_log_tail(root, job)[0])):
             continue  # solo_only waits for the solo run; the rest are auto_resume's (park_spent, billing_hold)
-        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and board.heavy_cap_reason(root, job):
-            note_stall_hold(root, job_id, "heavy_cap")  # job 3172: the bare token, never the numbered text
-            continue
+        if str(job.get("reason") or "").startswith(board.STALL + board.HEAVY_PARK) and job.get("stage") != "spec" \
+                and board.heavy_job(root, job):
+            if at_cap is None:
+                at_cap = board.heavy_counted(root, skip=job_id)[1] >= board.heavy_limit()
+            if at_cap:
+                note_stall_hold(root, job_id, "heavy_cap")  # job 3172: the bare token, never the numbered text
+                continue
         machine = board.resume_gate(root, job)
         if machine and machine.startswith("free disk"):
             continue  # only this project's volume is full: a later project's park may still resume
@@ -1767,6 +1772,7 @@ def parked_resume_tick() -> set[str]:
             break
         AUTO_RESUME[key] = [tries + 1, now]
         resume_job(project, root, job, jobs)
+        at_cap = None  # a resume may fill a heavy slot: read the count again
         started.add(project)
         claim_cause(job_id, project)  # job 2662
     return started
@@ -13991,6 +13997,7 @@ def last_commit(wt, branch):
 
 RUNS_ON_CACHE = {}  # (root, job id) -> (file_key of feature.md, its `Runs on:` header or None, checked_at); no lock, a race only reads twice
 ACTIVITY_REUSE_SECS = 30
+MAIN_ONLY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, runs_on, answer); no lock, a race only computes twice (job 3395)
 RUNS_ON_BUDGET_SECS = 1  # one board.json build's time in cached_runs_on; past it, no feature.md is stat-ed or read: a hit of any age is reused (job 3066: 3 to 4 s of a 633-job build), and a job with none shows its board `runs_on` (job 3363: the cache is empty after a reload)
 
 
@@ -14011,6 +14018,18 @@ def cached_runs_on(root, job, stale_ok=False):
             hit = (key, hit[1], now)
         RUNS_ON_CACHE[ck] = hit
     return (hit and hit[1]) or (job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None)
+
+
+def cached_main_only(root, job, jobs):
+    """board.main_only_reason for the board build, reused for ACTIVITY_REUSE_SECS per (root, job id) while the job's
+    updatedAt and runs_on are unchanged (job 3395); the add-now POST calls board.main_only_reason directly."""
+    ck, now = (str(root), job.get("id")), time.time()
+    hit = MAIN_ONLY_CACHE.get(ck)
+    if hit and now - hit[0] < ACTIVITY_REUSE_SECS and hit[1:3] == (job.get("updatedAt"), job.get("runs_on")):
+        return hit[3]
+    answer = board.main_only_reason(root, job.get("id"), jobs)
+    MAIN_ONLY_CACHE[ck] = (now, job.get("updatedAt"), job.get("runs_on"), answer)
+    return answer
 
 
 ACTIVITY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, play_queued, result); no lock, a race only computes twice
@@ -15100,8 +15119,8 @@ def board_with_activity(root, project):
                 if job["runsOn"] == "shop" and (job.get("stage") == "waiting"
                                                 or (job.get("queued_launch") or {}).get("action") == "start"):
                     job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
-                if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", board.main_only_reason,
-                                                                                  root, job.get("id"), cached.get("jobs", []))):
+                if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", cached_main_only,
+                                                                                  root, job, cached.get("jobs", []))):
                     job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
                     if act and act["text"] == PLAY_QUEUED:
                         job["activity"] = None  # no second line promising "starts next"
