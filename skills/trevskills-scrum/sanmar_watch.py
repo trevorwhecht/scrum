@@ -2,7 +2,7 @@
 """SanMar's integration team's replies (job 3245): a reply from that one address in a thread Trevor wrote in gets a task
 job that drafts and sends the answer, and Trevor is told what went out. serve.py's watchdog runs tick() for
 onewitharts; `sanmar_watch.py sendable <job id>` is the job's gate before it sends, `check` the live check."""
-import base64, contextlib, email.utils, fcntl, html, json, os, re, sys, time, urllib.request  # noqa: E401
+import base64, contextlib, email.utils, fcntl, html, json, os, re, subprocess, sys, time, urllib.request  # noqa: E401
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -16,6 +16,7 @@ REPLY_KEYS = ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN")
 GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 THREADS_API = GMAIL_API.replace("/messages", "/threads/")
+NOTHING_AFTER = 600  # seconds after its job was made before he is told that nothing has gone out
 
 
 def reply_fetch(url, data=None, token=None) -> dict:
@@ -190,6 +191,91 @@ def claim(state: dict, threads: dict, now: float) -> list:
     return claimed
 
 
+def sent_words(root: Path, job_id: str) -> str | None:
+    """The exact words of the job's own sent reply, from reply-draft.json or a stop.md draft; None when none went."""
+    try:
+        stop = (root / "jobs" / job_id / "stop.md").read_text()
+    except OSError:
+        stop = ""
+    for draft_id in [job_draft_id(root, job_id), *re.findall(r"^- Draft id: (\w+)", stop, re.M)]:
+        record = draft_record(draft_id)
+        if record and record.get("sent") and record.get("channel") == "gmail" and to_address(record):
+            return str(record.get("text", ""))
+    return None
+
+
+def add_notice(state: dict, msg_id: str, kind: str, text: str, now: float) -> None:
+    state["notices"].append({"msg": msg_id, "kind": kind, "text": "\U0001F916 " + text, "created": now,
+                             "delivered": None})
+
+
+def quoted(entry: dict) -> str:
+    return f'("{board.clean(entry.get("subject", ""), 150)}")'
+
+
+def stale(state: dict, notice: dict) -> bool:
+    """A "nothing went out" or reminder notice whose reason no longer holds: answered, sent or replaced since."""
+    entry = state["messages"].get(notice["msg"], {})
+    return notice["kind"] != "sent" and bool(entry.get("answered") or entry.get("told") or entry.get("replaced"))
+
+
+def note_sends(state: dict, root: Path, now: float) -> None:
+    for msg_id, entry in state["messages"].items():
+        if entry.get("job") and not entry.get("told") and (words := sent_words(root, entry["job"])) is not None:
+            entry["told"] = True
+            add_notice(state, msg_id, "sent", f"I replied to SanMar's integration team {quoted(entry)}. What went out:\n"
+                                              f"{words}", now)
+
+
+def note_unanswered(state: dict, threads: dict, now: float) -> None:
+    for msg_id, entry in state["messages"].items():
+        if sent_after(threads.get(entry["thread"], []), entry["at"]):
+            entry["answered"] = True
+        if entry.get("answered") or entry.get("told") or entry.get("replaced"):
+            continue
+        if not entry.get("warned") and now >= entry["made"] + NOTHING_AFTER:
+            entry["warned"] = True
+            add_notice(state, msg_id, "nothing", f"A SanMar integration reply landed {quoted(entry)} and nothing has "
+                                                 f"gone out.", now)
+
+
+def alert_handle() -> str:
+    """alert-to.txt's first line, as serve.alert_handle reads it."""
+    try:
+        return board.pulse_path().with_name("alert-to.txt").read_text().splitlines()[0].strip()
+    except (OSError, IndexError):
+        return ""
+
+
+def imessage(text: str, to: str) -> bool:
+    if "unittest" in sys.modules:  # a test never sends a real text
+        return False
+    script = [x for line in mcp_bridge.SEND_SCRIPT for x in ("-e", line)]
+    try:
+        return subprocess.run(["osascript", *script, "--", text, to], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def deliver(now: float, send_text, kinds=("sent", "nothing", "reminder")) -> None:
+    """Text each notice of `kinds` still waiting. One that no longer holds is dropped."""
+    to = alert_handle()
+    if not to:
+        return
+    with locked_state() as state:
+        state["notices"] = [n for n in state["notices"] if n["delivered"] or not stale(state, n)]
+        due = [dict(n) for n in state["notices"] if not n["delivered"] and n["kind"] in kinds]
+        for notice in state["notices"]:
+            if not notice["delivered"] and notice["kind"] in kinds:
+                notice["delivered"] = "texting"
+    for notice in due:
+        ok = send_text(notice["text"], to)
+        with locked_state() as state:
+            for n in state["notices"]:
+                if (n["msg"], n["kind"]) == (notice["msg"], notice["kind"]):
+                    n["delivered"] = "text" if ok else None
+
+
 def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bool:
     """One watch pass. False when it did nothing: another project, no keys, or Gmail failed."""
     repo, root = Path(repo), Path(root)
@@ -197,16 +283,23 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
         return False
     fetch = fetch or reply_fetch
     now = time.time() if now is None else now
+    send_text = send_text or imessage
+    with locked_state() as state:
+        note_sends(state, root, now)
+        open_threads = [e["thread"] for e in state["messages"].values()
+                        if not (e.get("answered") or e.get("replaced"))]
     try:
         token = gmail_token(repo, fetch)
         if token is None:
             return False
-        threads = read_threads(fetch, token)
+        threads = read_threads(fetch, token, open_threads)
     except Exception as e:
         print(f"watchdog: sanmar: {_reply_why(e)}", file=sys.stderr, flush=True)
+        deliver(now, send_text, ("sent",))
         return False
     with locked_state() as state:
         claimed = claim(state, threads, now)
+        note_unanswered(state, threads, now)
     for msg_id, thread in claimed:
         try:
             job_id = new_job(root, msg_id, thread, threads[thread])
@@ -220,6 +313,7 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
                 start_job(job_id)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: sanmar: start {job_id}: {e}", file=sys.stderr, flush=True)
+    deliver(now, send_text)
     return True
 
 

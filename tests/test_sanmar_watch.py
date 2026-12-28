@@ -250,5 +250,61 @@ class Watch(unittest.TestCase):
         self.assertIn("replaced", why)
 
 
+    def handle(self):
+        (self.tmp / "state" / "alert-to.txt").write_text("+15550001111\n")
+
+    def test_tells_what_went_out(self):
+        self.handle()
+        job = self.started_job()
+        words = "Thanks \u2014 it works now.\n\nTrevor \u2713"
+        self.draft(job, text=words, sent=NOW + 30, to="promo@sanmar.com")
+        self.tick(now=NOW + 40)
+        self.assertEqual(self.texts, [])
+        self.draft(job, text=words, sent=NOW + 30)
+        self.threads["a1"].append(mine("a12", at=NOW + 30))
+        self.tick(now=NOW + 60)
+        self.tick(now=NOW + 120)
+        self.assertEqual(self.texts, [(
+            "\U0001F916 I replied to SanMar's integration team (\"Re: API access\"). What went out:\n"
+            "Thanks \u2014 it works now.\n\nTrevor \u2713", "+15550001111")])
+
+    def test_draft_named_only_in_stop_md_is_told(self):
+        self.handle()
+        job = self.started_job()
+        self.draft(job, point=False, sent=NOW + 30)
+        (self.root / "jobs" / job / "stop.md").write_text("- Draft id: 0123456789abcdef\n")
+        self.boom = OSError("x")  # the send is told even while Gmail is down
+        self.tick(now=NOW + 60)
+        self.assertEqual(len(self.texts), 1)
+        self.assertIn("Thanks, it works now.", self.texts[0][0])
+
+    def test_nothing_sent_after_ten_minutes(self):
+        self.handle()
+        job = self.started_job()
+        self.tick(now=NOW + 599)
+        self.assertEqual(self.texts, [])
+        self.boom = OSError("x")
+        self.tick(now=NOW + 600)
+        self.assertEqual(self.texts, [])
+        self.boom = None
+        self.tick(now=NOW + 600)
+        self.tick(now=NOW + 700)
+        self.assertEqual(self.texts, [(
+            "\U0001F916 A SanMar integration reply landed (\"Re: API access\") and nothing has gone out.",
+            "+15550001111")])
+        self.draft(job, sent=NOW + 800)
+        self.threads["a1"].append(mine("a12", at=NOW + 800))
+        self.tick(now=NOW + 860)
+        self.assertEqual(len(self.texts), 2)
+        self.assertIn("What went out:\nThanks, it works now.", self.texts[1][0])
+
+    def test_answered_by_him_within_ten_minutes_is_not_told(self):
+        self.handle()
+        self.started_job()
+        self.threads["a1"].append(mine("a12", at=NOW + 100))
+        self.tick(now=NOW + 600)
+        self.assertEqual(self.texts, [])
+
+
 if __name__ == "__main__":
     unittest.main()
