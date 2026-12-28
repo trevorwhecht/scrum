@@ -50,6 +50,35 @@ class NeedsHuman(unittest.TestCase):
         self.assertIn('<button class="btn primary tall" type="submit">Start now</button>', actions)
         self.assertIn('<p class="note" role="status">queued, starts next</p>', actions)
 
+    def test_queued_job_hides_approve_and_warns_on_replace(self):
+        base = job("601-q", question="Keep the inverted print?", options=OPTIONS, recommend={"key": "a", "why": "it passed review"})
+        rework = {**base, "play_queued": QUEUED_AT, "queued_launch": {"action": "rework", "stage": "needs-human"}}
+        approve = {**base, "play_queued": QUEUED_AT, "queued_launch": {"action": "approve", "stage": "needs-human"}}
+        card = {"draft_id": "d1", "person": "Sam", "channel": "text", "text": "Hi"}
+        boxes = run(f"""runs = {{}}; out(stopBox({json.dumps(rework)})); out(stopBox({json.dumps(approve)}));
+            out(stopBox({json.dumps(base)})); out(stopBox({json.dumps({**rework, "draftCard": card})}));
+            out(stopBox({json.dumps({**base, "draftCard": card})}));""")
+        queued_rework, queued_approve, plain, draft, plain_draft = boxes
+        warning = "A send-back is already queued. Picking here replaces it."
+        for box in (queued_rework, queued_approve, draft):
+            self.assertEqual(re.findall(r'data-answer="(\w)"', box), ["b", "c"])
+            self.assertNotIn("it passed review", box)
+        self.assertEqual(re.findall(r'data-answer="(\w)"', plain), ["a", "b", "c"])
+        self.assertEqual(re.findall(r'data-answer="(\w)"', plain_draft), ["a", "b", "c"])
+        self.assertIn(warning, queued_rework)
+        self.assertIn(warning, draft)
+        for box in (queued_approve, plain, plain_draft):
+            self.assertNotIn("send-back is already queued", box)
+
+    def test_legacy_stalled_job_keeps_resume_without_stop_box(self):
+        legacy = job("602-l", reason="stalled in plan: x. Fix: click Resume.", worktree="/w", options=OPTIONS)
+        queued = {**legacy, "play_queued": QUEUED_AT, "queued_launch": {"action": "resume", "stage": "needs-human"}}
+        got = run(f"""runs = {{}}; const all = {json.dumps([legacy, queued])};
+            for (const j of all) {{ jobs = [j]; out(stopBox(j)); renderActions(j); out(els.actions.innerHTML); }}""")
+        self.assertEqual(got[0::2], ["", ""])
+        self.assertIn('<button class="btn primary tall" type="submit">Resume</button>', got[1])
+        self.assertIn('<button class="btn primary tall" type="submit">Start now</button>', got[3])
+
 
 if __name__ == "__main__":
     unittest.main()

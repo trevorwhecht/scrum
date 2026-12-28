@@ -1694,6 +1694,9 @@ const setActionError = (key, stage, msg) => {
 // Recommended option first, then key order.
 const stopOptions = job => [...(job.options || [])].sort((a, b) =>
   (b.key === job.recommend?.key) - (a.key === job.recommend?.key) || String(a.key).localeCompare(String(b.key)));
+// While a launch is queued an approve pick is not offered: a queued rework would silently win over it (job 3406).
+const pickable = job => stopOptions(job).filter(o => !(job.play_queued && /^approve /.test(o.command || "")));
+const replaceNote = job => job.queued_launch?.action === "rework" ? '<p class="note">A send-back is already queued. Picking here replaces it.</p>' : "";
 // An EDIT_APPROVE (job 1363) or VIDEO_REVIEW (job 1398) stop asks Trevor to approve work, not to fix a failure: its box and card are green.
 const approveStop = job => job.stopTitle === "EDIT_APPROVE" || job.stopTitle === "VIDEO_REVIEW";
 // An edit job's clip and pictures (serve.py edit_preview), above the option buttons. data-sig names the project, the job,
@@ -1759,7 +1762,7 @@ function draftBox(job) {
   const facts = [["Subject", c.subject], ["Cc", (c.cc || []).join(", ")], ["Attachments", (c.attach || []).join(", ")]]
     .filter(([, v]) => v).map(([k, v]) => `<p class="note">${k}: ${esc(v)}</p>`).join("");
   const order = c.orderUrl ? `<p><a href="${esc(c.orderUrl)}" target="_blank" rel="noopener">${esc(c.orderUrl)}</a></p>` : "";
-  const others = stopOptions(job).filter(o => !/^resume\b/.test(o.command || "")).map(o => {
+  const others = pickable(job).filter(o => !/^resume\b/.test(o.command || "")).map(o => {
     const armed = answerState[job.key]?.armed === o.key;
     return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${dis}>${armed ? "Confirm: " : ""}${esc(o.label)}</button>`;
   }).join("");
@@ -1771,7 +1774,7 @@ function draftBox(job) {
     <button class="btn primary tall" type="button" data-draft="send"${dis}>${st.pending === "send" ? "Sending…" : "Send"}</button>
     <textarea name="redraft" data-draft-field="note" maxlength="2000" placeholder="Not right? Say what should change" aria-label="Note for the redraft"${dis}>${esc(st.note || "")}</textarea>
     <button class="btn tall" type="button" data-draft="back"${dis}>${st.pending === "back" ? "Sending…" : "Send back"}</button></div>
-    ${others ? `<div class="acts">${others}</div>` : ""}</div>`;
+    ${replaceNote(job)}${others ? `<div class="acts">${others}</div>` : ""}</div>`;
 }
 function stopBox(job) {
   if (paused(job)) return `<div class="stop" role="status"
@@ -1790,7 +1793,7 @@ function stopBox(job) {
   // A job with a page (serve.py `page`, an .html line in view.md) gets a link the dashboard serves, so it opens on the phone too.
   const pageLink = job.page
     ? `<a class="btn tall" data-page href="api/p/${enc(job.project)}/jobs/${enc(job.id)}/page/${job.page}" target="_blank" rel="noopener">Open the page ↗</a>` : "";
-  const buttons = view + stopOptions(job).map((o, i) => {
+  const buttons = view + pickable(job).map((o, i) => {
     const armed = st.armed === o.key, top = i === 0 && !!rec && o.key === rec.key, gate = need && /^approve\b/.test(o.command || "");
     return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${gate ? " data-approve disabled" : dis}>${st.pending === o.key && !st.noteOpen ? "Sending…" : `${armed ? "Confirm: " : ""}${esc(o.label)}${top ? ' <span class="badge">Recommended</span>' : ""}`}</button>`
       + (gate ? '<p class="note" data-pick-need>Pick one first</p>' : "")
@@ -1803,7 +1806,7 @@ function stopBox(job) {
     <button class="btn primary tall" type="button" data-send="${esc(st.noteOpen)}"${off || attaching[job.key] ? " disabled" : ""}>${st.pending ? "Sending…" : asks ? "Send answer" : "Send back"}</button></div>`;
   return `<div class="stop${approveStop(job) ? " approve" : ""}" role="status"
     data-agent-hint="This job stopped and needs Trevor. The first line is the agent's question in full, or what went wrong; then either the exact fix or the buttons for the ways forward, the recommended one first.">
-    <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${linkify(job.question || stopIssue(job.reason))}</p>${job.draftCardNote ? `<p class="note">${esc(job.draftCardNote)}</p>` : ""}${confirmPlaces(job)}${pageLink}${fix ? `<p>${linkify(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
+    <b>${esc(stopTitleText(job) || "Waiting on you")}</b><p>${linkify(job.question || stopIssue(job.reason))}</p>${job.draftCardNote ? `<p class="note">${esc(job.draftCardNote)}</p>` : ""}${confirmPlaces(job)}${pageLink}${fix ? `<p>${linkify(fix.charAt(0).toUpperCase() + fix.slice(1))}</p>` : ""}${previewHtml(job)}${replaceNote(job)}${buttons ? `<div class="acts">${buttons}</div>` : ""}${note}</div>`;
 }
 
 function renderActions(job) {
