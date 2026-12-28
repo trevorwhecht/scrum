@@ -15581,8 +15581,25 @@ class WatchdogIdleParentTest(unittest.TestCase):
                 mock.patch.object(self.board, "cmd_cloud_sync", return_value={"moved": [], "error": None}), \
                 mock.patch.object(s, "start_ready", wraps=s.start_ready) as ready:
             s.watchdog_tick()
-            for t in list(s.WINDOW_TICK_THREADS): t.join(30)  # job 2100: window_tick's thread
+            # job 3457: every thread the tick started (prune, cloud, offload, shop ... each calls session_alive_fn or spawn)
+            # ends before the mocks come off and before the next subTest's tick, so a loaded run never counts its ps scan
+            for name in dir(s):
+                if name.endswith("_THREADS") and name != "AUTO_ANSWER_THREADS" and isinstance(threads := getattr(s, name), list):  # auto_answer_bg is joined by setUp's cleanup: a test's later tick relies on it running on
+                    for t in list(threads): t.join(30)
         return spawn, ready, ps
+
+    def test_tick_waits_for_its_background_threads(self):
+        """A thread the tick started (prune_worktrees_bg) that scans sessions after the tick body returns is joined by
+        tick(), so ps.call_count never depends on how fast that thread runs."""
+        self.write("running", {"002-busy": "build", "003-wait": "waiting"}, lane="bigboy")
+
+        def slow_prune(repo, jobs, project=None, **kw):
+            time.sleep(0.5)
+            self.board.session_alive_fn()
+
+        with mock.patch.object(self.serve, "prune_worktrees", slow_prune):
+            _, _, ps = self.tick()
+        self.assertEqual(ps.call_count, 1)
 
     def check_starts(self, lane):
         self.write("running", {"002-done": "done", "003-wait": "waiting"}, lane=lane)
@@ -27800,6 +27817,8 @@ class ReinstallBackgroundTest(unittest.TestCase):
             serve.board.find(b, self.job_id).update(stage="check", stalled=True, worktree=str(self.wt))
 
     def slow_install(self, root, target, home=None):
+        if Path(root).resolve() != self.root.resolve():  # job 3457: only this job's install is this test's order
+            return 0
         self.order.append("install")
         self.entered.set()
         self.assertTrue(self.release.wait(30))
@@ -27807,7 +27826,8 @@ class ReinstallBackgroundTest(unittest.TestCase):
         return 0
 
     def bspawn(self, root, job_id, action, *a, **kw):
-        self.order.append("spawn")
+        if Path(root).resolve() == self.root.resolve():  # job 3457: a stray thread's launch of another job is not this test's order
+            self.order.append("spawn")
         return mock.Mock(pid=1, account=None), f"runs/{job_id}-{action}.log"
 
     def job(self):
@@ -27907,6 +27927,15 @@ class ReinstallBackgroundTest(unittest.TestCase):
             serve.REINSTALL_THREADS[self.wt.resolve()].join(30)
             self.assertIsNotNone(serve.spawn("repo", self.root, self.job_id, "resume", "/x"))
         self.assertEqual(self.order, ["spawn"])
+
+    def test_order_ignores_another_jobs_launch_through_the_patched_spawn(self):
+        """Job 3457: board.spawn and board.cmd_install are patched for every thread, so a leftover thread of an earlier
+        test that launches or installs another job's worktree meanwhile (a loaded full run) is not this job's order."""
+        with mock.patch.object(serve.board, "cmd_install", side_effect=self.slow_install), \
+                mock.patch.object(serve.board, "spawn", side_effect=self.bspawn):
+            serve.board.spawn(self.repo / "other" / "scrum", "999-x", "resume", "/x")
+            serve.board.cmd_install(self.repo / "other" / "scrum", self.repo / "other" / "wt")
+        self.assertEqual(self.order, [])
 
 
 class DigestQueueRepoEditTest(unittest.TestCase):

@@ -955,6 +955,51 @@ class RenderChromeTest(unittest.TestCase):
         holds = [l for l in log if " hold: " in l]
         self.assertTrue(holds and all("1 request held" in l for l in holds), log)
 
+    def _late_initiator_cdp(self, own_request):
+        """A fake CDP whose held poll request pauses inside the BUSY_WITHIN window but whose requestWillBeSent
+        (initiated by setInterval, or by the click itself when own_request) is read only after it."""
+        paused = {"requestId": "f1", "networkId": "n1", "resourceType": "Fetch", "request": {"url": "/hit-poll", "headers": {}}}
+        stack = None if own_request else {"description": "setInterval"}
+        sent = {"method": "Network.requestWillBeSent", "params": {"requestId": "n1", "initiator": {"stack": stack}}}
+        state = {"t0": None, "sent": False}
+
+        class Fake:
+            held, events = [], deque()
+
+            def event(fake, timeout):
+                if time.monotonic() < state["t0"] + render.BUSY_WITHIN:
+                    if not fake.held:
+                        fake.held.append(paused)  # read the pause; its requestWillBeSent comes later
+                    time.sleep(min(timeout, 0.01))
+                    return None
+                if not state["sent"]:
+                    state["sent"] = True
+                    return sent
+                time.sleep(min(timeout, 0.01))
+                return None
+
+        def click(cdp, *a):
+            state["t0"] = time.monotonic()
+            return "Show more"
+        return Fake(), click
+
+    def test_poll_whose_initiator_is_read_late_is_not_the_clicks_request(self):
+        """A poll paused before its requestWillBeSent is read (a loaded machine) is not held by the click: no UB-47 miss."""
+        cdp, click = self._late_initiator_cdp(own_request=False)
+        log = io.StringIO()
+        with mock.patch.object(render, "_click", click), mock.patch.object(render, "_eval", return_value=False), \
+                mock.patch.object(render, "HOLD", 0.2):
+            self.assertEqual(render._checked_click(cdp, "button", "/busy-poll", 430, log), (True, None))
+        self.assertEqual(log.getvalue(), "")
+
+    def test_late_initiator_of_the_clicks_own_request_still_fails(self):
+        cdp, click = self._late_initiator_cdp(own_request=True)
+        log = io.StringIO()
+        with mock.patch.object(render, "_click", click), mock.patch.object(render, "_eval", return_value=False), \
+                mock.patch.object(render, "HOLD", 0.2):
+            self.assertEqual(render._checked_click(cdp, "button", "/busy-x", 430, log),
+                             (True, 'UB-47 busy: "Show more" on /busy-x'))
+
     def _click_waits_for_held(self, want):
         """render._click that returns once the click's `want` requests are paused: a loaded machine can take longer
         than render.BUSY_WITHIN to send them."""
