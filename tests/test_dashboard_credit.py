@@ -242,9 +242,12 @@ PACE_HINT = ("The first number is the share of this account's week already gone,
              "used by now to use the whole week; the second is the time left until its weekly reset.")
 
 
-def pace(text):
+END_HINT = PACE_HINT + " The last number is where the account ends the week at the last 3 hours' rate."
+
+
+def pace(text, hint=PACE_HINT):
     """One pace line under an account's bar: its hint, then its text."""
-    return f'<span class="pcl" data-agent-hint="{PACE_HINT}"><span class="rd">{text}</span></span>'
+    return f'<span class="pcl" data-agent-hint="{hint}"><span class="rd">{text}</span></span>'
 
 
 class PaceLineTest(unittest.TestCase):
@@ -295,6 +298,26 @@ class PaceLineTest(unittest.TestCase):
         self.assertEqual(with_line.replace(line_html, ""), self.html(acct), "the bar, its tick, the percent and the reset text")
         self.assertIn('<span class="bar" style="--pct:18;--cap:97"></span> <span class="rd">owa 18%</span> <span class="rs">resets ', with_line)
 
+    def test_line_adds_on_track_at_reset(self):
+        """Job 3174: account.end_pct (serve.py pace_end_pct) adds where the week ends at the last 3 hours' rate."""
+        acct = {"name": "main", "pace_pct": 48.2, "hours_left": 87}
+        self.assertIn(pace("needs 48% by now · 87 h left · on track for 71% at reset", END_HINT),
+                      self.html({**acct, "end_pct": 70.6}))
+        self.assertIn(pace("needs 48% by now · 87 h left · on track for 0% at reset", END_HINT),
+                      self.html({**acct, "end_pct": 0}), "0 is a number")
+        for why, extra in (("stale", {"stale": True}), ("no weekly %", {"seven_day_pct": None}), ("reset", {"hours_left": 0})):
+            with self.subTest(why):
+                self.assertNotIn("on track", self.html({**acct, "end_pct": 71, **extra}))
+
+    def test_line_without_end_pct_unchanged(self):
+        acct = {"name": "main", "pace_pct": 48.2, "hours_left": 87}
+        line = pace("needs 48% by now · 87 h left")
+        want = self.html(acct)
+        self.assertIn(line, want)
+        for why, end in (("null", None), ("NaN", float("nan")), ("text", "71"), ("bool", True)):
+            with self.subTest(why):
+                self.assertEqual(self.html({**acct, "end_pct": end}), want)
+
     def test_line_left_out(self):
         good = {"pace_pct": 94.3, "hours_left": 9.4}
         self.assertIn('class="pcl"', self.html(good))
@@ -328,6 +351,8 @@ class PaceLineTest(unittest.TestCase):
         self.assertIn("#meters .acct>.frl,#meters .acct>.pcl{grid-column:1/-1;width:0;min-width:100%;white-space:normal}", css,
                       "phone: the line wraps inside its tile and never widens the account's columns")
         self.assertIn("#meters .pcl .rd{color:var(--muted)}", css, "muted, never the bar's amber or red")
+        self.assertIn("#meters .acct>.pcl{width:0;min-width:100%;white-space:normal}  /* job 3174", css,
+                      "desktop: the longer line wraps inside its account block and never widens it")
 
 
 class FreeResetInputWidthTest(unittest.TestCase):
