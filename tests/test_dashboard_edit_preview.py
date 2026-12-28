@@ -97,5 +97,111 @@ class EditPreview(unittest.TestCase):
         self.assertIsNone(changed, "a new cut renders its own media")
 
 
+THREE = [{"n": 0, "name": "cut <A>.mp4", "type": "video", "rev": "1-10"}, {"n": 1, "name": "cut B.mp4", "type": "video", "rev": "2-20"},
+         {"n": 2, "name": "sheet.png", "type": "image", "rev": "3-30"}]
+PICKED = {**ASK, "preview": THREE}
+
+
+def radios(html):
+    return re.findall(r'<input[^>]*type="radio"[^>]*>', html)
+
+
+class PickPreview(unittest.TestCase):
+    """Job 3252: with 2 or more previews each one gets a radio; Approve waits for a pick, which is posted with the answer."""
+    def test_two_previews_each_get_a_named_radio(self):
+        html, one = run(f"out(stopBox({json.dumps(PICKED)})); out(stopBox({json.dumps({**ASK, 'preview': THREE[:1]})}));")
+        rs = radios(html)
+        self.assertEqual(len(rs), 3, html)
+        self.assertEqual({re.search(r'name="([^"]*)"', r).group(1) for r in rs}, {"pick"}, "one group")
+        self.assertTrue(all("checked" not in r and "data-agent-hint=" in r for r in rs), rs)
+        self.assertIn("cut &lt;A&gt;.mp4</span>", html)
+        self.assertNotIn("cut <A>", html)
+        self.assertEqual([re.search(r'value="(\d+)"', r).group(1) for r in rs], ["0", "1", "2"])
+        self.assertEqual(radios(one), [])
+
+    def test_approve_waits_for_a_pick(self):
+        html, after = run(f"""
+            const job = {json.dumps(PICKED)};
+            out(stopBox(job));
+            jobs = [job]; $("viewer").dataset.key = job.key;
+            const btn = {{dataset: {{answer: "a"}}, disabled: true}}, need = {{removed: false, remove() {{ this.removed = true; }}}};
+            const other = {{dataset: {{answer: "b"}}, disabled: false}};
+            els.actions = {{...el("actions"), querySelectorAll: s => s.includes("data-approve") ? [btn] : s.includes("data-pick-need") ? [need] : [],
+              addEventListener() {{}}}};
+            setPick(job.key, 1);
+            out([btn.disabled, need.removed, picks[job.key]]);""")
+        self.assertRegex(html, r'<button[^>]*data-answer="a"[^>]* disabled>Approve this cut')
+        self.assertRegex(html, r'data-answer="a"[^>]*>.*?</button><p class="note" data-pick-need>Pick one first</p>')
+        self.assertNotRegex(html, r'<button[^>]*data-answer="b"[^>]* disabled')
+        self.assertNotRegex(html, r'<button[^>]*data-answer="c"[^>]* disabled')
+        self.assertEqual(html.count("Pick one first"), 1)
+        self.assertEqual(after, [False, True, {"n": 1, "rev": "2-20"}])
+
+    def test_pick_survives_redraw_and_drops_on_a_new_cut(self):
+        again, new_cut, gone, kept = run(f"""
+            const job = {json.dumps(PICKED)};
+            jobs = [job]; $("viewer").dataset.key = job.key;
+            els.actions = {{...el("actions"), querySelectorAll: () => [], querySelector: () => null}};
+            setPick(job.key, 2);
+            out(stopBox({{...job, question: "poll"}}));
+            out(stopBox({{...job, preview: job.preview.map(p => p.n === 2 ? {{...p, rev: "9-9"}} : p)}}));
+            setPick(job.key, 2);
+            out(stopBox({{...job, preview: job.preview.slice(0, 2)}}));
+            out(job.key in picks);""")
+        self.assertRegex(again, r'value="2" checked')
+        self.assertNotIn("Pick one first", again)
+        self.assertNotIn("checked", new_cut)
+        self.assertIn("Pick one first", new_cut)
+        self.assertNotIn("checked", gone)
+        self.assertIn("Pick one first", gone)
+        self.assertFalse(kept, "a pick whose file is gone is dropped")
+
+    def test_pick_dropped_when_job_leaves_needs_human(self):
+        left, = run(f"""
+            const job = {json.dumps(PICKED)};
+            jobs = [job]; $("viewer").dataset.key = job.key;
+            els.actions = {{...el("actions"), querySelectorAll: () => [], querySelector: () => null}};
+            setPick(job.key, 0);
+            pruneDrafts([{{...job, stage: "build"}}]);
+            out(job.key in picks);""")
+        self.assertFalse(left)
+
+    def test_answer_posts_the_pick(self):
+        approve, back, plain = run(f"""
+            const job = {json.dumps(PICKED)};
+            jobs = [job]; $("viewer").dataset.key = job.key; $("viewer").open = true;
+            els.actions = {{...el("actions"), querySelectorAll: () => [], querySelector: () => null}};
+            const sent = [];
+            fetchImpl = async (url, opts) => {{ sent.push(JSON.parse(opts.body)); return {{ok: true, status: 200, json: async () => ({{}})}}; }};
+            await answer(job.key, "a"); out(sent.length);
+            setPick(job.key, 1);
+            await answer(job.key, "a"); out(sent[0]);
+            await answer(job.key, "b", "tweak it"); out(sent[1]);
+            await answer(job.key, "c"); await answer(job.key, "c"); out(sent[2]);""")[-3:]
+        self.assertEqual(approve, {"key": "a", "manual": True, "cooldown_bypass": True, "pick": {"n": 1, "rev": "2-20"}})
+        self.assertEqual(back, {"key": "b", "note": "tweak it", "manual": True, "cooldown_bypass": True, "pick": {"n": 1, "rev": "2-20"}})
+        self.assertNotIn("pick", plain, "Remove carries no pick")
+
+    def test_one_preview_unchanged(self):
+        html, sent = run(f"""
+            const job = {json.dumps({**ASK, 'preview': THREE[:1]})};
+            out(stopBox(job));
+            jobs = [job]; $("viewer").dataset.key = job.key; $("viewer").open = true;
+            els.actions = {{...el("actions"), querySelectorAll: () => [], querySelector: () => null}};
+            const sent = [];
+            fetchImpl = async (url, opts) => {{ sent.push(opts.body); return {{ok: true, status: 200, json: async () => ({{}})}}; }};
+            await answer(job.key, "a"); out(sent[0]);""")
+        self.assertEqual(radios(html), [])
+        self.assertNotIn("Pick one first", html)
+        self.assertNotRegex(html, r"data-answer=\"a\"[^>]* disabled")
+        self.assertEqual(sent, '{"key":"a","manual":true,"cooldown_bypass":true}')
+
+    def test_css_wraps_names_and_sizes_tap_targets(self):
+        css = DASHBOARD.read_text()
+        css = css[:css.index("</style>")]
+        self.assertRegex(css, r"\.stop \.preview label\.pick\{[^}]*min-height:44px")
+        self.assertRegex(css, r"\.stop \.preview label\.pick[^{]*\{[^}]*overflow-wrap:anywhere")
+
+
 if __name__ == "__main__":
     unittest.main()
