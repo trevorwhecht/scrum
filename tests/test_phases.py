@@ -129,6 +129,20 @@ class AddPhaseTest(PhaseBase):
         self.assertRegex(self.lines()[1], r" \{phase:2\} → " + re.escape(job["id"]) + "$")
         self.assertEqual((self.root / "jobs" / job["id"] / "spec.md").read_text(), "# Pre-written\n")
 
+    def test_requeue_keeps_the_phase(self):
+        self.write_backlog("- [ ] Theme picker {#ab12} {phase:3 closest: set by hand}")
+        job = board.cmd_next(self.root, index=0)
+        board.cmd_abort(self.root, job["id"], requeue=True, reason="requeue: try later")  # the line reopens in place
+        item = [i for i in board.read_backlog(self.root)[1] if not i["done"]][0]
+        self.assertEqual((item["text"], item["phase"], item["phaseWhy"]), ("Theme picker", 3, "set by hand"))
+        job = board.cmd_next(self.root, index=0)
+        (self.root / "jobs" / job["id"] / "feature.md").write_text("Theme picker, with the spec's extra words\n")
+        board.cmd_abort(self.root, job["id"], requeue=True, reason="requeue: try later")  # a new line from feature.md
+        item = [i for i in board.read_backlog(self.root)[1] if not i["done"]][0]
+        self.assertEqual((item["text"], item["phase"], item["phaseWhy"]),
+                         ("Theme picker, with the spec's extra words", 3, "set by hand"))
+        self.choice.assert_not_called()
+
     def test_backlog_spec_followup_gets_phase(self):
         self.choice.side_effect = None
         self.choice.return_value = picked("Phase 4")

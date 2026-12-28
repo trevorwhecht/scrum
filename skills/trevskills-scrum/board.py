@@ -1870,6 +1870,7 @@ def requeue_job(root, job, folder, feature):
                 and header_in(feature_text(text), "Runs on", RUNS_ON) != "main":
             text += " Runs on: main."
         marks = {k: claimed[k] for k in REQUEUE_MARKS} if claimed else {}
+        marks.update({k: claimed[k] for k in ("phase", "phaseWhy") if claimed and k in claimed})  # job 3391: its phase stays
         if claimed and claimed.get("id"):  # the id moves to the new line, so {needs #id} items keep waiting on the work
             marks["id"] = claimed["id"]
             claimed["id"] = None
