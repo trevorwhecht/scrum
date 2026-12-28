@@ -1320,7 +1320,9 @@ def wake_waiting(project, root):
     CPU load over the launch limit (cpu_hot, read just before the claim) leaves every one waiting. board.finish_first
     (work in flight waits on a queue or the machine) holds the plain waiting jobs as cool-down does, except a light_job
     one when finish_first(light=True) does not hold (job 3171). A heavy job
-    (board.heavy_job) stays waiting while board.heavy_cap_reason(root) holds (job 1314)."""
+    (board.heavy_job) stays waiting while board.heavy_claim_reason(root, job, claimed) holds (job 1314): at the heavy cap
+    it still starts while board.heavy_ahead_count plus the heavy jobs this pass already started is under
+    board.heavy_limit() (job 3368), so its spec runs ahead of the cap."""
     if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return
     why = board.machine_ok(root, claim=True) or board.finish_first(root)
@@ -1348,14 +1350,17 @@ def wake_waiting(project, root):
         note_held(root, cpu_token(), ready_waiting(root), cpu_text())
         return
     held = {}  # job id -> the gate hold() passed it over for, noted below (job 1406: a held job named no cause)
+    claimed = [0]  # job 3368: heavy jobs this pass let through, not yet written to board.json
 
     def hold(j):
         if j.get("wake"):
             return board.resume_blocker(root, j["id"], live_ids(project))
         if cooling and not passes(j):
             held[j["id"]] = (cool_gate, cool_why)
-        elif why_cap := board.heavy_cap_reason(root, j):  # job 1314: a heavy start at the cap waits
+        elif why_cap := board.heavy_claim_reason(root, j, claimed[0]):  # job 1314: a heavy start at the cap waits
             held[j["id"]] = ("heavy_cap", why_cap)
+        elif board.heavy_job(root, j):  # hold() False: board.wake_waiting claims it now
+            claimed[0] += 1
         return j["id"] in held
 
     out = board.wake_waiting(root, room, hold=hold)
@@ -1371,7 +1376,8 @@ def queue_ready_waiting(project, root):
     """Job 1428: a tick holding the claim (a queued launch waits on a slot) still queues each parentless plain waiting job whose
     depends_on are all done: stage -> spec, play_queued = its last blocker's updatedAt, queued_launch start, never manual, so
     play_queue_tick's order decides and every start gate holds. Cool-down, finish_first, heavy_cap and `wake` jobs stay waiting,
-    except that a light_job passes a finish_first hold that finish_first(light=True) does not repeat (job 3171).
+    except that a light_job passes a finish_first hold that finish_first(light=True) does not repeat (job 3171). heavy_cap is
+    board.heavy_claim_reason, counting the heavy jobs this pass already queued (job 3368: a heavy spec starts ahead of the cap).
     Returns the queued ids."""
     if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return []
@@ -1380,7 +1386,7 @@ def queue_ready_waiting(project, root):
     if why and not light_ok:  # job 3070 (onewitharts): a refusal named no gate for 4h07m
         note_held(root, held_gate(why), ready_waiting(root), why)
         return []
-    queued, capped = [], {}
+    queued, capped, heavy_queued = [], {}, 0  # job 3368: heavy_queued, the heavy jobs queued in this pass
     with board.locked_board(root) as b:
         by_id = {j["id"]: j for j in b["jobs"]}
         for j in filter(board.parked_waiting, b["jobs"]):
@@ -1388,9 +1394,10 @@ def queue_ready_waiting(project, root):
             if j.get("wake") or any(d is None or d["stage"] != "done" for d in deps) \
                     or light_ok and not board.light_job(root, j):
                 continue
-            if why_cap := board.heavy_cap_reason(root, j):
+            if why_cap := board.heavy_claim_reason(root, j, heavy_queued):
                 capped[j["id"]] = why_cap
                 continue
+            heavy_queued += board.heavy_job(root, j)
             j.update(stage="spec", reason=None, updatedAt=board.now(), started_by="wake",
                      play_queued=max(d.get("updatedAt") or board.now() for d in deps),
                      queued_launch={"action": "start", "prompt": f"/trevskills-scrum start {j['id']}", "stage": "spec"})

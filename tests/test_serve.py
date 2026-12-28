@@ -15710,7 +15710,8 @@ class WatchdogIdleParentTest(unittest.TestCase):
         self.assertEqual(self.job("002-ready")["stage"], "waiting")
         with mock.patch.object(self.board, "machine_ok", return_value=None), \
                 mock.patch.object(self.board, "finish_first", return_value=None), \
-                mock.patch.object(self.board, "heavy_cap_reason", return_value="heavy cap: 2 heavy jobs"):
+                mock.patch.object(self.board, "heavy_cap_reason", return_value="heavy cap: 2 heavy jobs"), \
+                mock.patch.object(self.board, "heavy_ahead_count", return_value=2):  # job 3368: the spec-ahead room is full too
             self.assertEqual(s.queue_ready_waiting("idle", self.root), [])
         self.assertEqual((self.root / "jobs" / "002-ready" / "queue-gates.txt").read_text().split(), ["finish_first", "heavy_cap"])
 
@@ -15913,12 +15914,51 @@ class WatchdogIdleParentTest(unittest.TestCase):
         with mock.patch.object(self.serve, "spawn") as spawn, mock.patch.object(self.board, "machine_ok", return_value=None), \
                 mock.patch.object(self.board, "ram_room", return_value=2), \
                 mock.patch.object(self.board, "usage_allowance", return_value=None), \
-                mock.patch.object(self.board, "heavy_cap_reason", return_value="heavy_cap(2/2)"):
+                mock.patch.object(self.board, "heavy_cap_reason", return_value="heavy_cap(2/2)"), \
+                mock.patch.object(self.board, "heavy_ahead_count", return_value=2):  # job 3368: the spec-ahead room is full too
             self.serve.wake_waiting("idle", self.root)
         spawn.assert_not_called()
         self.assertEqual(self.job("002-second")["stage"], "waiting")
         self.assertEqual((self.gate_text("002-second"), self.gate_text("003-third")), ("heavy_cap\n", None))
         self.assertEqual(self.current_gates("002-second")["heavy_cap"]["text"], "heavy_cap(2/2)")
+
+    def ahead_board(self):
+        """Job 3368: at the heavy cap (heavy_cap_reason mocked for heavy jobs only), limit 2, one heavy job already at
+        stage spec (one spec-ahead place left), two ready heavy waiting jobs and a ready light one."""
+        self.queue_board({"id": "001-first", "stage": "done"}, {"id": "008-ahead", "stage": "spec", "lane": "standard"},
+                         {"id": "002-h", "stage": "waiting", "lane": "standard", "depends_on": ["001-first"]},
+                         {"id": "004-h", "stage": "waiting", "lane": "standard", "depends_on": ["001-first"]},
+                         {"id": "005-f", "stage": "waiting", "lane": "fast", "depends_on": ["001-first"]})
+        for i in ("002-h", "004-h", "005-f", "008-ahead"):
+            (self.root / "jobs" / i).mkdir(parents=True, exist_ok=True)
+        why = lambda root, job=None, **kw: "heavy_cap(2/2)" if job is None or job.get("lane") == "standard" else None
+        return (mock.patch.object(self.board, "heavy_cap_reason", side_effect=why),
+                mock.patch.object(self.board, "heavy_limit", return_value=2),
+                mock.patch.object(self.board, "machine_ok", return_value=None),
+                mock.patch.object(self.board, "finish_first", return_value=None))
+
+    def test_wake_waiting_claims_one_heavy_ahead_of_cap(self):
+        """Job 3368: with one spec-ahead place left, wake_waiting starts one of two ready heavy jobs (its own claim
+        counts), holds the other on heavy_cap with its text, and still starts the light one."""
+        cap, limit, machine, fin = self.ahead_board()
+        with cap, limit, machine, fin, mock.patch.object(self.serve, "spawn") as spawn, \
+                mock.patch.object(self.board, "ram_room", return_value=5), \
+                mock.patch.object(self.board, "usage_allowance", return_value=None):
+            self.serve.wake_waiting("idle", self.root)
+        self.assertEqual([c.args[2] for c in spawn.call_args_list], ["002-h", "005-f"])
+        self.assertEqual([self.job(i)["stage"] for i in ("002-h", "004-h", "005-f")], ["spec", "waiting", "spec"])
+        self.assertEqual((self.gate_text("004-h"), self.gate_text("002-h")), ("heavy_cap\n", None))
+        self.assertEqual(self.current_gates("004-h")["heavy_cap"]["text"], "heavy_cap(2/2)")
+
+    def test_queue_ready_waiting_claims_one_heavy_ahead_of_cap(self):
+        """Job 3368: the queue form of the same pass: one heavy job and the light one are queued, the other heavy one
+        stays waiting on heavy_cap with its text."""
+        cap, limit, machine, fin = self.ahead_board()
+        with cap, limit, machine, fin:
+            self.assertEqual(self.serve.queue_ready_waiting("idle", self.root), ["002-h", "005-f"])
+        self.assertEqual([self.job(i)["stage"] for i in ("002-h", "004-h", "005-f")], ["spec", "waiting", "spec"])
+        self.assertEqual((self.gate_text("004-h"), self.gate_text("002-h")), ("heavy_cap\n", None))
+        self.assertEqual(self.current_gates("004-h")["heavy_cap"]["text"], "heavy_cap(2/2)")
 
     def test_held_by_drops_done_blocker_gate(self):
         """Job 1406: a waiting job whose depends_on are all done gets heldBy from fresh gates, minus depends_on:<done id>."""
