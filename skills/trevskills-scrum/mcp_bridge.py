@@ -503,8 +503,9 @@ def item_phase(reply, item_id) -> str:
 
 
 def with_phase(out):
-    """Job 3391: `out` with its `phase` words added to the end of its say (the say alone when it has none), once."""
-    if not isinstance(out, dict) or not out.get("phase") or out["phase"] in str(out.get("say") or ""):
+    """Job 3391: `out` with its `phase` words added to the end of its say (the say alone when it has none). Each t_add
+    return path calls it once, after every other sentence is in the say."""
+    if not isinstance(out, dict) or not out.get("phase"):
         return out
     return {**out, "say": f"{out['say']} {out['phase']}." if out.get("say") else f"{out['phase']}."}
 

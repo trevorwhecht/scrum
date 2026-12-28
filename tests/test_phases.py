@@ -153,10 +153,12 @@ class AddPhaseTest(PhaseBase):
         lines = ["- [ ] [3] Theme picker {phase:3 closest: no phase clearly covers it} {#ab12} {p:4} {needs #cd34} {by:t} <!-- small -->",
                  "- [ ] Theme picker two {#ef56} {by:t} {phase:3} {p:2} {setup: log in; upload}",
                  "- [x] Done one {#gh78} {phase:5} → 123-done-one",
-                 "- [ ] Prose that says {phase:9} in the middle and goes on {#ij90}"]
+                 "- [ ] Prose that says {phase:9} in the middle and goes on {#ij90}",
+                 "- [ ] Arrow in the note {#kl12} {phase:2 closest: moved → 123-abc}"]
         self.write_backlog(*lines)
         items = board.read_backlog(self.root)[1]
-        a, b, c, d = items
+        a, b, c, d, e = items
+        self.assertEqual((e["text"], e["phaseWhy"], e["job"], e["done"]), ("Arrow in the note", "moved → 123-abc", None, False))
         self.assertEqual((a["text"], a["phase"], a["phaseWhy"], a["id"], a["priority"], a["needs"], a["by"], a["points"], a["why"]),
                          ("Theme picker", 3, "no phase clearly covers it", "ab12", 4, ["cd34"], "t", 3, "small"))
         self.assertEqual((b["text"], b["phase"], b["phaseWhy"], b["priority"], b["setup"]),
@@ -216,6 +218,11 @@ class PickPhaseTest(PhaseBase):
         self.assertTrue(options["Phase 2"].startswith("## Phase 2 — signup and isolation\n"), options["Phase 2"])
         self.assertIn("Google sign-in", options["Phase 2"])
         self.assertEqual(self.choice.call_args.kwargs, {"timeout": 5})
+
+    def test_repeated_phase_heading_keeps_the_first(self):
+        (self.repo / "docs" / "architecture" / "plan.md").write_text(PLAN + "\n## Phase 2 — signup, again\nOld notes.\n")
+        self.assertEqual([n for n, _, _ in board.phase_plan(self.root)], [0, 1, 2, 3, 4, 5, 6])
+        self.assertEqual(board.phase_label(self.root, 2), "Phase 2: signup and isolation")
 
     def test_option_text_is_heading_plus_600_chars(self):
         long = PLAN.replace("Stripe subscription billing for shop owners.", "word " * 400)
@@ -423,11 +430,11 @@ class PhaseTickTest(PhaseBase):
         self.assertEqual(self.lines()[1:], later[:3] + ["- [ ] Left alone {#aa04} {phase:2}"])
 
     def test_tick_skips_a_line_whose_id_or_state_changed(self):
-        self.write_backlog("- [ ] Same text {#cc01}", "- [ ] Ticked meanwhile {#cc02}")
-        later = ["- [ ] Same text {#cc09}", "- [x] Ticked meanwhile {#cc02}"]
+        self.write_backlog("- [ ] Same text {#cc01}", "- [ ] Ticked meanwhile {#cc02}", "- [ ] Claimed open {#cc03}")
+        later = ["- [ ] Same text {#cc09}", "- [x] Ticked meanwhile {#cc02}", "- [ ] Claimed open {#cc03} → 010-claimed"]
 
         def edit(*a, **k):
-            if self.choice.call_count == 2:
+            if self.choice.call_count == 3:
                 self.write_backlog(*later)
             return picked("Phase 2")
         self.choice.side_effect = edit
@@ -482,7 +489,7 @@ class PhaseCommandTest(PhaseBase):
         # refusals write nothing
         backlog, jobs = (self.root / "backlog.md").read_text(), (self.root / "board.json").read_text()
         for args, words in ((("#ab12", "7"), "0 to 6"), (("#ab12", "-1"), "0 to 6"), (("#zz99", "2"), "no backlog item or job"),
-                            (("999-nope", "2"), "no backlog item or job")):
+                            (("999-nope", "2"), "no backlog item or job"), ((f"#{job_id}", "2"), "no backlog item or job")):
             with self.subTest(args):
                 code, out, err = self.run_cli("phase-set", *args)
                 self.assertNotIn(code, (0, None))
@@ -494,7 +501,8 @@ class PhaseCommandTest(PhaseBase):
         self.assertEqual(((self.root / "backlog.md").read_text(), (self.root / "board.json").read_text()), (backlog, jobs))
 
     def test_phase_check_exit_codes(self):
-        self.write_backlog("- [ ] One {#aa01} {phase:1}", "- [x] Done unmarked → 001-x", "- [ ] Two {#aa02} {phase:2 closest: why}")
+        self.write_backlog("- [ ] One {#aa01} {phase:1}", "- [x] Done unmarked → 001-x", "- [x] Ticked by hand",
+                           "- [ ] Two {#aa02} {phase:2 closest: why}")
         before = (self.root / "backlog.md").read_text()
         code, out, _ = self.run_cli("phase-check")
         self.assertEqual(code, 0)
