@@ -32,7 +32,7 @@ Behind pace (job 3173): while the primary account is `PACE_LEAD_PCT` points or m
 
 With a backup listed, the backup is checked on the 5h window only (its 7d budget needs no pace: the primary's fresh week arrives first), and the primary skips `usage_allowance` entirely. A `usage.json` older than `USAGE_STALE_SECS = 300` s counts as unknown, and unknown holds nothing.
 
-Fable: `FABLE_SWITCH_5H_PCT = 80` / `FABLE_SWITCH_7D_PCT = 85` used switch eligible spawns off Fable (`fable_state`); warnings at 65 / 75. A `Complex: yes` job's builder also gets Fable (`fable-ok <id> builder`), only within `FABLE_BUILDER_RESET_H = 12` hours of that account's known 7-day reset: weekly usage that would expire (Trevor 2026-12-22).
+Fable: `FABLE_SWITCH_5H_PCT = 80` / `FABLE_SWITCH_7D_PCT = 85` used switch eligible spawns off Fable (`fable_state`); warnings at 65 / 75. A `Complex: yes` job's builder also gets Fable (`fable-ok <id> builder`), only within `FABLE_BUILDER_RESET_H = 12` hours of that account's known 7-day reset: weekly usage that would expire (Trevor 2026-12-22). `fable-ok` answers none for a job marked `Complex: yes — ... Fable overnight` from 07:00 to 22:00 local (`fable_night`), and for every job while the account's `fable-hold` file, beside its usage.json, holds a UTC ISO time still ahead (`fable_held`).
 
 ## Free weekly resets (job 2130)
 

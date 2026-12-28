@@ -1,0 +1,20 @@
+# One With Arts quotes and mockups
+
+Read this before any One With Arts quote or mockup is built or changed.
+
+## Quotes
+
+- **Build it on the dashboard.** A quote job creates the real quote (Admin Review, `POST /api/quotes/agent`, unsent) right away from the best reading of the order. Creating or changing an unsent quote never waits for a yes. Sending it to the customer still does, through `lanes/task.md` **Send approval.**
+- **Ask after.** An open question (such as 1 or 2 colors) is asked after the quote exists, with its order number and link, and the answer is applied to that same quote.
+- **Never just tell a quote.** No chat or job gives a total or says a quote is ready unless it comes from a quote that exists on the dashboard, and it names the order number. If the create fails, the job says no quote exists, gives the error and gives no total.
+- **One quote per ask.** Never create a second quote for the same ask, including on a retry, resume or rework.
+  - Before creating, look for the quote in the job's `report.md` and on the customer's recent quotes. An existing one is changed with `POST /api/quotes/agent/update` or in the quote builder.
+  - Before the create call, save the request body to `$F/jobs/$ID/quote-request.json`. Send it with `Idempotency-Key: job-$ID`. A retry with no order number in `report.md` sends that saved body and key unchanged.
+  - Append `Quote <number> <link>` to `report.md` as soon as the reply arrives.
+  - A 409 that names an `orderId` (the open quote made today) means read that quote and change it if it is the same ask. `separateQuoteReason` is only for a different ask.
+
+## Customer art
+
+- **Look first.** Before building a quote or mockup, open every print (front, back and sleeves) on that customer's last quotes and orders (`GET /api/quotes/agent/lines?orderId=<id>` and the order page's mockups), and reuse the real vector pieces, size and placement.
+- **Their art only.** Never typeset, redraw or substitute a font for customer art. If a piece is not there after that search, say which piece and stop the art work. No stand-in goes on a quote: the quote is created or kept with that print's art left off.
+- **Compare before done.** Before it is called done, compare the new mockup beside the customer's last one for art, font, placement, garment and sleeve length, and run the existing mockup check (`GET /api/quotes/agent/link?orderId=<id>&mockups=1`) before a link goes out.

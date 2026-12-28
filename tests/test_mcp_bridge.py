@@ -1150,7 +1150,7 @@ class BridgeTest(unittest.TestCase):
     def test_rules_file_keeps_newer_corrections(self):
         """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 10)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 11)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1164,7 +1164,12 @@ class BridgeTest(unittest.TestCase):
                 ("one call per note as he says it", "save true when he says save", "A later correction goes to take_note too",
                  "missing or failing", "never drop a detail"),
                 ("replaces=<old job id> so the old one is paused",),
-                ("without `OWA now: yes` in its text", "in the words of rule 3")), strict=True):
+                ("without `OWA now: yes` in its text", "in the words of rule 3"),
+                ("Quotes: give a total or say a quote is ready only from a quote that exists on the dashboard",
+                 "say its order number", "with none, say there is no quote yet",
+                 "builds the real quote unsent right away", "asks any open question after, with its link",
+                 "only sending it needs his yes", "A change goes on that same quote, never a second",
+                 "(Trevor 2026-12-27)")), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
 
@@ -3040,19 +3045,21 @@ class BridgeTest(unittest.TestCase):
     def test_photo_reader_over_its_time_is_stopped_with_its_children(self):
         self.assertEqual(mcp_bridge.PHOTOS_SECONDS, 90)
         folder = self.fake_photo_reader(
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\ntime.sleep(60)")
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\ntime.sleep(120)")
         pidfile = folder / "pid"
         started = time.monotonic()
         with unittest.mock.patch.dict(os.environ, PIDFILE=str(pidfile)), \
-                unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 3):
+                unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 10):  # job 3397: a loaded run starts the reader late, so the limit is generous; the child wait has its own deadline
             r = mcp_bridge.call_tool("read", {"action": "photos_search", "params": {}})
         self.assertTrue(r["isError"])
         self.assertIn("took too long", r["content"][0]["text"])
-        self.assertLess(time.monotonic() - started, 30)  # not the child's 60 s
+        self.assertLess(time.monotonic() - started, 100)  # not the child's 120 s
         self.assertFalse(Path((folder / "seen").read_text()).exists())
+        deadline = time.monotonic() + 60
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
         child = int(pidfile.read_text())
-        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:
                 os.kill(child, 0)
@@ -4111,7 +4118,7 @@ class SayLineTest(PhoneStateBase):
             self.assertIn("- Person A (order 1) proof", out["note"])
 
     def test_load_gate_hold_says_mac_full(self):
-        for head in ("cpu_load", "cpu_busy", "ram", "ram_room", "vm_pressure", "swap", "heavy_cap"):
+        for head in ("cpu_load", "cpu_busy", "ram", "ram_room", "vm_pressure", "swap"):  # heavy_cap: test_held_reply_names_the_hold
             out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": f"{head}: held", "heads": [head]}, "now")
             self.assertEqual(out["say"], "Waiting, the Mac is full.", head)
             self.assertEqual(out["started"], False)
@@ -4119,6 +4126,30 @@ class SayLineTest(PhoneStateBase):
         self.assertEqual(out["say"], "Queued, not started: held by runs alone.")
         out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": "queued, not started", "heads": []}, "now")
         self.assertEqual(out["say"], "Queued, not started.")
+
+    def test_held_reply_names_the_hold(self):
+        """Job 3398: only a load gate says the Mac is full; every other hold is named, the first matching row winning."""
+        full = "Waiting, the Mac is full."
+        cap = "Queued, not started: 14 sessions are running and the limit is 14."
+        for held, heads, say in (
+                ("session_cap(14/14)", ["session_cap"], cap),
+                ("session_cap(14/14)", ["session_cap(14/14)"], cap),
+                ("14 sessions running (ceiling 14)", ["session_cap"], cap),
+                ("session_cap", ["session_cap"], "Queued, not started: the session limit is reached."),
+                ("heavy_cap(1/1)", ["heavy_cap"], "Queued, not started: the heavy job limit on this Mac is reached."),
+                ("cpu_queue(trevskills-scrum/3560-x)", ["cpu_queue"],
+                 "Queued, not started: waiting behind trevskills-scrum job 3560-x."),
+                ("cpu_queue", ["cpu_queue"], "Queued, not started: waiting behind another job."),
+                ("start_gap", ["start_gap"], "Queued, not started: another job just started; this one goes next."),
+                ("start_gap. session_cap(14/14)", ["start_gap", "session_cap"], cap),
+                ("session_cap(14/14). ram_room(free=10%,est=3%,min=20%,young=0/2,sessions=14/14). ram_room:900-x",
+                 ["session_cap", "ram_room", "ram_room:900-x"], full),
+                ("start_gap. heavy_cap(1/1)", ["start_gap", "heavy_cap"],
+                 "Queued, not started: the heavy job limit on this Mac is reached."),
+                ("runs alone", ["runs_alone"], "Queued, not started: held by runs alone.")):
+            with self.subTest(held, heads=heads):
+                out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": held, "heads": heads}, "now")
+                self.assertEqual((out["say"], out["started"], out["held"]), (say, False, held))
 
 
 class QueuedNotRunningTest(unittest.TestCase):

@@ -54,6 +54,8 @@ class ShopTickTest(unittest.TestCase):
         serve.SHOP_RETRY_AT.clear()
         self.addCleanup(serve.SHOP_RETRY_AT.clear)
         serve.SHOP_JOB_HOLD.clear()
+        self.board.SHOP_SESSION_OVER.clear()  # job 3254: cloud_tick's probe adds ended jobs; temp boards reuse repo names and ids
+        self.addCleanup(self.board.SHOP_SESSION_OVER.clear)
         self.addCleanup(serve.SHOP_JOB_HOLD.clear)
         serve.SHOP_NOTES.clear()
         self.addCleanup(serve.SHOP_NOTES.clear)
@@ -624,19 +626,19 @@ class ShopTickTest(unittest.TestCase):
                 self.assertEqual(self.refresh(outs), ("", "watchdog: shop limit: disk full\n"))
             self.assertEqual([e["at"] for e in s.SHOP_STATS["value"]], [t0 + 400, t0 + 400])
             self.assertFalse(s.SHOP_STATS["busy"])
-        with self.subTest("a reachable worker in use with room for SETTLE_S, past its block, goes up one; the down shop holds"):
+        with self.subTest("a reachable worker in use with room for RAISE_SETTLE_S, past its block, goes up one; the down shop holds"):
             outs["mac2"] = (0, self.LOAD + "total = 2048.00M  used = 0.00M  free = 2048.00M  (encrypted)\n17179869184\n1\n"
                             "System-wide memory free percentage: 78%\n" + self.DF)
             on_mac2 = lambda n: [{"id": f"01{i}-x", "stage": "cloud", "shop": f"1{i}", "account": "main", "lane": "fast",
                                   "worker": "mac2"} for i in range(n)]
             self.project("aa", on_mac2(0))
-            for now in (t0 + 1300, t0 + 1900):  # the block on 3 ends at t0 + 1830
+            for now in (t0 + 640, t0 + 820):  # the block on 3 ends at t0 + 630
                 with mock.patch.object(s.time, "time", return_value=now):
                     self.assertEqual(self.refresh(outs), ("", ""), "0 running under a limit of 2: not in use, no raise")
             self.project("aa", on_mac2(1))  # job 3106: the quick slot empty still counts as in use
-            with mock.patch.object(s.time, "time", return_value=t0 + 1930):
+            with mock.patch.object(s.time, "time", return_value=t0 + 850):
                 self.assertEqual(self.refresh(outs), (
-                    "shop limit: mac2 2 -> 3: raised to 3: 10 min with room (RAM 78% free, CPU 25%, swap 0%)\n", ""))
+                    "shop limit: mac2 2 -> 3: raised to 3: 3 min with room (RAM 78% free, CPU 25%, swap 0%)\n", ""))
             self.assertEqual(json.loads(path.read_text())["shopmac"], before)
         with self.subTest("under unittest with no SCRUM_REGISTRY the real shop-limit.json is never touched"), \
                 mock.patch.dict(os.environ), \
@@ -1317,6 +1319,32 @@ class ShopTickTest(unittest.TestCase):
                 self.assertTrue(self.serve.shop_tick_bg(shops))
                 self.join_shop_ticks()
             self.assertEqual([c.args[1] for c in self.sh.start.call_args_list], ["090-q"])
+
+    def test_shop_sends_customer_work_first(self):
+        """Job 3398: a held job a customer waits on goes before an older quick job, in one project's pass and across
+        projects; it never takes the slot kept for a quick job. With limit 3 and 1 running a build has room."""
+        self.assertIsNone(self.serve.shop_slot_refusal(3, 1, 0, False))
+        quick = lambda: self.fast("060-q", urgent=True, play_queued=self.since(900))
+        cust = lambda: self.fast("070-c", customer_waiting=True, play_queued=self.since(60))
+        root = self.project("mm", [quick(), cust()])
+        with mock.patch.object(self.board, "quick_job", side_effect=lambda r, j: j["id"] == "060-q"):
+            self.assertEqual(self.tick(), self.started("070-c"))
+            self.assertEqual(self.job(root, "060-q")["stage"], "spec")
+            with self.subTest("across projects"):
+                self.sh.reset_mock()
+                self.project("mm", [quick()])
+                self.project("nn", [cust()])
+                shops = [(n, self.projects[n], self.projects[n] / "scrum") for n in ("mm", "nn")]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertTrue(self.serve.shop_tick_bg(shops))
+                    self.join_shop_ticks()
+                self.assertEqual(self.sh.start.call_args_list[0].args[1], "070-c")
+            with self.subTest("only the reserved slot is free: the quick job takes it"):
+                self.running_builds(1)
+                self.project("nn", [])
+                root = self.project("mm", [quick(), cust()])
+                self.assertEqual(self.tick(), self.started("060-q"))
+                self.assertEqual(self.job(root, "070-c")["stage"], "spec")
 
     def test_main_tagged_quick_job_never_opens_the_reserved_slot(self):
         """A held quick job marked Runs on: main never makes shopmac's reserved slot the pick: the build goes to mac2."""
@@ -2131,6 +2159,79 @@ class ShopTickTest(unittest.TestCase):
         for t in list(self.serve.SHOP_TICK_THREADS):
             t.join(30)
             self.assertFalse(t.is_alive(), "shop_tick thread finished")
+
+    def run_bg_with(self, ticks, names):
+        """Job 3254: run shop_tick_bg over `names` with shop_tick replaced by `ticks[project]` (a callable), no other step."""
+        shops = [(n, "r", Path("/nonexistent") / n) for n in names]
+        quiet = lambda *a, **k: None
+        with mock.patch.object(self.serve, "shop_tick", lambda p, r, root: ticks[p]()), \
+                mock.patch.object(self.serve, "shop_cool_sync", quiet), mock.patch.object(self.serve, "shop_park_ended", quiet), \
+                mock.patch.object(self.serve, "shop_hard_stop", quiet), mock.patch.object(self.serve, "shop_resume_parked", quiet), \
+                mock.patch.object(self.serve, "write_shop_room", quiet), mock.patch.object(self.serve, "shop_quick_first", lambda p, r: 0), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(self.serve.shop_tick_bg(shops))
+            self.join_shop_ticks()
+
+    def test_shop_run_rechecks_the_worker_before_each_send(self):
+        """Job 3254: a run ticks the projects again after a send, each tick re-reading its gates, until a round sends nothing."""
+        left = {"a": 2, "b": 1}
+        order = []
+
+        def make(name):
+            def tick():
+                order.append(name)
+                if left[name]:
+                    left[name] -= 1
+                    return True
+                return False
+            return tick
+        self.run_bg_with({n: make(n) for n in left}, ["a", "b"])
+        self.assertEqual(order, ["a", "b", "a", "b", "a", "b"])
+
+    def test_failed_step_ends_that_projects_turn_in_the_run(self):
+        """Job 3254: a project whose tick raises is not ticked again in that run; the others go on."""
+        order = []
+        left = {"b": 2}
+
+        def bad():
+            order.append("a")
+            raise SystemExit("boom")
+
+        def good():
+            order.append("b")
+            if left["b"]:
+                left["b"] -= 1
+                return True
+            return False
+        self.run_bg_with({"a": bad, "b": good}, ["a", "b"])
+        self.assertEqual(order, ["a", "b", "b", "b"])
+
+    def test_heavy_step_reads_backlog_once(self):
+        """Job 3254: shop_tick reads backlog.md once for the pool, whatever its size."""
+        self.limit(limit=4, why="x")
+        self.project("mm", [self.fast(f"0{n}0-m") for n in range(1, 4)])
+        root = self.projects["mm"] / "scrum"
+        with mock.patch.object(self.board, "heavy_job", side_effect=self.board.heavy_job) as hj:
+            self.serve.shop_tick("mm", self.projects["mm"], root)
+        items = [c.kwargs["items"] for c in hj.mock_calls if c.args[1]["id"].endswith("-m")][:3]
+        self.assertGreaterEqual(len(items), 2)
+        self.assertIsNotNone(items[0])
+        self.assertTrue(all(i is items[0] for i in items), "one parse shared by every pool job")
+
+    def test_heavy_step_empty_pool_and_unreadable_backlog(self):
+        """Job 3254: no held job: no backlog read; an unreadable backlog does not stop the pass."""
+        self.limit(limit=4, why="x")
+        self.project("mm", [])
+        root = self.projects["mm"] / "scrum"
+        with mock.patch.object(self.board, "read_backlog", side_effect=SystemExit("bad")) as rb:
+            self.serve.shop_tick("mm", self.projects["mm"], root)
+        self.assertEqual(rb.call_count, 0)
+        self.project("mm", [self.fast("010-m")])
+        with mock.patch.object(self.board, "read_backlog", side_effect=SystemExit("bad")), \
+                mock.patch.object(self.board, "heavy_job", side_effect=self.board.heavy_job) as hj:
+            self.serve.shop_tick("mm", self.projects["mm"], root)
+        self.assertIsNone(hj.mock_calls[0].kwargs["items"])
+        self.assertEqual(self.job(root, "010-m")["stage"], "cloud")
 
     def test_shop_tick_bg_runs_one_pass_at_a_time(self):
         """Job 1794: while a pass is blocked, a second call for the same project or another one starts nothing; once it

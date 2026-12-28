@@ -1792,6 +1792,20 @@ class Cross:
                        "to Trevor himself needs no draft or approval"):
             self.assertIn(phrase, send, phrase)
 
+    def test_pick_resume_and_vector_lane_text(self):
+        """Job 3258: resume reads a PICK answer with pick-note, and a task session writes `Customer has no vector:` only for the customer's own words."""
+        resume = next(l for l in self.lane("commands").splitlines() if l.startswith("- **`/trevskills-scrum resume <id>`**"))
+        branch = resume.index("**`PICK:`**")
+        self.assertLess(branch, resume.index("**Answered question** (any other reason)"))
+        text = resume[branch:resume.index("**Answered question** (any other reason)")]
+        for phrase in ("`B pick-note <id>`", "`{\"note\": null}`", "--title PICK", "`## Q&A`", "`B set --unpause <id> stage=build reason=`",
+                       "**Resuming the builder**", "`B set --unpause <id> stage=spec reason=`", "**New job** from step 2"):
+            self.assertIn(phrase, text, phrase)
+        self.assertIn("`B pick-note $ID`", next(l for l in self.lane("stops").splitlines() if l.startswith("- **Pick**")))
+        task = self.lane("task")
+        for phrase in ("`Customer has no vector: <their words>`", "to the job's `stop.md` before its `B ask`", "It never writes that line otherwise"):
+            self.assertIn(phrase, task, phrase)
+
     def test_task_lane_contract(self):
         """Job 2976: the Lilguy lane (board lane task) does a one-off task with no pipeline, reports it and sends safely."""
         skill_md = (SKILL_DIR / "SKILL.md").read_text()
@@ -1827,6 +1841,31 @@ class Cross:
             self.assertNotIn(banned, task, banned)
         self.assertLess(task.index("**Read report.md first.**"), task.index("**Do the task.**"))
 
+    def test_task_lane_send_card_contract(self):
+        """Job 3251: the dashboard card edits, sends or redrafts a Message Helper draft: stop.md holds one Draft id line,
+        the ask always offers Send these words, a resume with a card approval sends, a rework note revises."""
+        task = self.lane("task")
+        send = next(l for l in task.splitlines() if "**Send approval.**" in l)
+        for phrase in ("holding exactly one `- Draft id: <id>` line (the current draft), `- Person:`, `- Channel:` and the exact words",
+                       '`--a "Send these words=resume $ID"` always offered',
+                       "a question that quotes the words only whole, else says they are on the job's card, never cut and never \"in the stop.md tab\"",
+                       "counts as Trevor's yes by itself only when the question quoted the words whole",
+                       'on a resume with `approval.json` (the card\'s Send, `"via": "card"`, whatever the draft\'s age)',
+                       "runs `approval-check` with its person and message and sends the returned draft",
+                       "repeating `--subject`, `--cc` and `--attach` from the draft",
+                       "stops again with the same draft id, so the card returns with those words",
+                       "A rework note on a send-approval stop runs `message_helper revise <stop.md draft id> --facts='<the note>'`",
+                       "asks again with the new draft",
+                       "when `revise` refuses (the draft is Trevor's own words), it runs `message_helper draft` with those words and the note",
+                       "nothing is sent on a rework"):
+            self.assertIn(phrase, send, phrase)
+        later = next(l for l in task.splitlines() if "**For later.**" in l)
+        for phrase in ("`stop.md` has exactly one `- Draft id: <id>` line (the current draft)",
+                       'the ask always offers `--a "Send these words=resume $ID"`, then `--b "Approve=approve $ID"',
+                       "the session then sends the draft as **Send approval.** says"):
+            self.assertIn(phrase, later, phrase)
+        self.assertNotIn("in the stop.md tab", task.replace('never "in the stop.md tab"', ""))
+
     def test_task_lane_home_save_push_failure_finishes(self):
         """Job 3049: a rejected push of a saved ~/Developer/home note keeps the commit local and finishes, never parks."""
         task = self.lane("task")
@@ -1841,6 +1880,90 @@ class Cross:
         self.assertNotIn("BUILDER_BLOCKED", rule)
         self.assertLess(task.index("**Code changes.**"), task.index("**Home repo save.**"))
         self.assertLess(task.index("**Home repo save.**"), task.index("**Mac permission.**"))
+
+    def test_quote_rules_build_on_dashboard(self):
+        """Job 3389: a One With Arts quote is created on the dashboard, never just told."""
+        text = self.lane("quotes")
+        self.assertIn("Read this before any One With Arts quote or mockup is built or changed.", text)
+        section = self.h2(text, "## Quotes")
+        for phrase in ("A quote job creates the real quote (Admin Review, `POST /api/quotes/agent`, unsent) right away "
+                       "from the best reading of the order.",
+                       "Creating or changing an unsent quote never waits for a yes.",
+                       "Sending it to the customer still does, through `lanes/task.md` **Send approval.**",
+                       "An open question (such as 1 or 2 colors) is asked after the quote exists, with its order number "
+                       "and link, and the answer is applied to that same quote.",
+                       "No chat or job gives a total or says a quote is ready unless it comes from a quote that exists "
+                       "on the dashboard, and it names the order number.",
+                       "If the create fails, the job says no quote exists, gives the error and gives no total."):
+            self.assertIn(phrase, section, phrase)
+
+    def test_quote_rules_never_a_second(self):
+        """Job 3389: one ask makes one quote, through a retry, resume or rework too."""
+        section = self.h2(self.lane("quotes"), "## Quotes")
+        for phrase in ("Never create a second quote for the same ask, including on a retry, resume or rework.",
+                       "Before creating, look for the quote in the job's `report.md` and on the customer's recent quotes.",
+                       "An existing one is changed with `POST /api/quotes/agent/update` or in the quote builder.",
+                       "Before the create call, save the request body to `$F/jobs/$ID/quote-request.json`.",
+                       "Send it with `Idempotency-Key: job-$ID`.",
+                       "A retry with no order number in `report.md` sends that saved body and key unchanged.",
+                       "Append `Quote <number> <link>` to `report.md` as soon as the reply arrives.",
+                       "A 409 that names an `orderId` (the open quote made today) means read that quote and change it "
+                       "if it is the same ask.",
+                       "`separateQuoteReason` is only for a different ask."):
+            self.assertIn(phrase, section, phrase)
+
+    def test_quote_rules_customer_art(self):
+        """Job 3389: customer art comes only from the customer's own art."""
+        section = self.h2(self.lane("quotes"), "## Customer art")
+        for phrase in ("Before building a quote or mockup, open every print (front, back and sleeves) on that customer's "
+                       "last quotes and orders (`GET /api/quotes/agent/lines?orderId=<id>` and the order page's mockups), "
+                       "and reuse the real vector pieces, size and placement.",
+                       "Never typeset, redraw or substitute a font for customer art.",
+                       "If a piece is not there after that search, say which piece and stop the art work.",
+                       "No stand-in goes on a quote: the quote is created or kept with that print's art left off.",
+                       "Before it is called done, compare the new mockup beside the customer's last one for art, font, "
+                       "placement, garment and sleeve length",
+                       "run the existing mockup check (`GET /api/quotes/agent/link?orderId=<id>&mockups=1`) before a "
+                       "link goes out."):
+            self.assertIn(phrase, section, phrase)
+
+    def test_task_lane_reads_quote_rules(self):
+        """Job 3389: a quote job reads the quote rules and asks its open question after the quote exists."""
+        task = self.lane("task")
+        rule = next(l for l in task.splitlines() if "**Quotes.**" in l)
+        for phrase in ("A job that builds or changes a One With Arts quote or mockup reads "
+                       "`$HOME/.claude/skills/trevskills-scrum/lanes/quotes.md` first.",
+                       "a `- Quote: <link>` line in `stop.md`, kept even when there is no draft",
+                       "`B ask $ID 'Quote <number>, total <total>, not sent. <question>' "
+                       '--a "Answer with a note=rework $ID \\"<your answer>\\"" '
+                       '--b "Approve as it is=approve $ID" --c "Remove this job=abort $ID --cascade" '
+                       "--title BUILDER_BLOCKED --recommend a '<why>'`",
+                       "no URL in the question",
+                       "The rework changes that same quote"):
+            self.assertIn(phrase, rule, phrase)
+        # Round 1: Approve on a For later job sends its held drafts, so the quote ask is never used while one waits.
+        for phrase in ("This ask is only for a job with no message or draft waiting (no `pending-send.json` and no "
+                       "`- Draft id:` line in `stop.md`), where it takes the place of the For later ask and its "
+                       "Approve sends nothing.",
+                       "When one is waiting, the job runs the For later ask (or, without `For later: yes`, the "
+                       "**Send approval.** ask) instead, with `Send these words` offered",
+                       "a question that holds the quote number, total and open question and quotes the message words "
+                       "whole, else says they are on the card",
+                       "The `- Quote: <link>` line then sits beside the one `- Draft id:` line",
+                       "is written again whenever `stop.md` is rewritten or its draft lines are removed",
+                       "a waiting draft the answer makes wrong is drafted and asked again"):
+            self.assertIn(phrase, rule, phrase)
+        self.assertLess(task.index("**Do the task.**"), task.index("**Quotes.**"))
+        self.assertLess(task.index("**Quotes.**"), task.index("**For later.**"))
+
+    def test_edit_lanes_read_quote_rules(self):
+        """Job 3389: a customer mockup's builder and reviewer read the quote rules."""
+        for name in ("edit-vector", "edit-photo"):
+            lines = [l for l in self.lane(name).splitlines() if "**Customer art:**" in l]
+            self.assertEqual(len(lines), 1, name)
+            for phrase in ("for a One With Arts customer mockup", "the build prompt (step 3) and the review prompt (step 4) both add",
+                           "`Read $HOME/.claude/skills/trevskills-scrum/lanes/quotes.md first.`"):
+                self.assertIn(phrase, lines[0], f"{name}: {phrase}")
 
     def test_lilguy_for_later_rule(self):
         """Job 2987: a `For later: yes` task preps only, parks at needs-human, and Approve runs the held action once."""
@@ -1860,8 +1983,10 @@ class Cross:
             self.assertIn(phrase, rule, phrase)  # job 3143
         for phrase in ("writes each entry's recipient, channel, draft id and exact words to the job's `stop.md`",
                        "overwritten or deleted together with `pending-send.json`",
-                       "quotes the words, person and channel of each message when they fit, else says they are in the stop.md tab"):
+                       "quotes the words, person and channel of each message only whole, else says they are on the card"):
             self.assertIn(phrase, rule, phrase)  # job 3143: Trevor can read the words before he approves them
+        self.assertIn("with one exception: creating or changing the unsent quote (**Quotes.**) is allowed", rule)  # job 3389
+        self.assertIn("(only its `- Quote:` line stays, **Quotes.**)", rule)  # job 3389: the quote's link outlives the draft
         self.assertLess(rule.index("the job's `stop.md`"), rule.index("`B ask $ID"))
         self.assertLess(rule.index("pending-send.json"), rule.index("`B ask $ID"))
         self.assertLess(rule.index("B approve-sends $ID"), rule.index("runs the held action once"))
@@ -4351,7 +4476,9 @@ class Cross:
                 if command.endswith(" --requeue"):
                     self.assertEqual(label, "Put back on the backlog", span)
                 if command.startswith("rework ") and "--title MD_CONTRADICTION" not in span:
-                    self.assertEqual(label, "Send back with a note", span)
+                    # Job 3389: the quote question is answered, not sent back.
+                    quote_ask = "'Quote <number>, total <total>, not sent." in span
+                    self.assertEqual(label, "Answer with a note" if quote_ask else "Send back with a note", span)
                 if command.startswith("followup "):
                     self.assertEqual(label, "File the fix as a follow-up", span)
 
@@ -5201,6 +5328,17 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "The final report gives the job id, the kind, the stage, what ran or was approved",
                        "There is no PR URL"):
             self.assertIn(phrase, lane, phrase)
+
+    def test_edit_lane_reads_the_pick(self):
+        """Job 3252: a pick among 2 or more previews is the approved file; the storyboard's two screenshots are one storyboard."""
+        approval = self.section(self.lane("edit"), "6. **Approval.**", "\n7. **")
+        for phrase in ('ends `Trevor picked "<path>"`', 'that file is the approved version (over "the newest version")',
+                       "Write it to the job ledger first, then archive the other files listed in preview.md",
+                       "`~/.claude/rules/one-current-version.md`", "A rework note starting `About <file name>: ` is about that file"):
+            self.assertIn(phrase, approval, phrase)
+        board = self.section(self.lane("edit-animation"), "3. **Storyboard.**", "\n4. **")
+        for phrase in ("needs a pick between the two screenshots", "both show one storyboard, so either pick approves the whole storyboard and nothing is archived"):
+            self.assertIn(phrase, board, phrase)
 
     def test_edit_lane(self):
         """Job 1362 (was job 1340's video lane): every edit runs in one lane, outside git, with its own agents."""

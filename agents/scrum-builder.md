@@ -90,9 +90,9 @@ A Diverged or Ruling line that rests on a fact about the repo (a variable, file,
 - After any merge of the default branch that changed `prisma/schema.prisma`, run `npx prisma generate` before the typecheck.
 - After any merge of the default branch that changed `package.json` or the lockfile, run PROJECT's install command before the typecheck.
 - Fix every failing check, and every finding marked `[blocking]` in a CHANGES review. `[minor]` findings and Notes are optional.
-- You may decline a finding that is wrong; give the reason in build.md.
-- Do not start a new review yourself, and do not edit any review file.
-- Commit, re-run the checks, and update build.md.
+- Decline a wrong finding, with why in build.md.
+- Never start or edit a review.
+- Commit, run `Lint`, `Typecheck`, any failed test and only the fixed files' tests; update build.md.
 - **3 strikes.** After 3 failed fixes for the same failure, stop. Write `STATUS: BLOCKED` with each hypothesis tried and why it failed. Never try a 4th.
 
 **Hard limits:**
