@@ -1858,14 +1858,31 @@ def capped(lines):
     return lines[:TRASH_LINES] + ([f"and {len(lines) - TRASH_LINES} more"] if len(lines) > TRASH_LINES else [])
 
 
-def trash_reply(out):
-    """The reply for one run of the cleanup script, from its own output."""
+def trash_reply(code, out, err):
+    """The reply for one run of the cleanup script, from its own output; a ToolError opening "Not done:" when it failed."""
     lines = out.splitlines()
     result = next((ln for ln in lines if TRASH_RESULT.fullmatch(ln)), None)
     free = next((ln for ln in lines if ln.startswith("Free: ")), None)
     notes = [ln.strip() for ln in lines if ln.startswith("   note: ")]
     removed = [ln.strip() for ln in lines if ln.startswith("   removed ")]
-    return "\n".join([f"{result}. {free}" if free else result, *notes, *capped(removed)])
+    if code == 0 and result:
+        return "\n".join([f"{result}. {free}" if free else result, *notes, *capped(removed)])
+    stuck = [ln.strip() for ln in lines if ln.startswith("   [not removed] ")]
+    if code == 3:
+        why = "a Trash folder cannot be read, so the Trash may not be empty."
+    elif code == 0:
+        why = "the cleanup script printed no result line, so nothing shows what it did."
+    else:
+        why = f"the cleanup script failed (exit {code})."
+    body = [ln.strip() for ln in lines if ln.lstrip().startswith(("cannot read ", "Open System Settings"))]
+    body += notes + capped(stuck)
+    if code != 3 and not (code == 1 and stuck):
+        body.append((err.strip() or out.strip())[-600:])
+    total = re.match(r"(\d+) item\(s\) removed, ([\d.]+ GB)", result or "")
+    if removed or (total and total[1] != "0"):
+        body += [f"Removed in this run: {total[1]} item(s), {total[2]}" if total else "Removed before it stopped:",
+                 *capped(removed)]
+    return ToolError("\n".join([f"Not done: {why}", *body]))
 
 
 def t_empty_trash(_a):
@@ -1873,7 +1890,10 @@ def t_empty_trash(_a):
     # MAC_CLEANUP_VOLUMES stands in for /Volumes in the script: /dev/null lists no drive, so their Trash is left alone.
     done = subprocess.run([str(TRASH_SCRIPT), "empty-trash", "--apply"], stdin=subprocess.DEVNULL, capture_output=True,
                           env={**os.environ, "MAC_CLEANUP_VOLUMES": os.devnull})
-    return trash_reply(done.stdout.decode("utf-8", "replace"))
+    reply = trash_reply(done.returncode, done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace"))
+    if isinstance(reply, ToolError):
+        raise reply
+    return reply
 
 
 def t_contacts_search(a):

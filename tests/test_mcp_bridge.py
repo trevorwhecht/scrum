@@ -4612,6 +4612,46 @@ class EmptyTrashTest(unittest.TestCase):
         self.assertIn("Permanently deletes", entry["description"])
         self.assertIn("empty_trash", mcp_bridge.__doc__)
 
+    def failed(self):
+        error, text = self.empty()
+        self.assertTrue(error, text)
+        self.assertTrue(text.startswith("Not done:"), text)
+        self.assertEqual(len(self.runs()), 1)  # no retry
+        (self.folder / "runs").unlink()
+        return text
+
+    def test_empty_trash_unreadable_trash(self):
+        self.fake("print('   cannot read /t/.Trash (Operation not permitted): nothing removed from it.')\n"
+                  "print('   Open System Settings > Privacy & Security > Full Disk Access, turn on the app.')\n"
+                  "print('   removed 4.0K  /t/icloud/a')\nprint('1 item(s) removed, 0.50 GB')\nsys.exit(3)")
+        text = self.failed()
+        for part in ("cannot read /t/.Trash (Operation not permitted)", "Full Disk Access",
+                     "Removed in this run: 1 item(s), 0.50 GB", "removed 4.0K  /t/icloud/a"):
+            self.assertIn(part, text)
+
+    def test_empty_trash_item_not_removed(self):
+        self.fake("for i in range(22):\n    print(f'   [not removed] /t/stuck{i:02}')\n"
+                  "sys.stdout.flush()\nsys.stdout.buffer.write(b'   removed 4.0K  /t/odd\\xff\\n')\n"
+                  "print('1 item(s) removed, 0.25 GB')\nsys.exit(1)")
+        text = self.failed()
+        for part in ("[not removed] /t/stuck00", "[not removed] /t/stuck19\nand 2 more",
+                     "Removed in this run: 1 item(s), 0.25 GB", "removed 4.0K  /t/odd\ufffd"):
+            self.assertIn(part, text)
+        self.assertNotIn("stuck20", text)
+
+    def test_empty_trash_other_failures(self):
+        for body, parts in (
+                ("print('boom on stdout')\nsys.exit(2)", ("exit 2", "boom on stdout")),
+                ("sys.exit('Traceback: it broke')", ("exit 1", "Traceback: it broke")),
+                ("print('   removed 4.0K  /t/a')\nsys.stderr.write('killed midway')\nsys.exit(7)",
+                 ("exit 7", "killed midway", "Removed in this run", "removed 4.0K  /t/a")),
+                ("print('>>> APPLY')\nprint('halfway there')", ("no result line", "halfway there"))):
+            with self.subTest(body):
+                self.fake(body)
+                text = self.failed()
+                for part in parts:
+                    self.assertIn(part, text)
+
     def test_empty_trash_reports_removed_and_gb(self):
         self.fake("print('   note: /t/.Trash is a symlink; skipped')\n" + self.DONE)
         error, text = self.empty()
