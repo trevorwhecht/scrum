@@ -13812,9 +13812,9 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
         if swap := _no_vector_ask(root, job, question, parsed):  # job 3258: ask the customer for the vector, never build with the PNG
             question, parsed, recommend = swap
             kind = None  # no unblocker session for it
-        if live_chat_stop(question) and not any(o["command"].split()[0] in ("approve", "rework", "simple") for o in parsed):
-            parsed, recommend, kind = live_chat_options(job["id"]), {"key": "a", "why": LIVE_CHAT_WHY}, None  # job 3442: only a chat gets past it
         send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
+        if not send_ask and live_chat_stop(question) and not any(o["command"].split()[0] in ("approve", "rework", "simple") for o in parsed):
+            parsed, recommend, kind = live_chat_options(job["id"]), {"key": "a", "why": LIVE_CHAT_WHY}, None  # job 3442: only a chat gets past it
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too
         # job 2063: unless the question itself says the failure is on main or not from load
         loaded = title == "CHECKS_FAILING" and job["stage"] in WATCHED and job["stage"] not in ("merging", "deploying") \

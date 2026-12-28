@@ -537,6 +537,12 @@ class BoardTest(unittest.TestCase):
             self.assertEqual(job["options"], [{**o, "command": o["command"].format(id=job_id)} for o in want], question)
             self.assertEqual((job["question"], job["stopTitle"], job["recommend"], "unblocks" in job),
                              (question, "SPEC_QUESTION", {"key": "a", "why": "only a Terminal window can chat with you"}, False))
+        send = self.task_job()  # a send approval quoting a draft that says "needs a chat" keeps its send button
+        board.cmd_set(self.root, send, ["stage=build"])
+        draft = "Send this to Callie? Draft: Hi Callie, this needs a chat, can you call me?"
+        with mock.patch.object(board, "message_job", return_value=True):
+            out, job = self.vask(send, draft, ["Send these words=resume {id}", "Remove this job=abort {id} --cascade"])
+        self.assertEqual((job["question"], out[0]["label"]), (draft, "Send these words"))
         job_id = self.task_job()  # an approve option keeps its own options
         job = self.vask(job_id, q, [f"Approve=approve {{id}}", "Remove this job=abort {id} --cascade"])[1]
         self.assertEqual(job["options"][0]["command"], f"approve {job_id}")
