@@ -30942,7 +30942,7 @@ class StuckTickTest(unittest.TestCase):
         next(j for j in data["jobs"] if j["id"] == jid).update(fields)
         path.write_text(json.dumps(data))
 
-    def tick(self, sweep=None, running=(), spawned="runs/x.log"):
+    def tick(self, sweep=None, running=(), spawned="runs/x.log", jobs=None):
         """stuck_tick at NOW with auto-answer.json lastSweep `sweep` (none when None), serve.running True for the ids in
         `running`, spawn mocked to return `spawned`; returns the spawn mock."""
         if sweep is not None:
@@ -30952,7 +30952,7 @@ class StuckTickTest(unittest.TestCase):
                 mock.patch.object(self.serve, "running", side_effect=lambda p, jid: jid in running), \
                 mock.patch.object(self.serve.board, "projects", return_value={}), \
                 mock.patch.object(self.serve.board, "log_process"), mock.patch("sys.stderr", new=io.StringIO()):
-            self.serve.stuck_tick("reg", self.root, self.jobs(), self.NOW)
+            self.serve.stuck_tick("reg", self.root, self.jobs() if jobs is None else jobs, self.NOW)
         return sp
 
     def items(self):
@@ -30965,6 +30965,19 @@ class StuckTickTest(unittest.TestCase):
         self.assertFalse(self.serve.stuck_eligible(self.root, self.job(jid), self.NOW, "reg", self.NOW))
         self.tick(sweep=self.NOW).assert_not_called()
         self.assertNotIn("stuck", self.job(jid))
+        self.assertEqual(self.items(), [])
+
+    def test_a_stale_job_list_never_wipes_a_queued_rework(self):
+        """Job 3427: a job list read before the pick, while the live row holds a queued rework, starts no pass."""
+        jid = self.ask(title="DATABASE_CHANGE")
+        self.log_picks(jid, self.job(jid)["question"], 2, title="DATABASE_CHANGE")
+        stale = self.jobs()
+        self.edit(jid, play_queued="2026-01-01T00:00:00Z", queued_launch={"action": "rework"})
+        sp = self.tick(jobs=stale)
+        sp.assert_not_called()
+        job = self.job(jid)
+        self.assertEqual((job["play_queued"], job["queued_launch"], job.get("stuck")),
+                         ("2026-01-01T00:00:00Z", {"action": "rework"}, None))
         self.assertEqual(self.items(), [])
 
     def test_blocked_stop_gets_one_pass(self):

@@ -22822,6 +22822,42 @@ class StuckStartTest(_StuckBase):
         self.assertNotIn("unblocks", job)
         self.assertEqual(self.items(), [])
 
+    def queue(self, job_id, **fields):
+        path = self.root / "board.json"
+        data = json.loads(path.read_text())
+        next(j for j in data["jobs"] if j["id"] == job_id).update(fields)
+        path.write_text(json.dumps(data))
+
+    def test_a_queued_launch_starts_no_stuck_pass(self):
+        job_id = self.parked()
+        self.queue(job_id, play_queued="2026-01-01T00:00:00Z", queued_launch={"action": "rework"})
+        before = json.loads((self.root / "board.json").read_text())
+        log = self.root / "questions.log"
+        log_before = log.read_bytes() if log.exists() else b""
+        expect = self.job(job_id)["updatedAt"]
+        self.assertEqual(board.cmd_stuck_start(self.root, job_id, expect=expect), {"unblock": False})
+        self.assertEqual(self.cli("stuck-start", job_id), {"unblock": False})
+        self.assertEqual(json.loads((self.root / "board.json").read_text()), before)
+        self.assertEqual(log.read_bytes() if log.exists() else b"", log_before)
+        self.assertEqual(self.items(), [])
+        self.queue(job_id, play_queued=None, queued_launch=None)
+        self.assertEqual(self.cli("stuck-start", job_id), {"unblock": True, "n": 1})
+
+    def test_a_queued_job_is_never_escalated(self):
+        job_id = self.parked()
+        self.queue(job_id, play_queued="2026-01-01T00:00:00Z")
+        before = json.loads((self.root / "board.json").read_text())
+        self.assertEqual(self.cli("stuck-start", job_id), {"unblock": False})
+        self.assertEqual(json.loads((self.root / "board.json").read_text()), before)
+        self.assertEqual(self.items(), [])
+        capped = self.parked()
+        self.queue(capped, unblocks=board.UNBLOCK_MAX, unblockKinds=["check-fail", "conflict"],
+                   queued_launch={"action": "rework"})
+        before = json.loads((self.root / "board.json").read_text())
+        self.assertEqual(self.cli("stuck-start", capped), {"unblock": False})
+        self.assertEqual(json.loads((self.root / "board.json").read_text()), before)
+        self.assertEqual(self.items(), [])
+
     def test_expect_mismatch_changes_nothing(self):
         job_id = self.parked()
         before = (self.root / "board.json").read_bytes()
