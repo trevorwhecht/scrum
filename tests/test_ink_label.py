@@ -10,6 +10,9 @@ sys.path.insert(0, str(SKILL))
 import ink_label  # noqa: E402
 
 DB_URL = "postgresql://owa:hunter2@db.example.com:5432/owa?sslmode=require"
+# The CLI in a child process, with the timeouts raised as ShopCase raises them: a slow process start is not a hang.
+CLI_WRAPPER = (f"import sys; sys.path.insert(0, {str(SKILL)!r}); import ink_label; "
+               "ink_label.COMMAND_TIMEOUT = ink_label.RENDER_TIMEOUT = 300; sys.exit(ink_label.main(sys.argv[1:]))")
 
 # One fake for lp, lpstat and ssh, picked by the name it runs as. It logs each call to calls.jsonl and acts on
 # shop.json: each queue's state, lp failing or giving no request id, how many `lpstat -o` polls a job stays queued
@@ -111,9 +114,10 @@ if "crash" in reply:
 if "hang" in reply:
     if reply.get("ignore_term"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    child = subprocess.Popen(["/bin/sleep", "120"])
-    (HERE / "pids.json").write_text(json.dumps([os.getpid(), child.pid]))
-    time.sleep(120)
+    child = subprocess.Popen(["/bin/sleep", "600"])
+    (HERE / "pids.tmp").write_text(json.dumps([os.getpid(), child.pid]))
+    os.replace(HERE / "pids.tmp", HERE / "pids.json")  # whole or absent, however early the group is stopped
+    time.sleep(600)
 if reply.get("ok"):
     out = args[args.index("--out") + 1]
     Path(out).write_bytes((HERE / "good.pdf").read_bytes())
@@ -198,11 +202,15 @@ class ShopCase(unittest.TestCase):
         self.reply(OK_REPLY)
         env = {"SCRUM_INK_LABEL_BIN": str(self.bin), "SCRUM_OWA_DIR": str(self.owa),
                "SCRUM_INK_LABEL_RENDER": f"{sys.executable} {self.fake / 'render.py'}",
-               "SCRUM_INK_LABEL_CACHE": str(self.dir / "cache"), "SCRUM_INK_LABEL_WAIT": "10"}
+               "SCRUM_INK_LABEL_CACHE": str(self.dir / "cache"), "SCRUM_INK_LABEL_WAIT": "300"}
         patcher = unittest.mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("SCRUM_INK_LABEL_ROWS", None)
+        # A fake that starts slowly on a loaded machine must not read as hung; a test of a timeout sets its own.
+        timeouts = unittest.mock.patch.multiple(ink_label, COMMAND_TIMEOUT=300, RENDER_TIMEOUT=300)
+        timeouts.start()
+        self.addCleanup(timeouts.stop)
 
     def shop(self, **over):
         state = {"queues": {"POLONO_PL60": "idle", "Knaon_Printer_1": "idle", "FILM_AUTO": "idle"}, "lp_fail": "",
@@ -385,8 +393,7 @@ class QueueTest(ShopCase):
         saved = os.dup(0)
         os.dup2(read, 0)
         try:
-            with unittest.mock.patch.object(ink_label, "COMMAND_TIMEOUT", 10):
-                result = ink_label.print_ink_label(tub=121, printer="downstairs")
+            result = ink_label.print_ink_label(tub=121, printer="downstairs")
         finally:
             os.dup2(saved, 0)
             for fd in (saved, read, write):
@@ -474,13 +481,19 @@ class FailureTest(ShopCase):
         for ignore_term in (False, True):
             with self.subTest(ignore_term=ignore_term):
                 self.reply({"hang": True, "ignore_term": ignore_term})
-                (self.fake / "pids.json").unlink(missing_ok=True)
-                # 4 s leaves the fake time to start its child and write pids.json on a loaded machine.
-                with unittest.mock.patch.object(ink_label, "RENDER_TIMEOUT", 4):
-                    self.assertEqual(self.refused(tub=121), "The label renderer was still running after 4 s, so it "
-                                                            "and its Chromium were stopped. Nothing printed.")
-                pids = json.loads((self.fake / "pids.json").read_text())
-                deadline = time.monotonic() + 30
+                pids_file = self.fake / "pids.json"
+                pids_file.unlink(missing_ok=True)
+                # The timeout doubles until a loaded machine got the fake as far as its child and pids.json.
+                timeout, start = 4, time.monotonic()
+                while True:
+                    with unittest.mock.patch.object(ink_label, "RENDER_TIMEOUT", timeout):
+                        self.assertEqual(self.refused(tub=121), f"The label renderer was still running after {timeout} s, "
+                                                                "so it and its Chromium were stopped. Nothing printed.")
+                    if pids_file.exists() or time.monotonic() - start >= 300:
+                        break
+                    timeout *= 2
+                pids = json.loads(pids_file.read_text())
+                deadline = time.monotonic() + 300  # under the fakes' 600 s sleeps, so neither exits on its own
                 while not all(map(gone, pids)) and time.monotonic() < deadline:
                     time.sleep(0.2)
                 self.assertEqual([gone(p) for p in pids], [True, True])
@@ -511,29 +524,29 @@ class FailureTest(ShopCase):
     @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
     def test_cli_prints_the_result_and_exits_1_on_error_or_when_slow(self):
         out = self.dir / "label.pdf"
-        cli = [sys.executable, str(SKILL / "ink_label.py")]
+        cli = [sys.executable, "-c", CLI_WRAPPER]
         r = subprocess.run([*cli, "--dry-run", "--tub", "121", "--out", str(out)], capture_output=True, text=True,
-                           timeout=120)
+                           timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr)
         answer = json.loads(r.stdout)
         self.assertEqual({k: answer[k] for k in ("result", "ink", "grams", "order_name", "pdf")},
                          {"result": "dry run", "ink": "6218 C Grey", "grams": 800, "order_name": "Compa Coffee",
                           "pdf": str(out)})
         r = subprocess.run([*cli, "--dry-run", "--tub", "121", "--max-seconds", "0"], capture_output=True, text=True,
-                           timeout=120)
+                           timeout=300)
         self.assertEqual(r.returncode, 1)
         self.assertEqual(json.loads(r.stdout)["result"], "dry run")
         self.assertIn("slower than --max-seconds 0", r.stderr)
         os.unlink(json.loads(r.stdout)["pdf"])
-        r = subprocess.run([*cli, "--tub", "121", "--copies", "9"], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([*cli, "--tub", "121", "--copies", "9"], capture_output=True, text=True, timeout=300)
         self.assertEqual((r.returncode, json.loads(r.stdout)), (1, {"error": "copies must be a whole number from 1 to 5."}))
         self.assertEqual(self.calls(), [])
 
     @unittest.skipUnless(Path("/usr/bin/sips").exists(), "check_pdf renders with macOS sips")
     def test_cli_exits_1_for_a_canceled_job(self):
         self.shop(alerts={"POLONO_PL60-41": "job-canceled-by-user"})
-        r = subprocess.run([sys.executable, str(SKILL / "ink_label.py"), "--tub", "121"], capture_output=True,
-                           text=True, timeout=120)
+        r = subprocess.run([sys.executable, "-c", CLI_WRAPPER, "--tub", "121"], capture_output=True, text=True,
+                           timeout=300)
         self.assertEqual((r.returncode, json.loads(r.stdout)),
                          (1, {"error": "POLONO_PL60-41 on POLONO_PL60 was canceled, so nothing printed."}))
 
@@ -648,14 +661,14 @@ class LookupTest(ShopCase):
     def pick(self, *args):
         """The renderer's --pick-only answer for the rows set by rows()."""
         r = subprocess.run([NODE, str(RENDERER), "--owa-dir", str(self.owa), "--rows", os.environ["SCRUM_INK_LABEL_ROWS"],
-                            "--pick-only", *args], capture_output=True, text=True, timeout=60)
+                            "--pick-only", *args], capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout.splitlines()[-1])
 
     def test_renderer_redacts_database_url_in_its_own_errors(self):
         # A crash quotes what it failed on; here the argument parser quotes a URL.
         r = subprocess.run([NODE, str(RENDERER), "--owa-dir", str(self.owa), DB_URL], capture_output=True, text=True,
-                           timeout=60)
+                           timeout=300)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "", "ink-label-render: unknown argument [redacted]\n"))
 
     def test_wrong_name_prints_nothing(self):
@@ -793,7 +806,7 @@ def real_render_missing():
         if not (REAL_OWA / "node_modules" / pkg / "package.json").exists():
             return f"{REAL_OWA}/node_modules has no {pkg}"
     r = subprocess.run([NODE, "-e", "process.stdout.write(require(process.argv[1]).chromium.executablePath())",
-                        str(REAL_OWA / "node_modules" / "playwright-core")], capture_output=True, text=True, timeout=60)
+                        str(REAL_OWA / "node_modules" / "playwright-core")], capture_output=True, text=True, timeout=300)
     if r.returncode or not r.stdout or not Path(r.stdout).exists():
         return "playwright-core's Chromium is not installed"
     return None
@@ -809,11 +822,11 @@ class RealRenderTest(unittest.TestCase):
 
     def render(self, owa, *args, rows=FIXTURE_ROWS):
         return subprocess.run([NODE, str(RENDERER), "--owa-dir", str(owa), "--rows", json.dumps(rows),
-                               "--cache", str(self.dir / "cache"), *args], capture_output=True, text=True, timeout=120)
+                               "--cache", str(self.dir / "cache"), *args], capture_output=True, text=True, timeout=300)
 
     def bundle(self, owa, cache):
         r = subprocess.run([NODE, str(RENDERER), "--owa-dir", str(owa), "--cache", str(cache), "--bundle-only"],
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
@@ -912,7 +925,7 @@ class RealRenderTest(unittest.TestCase):
         with open(owa / "src" / "lib" / "inkSeries.ts", "a") as f:
             f.write("import 'left-pad'\n")
         r = subprocess.run([NODE, str(RENDERER), "--owa-dir", str(owa), "--cache", str(cache), "--bundle-only"],
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 1)
         self.assertIn("src/lib/inkSeries.ts imports the package left-pad", r.stderr)
 
