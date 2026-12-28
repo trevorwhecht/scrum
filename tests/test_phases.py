@@ -318,6 +318,16 @@ class ReplyPhaseTest(PhaseBase):
                   mock.patch.object(board, "spawn_estimates")):
             p.start()
             self.addCleanup(p.stop)
+        self.addCleanup(self.wait_drained)  # runs before the temp dir cleanup: a drain still writing makes it fail
+
+    def wait_drained(self):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            with self.serve.SPOOL_LOCK:
+                if str(self.root) not in self.serve.SPOOL_DRAINING:
+                    return
+            time.sleep(0.05)
+        self.fail(f"backlog spool drain still running for {self.root}")
 
     def route(self, body):
         return self.serve.Handler.route(None, "billmeez", self.root, "/backlog", body)
