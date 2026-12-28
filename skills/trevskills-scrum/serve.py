@@ -376,6 +376,17 @@ def past_ceiling(root, job, manual=False) -> bool:
         and board.ram_room(floor=0, light=board.light_job(root, job), ceiling=False) >= 1
 
 
+def past_cpu_hold(root, job, manual=False) -> bool:
+    """True when only a CPU refusal (cpu_load or cpu_busy, which zeroed the tick's budget) holds this customer_waiting
+    job's launch Trevor queued (manual: play_queued_manual): no solo run holds the Mac, and board.machine_ok (as a
+    click, ceiling off) and board.ram_room pass. Automatic launches (manual False) stay held."""
+    return bool(job.get("customer_waiting")) and bool(manual) and RESUME_ROOM == 0 \
+        and bool(MACHINE_WHY) and held_gate(MACHINE_WHY) in CPU_GATES \
+        and not SOLO_HOLDER and not solo_only(root, job.get("id")) \
+        and board.machine_ok(root, manual=True, ceiling=False) is None \
+        and board.ram_room(floor=0, light=board.light_job(root, job), ceiling=False) >= 1
+
+
 def mark_ram_hold(project, root, jobs, skip=None, refused=False):
     """Write ram_hold (the reading) on every job in `jobs` still play_queued and held over RAM_HOLD_SECS, except `skip`
     (spawn already ruled on it) and any job cpu_held (the CPU gate holds it, not RAM). `refused` (take_room said no):
@@ -1722,7 +1733,7 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
     ahead = launch["action"] == "start" and bool(CPU_ROOM) and timed("launch_queued.cpu_ahead", board.cpu_ahead, root, job)
     took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"], **({"pace_light": True} if ahead else {}))
     machine = now_machine_hold(root) if now and not took else MACHINE_WHY
-    past = not took and not prints and past_ceiling(root, job, manual)  # job 3398: customer work, held by the session ceiling alone
+    past = not took and not prints and (past_ceiling(root, job, manual) or past_cpu_hold(root, job, manual))  # job 3398: customer work, held by the session ceiling alone; job 3438: or by a CPU refusal alone, when Trevor queued it
     if not took and not prints and not past and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
         noted = RESUME_ROOM is not None and (now or not solo_only(root, job["id"]))
@@ -2042,7 +2053,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                 continue
             if refusal:
                 continue
-            room = take_room() or past_ceiling(root, job, manual)
+            room = take_room() or past_ceiling(root, job, manual) or past_cpu_hold(root, job, manual)
             if not room or not timed("resume_job", resume_job, project, root, job, jobs, manual=manual):
                 claim_cause(job["id"], project)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs, refused=not room)
@@ -2495,13 +2506,14 @@ def approve_job(project, root, job_id, migrated=False, picked=None):
     return spawn(project, root, job_id, "approve", f"/trevskills-scrum approve {job_id}{note}")
 
 
-def rework_job(project, root, job_id, feedback):
-    """The Send back button, and a `rework` answer."""
+def rework_job(project, root, job_id, feedback, manual=False):
+    """The Send back button, and a `rework` answer. manual (Trevor's click or pick, job 3438) skips the CPU gates and
+    queues with play_queued_manual when the RAM gate holds it."""
     board.check_item_length(feedback or "")  # refuse, never cut
     feedback = board.clean(feedback or "", board.ITEM_MAX)
     if not feedback:
         raise SystemExit("feedback is empty")
-    return spawn(project, root, job_id, "rework", f"/trevskills-scrum rework {job_id} {json.dumps(feedback)}")
+    return spawn(project, root, job_id, "rework", f"/trevskills-scrum rework {job_id} {json.dumps(feedback)}", manual=manual)
 
 
 REPLACED_MSG = "job was replaced by a newer job and is on hold; click Play to release it first"
@@ -2983,7 +2995,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if verb == "approve":
         started = approve_job(project, root, job_id, migrated=arg == "migrated", picked=picked_file)
     elif verb == "rework":
-        started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""))
+        started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""), manual=not auto)
     elif verb == "resume":
         prompt = f"/trevskills-scrum resume {job_id}" + (f" {json.dumps(said)}" if said else "")
         started = resume_job(project, root, job, jobs, manual=True, note=said)
@@ -2991,7 +3003,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         note = f'Trevor picked "{picked.get("label")}": run {arg}, then continue' + (f" {said}" if said else "")
         prompt = f"/trevskills-scrum resume {job_id} {json.dumps(note)}"
         started = spawn(project, root, job_id, "resume", prompt, manual=True)
-    if verb in ("resume", "shell") and started is None:  # spawn's gate queued it: it kept an older launch and words
+    if verb in ("resume", "shell"):  # spawn's gate queued it: it kept an older launch and words
         with board.locked_board(root) as b:
             if (live := board.find(b, job_id)).get("queued_launch"):
                 live["queued_launch"] = {"action": "resume", "prompt": prompt, "stage": live["stage"]}
@@ -19616,7 +19628,7 @@ class Handler(BaseHTTPRequestHandler):
             return code, {"id": job_id, **obj} if code == 200 else obj
         else:
             board.log_note(root, job_id, "rework", body.get("feedback"))
-            started = rework_job(project, root, job_id, body.get("feedback"))
+            started = rework_job(project, root, job_id, body.get("feedback"), manual=body.get("manual") is True)
         return 202, {"id": job_id, "action": action, **queued(started)}
 
 

@@ -1,7 +1,7 @@
 """owa_quote.py against a local stub of the One With Arts agent routes (job 3421). The stub keeps one quote in memory and
 answers as the routes in onewitharts src/app/api/quotes/agent/ do: GET lines, POST update, GET link?mockups=1, POST clone and
 the POST discount preview."""
-import contextlib, io, json, os, re, sys, tempfile, threading, time, unittest  # noqa: E401
+import contextlib, io, json, os, sys, tempfile, threading, time, unittest  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -256,6 +256,91 @@ class QuoteTest(unittest.TestCase):
             self.assertIn("More than one art file is named logo.png", self.run_ask("art", "--order=598", "--art=logo.png", "--yes=yes"))
             self.assertIn("No art file named zzz.png", self.run_ask("art", "--order=598", "--art=zzz.png", "--yes=yes"))
         self.assertEqual(self.stub.log, [])  # refused before anything was read
+
+    def art_folders(self, *names):
+        """Art folders under tmp, made the art folders for this test; their permissions are restored in cleanup."""
+        folders = [self.tmp / n for n in names]
+        for folder in folders:
+            folder.mkdir()
+        env = mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": os.pathsep.join(map(str, folders))})
+        env.start()
+        self.addCleanup(env.stop)
+        return folders
+
+    def lock(self, folder, mode=0):
+        folder.chmod(mode)
+        self.addCleanup(folder.chmod, 0o700)
+
+    def test_an_unlistable_art_folder_is_skipped(self):
+        before, here, after = self.art_folders("before", "here", "after")
+        (here / "logo.png").write_bytes(b"\x89PNG art")
+        self.lock(before), self.lock(after)
+        self.assertEqual(owa_quote.art_source("logo"), "data:image/png;base64,iVBORyBhcnQ=")
+        out = self.run_ask("art", "--order=598", "--art=logo")
+        self.assertIn(f"swap the front art on line 1 to {here}/logo.png. Nothing was saved.", out)
+        self.assertNotIn("unexpected", out)
+
+    def test_the_refusal_names_an_unlistable_art_folder(self):
+        a, b, c, d = self.art_folders("a", "b", "c", "d")
+        self.lock(b)
+        self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                         f"No art file named logo is in {a}, {c}, {d}. Could not list {b}, so it was not searched. Nothing was saved.")
+        self.lock(d)
+        self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                         f"No art file named logo is in {a}, {c}. Could not list {b}, {d}, so they were not searched. Nothing was saved.")
+        self.assertEqual(self.stub.log, [])
+
+    def test_every_art_folder_unlistable(self):
+        a, b = self.art_folders("a", "b")
+        self.lock(a), self.lock(b)
+        self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                         f"Could not list {a}, {b}, so no art folder was searched for logo. Give the full path. Nothing was saved.")
+        self.assertEqual(self.stub.log, [])
+
+    def test_several_matches_and_an_unlistable_art_folder(self):
+        a, b, c, d = self.art_folders("a", "b", "c", "d")
+        (a / "logo.png").write_bytes(b"\x89PNG a")
+        (b / "logo.jpg").write_bytes(b"jpg b")
+        self.lock(c)
+        found = f"More than one art file is named logo: {a}/logo.png, {b}/logo.jpg."
+        self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                         f"{found} Could not list {c}, so it was not searched. Give the full path. Nothing was saved.")
+        self.lock(d)
+        self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                         f"{found} Could not list {c}, {d}, so they were not searched. Give the full path. Nothing was saved.")
+        self.assertEqual(self.stub.log, [])
+
+    def test_what_counts_as_an_unlistable_art_folder(self):
+        ok, closed, unsearchable, outer, missing = (self.tmp / n for n in ("ok", "closed", "unsearchable", "outer", "missing"))
+        for folder in (ok, closed, unsearchable, outer / "inner"):
+            folder.mkdir(parents=True)
+        (unsearchable / "other.txt").write_text("x")
+        (ok / "gone.png").symlink_to(self.tmp / "nowhere")  # a broken link does not make its folder unlistable
+        (self.tmp / "file").write_text("x")
+        self.lock(closed), self.lock(unsearchable, 0o600), self.lock(outer)
+        for folder, unlistable in ((closed, True), (unsearchable, True), (outer / "inner", True), (outer / "absent", True),
+                                   (missing, False), (self.tmp / "file", False), (self.tmp / "file" / "sub", False)):
+            with self.subTest(folder=folder.name), mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{ok}{os.pathsep}{folder}"}):
+                said = (f"is in {ok}. Could not list {folder}, so it was not searched. Nothing was saved." if unlistable
+                        else f"is in {ok}, {folder}. Nothing was saved.")
+                self.assertEqual(self.run_ask("art", "--order=598", "--art=gone", "--yes=yes"), f"No art file named gone {said}")
+        (ok / "logo.png").write_bytes(b"a")
+        (ok / "logo.jpg").write_bytes(b"b")
+        half = self.tmp / "half"  # its second match cannot be checked, so the whole folder is skipped, the first one too
+        half.mkdir()
+        (half / "logo.png").write_bytes(b"c")
+        (half / "logo.svg").symlink_to(outer / "inner" / "logo.svg")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{ok}{os.pathsep}{half}"}):
+            self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                             f"More than one art file is named logo: {ok}/logo.jpg, {ok}/logo.png. Could not list {half}, "
+                             "so it was not searched. Give the full path. Nothing was saved.")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": f"{ok}{os.pathsep}{missing}{os.pathsep}{self.tmp / 'file'}"}):
+            self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                             f"More than one art file is named logo: {ok}/logo.jpg, {ok}/logo.png. Give the full path. Nothing was saved.")
+        with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": os.pathsep}):  # no folders at all: none is unlistable
+            self.assertEqual(self.run_ask("art", "--order=598", "--art=logo", "--yes=yes"),
+                             "No art file named logo is in . Nothing was saved.")
+        self.assertEqual(self.stub.log, [])
 
     def test_only_a_bare_name_that_is_not_here_is_looked_up(self):
         art = self.tmp / "art"
