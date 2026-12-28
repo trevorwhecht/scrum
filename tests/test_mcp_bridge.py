@@ -1166,7 +1166,7 @@ class BridgeTest(unittest.TestCase):
     def test_rules_file_keeps_newer_corrections(self):
         """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 13)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 14)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1187,6 +1187,7 @@ class BridgeTest(unittest.TestCase):
                  "only sending it needs his yes", "A change goes on that same quote, never a second",
                  "(Trevor 2026-12-27)"),
                 ("Answer what he just asked first",),
+                ("when he asks to empty the Trash", "`empty_trash`"),
                 (VENDOR_BULLET,)), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
@@ -3365,7 +3366,8 @@ class BridgeTest(unittest.TestCase):
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send",
-                   "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo", "handoff", "mistake"}
+                   "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo", "handoff", "mistake",
+                   "empty_trash"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
@@ -3429,19 +3431,7 @@ class BridgeTest(unittest.TestCase):
             "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\ntime.sleep(120)")
         pidfile = folder / "pid"
         seen = {}  # job 3365: the limit counts from when the stand-in worker is up (its pid file), never from Popen, so a slow start on a loaded machine cannot kill it first
-        real_popen = subprocess.Popen
-
-        class Worker(real_popen):
-            def communicate(self, input=None, timeout=None):
-                wait = time.monotonic() + 60  # shorter than the worker's own 120 s sleeps
-                while not pidfile.exists() and time.monotonic() < wait:
-                    time.sleep(0.05)
-                if not pidfile.exists():
-                    seen["never"] = True
-                    os.killpg(self.pid, signal.SIGKILL)
-                    return super().communicate()
-                seen.setdefault("up", time.monotonic())  # _photos calls communicate again in its finally block after a timeout
-                return super().communicate(input, timeout)
+        Worker = popen_timed_from(pidfile, seen)
 
         with unittest.mock.patch.dict(os.environ, PIDFILE=str(pidfile)), \
                 unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 3), \
@@ -4720,6 +4710,249 @@ class CustomerWaitingTest(PhoneStateBase):
         self.forget()
         out = self.reply(self.add(deleted, customer_waiting=True))
         self.assertIn("That work is gone, so nothing was raised.", out["say"])
+
+
+def popen_timed_from(pidfile, seen):
+    """A Popen whose first time limit counts from when pidfile exists (job 3365): a slow start cannot use it up."""
+
+    class Worker(subprocess.Popen):
+        def communicate(self, input=None, timeout=None):
+            wait = time.monotonic() + 60  # shorter than the stand-in's own 120 s sleeps
+            while not pidfile.exists() and time.monotonic() < wait:
+                time.sleep(0.05)
+            if not pidfile.exists():
+                seen["never"] = True
+                os.killpg(self.pid, signal.SIGKILL)
+                return super().communicate()
+            seen.setdefault("up", time.monotonic())  # called again after a timeout, to collect the output
+            return super().communicate(input, timeout)
+
+    return Worker
+
+
+class EmptyTrashTest(unittest.TestCase):
+    """Job 3285: act action empty_trash. Every test points TRASH_SCRIPT at a fake, never the real cleanup script."""
+
+    DONE = ("print('>>> APPLY')\nprint('   removed 4.0K  /t/.Trash/a')\nprint('   removed 1.0G  /t/.Trash/b')\n"
+            "print('2 item(s) removed, 1.00 GB')\nprint('Free: 3.00 GB before, 4.00 GB after')")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        patch = unittest.mock.patch.dict(os.environ, {
+            "HOME": tmp.name, "SCRUM_REGISTRY": str(self.folder / "projects.json"),
+            "SCRUM_MCP_ACTIONS_LOG": str(self.folder / "actions.log"), "SCRUM_DASHBOARD_URL": "http://127.0.0.1:1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.script = self.folder / "cleanup.sh"
+        self.pointed = unittest.mock.patch.object(mcp_bridge, "TRASH_SCRIPT", self.script)
+        self.pointed.start()
+        self.addCleanup(self.pointed.stop)
+
+    def fake(self, body):
+        """The stand-in cleanup script: it notes each run's arguments and settings in runs, then runs body."""
+        self.script.write_text(f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n"
+                               f"open({str(self.folder / 'runs')!r}, 'a').write(json.dumps([sys.argv[1:], "
+                               f"os.environ.get('MAC_CLEANUP_VOLUMES')]) + '\\n')\n{body}\n")
+        self.script.chmod(0o755)
+
+    def runs(self):
+        path = self.folder / "runs"
+        return [json.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
+
+    def empty(self):
+        r = mcp_bridge.call_tool("act", {"action": "empty_trash"})
+        return r["isError"], r["content"][0]["text"]
+
+    def test_empty_trash_runs_the_script_without_the_dashboard(self):
+        self.fake(self.DONE)
+        with unittest.mock.patch.object(board, "machine_ok", side_effect=AssertionError("launch gate read")), \
+                unittest.mock.patch.object(board, "cooling_down", side_effect=AssertionError("cool-down read")):
+            error, text = self.empty()
+        self.assertFalse(error, text)
+        self.assertEqual([argv for argv, _ in self.runs()], [["empty-trash", "--apply"]])
+
+    def test_empty_trash_leaves_external_drives_alone(self):
+        self.fake(self.DONE)
+        self.empty()
+        self.assertEqual([volumes for _, volumes in self.runs()], ["/dev/null"])
+
+    def test_empty_trash_listed_as_an_act_action(self):
+        entry = json.loads(mcp_bridge.t_actions({"name": "empty_trash"}))[0]
+        self.assertEqual((entry["tool"], entry["params"], entry["required"]), ("act", {}, []))
+        self.assertIn("Permanently deletes", entry["description"])
+        self.assertIn("empty_trash", mcp_bridge.__doc__)
+
+    def failed(self):
+        error, text = self.empty()
+        self.assertTrue(error, text)
+        self.assertTrue(text.startswith("Not done:"), text)
+        self.assertEqual(len(self.runs()), 1)  # no retry
+        (self.folder / "runs").unlink()
+        return text
+
+    def test_empty_trash_unreadable_trash(self):
+        self.fake("print('   cannot read /t/.Trash (Operation not permitted): nothing removed from it.')\n"
+                  "print('   Open System Settings > Privacy & Security > Full Disk Access, turn on the app.')\n"
+                  "print('   removed 4.0K  /t/icloud/a')\nprint('1 item(s) removed, 0.50 GB')\nsys.exit(3)")
+        text = self.failed()
+        for part in ("cannot read /t/.Trash (Operation not permitted)", "Full Disk Access",
+                     "Removed in this run: 1 item(s), 0.50 GB", "removed 4.0K  /t/icloud/a"):
+            self.assertIn(part, text)
+        self.assertNotIn("item(s) removed", text)  # the script's own summary line is never passed on as a finish
+        self.fake("print('   cannot read /t/.Trash (Operation not permitted): nothing removed from it.')\n"
+                  "print('0 item(s) removed, 0.00 GB')\nsys.exit(3)")
+        self.assertNotIn("Removed in this run", self.failed())
+
+    def test_empty_trash_item_not_removed(self):
+        self.fake("for i in range(22):\n    print(f'   [not removed] /t/stuck{i:02}')\n"
+                  "sys.stdout.flush()\nsys.stdout.buffer.write(b'   removed 4.0K  /t/odd\\xff\\n')\n"
+                  "print('1 item(s) removed, 0.25 GB')\nsys.exit(1)")
+        text = self.failed()
+        for part in ("[not removed] /t/stuck00", "[not removed] /t/stuck19\nand 2 more",
+                     "Removed in this run: 1 item(s), 0.25 GB", "removed 4.0K  /t/odd\ufffd"):
+            self.assertIn(part, text)
+        self.assertNotIn("stuck20", text)
+        self.assertNotIn("item(s) removed", text)
+
+    def test_empty_trash_other_failures(self):
+        for body, parts in (
+                ("print('boom on stdout')\nsys.exit(2)", ("exit 2", "boom on stdout")),
+                ("sys.exit('Traceback: it broke')", ("exit 1", "Traceback: it broke")),
+                ("print('   removed 4.0K  /t/a')\nsys.stderr.write('killed midway')\nsys.exit(7)",
+                 ("exit 7", "killed midway", "Removed in this run", "removed 4.0K  /t/a")),
+                ("print('>>> APPLY')\nprint('halfway there')", ("no result line", "halfway there"))):
+            with self.subTest(body):
+                self.fake(body)
+                text = self.failed()
+                for part in parts:
+                    self.assertIn(part, text)
+
+    def test_empty_trash_script_missing(self):
+        self.script.write_text("#!/bin/sh\n")  # there, but not executable
+        for name, path in (("not executable", self.script), ("missing", self.folder / "nowhere.sh")):
+            with self.subTest(name), unittest.mock.patch.object(mcp_bridge, "TRASH_SCRIPT", path):
+                error, text = self.empty()
+                self.assertTrue(error, text)
+                self.assertTrue(text.startswith("Not done: nothing was removed."), text)
+                self.assertIn(str(path), text)
+
+    def test_empty_trash_times_out_and_kills_the_children(self):
+        self.assertEqual(mcp_bridge.TRASH_SECONDS, 300)
+        pidfile, seen = self.folder / "pid", {}
+        self.fake("if not os.path.exists(sys.argv[0] + '.ran'):\n    open(sys.argv[0] + '.ran', 'w').close()\n"
+                  "    print('   removed 4.0K  /t/.Trash/a')\n"  # not flushed: only PYTHONUNBUFFERED gets it out
+                  "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                  f"    open({str(pidfile)!r} + '.part', 'w').write(str(child.pid))\n"
+                  f"    os.rename({str(pidfile)!r} + '.part', {str(pidfile)!r})\n    time.sleep(120)\n" + self.DONE)
+        with unittest.mock.patch.object(mcp_bridge, "TRASH_SECONDS", 1), \
+                unittest.mock.patch.dict(os.environ, {"PYTHONUNBUFFERED": ""}), \
+                unittest.mock.patch.object(mcp_bridge.subprocess, "Popen", popen_timed_from(pidfile, seen)):
+            text = self.failed()
+        self.assertNotIn("never", seen)
+        self.assertLess(time.monotonic() - seen["up"], 30)  # not the 120 s sleeps
+        for part in ("took over 5 minutes", "did not finish", "may have removed some items", "removed 4.0K  /t/.Trash/a"):
+            self.assertIn(part, text)
+        child, deadline = int(pidfile.read_text()), time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(child, signal.SIGKILL)
+            self.fail("the script's child was left running")
+        self.assertFalse(self.empty()[0])  # the lock is free again
+
+    def held_script(self):
+        """A fake that runs until the file "release" exists (120 s at most); "up" exists once it runs."""
+        self.fake(f"open({str(self.folder / 'up')!r}, 'w').close()\nend = time.monotonic() + 120\n"
+                  f"while not os.path.exists({str(self.folder / 'release')!r}) and time.monotonic() < end:\n"
+                  "    time.sleep(0.05)\n"
+                  + self.DONE)
+        self.addCleanup((self.folder / "release").touch)  # never left running
+
+    def wait_for(self, check, what):
+        deadline = time.monotonic() + 60
+        while not check():
+            if time.monotonic() > deadline:
+                self.fail(what)
+            time.sleep(0.05)
+
+    def refused(self):
+        error, text = self.empty()
+        self.assertTrue(error, text)
+        self.assertIn("already being emptied", text)
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_empty_trash_refuses_a_second_run(self):
+        self.held_script()
+        first = []
+        thread = threading.Thread(target=lambda: first.append(self.empty()))
+        thread.start()
+        self.wait_for((self.folder / "up").exists, "the script never started")
+        self.refused()
+        (self.folder / "release").touch()
+        thread.join(60)
+        self.assertFalse(first[0][0], first)
+        self.assertFalse(self.empty()[0])
+        self.assertEqual(len(self.runs()), 2)
+        self.fake("sys.exit(1)")
+        self.assertIn("exit 1", self.empty()[1])
+        self.fake(self.DONE)
+        self.assertFalse(self.empty()[0])  # free again after a failure too
+
+    def test_empty_trash_lock_is_held_by_the_script(self):
+        self.held_script()
+        connector = subprocess.Popen([sys.executable, "-c",
+                                      "import pathlib, sys; sys.path.insert(0, sys.argv[1]); import mcp_bridge; "
+                                      "mcp_bridge.TRASH_SCRIPT = pathlib.Path(sys.argv[2]); mcp_bridge.t_empty_trash({})",
+                                      str(Path(mcp_bridge.__file__).parent), str(self.script)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(connector.wait)
+        self.addCleanup(connector.kill)
+        self.wait_for((self.folder / "up").exists, "the script never started")
+        connector.kill()
+        connector.wait(60)
+        self.refused()  # the connector that started it is gone; the script still holds the lock
+        (self.folder / "release").touch()
+        self.wait_for(lambda: not self.empty()[0], "the lock was never freed")
+
+    def test_phone_rules_and_readme_name_empty_trash(self):
+        rules = PHONE_RULES_FILE.read_text()
+        self.assertLess(len(rules.splitlines()), 150)
+        newer = rules.split("\n## Newer than the 27\n", 1)[1]
+        bullet = next((ln for ln in newer.splitlines() if "`empty_trash`" in ln), "")
+        for phrase in ("do it right away", "Trevor asking is the yes", "no dry run and no second yes",
+                       "what the reply says was removed and the GB freed, or that it failed"):
+            self.assertIn(phrase, bullet)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        self.assertIn("`empty_trash` (permanent", readme)
+
+    def test_empty_trash_reports_removed_and_gb(self):
+        self.fake("print('   note: /t/.Trash is a symlink; skipped')\n" + self.DONE)
+        error, text = self.empty()
+        self.assertFalse(error, text)
+        said = json.loads(text)
+        self.assertTrue(said["say"].startswith("2 item(s) removed, 1.00 GB. Free: 3.00 GB before, 4.00 GB after. At "))
+        self.assertEqual(said["reply"], "2 item(s) removed, 1.00 GB. Free: 3.00 GB before, 4.00 GB after\n"
+                                        "note: /t/.Trash is a symlink; skipped\n"
+                                        "removed 4.0K  /t/.Trash/a\nremoved 1.0G  /t/.Trash/b")
+
+    def test_empty_trash_already_empty(self):
+        self.fake("print('>>> APPLY')\nprint('Trash is empty, 0.00 GB')")
+        error, text = self.empty()
+        self.assertFalse(error, text)
+        self.assertTrue(json.loads(text)["say"].startswith("Trash is empty, 0.00 GB. At "), text)
+
+    def test_empty_trash_caps_a_long_list(self):
+        self.fake("for i in range(23):\n    print(f'   removed 1.0K  /t/f{i:02}')\n"
+                  "print('23 item(s) removed, 0.00 GB')\nprint('Free: 3.00 GB before, 3.00 GB after')")
+        lines = json.loads(self.empty()[1])["reply"].splitlines()
+        self.assertEqual(len(lines), 22)
+        self.assertEqual(lines[20:], ["removed 1.0K  /t/f19", "and 3 more"])
 
 
 if __name__ == "__main__":

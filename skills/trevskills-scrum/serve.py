@@ -1134,11 +1134,11 @@ def claim_hold_text(root, now=None):
     return text
 
 
-def note_hold(root, reason, text=None):
+def note_hold(root, reason, text=None, key=None):
     """Remember `reason` (a held-job token or a run-all start hold) for root's project (keyed by its resolved scrum/ path): pulse_tick adds `held:<reason>`
     to that project's gates, so write_pulse counts the idle minutes as gated and names the gate. `text` (the full why) is also kept
-    for claim_hold_text. Writes under PULSE_LOCK."""
-    key, now = Path(root).resolve(), time.time()
+    for claim_hold_text. `key` is the already resolved root (note_held resolves it once); None resolves `root`. Writes under PULSE_LOCK."""
+    key, now = key or Path(root).resolve(), time.time()
     with PULSE_LOCK:
         PULSE_HOLDS.setdefault(key, {})[reason] = now
         if text:
@@ -1235,7 +1235,7 @@ def note_held(root, reason, job_ids, text=None, timed=None):
         queue_held_write(root, job_id, reason, text, now)
         HELD_STAMPS[key] = (gate, bool(clause), now)
     if job_ids:
-        note_hold(root, reason, text)
+        note_hold(root, reason, text, key=key_root)
 
 
 def ready_waiting(root, parent_id=None, jobs=None):
@@ -5995,15 +5995,20 @@ SHOP_TUNNEL_LOCK = threading.Lock()  # job 3264: the stamp's check and write, th
 SHOP_TUNNEL_STAMP_S = 60  # job 3264: seconds between two shop_tunnel_stamp passes (board.SHOP_ROOM_TTL is 180)
 
 
-def shop_tunnel_aliases(root, project=None) -> list:
+def shop_tunnel_aliases(root, project=None, jobs=None, held=None) -> list:
     """Every worker a project's database tunnel should reach (job 2278): the worker of each of its shop jobs (stage cloud
     with a `shop` field; no `worker` field: shopmac), then each worker board.shop_room_workers() lists, so any of them
     can take the project's next job; de-duplicated in that order, [] when neither. While `project` has held work
-    (shop_held_pool, job 2941) every shop.workers() alias follows, full ones too, so the marker is fresh before room appears."""
-    jobs = board.read_board(root)["jobs"]
-    held = [j.get("worker") or "shopmac" for j in jobs if j.get("stage") == "cloud" and j.get("shop")]
-    every = [w.alias for w in shop.workers()] if project and shop_held_pool(project, root, jobs) else []
-    return list(dict.fromkeys(held + board.shop_room_workers() + every))
+    (shop_held_pool, job 2941) every shop.workers() alias follows, full ones too, so the marker is fresh before room appears.
+    `jobs` (the board's job list) and `held` (whether the project has held work, shop_has_held) are what shop_tunnel_tick
+    already read once for the project; None for either reads or works it out here."""
+    if jobs is None:
+        jobs = board.read_board(root)["jobs"]
+    mine = [j.get("worker") or "shopmac" for j in jobs if j.get("stage") == "cloud" and j.get("shop")]
+    if held is None:
+        held = bool(project) and shop_has_held(project, root, jobs)
+    every = [w.alias for w in shop.workers()] if held else []
+    return list(dict.fromkeys(mine + board.shop_room_workers() + every))
 
 
 def shop_tunnel_stop(port, alias, proc):
@@ -6072,11 +6077,11 @@ def shop_tunnel_blame(port, alias, last):
         print(f"watchdog: shop tunnel {port} to {alias}: holder lookup failed: {e}", file=sys.stderr, flush=True)
 
 
-def shop_tunnel_down_note(project, root, port):
-    """Job 3121: while `project` holds work (shop_held_pool) and its `- Shop database: tunnel <port>` marker is stale
+def shop_tunnel_down_note(project, root, port, held):
+    """Job 3121: while `project` holds work (`held`, shop_has_held's answer, which shop_tunnel_tick works out once per tick) and its `- Shop database: tunnel <port>` marker is stale
     (board.shop_project_excluded with shop=True), print `watchdog: shop tunnel <port> down <N>h` once per whole hour N >= 1
     since the first tick that saw both (SHOP_TUNNEL_DOWN); a fresh marker or an empty pool drops that state."""
-    if board.shop_project_excluded(root, shop=True) and shop_held_pool(project, root, board.read_board(root)["jobs"]):
+    if board.shop_project_excluded(root, shop=True) and held:
         since = SHOP_TUNNEL_DOWN.setdefault(port, [time.time(), 0])
         hours = int((time.time() - since[0]) // 3600)
         if hours > since[1]:
@@ -6110,14 +6115,16 @@ def shop_tunnel_tick():
         if port is None or port in ports or board.shop_project_excluded(root, shop=True, tunnel=True):
             continue
         try:
-            aliases = shop_tunnel_aliases(root, project)
+            jobs = board.read_board(root)["jobs"]
+            held = shop_has_held(project, root, jobs)
+            aliases = shop_tunnel_aliases(root, project, jobs, held)
         except (Exception, SystemExit) as e:  # a bad board.json: leave its tunnels alone this tick
             print(f"watchdog: {project}: shop tunnel: {e}", file=sys.stderr, flush=True)
             keep.add(port)
             continue
         ports.add(port)
         try:
-            shop_tunnel_down_note(project, root, port)
+            shop_tunnel_down_note(project, root, port, held)
         except (Exception, SystemExit) as e:  # a bad board.json: no line this tick
             print(f"watchdog: {project}: shop tunnel: {e}", file=sys.stderr, flush=True)
         want += [(port, a) for a in aliases if shop.PROJECT_RE.fullmatch(a)]  # never an ssh option or user@host
@@ -6356,15 +6363,25 @@ def shop_task_held(project, job) -> bool:
         or board.ram_room(floor=0, light=True, ceiling=False) < 1 or now_task_holder(job["id"], project) is not None
 
 
+def shop_held_job(project, root, jobs, j) -> bool:
+    """The one per-job filter of shop_held_pool and shop_has_held: held_work's job `j` is a waiting child or a queued
+    `start` launch, not paused, setup not pending, let through by board.shop_excluded, and a board.shop_task only while shop_task_held."""
+    return ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start") \
+        and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs) \
+        and (not board.shop_task(root, j) or shop_task_held(project, j))
+
+
 def shop_held_pool(project, root, jobs) -> list:
     """The held jobs shop_tick may send or gate: held_work's waiting children and queued `start` launches that are not
     paused, whose setup is not pending and that board.shop_excluded lets through (job 2936: one filter for both branches),
     (shop_excluded refuses an ops job, job 3276). A board.shop_task is
-    in it only while shop_task_held."""
-    return [j for j in held_work(project, jobs)
-            if ((j["stage"] == "waiting" and j.get("parent")) or (j.get("queued_launch") or {}).get("action") == "start")
-            and not j.get("paused") and j.get("setup") != "pending" and not board.shop_excluded(root, j, jobs)
-            and (not board.shop_task(root, j) or shop_task_held(project, j))]
+    in it only while shop_task_held (shop_held_job holds that filter)."""
+    return [j for j in held_work(project, jobs) if shop_held_job(project, root, jobs, j)]
+
+
+def shop_has_held(project, root, jobs) -> bool:
+    """Whether shop_held_pool(project, root, jobs) is non-empty, checking held_work's jobs lazily so it stops at the first held one."""
+    return any(shop_held_job(project, root, jobs, j) for j in held_work(project, jobs))
 
 
 def quick_order(job):
@@ -7253,7 +7270,9 @@ BLOCKED_RECHECKED: dict[tuple[str, str], float] = {}  # (project, parent id) -> 
 
 def sweep_parents(project, root, jobs, alive=None, claim=True, cause=None):
     """_sweep_parents (below, which holds the rules), with each call timed (machine_ok, finish_first,
-    respawn_orphans.<call>, parked_parent, note_held, claim_off_overheld and the alive() session scan); start_ready gets the same timer and
+    respawn_orphans.<call>, parked_parent, note_held, claim_off_overheld, the alive() session scan, and the calls
+    _sweep_parents makes itself: chain_lock_live, finished_bigboy, cmd_set, running and alive_check, the check that
+    calls alive(): a caller's own alive is timed only there, and its ps scan inside keeps the name `alive`); start_ready gets the same timer and
     times its own inner calls as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and
     start_ready.spawn (job 2248). Past SLOW_STEP_S the slowest
     is logged as a Watchdog `slow step` with step=sweep_parents, its call and project, as idle_claim does (job 2215)."""
@@ -7319,6 +7338,15 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
         return any(by_id[k].get("stage") == "waiting" and timed("light_job", board.light_job, root, by_id[k])
                    for k in p["children"] if k in by_id)
 
+    def lock_live(pid):  # each read stays fresh, at the same point as before: only the clock is added
+        return timed("chain_lock_live", board.chain_lock_live, root, pid)
+
+    def any_running(fam):
+        return timed("running", lambda: any(running(project, j["id"]) for j in fam))
+
+    def any_alive(fam):  # not `alive`: that names the ps scan alive() can run inside this check
+        return timed("alive_check", lambda: any(alive()(j) for j in fam))
+
     pass_held = []  # the project-wide `held` reason of the first start_ready in this pass that returned one (job 2277)
     orphan_held = []  # job 2409: the child whose orphan spawn this pass returned None; later orphans wait for a later tick
 
@@ -7348,7 +7376,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
                 pass_held.append(out["held"])
             return out
         if why != board.MACHINE_WAIT + fresh:
-            board.cmd_set(root, p["id"], [f"reason={board.MACHINE_WAIT + fresh}"], expect="running")
+            timed("cmd_set", board.cmd_set, root, p["id"], [f"reason={board.MACHINE_WAIT + fresh}"], expect="running")
         return None
 
     for p in order:
@@ -7357,7 +7385,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             # job 2660: cmd_ready re-evaluates a legacy blocked parent, but nothing called it; once an hour, on a claim tick
             key, now = (project, p["id"]), time.time()
             if claim_all and now - BLOCKED_RECHECKED.get(key, 0) >= BLOCKED_RECHECK_SECS \
-                    and not board.chain_lock_live(root, p["id"]):
+                    and not lock_live(p["id"]):
                 before = len(turns)
                 ready(p, p.get("reason") or "", None)
                 if len(turns) > before:  # a pass the turn cap passed over tries again next tick
@@ -7378,48 +7406,48 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
             machine_wait = held is not None  # a cleared gate leaves the claim_off and chain_lock notes to name the real holder
             if machine_wait:
                 timed("note_held", note_held, root, held_token(held), waiting(p["id"]), board.MACHINE_WAIT + held if fresh else why, timed=timed)  # every tick, so held minutes keep running (jobs 1584, 1587)
-        if not board.chain_lock_live(root, p["id"]) and respawn_orphans(project, root, p, kids, alive, by_id, timed=timed,
+        if not lock_live(p["id"]) and respawn_orphans(project, root, p, kids, alive, by_id, timed=timed,
                                                                         held=orphan_held):
             continue  # a child was just respawned (a resumed one now reads stalled, i.e. idle): not idle this tick
         if not all(board.idle(k) for k in kids):
             if p["lane"] == "runall" and any(k.get("stage") == "waiting" for k in kids):
-                if not board.chain_lock_live(root, p["id"]) and claim:
+                if not lock_live(p["id"]) and claim:
                     ready(p, why, fresh)  # top up free slots: cmd_ready applies the caps and file clashes
                 elif not machine_wait:  # a skipped top-up still names the wait (job 1604)
                     timed("note_held", note_held, root, "chain_lock" if claim else claim_off_gate(cause), waiting(p["id"]), timed=timed)
             elif p["lane"] == "bigboy":  # job 2116: a parallel=yes child may start beside a running sibling; cmd_ready keeps its overlap and cap rules
                 out = None
-                if claim and not board.chain_lock_live(root, p["id"]) and any(k.get("stage") == "waiting" for k in kids):
+                if claim and not lock_live(p["id"]) and any(k.get("stage") == "waiting" for k in kids):
                     out = ready(p, why, fresh)
                 if not machine_wait and not (out and (out.get("ready") or out.get("held") or out.get("heavy"))):  # nothing claimed, no hold named: name the sibling wait (job 1635)
                     for k in kids:
                         if not board.idle(k):
                             timed("note_held", note_held, root, f"bigboy_sibling:{k['id']}", waiting(p["id"]), timed=timed)
             continue
-        if finished_bigboy(p, by_id):
+        if timed("finished_bigboy", finished_bigboy, p, by_id):
             # backstop for a missed chain-back: mark it MAIN_FF once it sits idle, so main_ff_tick resumes its final review
             cutoff = datetime.now(timezone.utc) - timedelta(minutes=ORPHAN_MINUTES)
             fam = [p, *kids]
             if not (p.get("reason") or "").startswith(MAIN_FF) and not board.cooling_down() \
-                    and not board.chain_lock_live(root, p["id"]) and all(board.stalled_since(j, cutoff) for j in fam) \
-                    and not any(running(project, j["id"]) for j in fam) and not any(alive()(j) for j in fam):
-                board.cmd_set(root, p["id"], [f"reason={MAIN_FF}"], expect="running")
+                    and not lock_live(p["id"]) and all(board.stalled_since(j, cutoff) for j in fam) \
+                    and not any_running(fam) and not any_alive(fam):
+                timed("cmd_set", board.cmd_set, root, p["id"], [f"reason={MAIN_FF}"], expect="running")
             continue
         if all(k.get("stage") in ("done", "aborted") for k in kids):
             if p["lane"] == "runall":
-                board.cmd_set(root, p["id"], ["stage=done", "reason="], expect="running")
+                timed("cmd_set", board.cmd_set, root, p["id"], ["stage=done", "reason="], expect="running")
             continue
         parked = timed("parked_parent", parked_parent, project, root, p, by_id, alive)
         if parked:
             reason = board.WAITING_ON + ", ".join(parked)
             if p.get("reason") != reason:  # once per transition: the reason itself is the guard
-                board.cmd_set(root, p["id"], [f"reason={reason}"], expect="running")
+                timed("cmd_set", board.cmd_set, root, p["id"], [f"reason={reason}"], expect="running")
                 board.play(board.sound("needs-human"))
             continue
-        if not any(k.get("stage") == "waiting" for k in kids) or board.chain_lock_live(root, p["id"]) \
-                or any(running(project, k["id"]) for k in kids) or any(alive()(k) for k in kids) or not claim:
+        if not any(k.get("stage") == "waiting" for k in kids) or lock_live(p["id"]) \
+                or any_running(kids) or any_alive(kids) or not claim:
             if any(k.get("stage") == "waiting" for k in kids) and not machine_wait \
-                    and (not claim or board.chain_lock_live(root, p["id"])):
+                    and (not claim or lock_live(p["id"])):
                 timed("note_held", note_held, root, claim_off_gate(cause) if not claim else "chain_lock", waiting(p["id"]), timed=timed)
             continue
         ready(p, why, fresh)
