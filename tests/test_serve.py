@@ -29759,6 +29759,22 @@ class AutoAnswerTest(unittest.TestCase):
         with mock.patch.object(self.serve, "running", return_value=running):
             return self.serve.auto_answer_candidate(self.job(jid), self.NOW, "reg")
 
+    def test_auto_answer_never_takes_pick_question(self):
+        jid = self.ask()
+        self.assertTrue(self.candidate(jid))
+        path = self.root / "board.json"
+        for question, title in (("PICK: 1) red 2) blue", "PICK"), ("PICK: 1) red 2) blue", "REVIEW_ESCALATED")):
+            data = json.loads(path.read_text())
+            job = next(j for j in data["jobs"] if j["id"] == jid)
+            job.update(question=question, reason=question, stopTitle=title, homeFallback=1,
+                       options=[{"key": "a", "label": "Try again", "command": f"resume {jid}"}], recommend={"key": "a", "why": "x"})
+            path.write_text(json.dumps(data))
+            self.assertFalse(self.candidate(jid), title)
+        data = json.loads(path.read_text())
+        next(j for j in data["jobs"] if j["id"] == jid).update(question="Picking a colour?", reason="Picking a colour?", stopTitle="REVIEW_ESCALATED")
+        path.write_text(json.dumps(data))
+        self.assertTrue(self.candidate(jid))
+
     def tick(self, yes=None, now=None, answer=None, gate=None):
         """auto_answer_tick with the Jev gate answering `yes` (ids; a callable gets the stdin text) and answer_job mocked
         (default 202); returns (gate mock, answer_job mock)."""

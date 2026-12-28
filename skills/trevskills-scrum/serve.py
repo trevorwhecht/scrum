@@ -7769,6 +7769,8 @@ def auto_answer_candidate(job, now, project=None):
         return False
     if job.get("play_queued") or job.get("queued_launch"):
         return False
+    if str(job.get("question") or job.get("reason") or "").startswith("PICK:"):
+        return False  # job 3258: a PICK is Trevor's typed answer; Try again 20 times on castatsea job 129
     if board.is_guard_ask(job.get("reason")):
         return False  # the auto_resume guard retry resumes it once main_guard_clear passes (job 2747: two picks, main still dirty)
     if job.get("stopTitle") == "DIGEST" and str(job.get("title") or "").startswith("Digest "):
