@@ -415,9 +415,30 @@ def t_backlog_edit(a):
 
 
 NOT_STARTED = "queued, not started"  # serve.py's held text for a queued start with no gate noted
-LOAD_HEADS = ("cpu", "ram", "vm_pressure", "swap", "heavy_cap")  # job 3158: serve.py gate heads of a full Mac
+LOAD_HEADS = {"cpu_load", "cpu_busy", "ram", "ram_room", "vm_pressure", "swap"}  # job 3158: serve.py gate heads of a full Mac
 MAC_FULL = "Waiting, the Mac is full."
 ON_BACKLOG = "On the backlog, not started."
+
+
+def held_say(held, heads):
+    """The words for a start serve.py queued (job 3398): its gate `heads` name the hold, the first row that matches wins,
+    and `held` (the gate texts) gives the numbers or the job. A hold with no row reads as `held` says it."""
+    names = {re.split(r"[(:]", h)[0] for h in heads if isinstance(h, str)}
+    if names & LOAD_HEADS:
+        return MAC_FULL
+    if "session_cap" in names:  # the gate token, or board.machine_ok's words
+        n = re.search(r"session_cap\((\d+)/(\d+)\)|(\d+) sessions running \(ceiling (\d+)\)", held)
+        if not n:
+            return "Queued, not started: the session limit is reached."
+        return f"Queued, not started: {n[1] or n[3]} sessions are running and the limit is {n[2] or n[4]}."
+    if "heavy_cap" in names:
+        return "Queued, not started: the heavy job limit on this Mac is reached."
+    if "cpu_queue" in names:
+        ahead = re.search(r"cpu_queue\(([^/()]+)/([^()]+)\)", held)
+        return f"Queued, not started: waiting behind {f'{ahead[1]} job {ahead[2]}' if ahead else 'another job'}."
+    if "start_gap" in names:
+        return "Queued, not started: another job just started; this one goes next."
+    return "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
 
 
 def added_summary(reply, urgency):
@@ -437,11 +458,7 @@ def added_summary(reply, urgency):
         item = {"id": reply.get("id"), "text": reply.get("feature")}
         if "held" in reply:
             out["held"] = held = str(reply["held"])
-            heads = reply.get("heads") if isinstance(reply.get("heads"), list) else []
-            if any(isinstance(h, str) and h.startswith(LOAD_HEADS) for h in heads):  # job 3158: a load gate holds it
-                out["say"] = MAC_FULL
-            else:
-                out["say"] = "Queued, not started." if held == NOT_STARTED else f"Queued, not started: held by {held.rstrip('. ')}."
+            out["say"] = held_say(held, reply.get("heads") if isinstance(reply.get("heads"), list) else [])
         else:
             out["started"], out["say"] = True, "Started."
         if "note" in reply:  # job 3106: only this Mac can run it
