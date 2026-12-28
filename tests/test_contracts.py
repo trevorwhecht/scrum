@@ -1930,6 +1930,15 @@ class Cross:
         self.assertLess(task.index("**Do the task.**"), task.index("**Quotes.**"))
         self.assertLess(task.index("**Quotes.**"), task.index("**For later.**"))
 
+    def test_edit_lanes_read_quote_rules(self):
+        """Job 3389: a customer mockup's builder and reviewer read the quote rules."""
+        for name in ("edit-vector", "edit-photo"):
+            lines = [l for l in self.lane(name).splitlines() if "**Customer art:**" in l]
+            self.assertEqual(len(lines), 1, name)
+            for phrase in ("for a One With Arts customer mockup", "the build prompt (step 3) and the review prompt (step 4) both add",
+                           "`Read $HOME/.claude/skills/trevskills-scrum/lanes/quotes.md first.`"):
+                self.assertIn(phrase, lines[0], f"{name}: {phrase}")
+
     def test_lilguy_for_later_rule(self):
         """Job 2987: a `For later: yes` task preps only, parks at needs-human, and Approve runs the held action once."""
         task = self.lane("task")
