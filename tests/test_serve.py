@@ -24493,7 +24493,9 @@ class PulseTest(unittest.TestCase):
                 mock.patch.object(s.board, "cooling_down", return_value=False), \
                 mock.patch.object(s, "cpu_first", return_value=None), \
                 mock.patch.object(s, "cpu_exempt", return_value=False), \
+                mock.patch.object(s.board, "session_ages", return_value=[]), \
                 mock.patch.object(s.board, "cpu_load_pct", side_effect=read):
+            # setUp's ps file holds a 10 s old session, which the start gap would hold these starts behind (job 3398)
             # cpu_first and cpu_exempt read the live machine (held launches, session count): pinned so a loaded run
             # cannot queue the first start behind another job (job 1487)
             s.spawn("app", root, "006-dep", "start", "x")  # gate reads 320: launched, recorded
