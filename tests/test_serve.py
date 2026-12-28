@@ -30520,6 +30520,18 @@ class ReplyTickTest(unittest.TestCase):
         self.assertEqual(q["includeSpamTrash"], ["true"])
         self.assertEqual(list_call[2], "atoken-SECRET")
 
+    def test_reply_tick_skips_watched_message(self):
+        """Job 3245: a message the SanMar watch holds adds no backlog line and no hit; its manual check is ticked."""
+        state = self.repo / "state"
+        state.mkdir()
+        (state / "sanmar-watch.json").write_text(json.dumps({"messages": {"m1": {"thread": "t1"}}, "notices": []}))
+        with mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(state / "projects.json")}):
+            self.assertEqual(self.tick(self.fake()), "")
+        self.assertEqual((self.root / "manual-checks.md").read_text(),
+                         f"# Manual checks\n- [x] {self.ITEM} {{reply: sanmar.com 2026-11-10}}\n- [ ] plain check\n")
+        self.assertEqual((self.root / "backlog.md").read_text(), self.BACKLOG)
+        self.assertFalse((self.root / "reply-hits.json").exists())
+
     def thread_fake(self, messages):
         def fetch(url, data=None, token=None):
             self.calls.append((url, data, token))

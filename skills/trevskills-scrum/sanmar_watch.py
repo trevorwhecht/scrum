@@ -327,6 +327,11 @@ def deliver(now: float, send_text, kinds=("sent", "nothing", "reminder")) -> Non
                         n["delivered_at"] = now
 
 
+def holds(message_id) -> bool:
+    """True when the watch already has this Gmail message, so reply_tick files nothing for it."""
+    return message_id in read_state()["messages"]
+
+
 def notice(now=None) -> str:
     """The notices a connector reply carries, "" when none waits; each is carried once and then never texted."""
     now = time.time() if now is None else now

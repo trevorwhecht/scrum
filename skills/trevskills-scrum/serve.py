@@ -54,6 +54,7 @@ import route  # noqa: E402
 import shop  # noqa: E402
 import shoplimit  # noqa: E402
 import task_size  # noqa: E402
+import sanmar_watch  # noqa: E402
 from sanmar_watch import GMAIL_API, GMAIL_TOKEN_URL, REPLY_KEYS, _reply_why, reply_fetch  # noqa: E402
 
 CLAUDE = board.CLAUDE  # the cloud estimate and terminal launches; board.spawn reads board.CLAUDE
@@ -8733,11 +8734,15 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
         if not any(not i["done"] and i["text"] == item["text"] for i in board.read_manual(root)[1]):
             continue  # job 1936: ticked (dashboard) or removed during the Gmail calls: no redundant backlog line, no hit
         text = board.reply_strip(item["text"])
-        board.cmd_backlog_add(root, [text], top=True, unless_open=text)  # first, so a failed tick below re-adds nothing
+        watched = sanmar_watch.holds(msg.get("id"))  # job 3245: the SanMar watch answers it, so only tick the check
+        if not watched:
+            board.cmd_backlog_add(root, [text], top=True, unless_open=text)  # first, so a failed tick below re-adds nothing
         with board.locked_board(root):  # re-found by its text: an index read before the lock may have moved
             lines, live = board.read_manual(root)
             if (cur := next((i for i in live if not i["done"] and i["text"] == item["text"]), None)) is not None:
                 board._manual_tick(root, lines, cur)
+        if watched:
+            continue
         path = root / "reply-hits.json"
         hits = board._health_file(path, list)
         hits.append({"item": text, "domain": domain, "subject": " ".join(heads.get("subject", "").split())[:300],
