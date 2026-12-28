@@ -3265,19 +3265,7 @@ class BridgeTest(unittest.TestCase):
             "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\ntime.sleep(120)")
         pidfile = folder / "pid"
         seen = {}  # job 3365: the limit counts from when the stand-in worker is up (its pid file), never from Popen, so a slow start on a loaded machine cannot kill it first
-        real_popen = subprocess.Popen
-
-        class Worker(real_popen):
-            def communicate(self, input=None, timeout=None):
-                wait = time.monotonic() + 60  # shorter than the worker's own 120 s sleeps
-                while not pidfile.exists() and time.monotonic() < wait:
-                    time.sleep(0.05)
-                if not pidfile.exists():
-                    seen["never"] = True
-                    os.killpg(self.pid, signal.SIGKILL)
-                    return super().communicate()
-                seen.setdefault("up", time.monotonic())  # _photos calls communicate again in its finally block after a timeout
-                return super().communicate(input, timeout)
+        Worker = popen_timed_from(pidfile, seen)
 
         with unittest.mock.patch.dict(os.environ, PIDFILE=str(pidfile)), \
                 unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 3), \
@@ -4558,6 +4546,24 @@ class CustomerWaitingTest(PhoneStateBase):
         self.assertIn("That work is gone, so nothing was raised.", out["say"])
 
 
+def popen_timed_from(pidfile, seen):
+    """A Popen whose first time limit counts from when pidfile exists (job 3365): a slow start cannot use it up."""
+
+    class Worker(subprocess.Popen):
+        def communicate(self, input=None, timeout=None):
+            wait = time.monotonic() + 60  # shorter than the stand-in's own 120 s sleeps
+            while not pidfile.exists() and time.monotonic() < wait:
+                time.sleep(0.05)
+            if not pidfile.exists():
+                seen["never"] = True
+                os.killpg(self.pid, signal.SIGKILL)
+                return super().communicate()
+            seen.setdefault("up", time.monotonic())  # called again after a timeout, to collect the output
+            return super().communicate(input, timeout)
+
+    return Worker
+
+
 class EmptyTrashTest(unittest.TestCase):
     """Job 3285: act action empty_trash. Every test points TRASH_SCRIPT at a fake, never the real cleanup script."""
 
@@ -4660,6 +4666,34 @@ class EmptyTrashTest(unittest.TestCase):
                 self.assertTrue(error, text)
                 self.assertTrue(text.startswith("Not done: nothing was removed."), text)
                 self.assertIn(str(path), text)
+
+    def test_empty_trash_times_out_and_kills_the_children(self):
+        self.assertEqual(mcp_bridge.TRASH_SECONDS, 300)
+        pidfile, seen = self.folder / "pid", {}
+        self.fake("if not os.path.exists(sys.argv[0] + '.ran'):\n    open(sys.argv[0] + '.ran', 'w').close()\n"
+                  "    print('   removed 4.0K  /t/.Trash/a')\n"  # not flushed: only PYTHONUNBUFFERED gets it out
+                  "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                  f"    open({str(pidfile)!r} + '.part', 'w').write(str(child.pid))\n"
+                  f"    os.rename({str(pidfile)!r} + '.part', {str(pidfile)!r})\n    time.sleep(120)\n" + self.DONE)
+        with unittest.mock.patch.object(mcp_bridge, "TRASH_SECONDS", 1), \
+                unittest.mock.patch.dict(os.environ, {"PYTHONUNBUFFERED": ""}), \
+                unittest.mock.patch.object(mcp_bridge.subprocess, "Popen", popen_timed_from(pidfile, seen)):
+            text = self.failed()
+        self.assertNotIn("never", seen)
+        self.assertLess(time.monotonic() - seen["up"], 30)  # not the 120 s sleeps
+        for part in ("took over 5 minutes", "did not finish", "may have removed some items", "removed 4.0K  /t/.Trash/a"):
+            self.assertIn(part, text)
+        child, deadline = int(pidfile.read_text()), time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(child, signal.SIGKILL)
+            self.fail("the script's child was left running")
+        self.assertFalse(self.empty()[0])  # the lock is free again
 
     def test_empty_trash_reports_removed_and_gb(self):
         self.fake("print('   note: /t/.Trash is a symlink; skipped')\n" + self.DONE)

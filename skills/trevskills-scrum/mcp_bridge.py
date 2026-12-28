@@ -1850,6 +1850,7 @@ def t_photos_view(a):
 
 
 TRASH_SCRIPT = Path.home() / ".claude" / "skills" / "trevskills-mac-cleanup" / "trevskills-mac-cleanup.sh"
+TRASH_SECONDS = 300  # a longer run is stopped, with its whole process group
 TRASH_LINES = 20  # removed or not removed items a reply names, then "and N more"
 TRASH_RESULT = re.compile(r"\d+ item\(s\) removed, [\d.]+ GB|Trash is empty, 0\.00 GB")
 
@@ -1859,7 +1860,8 @@ def capped(lines):
 
 
 def trash_reply(code, out, err):
-    """The reply for one run of the cleanup script, from its own output; a ToolError opening "Not done:" when it failed."""
+    """The reply for one run of the cleanup script, from its own output; a ToolError opening "Not done:" when it failed.
+    code is None for a run stopped at TRASH_SECONDS."""
     lines = out.splitlines()
     result = next((ln for ln in lines if TRASH_RESULT.fullmatch(ln)), None)
     free = next((ln for ln in lines if ln.startswith("Free: ")), None)
@@ -1868,7 +1870,10 @@ def trash_reply(code, out, err):
     if code == 0 and result:
         return "\n".join([f"{result}. {free}" if free else result, *notes, *capped(removed)])
     stuck = [ln.strip() for ln in lines if ln.startswith("   [not removed] ")]
-    if code == 3:
+    if code is None:
+        why = ("emptying the Trash took over 5 minutes and was stopped. It did not finish and may have removed some "
+               "items.")
+    elif code == 3:
         why = "a Trash folder cannot be read, so the Trash may not be empty."
     elif code == 0:
         why = "the cleanup script printed no result line, so nothing shows what it did."
@@ -1876,7 +1881,7 @@ def trash_reply(code, out, err):
         why = f"the cleanup script failed (exit {code})."
     body = [ln.strip() for ln in lines if ln.lstrip().startswith(("cannot read ", "Open System Settings"))]
     body += notes + capped(stuck)
-    if code != 3 and not (code == 1 and stuck):
+    if code not in (None, 3) and not (code == 1 and stuck):
         body.append((err.strip() or out.strip())[-600:])
     total = re.match(r"(\d+) item\(s\) removed, ([\d.]+ GB)", result or "")
     if removed or (total and total[1] != "0"):
@@ -1888,12 +1893,27 @@ def trash_reply(code, out, err):
 def t_empty_trash(_a):
     """The mac cleanup script's own `empty-trash --apply`; this connector removes nothing itself."""
     # MAC_CLEANUP_VOLUMES stands in for /Volumes in the script: /dev/null lists no drive, so their Trash is left alone.
-    try:
-        done = subprocess.run([str(TRASH_SCRIPT), "empty-trash", "--apply"], stdin=subprocess.DEVNULL, capture_output=True,
-                              env={**os.environ, "MAC_CLEANUP_VOLUMES": os.devnull})
+    try:  # its own process group, so a late one is killed with its children; unbuffered, so their lines are kept
+        script = subprocess.Popen([str(TRASH_SCRIPT), "empty-trash", "--apply"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+                                  env={**os.environ, "MAC_CLEANUP_VOLUMES": os.devnull, "PYTHONUNBUFFERED": "1"})
     except OSError as e:
         raise ToolError(f"Not done: nothing was removed. Could not run {TRASH_SCRIPT} ({e.strerror}).")
-    reply = trash_reply(done.returncode, done.stdout.decode("utf-8", "replace"), done.stderr.decode("utf-8", "replace"))
+    try:
+        try:
+            out, err = script.communicate(timeout=TRASH_SECONDS)
+            code = script.returncode
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(script.pid, signal.SIGKILL)
+            out, err = script.communicate()
+            code = None
+    finally:
+        if script.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(script.pid, signal.SIGKILL)
+            script.wait()
+    reply = trash_reply(code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
     if isinstance(reply, ToolError):
         raise reply
     return reply
