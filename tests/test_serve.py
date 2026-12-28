@@ -17355,6 +17355,29 @@ class AutoContinueTest(unittest.TestCase):
             ps.write_text("claude -p /trevskills-scrum start 1-a --model sonnet\n" * 14)
             self.assertEqual(self.tick(), [], "14 live sessions: at the ceiling, nothing starts")
 
+    def test_auto_continue_heavy_lines_ahead_of_cap(self):
+        """Job 3368: at the heavy cap a project whose claimable lines are all heavy still starts a run-all, and
+        sweep_due is True, while a spec-ahead place is free (fewer than heavy_limit() heavy jobs at stage spec); with
+        none free both hold, noting heavy_cap."""
+        ahead = [{"id": f"00{n}-s", "stage": "spec", "lane": "standard"} for n in (1, 2)]
+        for name, p, jobs, starts in (("one place free", "a", ahead[:1], True), ("no place free", "b", ahead, False)):
+            with self.subTest(name):
+                self.projects.clear()
+                self.serve.SWEEP_SEEN.clear(); self.serve.SWEEP_HELD.clear()
+                root = self.project(p, n=1, backlog="- [ ] [5] Rebuild everything\n", jobs=jobs)
+                with mock.patch.object(self.board, "projects", return_value=self.projects), \
+                        mock.patch.object(self.serve, "running", return_value=False), \
+                        mock.patch.object(self.board, "machine_ok", return_value=None), \
+                        mock.patch.object(self.board, "finish_first", return_value=None), \
+                        mock.patch.object(self.board, "pick_account", return_value=(None, None)), \
+                        mock.patch.object(self.board, "heavy_cap_reason", return_value="heavy_cap(2/2)"), \
+                        mock.patch.object(self.board, "heavy_limit", return_value=2), \
+                        mock.patch.object(self.serve, "note_hold") as hold, mock.patch.object(self.serve, "spawn") as spawn:
+                    due = self.serve.sweep_due(p, root)
+                    self.serve.auto_continue_tick({p: False})
+                self.assertEqual((due, spawn.call_count), (starts, 1 if starts else 0))
+                self.assertEqual([c.args[1] for c in hold.call_args_list], [] if starts else ["heavy_cap"])
+
     def test_auto_continue_starts_each_idle_project(self):
         self.project("a", n=1); self.project("b", n=5)
         self.assertEqual(self.tick(), self.started("a") + self.started("b"))

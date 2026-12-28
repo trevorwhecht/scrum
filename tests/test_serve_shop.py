@@ -4623,7 +4623,7 @@ class ShopTickTest(unittest.TestCase):
             with mock.patch.object(serve, "spawn", return_value="runs/x.log") as spawn:
                 self.assertIs(serve.idle_claim("mm", root, board.read_board(root)["jobs"]), True)
             self.assertEqual([c.args[2] for c in spawn.call_args_list], ["050-q"])
-        for lane, started in (("standard", False), ("fast", True)):
+        for lane, started in (("standard", True), ("fast", True)):  # job 3368: no heavy job waits ahead, so the heavy one starts its spec
             with self.subTest(f"wake_waiting {lane}"):
                 root = self.project("mm", [*self.STARTED, {"id": "059-d", "stage": "done"},
                                            {"id": "060-w", "stage": "waiting", "lane": lane, "depends_on": ["059-d"]}])
@@ -4633,7 +4633,7 @@ class ShopTickTest(unittest.TestCase):
                     serve.wake_waiting("mm", root)
                 self.assertEqual([c.args[2] for c in spawn.call_args_list], ["060-w"] if started else [])
                 self.assertEqual(self.job(root, "060-w")["stage"], "spec" if started else "waiting")
-        for line, started in (("[5] Rebuild everything", False), ("[2] Polish the knob", True)):
+        for line, started in (("[5] Rebuild everything", True), ("[2] Polish the knob", True)):  # job 3368: a spec-ahead place is free
             with self.subTest(f"auto_continue_tick {line}"):
                 root = self.project("mm", list(self.STARTED), AUTO)
                 self.backlog(root, line)

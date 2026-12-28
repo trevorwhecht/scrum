@@ -7646,7 +7646,8 @@ def sweep_items(items) -> tuple:
 def sweep_due(project, root) -> bool:
     """Job 2661: auto_continue_tick would try a run-all for this project this tick, before its machine, finish-first
     and allowance gates: opted in, no run-all running, a claimable line, not SWEEP_HELD on the same claimable items as
-    SWEEP_SEEN, and not at the heavy cap with only heavy lines. watchdog_tick holds a lower project's idle_claim for it.
+    SWEEP_SEEN, and not at the heavy cap with only heavy lines once the spec-ahead room is full (board.heavy_claim_reason,
+    job 3368). watchdog_tick holds a lower project's idle_claim for it.
     Job 2665: a free disk refusal of its own machine gate (board.machine_ok) is not due either, since
     auto_continue_tick skips that project without SWEEP_HELD and would otherwise hold lower idle starts for good."""
     if auto_continue(root) is None or running(project, "run-all") or not claimable(root):
@@ -7657,7 +7658,7 @@ def sweep_due(project, root) -> bool:
     items = board.backlog_items(root)
     if project in SWEEP_HELD and SWEEP_SEEN.get(project) == sweep_items(items):
         return False
-    return not (board.heavy_cap_reason(root) and not any(
+    return not (board.heavy_claim_reason(root) and not any(
         not i["done"] and not i["setup"] and not i["waits"] and not board.heavy_job(root, i) for i in items))
 
 
@@ -7677,10 +7678,12 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
     A gate hold marks the project (SWEEP_HELD); once marked, no sweep starts until its claimable items differ from
     the last sweep's (job 1132: 129 sweeps in 5 h while swap, CPU and memory gates flickered, nothing new to claim).
     At this Mac's heavy cap (board.heavy_cap_reason, job 1314) a project whose claimable lines are all heavy
-    (board.heavy_job) starts no sweep: noted heavy_cap, the shop takes them.
+    (board.heavy_job) starts no sweep once the spec-ahead room is full too (board.heavy_claim_reason, job 3368: while
+    fewer than board.heavy_limit() heavy jobs wait ahead of the build, the sweep starts and their specs run ahead):
+    noted heavy_cap, the shop takes them.
     A project missing from busy (its sweep failed this tick) is never a target.
     When the tick runs past SLOW_STEP_S (early returns too), its slowest timed call (claimable, machine_ok,
-    finish_first, heavy_cap_reason, backlog_items, live_sessions, pick_account, spawn) is logged as a Watchdog
+    finish_first, heavy_claim_reason, backlog_items, live_sessions, pick_account, spawn) is logged as a Watchdog
     `slow step` with its project and seconds (job 2118), so a digest names the cause."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this tick
     started = time.monotonic()
@@ -7705,7 +7708,7 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                         SWEEP_HELD.add(project)
                         return
                     # job 1314: only heavy lines left: the shop takes them
-                    if timed("heavy_cap_reason", board.heavy_cap_reason, root) and not any(
+                    if timed("heavy_claim_reason", board.heavy_claim_reason, root) and not any(
                             not i["done"] and not i["setup"] and not i["waits"] and not board.heavy_job(root, i)
                             for i in timed("backlog_items", board.backlog_items, root)):
                         note_hold(root, "heavy_cap")
