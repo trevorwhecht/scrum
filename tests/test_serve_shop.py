@@ -1872,8 +1872,8 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.calls(), [])
 
     def test_live_board_ops_job_stays_home(self):
-        """Job 3121: a held ops job naming the live board (needs-human, board.json, jobs/) is out of shop_held_pool, never
-        sent, and fits() refuses a backlog item with that text, so cmd_next(shop=) skips it."""
+        """Job 3121, job 3276: every held ops job (naming the live board or not) is out of shop_held_pool, never sent, and
+        fits() refuses a backlog item starting `Kind: ops`, so cmd_next(shop=) skips it."""
         terms = mock.patch.object(self.board, "main_only_terms", return_value=[])  # the real notes list `Kind: ops-data` as main-only
         terms.start()
         self.addCleanup(terms.stop)
@@ -1894,16 +1894,21 @@ class ShopTickTest(unittest.TestCase):
             self.assertEqual(self.tick(), (False, "", ""))
         fits = seen[0]
         self.assertFalse(fits({"text": "Kind: ops-data Clear the needs-human list"}))
-        self.assertTrue(fits({"text": "Kind: ops-data Tidy the vendor sheet"}))
+        for text in ("Kind: ops-data Tidy the vendor sheet", "Kind: ops. Tidy the vendor sheet",
+                     "Kind: ops-content Write copy", "Critical: Kind: ops Tidy the sheet"):
+            self.assertFalse(fits({"text": text}), text)
+        self.assertTrue(fits({"text": "Kind: ops-movie Cut the reel"}))
+        self.assertTrue(fits({"text": "Kind: ops-data Tidy the vendor sheet. Runs on: shop."}))
         self.assertTrue(fits({"text": "Fix the board layout"}))
 
     def test_ops_job_not_naming_board_still_goes_to_shop(self):
-        """Job 3121: an ops job that names none of the live-board words, and a code job naming `board`, are still sent."""
+        """Job 3121, job 3276: an ops job naming none of the live-board words now stays home too; a code job naming `board` is still sent."""
         terms = mock.patch.object(self.board, "main_only_terms", return_value=[])  # the real notes list `Kind: ops-data` as main-only
         terms.start()
         self.addCleanup(terms.stop)
-        self.project("mm", self.runall({"id": "043-a", "feature": "Kind: ops-data\nTidy the vendor sheet\n"}))
-        self.assertEqual(self.tick(), self.started("043-a"))
+        root = self.project("mm", self.runall({"id": "043-a", "feature": "Kind: ops-data\nTidy the vendor sheet\n"}))
+        self.assertEqual(self.tick(), (False, "", ""))
+        self.assertEqual(self.job(root, "043-a")["stage"], "waiting")
         self.project("mm", self.runall({"id": "044-b", "feature": "Fix the board layout\n"}))
         self.assertEqual(self.tick(), self.started("044-b"))
 
@@ -3983,6 +3988,28 @@ class ShopTickTest(unittest.TestCase):
                 self.backlog(root, "Lane: simple, fix the typo {p:5}", "Fix the gadget {p:3}")
                 got = self.tick()
                 self.assertEqual(got[0], True)
+                want = "- [x] Lane: simple, fix the typo {p:5} → 001-lane-simple-fix-the-typo\n- [ ] Fix the gadget {p:3}\n" if taken \
+                    else "- [ ] Lane: simple, fix the typo {p:5}\n- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n"
+                self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n" + want)
+
+    def test_new_work_simple_item_goes_after_3_min_of_memory_hold(self):
+        """Job 3276: a `Lane: simple` item is the shop's once the newest guard is a memory one and the unbroken run is over
+        180 s; a CPU busy guard still needs over 900 s."""
+        mem = "memory pressure warn (kernel level 2)"
+        swap = "swap used 40.0% of RAM (> 25%)"
+        for name, ago, n, guard, taken in (("memory pressure, 240 s", 240, 5, mem, True),
+                                          ("swap, 240 s", 240, 5, swap, True),
+                                          ("memory pressure, 120 s", 120, 3, mem, False),
+                                          ("swap, 170 s", 170, 3, swap, False),
+                                          ("CPU busy, 240 s", 240, 5, "CPU busy", False)):
+            with self.subTest(name):
+                self.clear_holds()
+                self.sh.reset_mock()
+                self.sh.configure_mock(**{"clone.return_value": (True, ""), "start.return_value": 4242})
+                self.pulse([guard] * n, ago)
+                root = self.project("mm", [], AUTO)
+                self.backlog(root, "Lane: simple, fix the typo {p:5}", "Fix the gadget {p:3}")
+                self.assertEqual(self.tick()[0], True)
                 want = "- [x] Lane: simple, fix the typo {p:5} → 001-lane-simple-fix-the-typo\n- [ ] Fix the gadget {p:3}\n" if taken \
                     else "- [ ] Lane: simple, fix the typo {p:5}\n- [x] Fix the gadget {p:3} → 001-fix-the-gadget\n"
                 self.assertEqual((root / "backlog.md").read_text(), "# Backlog\n" + want)
