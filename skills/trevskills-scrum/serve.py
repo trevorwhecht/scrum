@@ -18947,6 +18947,7 @@ class Handler(BaseHTTPRequestHandler):
                             print(f"now add: direct run not recorded: {e}", file=sys.stderr, flush=True)
                         timed_out = not ok and output.startswith("timed out after")  # never run a second time
                         if ok or timed_out:
+                            board.log_direct(root, str(body.get("text")), ok, output)
                             say = f"The command timed out and may already have gone through.\n{output.strip()}" \
                                 if timed_out else output.strip() or f"Done: {entry['name']}."
                             return replied(200, {"direct": entry["name"], "ok": ok, "output": output,
@@ -18960,6 +18961,9 @@ class Handler(BaseHTTPRequestHandler):
                     if size == "quick" and not board.header_in(feature, "Lane", board.LANES):
                         feature += "Lane: task\n"
                     (root / "jobs" / job_id / "feature.md").write_text(f"{feature}Size: {size}\n")
+                    with board.locked_board(root) as b:  # job 3239: the ASK line, held start or not
+                        added = board.find(b, job_id)
+                        board.log_task(root, added, added["stage"])
                     if board.CONFIRM_RE.search(text):  # job 3087: its {confirm:} tag raises its card now
                         board.confirm_scan_quiet(root)
                     if approval:  # its own file, never feature.md, so job text alone grants no send approval

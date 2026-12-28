@@ -152,6 +152,22 @@ class NowAddSizeTest(unittest.TestCase):
         self.assertEqual(self.records(), [("wake", False)])
         self.assert_nothing_started()
 
+    def test_direct_ask_logs_ask_and_result(self):
+        """Job 3239: a direct run logs one ASK and one RESULT; a failed one that becomes a job is logged under it only."""
+        def lines():
+            path = self.root / "little-guy.log"
+            return [l.partition(" ")[2] for l in path.read_text().splitlines()] if path.exists() else []
+        self.add("print ink label black (via phone chat)")
+        self.assertEqual(lines(), ["ASK direct print ink label black", "RESULT direct done: black label sent"])
+        self.add("wake the printer")
+        self.assertEqual(lines()[2], "ASK direct wake the printer")
+        self.assertEqual(lines()[3], "RESULT direct failed: timed out after 2 s and may already have gone through waking")
+        code, out = self.add("flash the lamp")
+        self.assertEqual(lines()[4:], [f"ASK {out['id']} flash the lamp"])
+        with mock.patch.object(board, "check_item_length", side_effect=SystemExit("too long")):
+            self.assertEqual(self.add("print ink label black")[0], 400)
+        self.assertEqual(len(lines()), 5)
+
     def test_record_error_keeps_reply(self):
         with mock.patch.object(task_size, "record_direct", side_effect=OSError("disk full")):
             code, out = self.add("print ink label black")

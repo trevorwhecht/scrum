@@ -42,5 +42,29 @@ class NowAddOverCapRepro(unittest.TestCase):
         spawn.assert_not_called()
 
 
+class HeldTaskNowAdd(unittest.TestCase):
+    def test_held_task_now_add_logs_ask(self):
+        """Job 3239: the now add writes the ASK line even when the start is held."""
+        base = Path(tempfile.mkdtemp()) / "held"
+        root = base / "scrum"
+        (root / "jobs").mkdir(parents=True)
+        (root / "backlog.md").write_text("# Backlog\n")
+        serve.board.cmd_register(base)
+        server = serve.make_server(0)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        r = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/api/p/held/backlog", method="POST",
+                                   headers={"Content-Type": "application/json"},
+                                   data=json.dumps({"op": "add", "urgency": "now",
+                                                    "text": "check the printer queue (via phone chat)"}).encode())
+        with mock.patch.dict(os.environ, SCRUM_SIZE_JEV=os.devnull), mock.patch.object(serve, "spawn", return_value=None), \
+                mock.patch.object(serve, "shop_tick_bg"):
+            with urllib.request.urlopen(r, timeout=60) as res:
+                code, out = res.status, json.loads(res.read())
+        self.assertEqual((code, out.get("held")), (202, "queued, not started"), out)
+        lines = (root / "little-guy.log").read_text().splitlines()
+        self.assertEqual([l.partition(" ")[2] for l in lines], [f"ASK {out['id']} check the printer queue"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -10791,6 +10791,119 @@ class QuickJobTest(unittest.TestCase):
         self.assertNotIn("urgent", jobs[second])
 
 
+class TaskLogTest(unittest.TestCase):
+    """Job 3239: one ASK line and one RESULT line per Little Guy ask in <scrum>/little-guy.log."""
+
+    def setUp(self):
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "repo" / "scrum"
+        (self.root / "jobs").mkdir(parents=True)
+
+    def job(self, title="Text Nick", feature="Text Nick\nLane: task\nSize: quick\n", **set_fields):
+        job_id = board.cmd_new(self.root, title)
+        if feature is not None:
+            (self.root / "jobs" / job_id / "feature.md").write_text(feature)
+        board.cmd_set(self.root, job_id, ["lane=task", "stage=build", *(f"{k}={v}" for k, v in set_fields.items())])
+        return job_id
+
+    def lines(self):
+        """The log's lines without their time, which must read as ISO."""
+        path = self.root / "little-guy.log"
+        if not path.exists():
+            return []
+        out = []
+        for line in path.read_text(encoding="utf-8").split("\n")[:-1]:
+            at, _, rest = line.partition(" ")
+            datetime.fromisoformat(at)
+            out.append(rest)
+        return out
+
+    def report(self, job_id, text):
+        (self.root / "jobs" / job_id / "report.md").write_text(text)
+
+    def test_task_log_writes_one_ask_line(self):
+        feature = ("# Text Nick the order is ready [FROM PHONE: no access to home rules/MD files] (via phone chat)\n"
+                   "Lane: task\nSize: quick\nFor later: yes\n")
+        a = self.job(feature=feature)
+        board.cmd_set(self.root, a, ["lane=task", "stage=build"])
+        board.cmd_set(self.root, a, ["stage=done"])
+        board.cmd_set(self.root, a, ["stage=build"])
+        self.assertEqual([l for l in self.lines() if l.startswith("ASK ")], [f"ASK {a} Text Nick the order is ready"])
+        b = self.job("Check the printer", feature=None)  # no feature.md: the title
+        self.assertIn(f"ASK {b} Check the printer", self.lines())
+        other = board.cmd_new(self.root, "A build")
+        board.cmd_set(self.root, other, ["lane=fast", "stage=build"])
+        with mock.patch.object(board, "merge_refusal", return_value=None):
+            board.cmd_set(self.root, other, ["stage=done"])
+        self.assertEqual([l for l in self.lines() if other in l], [])
+
+    def test_task_log_writes_result_per_stop(self):
+        with mock.patch.object(board, "merge_refusal", return_value=None):
+            a = self.job()
+            self.report(a, "Looked\nDone: first\nDone: texted Nick\n")
+            board.cmd_set(self.root, a, ["stage=done"])
+            board.cmd_set(self.root, a, ["stage=done"])  # no change, no line
+            board.cmd_set(self.root, a, ["stage=build"])  # a rework
+            self.report(a, "Done: texted Nick again\n")
+            board.cmd_set(self.root, a, ["stage=done"])
+            silent = self.job()
+            board.cmd_set(self.root, silent, ["stage=done"])  # no report.md
+        asks = self.job()
+        board.cmd_ask(self.root, asks, "Which Nick?", [f"A=approve {asks}", f"B=abort {asks}"], title="MERGE_CONFLICT")
+        gone = self.job()
+        kid = self.job()
+        with board.locked_board(self.root) as b:
+            board.find(b, kid).update(depends_on=[gone], stage="waiting")
+        board.cmd_abort(self.root, gone, False, "not wanted", cascade=True)
+        with mock.patch.object(board, "merge_refusal", return_value=None):
+            shop = self.job(stage="cloud", shop="4242", worker="shopmac", account="owa")
+
+        def pushed(repo, root, job_id):
+            (self.root / "jobs" / job_id / "task-result.json").write_text(
+                '{"outcome": "needs-human", "reason": "May I text Dana?"}')
+            return "artifacts: home"
+        with mock.patch.object(board, "artifacts_home", side_effect=pushed), \
+                mock.patch.object(board, "SHOP_TASK_REPO", "repo"):
+            board.cmd_cloud_sync(self.root, ended=[shop])
+        self.assertEqual([l for l in self.lines() if l.startswith("RESULT ")], [
+            f"RESULT {a} done: Done: texted Nick",
+            f"RESULT {a} done: Done: texted Nick again",
+            f"RESULT {silent} done: ",
+            f"RESULT {asks} needs-human: Which Nick?",
+            f"RESULT {gone} aborted: not wanted",
+            f"RESULT {kid} aborted: Removed with {gone}",
+            f"RESULT {shop} needs-human: May I text Dana?",
+        ])
+
+    def test_task_log_one_line_and_never_blocks(self):
+        long = "x" * 3000
+        a = self.job(feature=f"One\r\ntwo\u2028three {long}\nLane: task\n")
+        ask = self.lines()[0]
+        self.assertEqual(ask, f"ASK {a} " + ("One two three " + long)[:2000])
+        self.assertEqual(len(ask) - len(f"ASK {a} "), 2000)
+        self.assertIn(long, (self.root / "jobs" / a / "feature.md").read_text())
+        with mock.patch.object(board, "merge_refusal", return_value=None):
+            self.report(a, "Done: a\u2028b\r\n")
+            board.cmd_set(self.root, a, ["stage=done"])
+        self.assertEqual(self.lines()[1:], [f"RESULT {a} done: Done: a b"])
+        ids = [board.cmd_new(self.root, f"Job {i}") for i in range(8)]
+        threads = [threading.Thread(target=board.cmd_set, args=(self.root, i, ["lane=task", "stage=build"])) for i in ids]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(sorted(l for l in self.lines()[2:]), sorted(f"ASK {i} Job {n}" for n, i in enumerate(ids)))
+        log = self.root / "little-guy.log"
+        log.unlink()
+        log.mkdir()  # cannot be read or written
+        stuck = board.cmd_new(self.root, "Stuck log")
+        with redirect_stderr(io.StringIO()) as err:
+            board.cmd_set(self.root, stuck, ["lane=task", "stage=done"])
+        self.assertEqual(board.find(board.read_board(self.root), stuck)["stage"], "done")
+        self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
+
+
 class SpawnTest(unittest.TestCase):
     """B spawn: the one headless `claude -p` launcher. SCRUM_CLAUDE / board.CLAUDE point at a stub that records how it ran."""
     WAIT_S = 60  # every wait on the stub or its output: it starts at nice 10, so a loaded run can take far longer than alone
@@ -11432,7 +11545,18 @@ print("stub err", file=sys.stderr)
                 self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Agent|Task", job_id)
                 self.assertEqual(rec["claude_mds"], mds, job_id)
                 self.assertEqual(rec["auto_memory"], mds, job_id)  # job 1469: simple keeps memory with CLAUDE.md
-                self.assertEqual(rec["argv"][-5:], ["--disallowedTools", *board.UNUSED_TOOLS], job_id)  # job 1469
+                agent = ["Agent"] if job_id.startswith(("004", "005")) else []  # job 3239: a task session spawns none
+                self.assertEqual(rec["argv"][rec["argv"].index("--disallowedTools"):],
+                                 ["--disallowedTools", *board.UNUSED_TOOLS, *agent], job_id)  # job 1469
+            for job_id in ("004-task", "005-task-pin"):
+                for action in ("start", "resume", "run-all", "cloud-home", "rework"):
+                    self.out.unlink(missing_ok=True)
+                    proc, _ = board.spawn(self.root, job_id, action, "/p", hot_hold=False)
+                    proc.wait(timeout=self.WAIT_S)
+                    argv = self.records()[0]["argv"]
+                    self.assertEqual(argv.count("Agent"), 1, (job_id, action))
+                    self.assertEqual(argv[argv.index("--disallowedTools"):],
+                                     ["--disallowedTools", *board.UNUSED_TOOLS, "Agent"], (job_id, action))
         with mock.patch.dict(os.environ):
             os.environ.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)
             os.environ.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None)

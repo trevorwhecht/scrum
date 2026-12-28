@@ -222,7 +222,7 @@ class MessageJobLeanTest(MessageJobBase):
         argv, env, _ = self.launches[-1]
         self.assertNotIn("CLAUDE_CODE_DISABLE_CLAUDE_MDS", env)
         self.assertNotIn("CLAUDE_CODE_DISABLE_AUTO_MEMORY", env)
-        self.assertEqual(self.disallowed(argv), ["ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents"])
+        self.assertEqual(self.disallowed(argv), ["ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents", "Agent"])
         self.assertNotIn("SKILL.md by path", argv[argv.index("-p") + 1])
 
 
