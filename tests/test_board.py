@@ -11069,6 +11069,50 @@ print("stub err", file=sys.stderr)
                     self.assertNotIn("heavy_cap", gates)
                     self.assertFalse(self.out.exists())
 
+    def test_spawn_behind_pace_heavy_spec_passes_cpu(self):
+        """Job 3343: behind pace, at CPU load 600% a heavy, not pace-light spec start launches and gets cpu_ahead;
+        memory pressure, swap, RAM and disk still hold it; not behind pace, or a fast or pace-light job, CPU holds it;
+        a start or rework on a calm Mac drops an earlier cpu_ahead."""
+        calm_mac = {"SCRUM_CPU_LOAD_PCT": "100", "SCRUM_CPU_BUSY_PCT": "10", "SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
+                    "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500"}
+        hot = dict(calm_mac, SCRUM_CPU_LOAD_PCT="600")
+        rows = (  # name, env, behind, lane, docs-only spec, launches
+            ("control", hot, True, "standard", False, True),
+            ("free RAM", dict(hot, SCRUM_FREE_RAM="14"), True, "standard", False, False),
+            ("memory pressure", dict(hot, SCRUM_VM_PRESSURE="4"), True, "standard", False, False),
+            ("swap", dict(hot, SCRUM_SWAP_PCT="30", SCRUM_FREE_RAM="30"), True, "standard", False, False),
+            ("disk", dict(hot, SCRUM_FREE_DISK_GB="6"), True, "standard", False, False),
+            ("not behind pace", hot, False, "standard", False, False),
+            ("fast lane", hot, True, "fast", False, False),
+            ("pace-light docs job", hot, True, "standard", True, False))
+        for name, env, behind, lane, docs, launches in rows:
+            with self.subTest(name):
+                self.out.unlink(missing_ok=True)
+                job_id = self.hot_job("916-ahead", lane=lane)
+                (self.root / "jobs" / job_id / "spec.md").write_text(
+                    "# x\n## Likely files\n- `" + ("docs/a.md" if docs else "src/a.py") + "`\n")
+                with mock.patch.dict(os.environ, env), mock.patch.object(board, "pace_behind", return_value=behind), \
+                        mock.patch.object(board, "live_sessions", return_value=0), mock.patch.object(board, "projects", return_value={}):
+                    if launches:
+                        proc, _ = board.spawn(self.root, job_id, "start", "/p start", model="sonnet")
+                        proc.wait(timeout=self.WAIT_S)
+                    else:
+                        with self.assertRaises(board.HeldStart):
+                            board.spawn(self.root, job_id, "start", "/p start", model="sonnet")
+                row = self.board_row(job_id)
+                self.assertEqual((row.get("cpu_ahead"), "queued_launch" in row), (True, False) if launches else (None, True))
+                self.assertEqual(len(self.records()) if launches else self.out.exists(), 1 if launches else False)
+        for action in ("start", "rework"):
+            with self.subTest(f"calm {action} drops cpu_ahead"):
+                self.out.unlink(missing_ok=True)
+                job_id = self.hot_job("917-again", lane="standard", cpu_ahead=True)
+                (self.root / "jobs" / job_id / "spec.md").write_text("# x\n## Likely files\n- `src/a.py`\n")
+                with mock.patch.dict(os.environ, calm_mac), mock.patch.object(board, "pace_behind", return_value=True), \
+                        mock.patch.object(board, "live_sessions", return_value=0), mock.patch.object(board, "projects", return_value={}):
+                    proc, _ = board.spawn(self.root, job_id, action, "/p", model="sonnet")
+                proc.wait(timeout=self.WAIT_S)
+                self.assertNotIn("cpu_ahead", {k for k, v in self.board_row(job_id).items() if v})
+
     def test_heavy_cap_lets_fast_start_and_resume_through(self):
         for name, lane, action in (("fast start", "fast", "start"), ("heavy resume", "standard", "resume")):
             with self.subTest(name):

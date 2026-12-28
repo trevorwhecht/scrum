@@ -18109,6 +18109,40 @@ class IdleClaimTest(unittest.TestCase):
                 if pace_light:
                     self.assertIs(launch.call_args.kwargs.get("pace_light"), True)
 
+    def test_spawn_behind_pace_heavy_spec_passes_cpu(self):
+        """Job 3343: behind pace at CPU load 600%, serve.spawn launches a heavy, not pace-light stage-spec `start` with
+        no shop field past the CPU gate and the cpu_queue wait; not behind pace, a resume, a build-stage start, a shop
+        job or a pace-light job stays queued on cpu_load as before; RAM still holds the heavy spec start."""
+        rows = (  # name, behind, action, job fields, docs-only spec, ram room, launches
+            ("control", True, "start", {}, False, 1, True),
+            ("not behind pace", False, "start", {}, False, 1, False),
+            ("resume", True, "resume", {}, False, 1, False),
+            ("build stage", True, "start", {"stage": "build"}, False, 1, False),
+            ("shop job", True, "start", {"shop": 77}, False, 1, False),
+            ("pace-light job", True, "start", {}, True, 1, False),
+            ("no RAM room", True, "start", {}, False, 0, False))
+        for name, behind, action, fields, docs, room, launches in rows:
+            with self.subTest(name):
+                job = {"id": "005-heavy", "stage": "spec", "lane": "standard", "updatedAt": self.board.now(), **fields}
+                (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
+                self.files("005-heavy", ["a.md"] if docs else ["a.py"])
+                (self.root / "jobs" / "005-heavy" / "queue-gates.txt").unlink(missing_ok=True)
+                with mock.patch.dict(self.serve.RUNS, {}, clear=True), mock.patch.dict(os.environ, SCRUM_NET_UP="1"), \
+                        mock.patch.object(self.board, "pace_behind", return_value=behind), \
+                        mock.patch.object(self.board, "ram_room", return_value=room), \
+                        mock.patch.object(self.board, "session_ages", return_value=[]), \
+                        mock.patch.object(self.board, "cpu_load_pct", return_value=600.0), \
+                        mock.patch.object(self.serve, "cpu_first", return_value=("other", "999-held")), \
+                        mock.patch.object(self.board, "spawn", return_value=(mock.Mock(), "runs/a.log")) as launch:
+                    got = self.serve.spawn("ic", self.root, "005-heavy", action, "/p")
+                self.assertEqual((got, launch.call_count), ("runs/a.log", 1) if launches else (None, 0))
+                gates = self.gates("005-heavy")
+                if launches:
+                    self.assertEqual(gates, "")
+                    self.assertNotIn("pace_light", launch.call_args.kwargs, "board.spawn reads cpu_ahead itself")
+                elif room:
+                    self.assertEqual(gates, "cpu_load(600%)\n")
+
     def test_idle_claim_holds_at_hot_load(self):
         """Job 899: idle_claim re-reads CPU load right before claiming; over MAX_LAUNCH_CPU_LOAD_PCT the held job stays
         held, except a manual queued launch."""

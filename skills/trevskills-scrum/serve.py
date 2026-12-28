@@ -880,6 +880,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     `pace_light` (idle_claim's behind-pace pick, job 3173) is exempt from the CPU gate and the cpu_queue wait as
     cpu_exempt is, and board.spawn gets it so its hand_hold skips CPU load; every other gate holds it.
     The heavy cap never holds a spec `start` (job 3172): it holds the build, through board.heavy_park and a resume.
+    Over the launch limit, a non-manual `start` board.cpu_ahead allows (behind pace, a heavy, not pace-light spec start, job
+    3343) is exempt the same way; board.spawn then skips CPU load for it and marks it cpu_ahead, so it parks after its spec.
     A now task's `start` (board.now_task) skips the CPU gate and the cpu_queue wait, and board.spawn gets now_task=True so
     its hand_hold skips CPU load too; RAM, swap, disk, net_down, reinstalling and HardStop still hold it. Only one now task
     runs at a time: while now_task_holder names another it is queued, noted now_task. The check, the launch, the RUNS entry
@@ -892,7 +894,7 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch of a board job first runs reinstall_pruned, before LAUNCH_LOCK is taken (job 2562).
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675), and with the `reinstalling` gate while reinstall_async runs its npm install on a daemon thread (a dashboard click installs inline; a manual launch on the watchdog thread queues too).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
-    reinstall_pruned, net_down, cpu_load_pct, ram_room, launch_lock (the LAUNCH_LOCK wait), cpu_exempt, cpu_first,
+    reinstall_pruned, net_down, cpu_load_pct, ram_room, launch_lock (the LAUNCH_LOCK wait), cpu_ahead, cpu_exempt, cpu_first,
     stop_live_idle, slim_prompt, board.spawn, note_queue_gate and locked_board; untimed by default."""
     timed = timed or board.untimed
     reason, on_board, queued_at, hold, refused_live, held = None, False, None, None, None, None
@@ -935,8 +937,11 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             ram_low = ram_head.startswith("ram_room")  # job 3398: else the session ceiling or the young-session limit holds it
             young = ram_head == "start_gap"  # the young-session limit is part of the gap: any other hold is named first
             ram_short = ram_short and not young
+            # job 3343: behind pace a heavy, not pace-light spec start over the launch limit writes its spec anyway
+            ahead = (action == "start" and not manual and not now and not prints and not pace_light and cpu is not None
+                     and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and timed("launch_queued.spawn.cpu_ahead", board.cpu_ahead, root, job))
             # job 1866: read only where a gate needs it; an exempt job skips the cpu_queue wait as well as the CPU gate
-            exempt = pace_light or (not manual and not now and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
+            exempt = pace_light or ahead or (not manual and not now and (cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
                                                                  or action == "start")
                                     and timed("launch_queued.spawn.cpu_exempt", cpu_exempt, root, job))
             cpu_short = cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT and not exempt and not now

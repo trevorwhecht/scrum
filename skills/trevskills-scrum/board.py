@@ -12794,8 +12794,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             job["stalled"], job["reason"] = True, STALL + HEAVY_PARK
         if cpu_parks:  # job 3343: specced ahead of a hot CPU: the build waits for CPU room
             job["stalled"], job["reason"] = True, STALL + CPU_PARK
-        if job["stage"] != "spec":
-            job.pop("cpu_ahead", None)  # job 3343: only a spec start past the CPU gates carries it
+        if job["stage"] != "spec" or not job.get("cpu_ahead"):
+            job.pop("cpu_ahead", None)  # job 3343: only a spec start past the CPU gates carries it; no null key
         job["files"], job["diverged"] = files, div
         job["updatedAt"] = now()
     if parks or heavy_parks or cpu_parks:
@@ -18079,7 +18079,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     and hard_stop; HardStop only when every account is used up. With `hot_hold` (the `B spawn` CLI passes
     False), a `start` of a board job at stage spec with no `shop` field launches nothing while hand_hold(root) gives a
     reason (with `now_task`, serve.spawn's now task, no CPU load reason; for a customer_waiting job no session ceiling, job
-    3398): queue_start queues it (job 3172: the heavy cap
+    3398; for a cpu_ahead job, job 3343, no CPU load reason either, and it is marked `cpu_ahead` when cpu_refusal() names a
+    CPU limit, while any other `start` or `rework` drops the mark): queue_start queues it (job 3172: the heavy cap
     never holds a spec start, heavy_cap_reason gives None at stage spec; it holds the build, see heavy_park),
     note_queue_gate names it (hot_mac, job 1780) and HeldStart (a SystemExit) says so (job 1312). Returns (proc, log path relative to root)."""
     root = Path(root)  # a chat hand-off passes a str
@@ -18116,8 +18117,10 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         why = f"job {job_id} queued, not started on this Mac: {why}"
         note_queue_gate(root, job_id, "disk", reason=why)
         raise HeldStart(why)
+    # job 3343: behind pace a heavy, not pace-light spec start skips CPU load as a now task does (cpu_ahead)
+    ahead = bool(job) and action == "start" and not printing and not now_task and not pace_light and cpu_ahead(root, job)
     if hot_hold and action == "start" and job.get("stage") == "spec" and not job.get("shop") and not printing \
-            and (why := hand_hold(root, now_task=now_task or pace_light, ceiling=not job.get("customer_waiting"))) and queue_start(root, job_id, prompt):
+            and (why := hand_hold(root, now_task=now_task or pace_light or ahead, ceiling=not job.get("customer_waiting"))) and queue_start(root, job_id, prompt):
         only = main_only_reason(root, job_id)  # job 3106: never promise the shop for a job it cannot take
         then = (f"Main Mac only ({only}): it starts here once this Mac's guard clears" if only else
                 "the shop Mac takes it when a worker has room, else it starts here once this Mac's guard clears")
@@ -18181,7 +18184,8 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         pass
     proc.account = acc.name  # the account the session really runs on; serve.spawn records it in RUNS
     try:  # the run log link reads this; a job that isn't on the board (run-all, digest) has no row to set
-        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}", f"band={'true' if band else ''}"], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
+        ahead_pair = [f"cpu_ahead={'true' if ahead and cpu_refusal() else ''}"] if action in ("start", "rework") else []  # job 3343: a calm start or rework drops it
+        cmd_set(root, job_id, [f"runlog=runs/{log.name}", "tty=", "outcome=", f"account={acc.name}", f"reset={seven_day_reset(acc.name)}", f"host={this_host()}", f"band={'true' if band else ''}", *ahead_pair], unpause=True, spawn_pid=proc.pid)  # Play starts on a paused job; a stale interactive tty would still match the hook and liveness checks
     except SystemExit:
         pass
     return proc, f"runs/{log.name}"
