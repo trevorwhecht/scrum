@@ -12760,7 +12760,7 @@ NO_VECTOR_SENT_RE = re.compile(r"^SENT .*vector", re.M | re.I)
 
 
 def _no_vector_ask(root, job, question, parsed):
-    """(question, options, recommend) replacing a Lilguy (task) job's ask about missing vector art (job 3258): the quote is
+    """(question, options, recommend) replacing a task-lane job's ask about missing vector art (job 3258): the quote is
     saved with the art pending and the customer is asked for the vector, or the job is removed; never the cropped or raster
     PNG. None when the ask is not about missing vector art, is a send approval (an option labelled "Send these words"), is
     not a task job, or feature.md, rework.md, report.md or stop.md holds a `Customer has no vector: <words>` line. When

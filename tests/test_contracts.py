@@ -1803,7 +1803,7 @@ class Cross:
             self.assertIn(phrase, text, phrase)
         self.assertIn("`B pick-note $ID`", next(l for l in self.lane("stops").splitlines() if l.startswith("- **Pick**")))
         task = self.lane("task")
-        for phrase in ("`Customer has no vector: <their words>`", "to `$F/jobs/$ID/stop.md` before its `B ask`", "It never writes that line otherwise"):
+        for phrase in ("`Customer has no vector: <their words>`", "to the job's `stop.md` before its `B ask`", "It never writes that line otherwise"):
             self.assertIn(phrase, task, phrase)
 
     def test_task_lane_contract(self):
