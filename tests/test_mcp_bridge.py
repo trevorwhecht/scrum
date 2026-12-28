@@ -2138,7 +2138,7 @@ class BridgeTest(unittest.TestCase):
             with self.subTest(want=want):
                 fake.reply = subprocess.CompletedProcess([], 3, stdout, stderr)
                 said = self.refused("message_send", self.send_args(draft))
-                self.assertIn(f"message_send failed: ", said)
+                self.assertIn("message_send failed: ", said)
                 self.assertIn(want, said)
                 self.assertIn("may have gone out", said)
                 self.assertNotIn("File line 0", said)
@@ -2173,7 +2173,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(fake.groups.count(True), 6)  # only send gets the process group
 
     def test_message_send_timeout_kills_the_children(self):
-        fake = self.helper()
+        self.helper()
         tmp = Path(tempfile.mkdtemp(dir=self.tmp.name))
         pidfile = tmp / "child.pid"
         uv = tmp / "uv"
