@@ -3200,7 +3200,8 @@ class BridgeTest(unittest.TestCase):
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send",
-                   "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo", "handoff", "mistake"}
+                   "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo", "handoff", "mistake",
+                   "empty_trash"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
@@ -4555,6 +4556,61 @@ class CustomerWaitingTest(PhoneStateBase):
         self.forget()
         out = self.reply(self.add(deleted, customer_waiting=True))
         self.assertIn("That work is gone, so nothing was raised.", out["say"])
+
+
+class EmptyTrashTest(unittest.TestCase):
+    """Job 3285: act action empty_trash. Every test points TRASH_SCRIPT at a fake, never the real cleanup script."""
+
+    DONE = ("print('>>> APPLY')\nprint('   removed 4.0K  /t/.Trash/a')\nprint('   removed 1.0G  /t/.Trash/b')\n"
+            "print('2 item(s) removed, 1.00 GB')\nprint('Free: 3.00 GB before, 4.00 GB after')")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        patch = unittest.mock.patch.dict(os.environ, {
+            "HOME": tmp.name, "SCRUM_REGISTRY": str(self.folder / "projects.json"),
+            "SCRUM_MCP_ACTIONS_LOG": str(self.folder / "actions.log"), "SCRUM_DASHBOARD_URL": "http://127.0.0.1:1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.script = self.folder / "cleanup.sh"
+        self.pointed = unittest.mock.patch.object(mcp_bridge, "TRASH_SCRIPT", self.script)
+        self.pointed.start()
+        self.addCleanup(self.pointed.stop)
+
+    def fake(self, body):
+        """The stand-in cleanup script: it notes each run's arguments and settings in runs, then runs body."""
+        self.script.write_text(f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n"
+                               f"open({str(self.folder / 'runs')!r}, 'a').write(json.dumps([sys.argv[1:], "
+                               f"os.environ.get('MAC_CLEANUP_VOLUMES')]) + '\\n')\n{body}\n")
+        self.script.chmod(0o755)
+
+    def runs(self):
+        path = self.folder / "runs"
+        return [json.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
+
+    def empty(self):
+        r = mcp_bridge.call_tool("act", {"action": "empty_trash"})
+        return r["isError"], r["content"][0]["text"]
+
+    def test_empty_trash_runs_the_script_without_the_dashboard(self):
+        self.fake(self.DONE)
+        with unittest.mock.patch.object(board, "machine_ok", side_effect=AssertionError("launch gate read")), \
+                unittest.mock.patch.object(board, "cooling_down", side_effect=AssertionError("cool-down read")):
+            error, text = self.empty()
+        self.assertFalse(error, text)
+        self.assertEqual([argv for argv, _ in self.runs()], [["empty-trash", "--apply"]])
+
+    def test_empty_trash_leaves_external_drives_alone(self):
+        self.fake(self.DONE)
+        self.empty()
+        self.assertEqual([volumes for _, volumes in self.runs()], ["/dev/null"])
+
+    def test_empty_trash_listed_as_an_act_action(self):
+        entry = json.loads(mcp_bridge.t_actions({"name": "empty_trash"}))[0]
+        self.assertEqual((entry["tool"], entry["params"], entry["required"]), ("act", {}, []))
+        self.assertIn("Permanently deletes", entry["description"])
+        self.assertIn("empty_trash", mcp_bridge.__doc__)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,9 @@ with pymobiledevice3 and pillow): the iPhone over USB when it is plugged into th
 photos_search returns at most 20 photos by date, place, words or a point, never hidden or deleted ones; photos_view
 returns one as a text block and a JPEG image block. Each call gets its own temp folder, removed afterwards, and
 PHOTOS_SECONDS to answer.
+empty_trash permanently deletes what is in this Mac's Trash and iCloud Drive Trash when Trevor asks: it runs the mac
+cleanup skill's `empty-trash --apply` itself (TRASH_SCRIPT), with no job, Claude launch or dashboard call, so it works
+under the scrum launch floor, and leaves external drives' Trash alone. It removes nothing any other way.
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
@@ -1846,6 +1849,17 @@ def t_photos_view(a):
                    {"type": "image", "data": photo["jpeg"], "mimeType": "image/jpeg"}])
 
 
+TRASH_SCRIPT = Path.home() / ".claude" / "skills" / "trevskills-mac-cleanup" / "trevskills-mac-cleanup.sh"
+
+
+def t_empty_trash(_a):
+    """The mac cleanup script's own `empty-trash --apply`; this connector removes nothing itself."""
+    # MAC_CLEANUP_VOLUMES stands in for /Volumes in the script: /dev/null lists no drive, so their Trash is left alone.
+    done = subprocess.run([str(TRASH_SCRIPT), "empty-trash", "--apply"], stdin=subprocess.DEVNULL, capture_output=True,
+                          env={**os.environ, "MAC_CLEANUP_VOLUMES": os.devnull})
+    return done.stdout.decode("utf-8", "replace")
+
+
 def t_contacts_search(a):
     q = (a.get("query") or "").strip()
     if not q:
@@ -2559,6 +2573,9 @@ TOOLS = {
                       "Needs you lane, with project, job title, what is asked and how long it has waited. Read-only; "
                       "a Mac that is asleep is said so. Say the names as given.",
                       {"person": {"type": "string", "description": "One name (e.g. chang); omit for everyone"}}, [], RO),
+    "empty_trash": (t_empty_trash, "Permanently deletes everything in the main Mac's Trash and iCloud Drive Trash "
+                    "(external drives' Trash is left alone), right away, with no dry run or second yes: run it when "
+                    "Trevor asks.", {}, [], RW),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
 }
