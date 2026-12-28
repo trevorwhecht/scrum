@@ -4634,6 +4634,10 @@ class EmptyTrashTest(unittest.TestCase):
         for part in ("cannot read /t/.Trash (Operation not permitted)", "Full Disk Access",
                      "Removed in this run: 1 item(s), 0.50 GB", "removed 4.0K  /t/icloud/a"):
             self.assertIn(part, text)
+        self.assertNotIn("item(s) removed", text)  # the script's own summary line is never passed on as a finish
+        self.fake("print('   cannot read /t/.Trash (Operation not permitted): nothing removed from it.')\n"
+                  "print('0 item(s) removed, 0.00 GB')\nsys.exit(3)")
+        self.assertNotIn("Removed in this run", self.failed())
 
     def test_empty_trash_item_not_removed(self):
         self.fake("for i in range(22):\n    print(f'   [not removed] /t/stuck{i:02}')\n"
@@ -4644,6 +4648,7 @@ class EmptyTrashTest(unittest.TestCase):
                      "Removed in this run: 1 item(s), 0.25 GB", "removed 4.0K  /t/odd\ufffd"):
             self.assertIn(part, text)
         self.assertNotIn("stuck20", text)
+        self.assertNotIn("item(s) removed", text)
 
     def test_empty_trash_other_failures(self):
         for body, parts in (

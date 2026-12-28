@@ -1901,19 +1901,13 @@ def run_trash_script(lock):
     except OSError as e:
         raise ToolError(f"Not done: nothing was removed. Could not run {TRASH_SCRIPT} ({e.strerror}).")
     try:
-        try:
-            out, err = script.communicate(timeout=TRASH_SECONDS)
-            code = script.returncode
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(script.pid, signal.SIGKILL)
-            out, err = script.communicate()
-            code = None
-    finally:
-        if script.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(script.pid, signal.SIGKILL)
-            script.wait()
+        out, err = script.communicate(timeout=TRASH_SECONDS)
+        code = script.returncode
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(script.pid, signal.SIGKILL)
+        out, err = script.communicate()
+        code = None
     return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
