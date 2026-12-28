@@ -1122,7 +1122,7 @@ class BridgeTest(unittest.TestCase):
         listing = [{"id": "n3", "text": "print the tags" + TAG, "done": False}]
         real = mcp_bridge.call_dashboard
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             return (200, listing) if method == "GET" and path.endswith("/backlog") else real(method, path, body)
 
         with unittest.mock.patch.object(mcp_bridge, "call_dashboard", side_effect=fake):
@@ -1239,6 +1239,22 @@ class BridgeTest(unittest.TestCase):
         r = self.call("scrum_add", {"project": "vanguard", "text": "text Nick the order is ready"})
         self.assertFalse(r["isError"])
 
+    def test_now_add_waits_for_a_slow_direct_run(self):
+        """Job 3421: a quote edit run as a direct task can take 60 s, so a Now add waits 120 s for the dashboard; a later add keeps 30 s."""
+        waits = []
+        real = mcp_bridge.call_dashboard
+
+        def spy(method, path, body=None, timeout=30):
+            if path.endswith("/backlog") and method == "POST":
+                waits.append((body["urgency"], timeout))
+            return real(method, path, body, timeout)
+
+        with unittest.mock.patch.object(mcp_bridge, "call_dashboard", spy):
+            self.forget_adds()
+            self.call("scrum_add", {"project": "vanguard", "text": "swap the back art on quote 598 to /tmp/a.png", "urgency": "now"})
+            self.call("scrum_add", {"project": "vanguard", "text": "csv export of the order list", "urgency": "later"})
+        self.assertEqual(waits, [("now", 120), ("later", 30)])
+
     def test_add_lane_ignored_and_picked(self):
         """Job 3157: lane is accepted and ignored with any value; the connector picks `Lane: task.` for a one-off task
         (now) and the normal pipeline for anything else or any doubt (later)."""
@@ -1302,7 +1318,7 @@ class BridgeTest(unittest.TestCase):
         merged = "Lane: simple \u2014 knowledge save. A. Also: add a line to docs/b.md saying B" + TAG
         real = mcp_bridge.call_dashboard
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             return (200, listing) if method == "GET" and path.endswith("/backlog") else real(method, path, body)
         with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value=item), \
                 unittest.mock.patch.object(mcp_bridge, "call_dashboard", fake):
@@ -1338,7 +1354,7 @@ class BridgeTest(unittest.TestCase):
             time.sleep(0.05)  # the read-to-edit gap two simultaneous calls would both sit in
             return {"id": "n7", "text": text}
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             if method == "POST" and body["op"] == "edit":
                 state["text"] = body["text"]
             return 200, []
@@ -1669,7 +1685,7 @@ class BridgeTest(unittest.TestCase):
         """Job 3302: the duplicate check and the add are one step."""
         items = []
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             if method == "POST":
                 items.append({"id": "n1", "text": body["text"]})
                 return 200, list(items)
@@ -1748,7 +1764,7 @@ class BridgeTest(unittest.TestCase):
         state = {"items": [], "jobs": []}
         real = mcp_bridge.call_dashboard
 
-        def fake(method, path, body=None):
+        def fake(method, path, body=None, timeout=30):
             if method == "GET" and path.endswith("/backlog"):
                 return 200, [dict(i) for i in state["items"]]
             if method == "GET" and path.endswith("/board.json"):
@@ -4588,7 +4604,7 @@ class FakeBoard:
     def __init__(self, items=(), jobs=(), refuse=()):
         self.items, self.jobs, self.calls, self.refuse = [dict(i) for i in items], [dict(j) for j in jobs], [], set(refuse)
 
-    def __call__(self, method, path, body=None):
+    def __call__(self, method, path, body=None, timeout=30):
         self.calls.append((method, path, body))
         op = (body or {}).get("op")
         if path == "/api/projects":

@@ -89,8 +89,13 @@ class RegistryTest(Base):
                 self.assertTrue(e["patterns"])
                 for pattern in e["patterns"]:
                     re.compile(pattern)
-                self.assertTrue(0 < e["timeout"] <= 15)
+                slow = e["name"].startswith("owa-quote-")  # job 3421: a quote edit remakes mockups, up to 60 s
+                self.assertEqual(e.get("slow"), True if slow else None)
+                self.assertTrue(0 < e["timeout"] <= (90 if slow else 15))
                 self.assertTrue(all(isinstance(c, str) for c in e["command"]))
+                if slow:  # a script of its own, not a connector tool
+                    self.assertEqual(e["command"][:3], ["{python}", "{here}/owa_quote.py", e["name"].removeprefix("owa-quote-")])
+                    continue
                 if e["name"] == "box-labels":  # a script of its own, not a connector tool
                     self.assertEqual(e["command"][:2], ["{python}", "{here}/box_labels.py"])
                     continue
@@ -177,6 +182,21 @@ SAMPLES = [
     ("show me the pick up ready orders", "owa-orders", {"column": "pick up ready"}),
     ("list the needs review orders", "owa-orders", {"column": "needs review"}),
     ("list open orders", "owa-orders", {}),
+    ("swap the back art on quote 598 line 2 to /Users/x/Art/new design.png, yes", "owa-quote-art",
+     {"location": "back", "order": "598", "line": "line 2", "art": "/Users/x/Art/new design.png", "yes": "yes"}),
+    ("swap the art on order #598 to https://example.com/a.svg", "owa-quote-art",
+     {"order": "598", "art": "https://example.com/a.svg"}),
+    ("change the left sleeve ink colors on quote 598 all lines to 3", "owa-quote-ink",
+     {"location": "left sleeve", "order": "598", "line": "all lines", "colors": "3"}),
+    ("change quote 598 line 2 color to Navy, yes", "owa-quote-color",
+     {"order": "598", "line": "line 2", "color": "Navy", "yes": "yes"}),
+    ("change quote 598 shirt to 5001", "owa-quote-shirt", {"order": "598", "style": "5001"}),
+    ("change quote 598 sizes to S 5, M 10, yes", "owa-quote-sizes", {"order": "598", "sizes": "S 5, M 10", "yes": "yes"}),
+    ("change quote 598 line 1 quantity to 30", "owa-quote-quantity", {"order": "598", "line": "line 1", "qty": "30"}),
+    ("add a second back art version to quote 598 line 2 in Black with https://x.com/a.png, yes", "owa-quote-version",
+     {"location": "back", "order": "598", "line": "line 2", "color": "Black", "art": "https://x.com/a.png", "yes": "yes"}),
+    ("copy quote 598 as a second version", "owa-quote-copy", {"order": "598"}),
+    ("copy order 598 as a second version, again", "owa-quote-copy", {"order": "598", "again": "again"}),
     ("open the film for Sourpuss", "open-film", {"name": "Sourpuss"}),
     ("open the Sourpuss film", "open-film", {"name": "Sourpuss"}),
     ("open order 560 on the shop Mac", "open-order", {"order": "560", "mac": "shop"}),
@@ -508,6 +528,14 @@ class RunDirectTest(Base):
             with self.subTest(given=given):
                 self.assertEqual(task_size.timeout_of({"timeout": given}), used)
         self.assertEqual(task_size.timeout_of({}), 15)
+
+    def test_run_direct_slow_cap(self):
+        for given, used in ((60, 60), (90, 90), (120, 90), (None, 90), (0, 90), ("60", 90), (True, 90)):
+            with self.subTest(given=given):
+                self.assertEqual(task_size.timeout_of({"timeout": given, "slow": True}), used)
+        for slow in (False, None, 1, "true"):  # only the JSON true lifts the cap
+            with self.subTest(slow=slow):
+                self.assertEqual(task_size.timeout_of({"timeout": 60, "slow": slow}), 15)
 
 
 class RecordTest(Base):

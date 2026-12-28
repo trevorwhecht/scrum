@@ -245,5 +245,143 @@
     ],
     "command": ["{python}", "{here}/task_size.py", "tool", "sonos_volume", "room={room}", "level={level}"],
     "timeout": 15
+  },
+  {
+    "name": "owa-quote-art",
+    "patterns": [
+      "swap the (?:(?P<location>front|back|left sleeve|right sleeve) )?art on (?:quote|order) #?(?P<order>[0-9]+)(?: (?P<line>line [0-9]+|all lines))? to (?P<art>[^,]+?)(?:, (?P<yes>yes))?"
+    ],
+    "command": [
+      "{python}",
+      "{here}/owa_quote.py",
+      "art",
+      "--order={order}",
+      "--line={line?}",
+      "--location={location?}",
+      "--art={art}",
+      "--yes={yes?}"
+    ],
+    "timeout": 90,
+    "slow": true
+  },
+  {
+    "name": "owa-quote-ink",
+    "patterns": [
+      "change the (?:(?P<location>front|back|left sleeve|right sleeve) )?ink colou?rs on (?:quote|order) #?(?P<order>[0-9]+)(?: (?P<line>line [0-9]+|all lines))? to (?P<colors>[0-9]+)(?:, (?P<yes>yes))?"
+    ],
+    "command": [
+      "{python}",
+      "{here}/owa_quote.py",
+      "ink",
+      "--order={order}",
+      "--line={line?}",
+      "--location={location?}",
+      "--colors={colors}",
+      "--yes={yes?}"
+    ],
+    "timeout": 90,
+    "slow": true
+  },
+  {
+    "name": "owa-quote-color",
+    "patterns": [
+      "change (?:quote|order) #?(?P<order>[0-9]+)(?: (?P<line>line [0-9]+|all lines))? colou?r to (?P<color>[^,]+?)(?:, (?P<yes>yes))?"
+    ],
+    "command": [
+      "{python}",
+      "{here}/owa_quote.py",
+      "color",
+      "--order={order}",
+      "--line={line?}",
+      "--color={color}",
+      "--yes={yes?}"
+    ],
+    "timeout": 90,
+    "slow": true
+  },
+  {
+    "name": "owa-quote-shirt",
+    "patterns": [
+      "change (?:quote|order) #?(?P<order>[0-9]+)(?: (?P<line>line [0-9]+|all lines))? shirt to (?P<style>[^,\\s]+)(?:, (?P<yes>yes))?"
+    ],
+    "command": [
+      "{python}",
+      "{here}/owa_quote.py",
+      "shirt",
+      "--order={order}",
+      "--line={line?}",
+      "--style={style}",
+      "--yes={yes?}"
+    ],
+    "timeout": 90,
+    "slow": true
+  },
+  {
+    "name": "owa-quote-sizes",
+    "patterns": [
+      "change (?:quote|order) #?(?P<order>[0-9]+)(?: (?P<line>line [0-9]+|all lines))? sizes to (?P<sizes>[A-Za-z0-9]+ [0-9]+(?:, [A-Za-z0-9]+ [0-9]+)*)(?:, (?P<yes>yes))?"
+    ],
+    "command": [
+      "{python}",
+      "{here}/owa_quote.py",
+      "sizes",
+      "--order={order}",
+      "--line={line?}",
+      "--sizes={sizes}",
+      "--yes={yes?}"
+    ],
+    "timeout": 90,
+    "slow": true
+  },
+  {
+    "name": "owa-quote-quantity",
+    "patterns": [
+      "change (?:quote|order) #?(?P<order>[0-9]+)(?: (?P<line>line [0-9]+|all lines))? quantity to (?P<qty>[0-9]+)(?:, (?P<yes>yes))?"
+    ],
+    "command": [
+      "{python}",
+      "{here}/owa_quote.py",
+      "quantity",
+      "--order={order}",
+      "--line={line?}",
+      "--qty={qty}",
+      "--yes={yes?}"
+    ],
+    "timeout": 90,
+    "slow": true
+  },
+  {
+    "name": "owa-quote-version",
+    "patterns": [
+      "add a second (?:(?P<location>front|back|left sleeve|right sleeve) )?art version to (?:quote|order) #?(?P<order>[0-9]+)(?: (?P<line>line [0-9]+|all lines))? in (?P<color>[^,]+?) with (?P<art>[^,]+?)(?:, (?P<yes>yes))?"
+    ],
+    "command": [
+      "{python}",
+      "{here}/owa_quote.py",
+      "version",
+      "--order={order}",
+      "--line={line?}",
+      "--location={location?}",
+      "--color={color}",
+      "--art={art}",
+      "--yes={yes?}"
+    ],
+    "timeout": 90,
+    "slow": true
+  },
+  {
+    "name": "owa-quote-copy",
+    "patterns": [
+      "copy (?:quote|order) #?(?P<order>[0-9]+) as a second version(?:, (?P<again>again))?"
+    ],
+    "command": [
+      "{python}",
+      "{here}/owa_quote.py",
+      "copy",
+      "--order={order}",
+      "--again={again?}"
+    ],
+    "timeout": 90,
+    "slow": true
   }
 ]
