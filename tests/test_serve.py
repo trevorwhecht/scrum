@@ -1676,6 +1676,66 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(spawn.call_args_list, [])
             self.park(cust)
 
+    def test_past_ceiling_only_for_the_session_limit(self):
+        """A spent tick budget lets a customer job through only when the session limit alone emptied it."""
+        s, b = self.serve, self.serve.board
+        job = {"id": "1-x", "lane": "fast", "stage": "spec", "customer_waiting": True}
+        young = "   01:30 claude -p /trevskills-scrum start 98{}-young"
+        full = [self.OLD.format(i) for i in range(14)]
+        for name, lines, solo, want in (("at 14", full, None, True), ("at 13", full[1:], None, False),
+                                        ("the solo run's own job", full, "1-x", False),
+                                        ("two young sessions", [*full, young.format(1), young.format(2)], None, False)):
+            ps, _ = self.launch_ps(*lines)
+            with self.subTest(name), self.live_mac(ps), mock.patch.object(s, "SOLO_HOLDER", solo):
+                self.assertIsNone(b.machine_ok(self.root, ceiling=False))
+                self.assertIs(s.past_ceiling(self.root, job), want)
+        ps, _ = self.launch_ps(*full)
+        with self.live_mac(ps), mock.patch.object(s, "RESUME_ONLY", ("elsewhere", "2-y")):
+            self.assertIs(s.past_ceiling(self.root, job), False, "beside a queued solo run")
+
+    def test_customer_work_leads_the_queue_pass(self):
+        """play_queue_tick and hand_queue_pass: customer work launches first, still has its turn behind a refused now
+        task, a stalled customer job resumes at the session limit, and a refusal that is not the limit ends the pass."""
+        s, b = self.serve, self.serve.board
+        full, approve = [self.OLD.format(i) for i in range(14)], {"action": "approve", "prompt": "x", "stage": "needs-human"}
+        early = {"stage": "needs-human", "queued_launch": approve, "play_queued": "2026-01-01T00:00:00+00:00"}
+        plain, cust = self.queue_start("Early approve", **early), self.queue_start(
+            "Customer approve", customer_waiting=True, stage="needs-human", queued_launch=approve)
+        ps, fake = self.launch_ps(self.OLD.format(1))
+        with self.live_mac(ps), mock.patch.object(b, "spawn", side_effect=fake) as spawn, \
+                mock.patch.object(s, "cpu_held", side_effect=lambda root, j: j["id"] == plain):  # a CPU-held one too
+            self.drain(plain, cust)
+            self.assertEqual([c.args[1] for c in spawn.call_args_list], [cust])
+        self.park(plain)
+        s.RUNS.pop(f"repo/{cust}", None)
+        why = "14 sessions running (ceiling 14)"
+        now, cust = self.queue_start("Now at 14"), self.queue_start("Customer behind now", customer_waiting=True)
+        ps, fake = self.launch_ps(*full)
+        with self.live_mac(ps), mock.patch.object(b, "spawn", side_effect=fake) as spawn, \
+                mock.patch.object(b, "now_task", side_effect=lambda root, j, *a: j["id"] == now), \
+                mock.patch.object(s, "RESUME_ROOM", 0), mock.patch.object(s, "MACHINE_WHY", why):
+            self.drain(now, cust)
+            self.assertEqual([c.args[1] for c in spawn.call_args_list], [cust])
+        self.park(now)
+        s.RUNS.pop(f"repo/{cust}", None)
+        for customer in (False, True):
+            job = self.queue_start(f"Stalled {customer}", customer_waiting=customer, stage="build", queued_launch=None,
+                                   stalled=True, reason="stalled: x")
+            ps, _ = self.launch_ps(*full)
+            with self.subTest("resume", customer=customer), self.live_mac(ps), mock.patch.object(s, "RESUME_ROOM", 0), \
+                    mock.patch.object(s, "resume_refusal", return_value=None), \
+                    mock.patch.object(s, "resume_job", return_value="runs/x.log") as resume:
+                self.drain(job)
+                self.assertEqual(len(resume.call_args_list), int(customer))
+            self.park(job)
+        one, two = (self.queue_start(f"Hand customer {n}", customer_waiting=True) for n in (1, 2))
+        ps, _ = self.launch_ps(self.OLD.format(1))
+        with self.live_mac(ps, SCRUM_VM_PRESSURE="4"), mock.patch.object(b, "spawn", side_effect=AssertionError("launched")), \
+                mock.patch.object(b, "hand_queued", side_effect=lambda root, j: j["id"] in (one, two)):
+            s.hand_queue_tick()
+        self.assertEqual(["machine_hold" in self.stage_of(j) for j in (one, two)], [True, False],
+                         "the refusal ended the pass at the first")
+
     def test_customer_held_launch_goes_first(self):
         """An automatic start no customer waits on waits behind a customer job's held launch that could start."""
         s, b = self.serve, self.serve.board
@@ -1697,7 +1757,7 @@ class ServeTest(unittest.TestCase):
                     self.park(job)
             cases = {"paused": {"paused": True}, "limit-held": {"limitResetAt": time.time() + 900, "stage": "build"},
                      "another stage": {"stage": "build"}, "shop": {}, "shop pass": {}, "cooling": {}, "disk": {}, "blind": {},
-                     "ram": {"lane": "standard"}}
+                     "running": {}, "beside a solo run": {}, "ram": {"lane": "standard"}}
             for name, fields in cases.items():
                 cust = self.queue_start(f"Customer {name}", **{"customer_waiting": True, **fields})
                 if name == "limit-held":  # a resume in its own stage, so only the limit holds it
@@ -1713,6 +1773,12 @@ class ServeTest(unittest.TestCase):
                         stack.enter_context(mock.patch.object(s, "shop_may_send", side_effect=lambda p, j: j["id"] == cust))
                     if name == "cooling":
                         stack.enter_context(mock.patch.object(b, "cooling_down", return_value=True))
+                    if name == "running":
+                        proc = mock.Mock(); proc.poll.return_value = None
+                        stack.enter_context(mock.patch.dict(s.RUNS, {f"repo/{cust}": {
+                            "action": "start", "started": time.time(), "proc": proc, "log": "x"}}))
+                    if name == "beside a solo run":
+                        stack.enter_context(mock.patch.object(s, "RESUME_ONLY", (str(self.root.resolve()), other)))
                     if name == "ram":  # 4% over the floor: room for a light share (3%), none for a standard one (5%)
                         stack.enter_context(mock.patch.dict(os.environ, SCRUM_FREE_RAM="24"))
                     if name == "disk":
@@ -17259,6 +17325,19 @@ class IdleClaimTest(unittest.TestCase):
         self.assertIs(got, True)
         self.assertEqual(self.started(spawn), [("003-small", "start", True)])
         self.assertNotIn("ic", s.IDLE_SINCE)
+
+    def test_customer_work_is_claimed_first(self):
+        """Job 3398: a customer job is picked over a smaller one, and over the job cpu_first names."""
+        big = {"id": "050-big", "stage": "spec", "lane": "fast", "customer_waiting": True,
+               "queued_launch": {"action": "start", "prompt": "/p", "stage": "spec"}}
+        for head in (None, ("ic", "003-small")):
+            self.write(dict(big), kids={"003-small": ["c.py"]})
+            self.files("050-big", ["a.py", "b.py"])
+            with self.subTest(head=head), mock.patch.object(self.serve, "cpu_first", return_value=head), \
+                    mock.patch.object(self.board, "machine_ok", return_value=None):
+                got, spawn = self.claim()
+                self.assertIs(got, True)
+                self.assertEqual([c[:2] for c in self.started(spawn)], [("050-big", "start")])
 
     def test_heavy_cap_read_once_per_pass(self):
         """Job 2201: idle_claim reads the heavy cap once per pass, not once per held job (3 held jobs: one heavy_counted call)."""
