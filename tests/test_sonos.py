@@ -515,6 +515,65 @@ class SonosTest(unittest.TestCase):
         self.assertEqual(self.refused(resume), "Nothing is playing on Kitchen: every room is at volume 0.")
         self.assertEqual((self.names(), k.tracks, self.clock.slept), ([], ["old"] * 3, 0.0))
 
+    def test_sonos_resume_waits_for_a_slow_start(self):
+        """A start that is still coming up is never replaced by the next fallback."""
+        link, ok = "spotify:playlist:saved", "Playing Song by Band on Kitchen."
+        resume = lambda: sonos.transport("Den", "resume")  # noqa: E731
+
+        def late(call, secs, then="PLAYING"):
+            def start():
+                self.kitchen.state, self.kitchen.starts_at = then, self.clock.now + secs
+            self.kitchen.on[call] = start
+
+        for secs in (1, 2, 3, 5):
+            self.silent_kitchen(3, link)
+            late("play", secs)
+            self.assertEqual((resume(), self.names()), (ok, ["play"]), secs)
+        for secs in (2, 3):
+            self.silent_kitchen(3, link)
+            late("play_from_queue", secs)
+            self.assertEqual((resume(), self.names()), (ok, ["play", "play_from_queue"]), secs)
+        self.silent_kitchen(3, link)
+        self.kitchen.on["add_link"] = lambda: late("play_from_queue", 2)
+        self.assertEqual(resume(), ok)
+        self.assertEqual(self.names(), ["play", "play_from_queue", "add_link", "remove_range", "play_from_queue"])
+
+        k = self.silent_kitchen(3, link)  # never gets past starting: the error, and his queue is left alone
+        late("play", 60)
+        self.assertEqual(self.refused(resume), "Nothing is playing on Kitchen: no track is moving. "
+                         "Send a Spotify playlist link to sonos_play.")
+        self.assertEqual((self.names(), k.tracks, self.clock.slept), (["play"], ["old"] * 3, 8.0))
+
+        k, begun = self.silent_kitchen(3, link), self.clock.now  # one missed answer is not a silent start
+        k.state = "PLAYING"
+
+        def patchy():
+            if 2 <= self.clock.now - begun < 4:
+                raise OSError("timed out")
+            return {"current_transport_state": "TRANSITIONING" if self.clock.now - begun < 4 else "PLAYING"}
+
+        with unittest.mock.patch.object(k, "get_current_transport_info", patchy):
+            late("play", 4)
+            self.assertEqual((resume(), self.names()), (ok, ["play"]))
+
+        # one (state, track, position) per second: the old track is still reported at first, or a restart part way
+        for line in ([("PLAYING", "a", 50), ("PLAYING", "a", 50), ("PLAYING", "b", 0), ("PLAYING", "b", 1), ("PLAYING", "b", 2)],
+                     [("PLAYING", "a", 50), ("TRANSITIONING", "a", 50), ("TRANSITIONING", "a", 50), ("PLAYING", "a", 50),
+                      ("PLAYING", "a", 51)]):
+            k, begun = self.silent_kitchen(3, link), self.clock.now
+            at = lambda: line[min(int(self.clock.now - begun), 4)]  # noqa: B023, E731
+            with unittest.mock.patch.multiple(
+                    k, create=True, get_current_transport_info=lambda: {"current_transport_state": at()[0]},  # noqa: B023
+                    get_current_track_info=lambda: {"title": "Song", "artist": "Band", "uri": at()[1],  # noqa: B023
+                                                    "position": f"0:00:{at()[2]:02d}"}):  # noqa: B023
+                self.assertEqual((resume(), self.names()), (ok, ["play"]), line)
+
+        k = self.silent_kitchen(3, link)  # too little time left to hear the link: the queue is not replaced for it
+        late("play", 5, "STOPPED")
+        late("play_from_queue", 2, "STOPPED")
+        self.assertIn("it is stopped", self.refused(resume))
+        self.assertEqual((self.names(), k.tracks), (["play", "play_from_queue"], ["old"] * 3))
+
     def test_sonos_check_budget(self):
         resume = lambda: sonos.transport("Den", "resume")  # noqa: E731
         k = self.silent_kitchen(3, "spotify:playlist:saved")

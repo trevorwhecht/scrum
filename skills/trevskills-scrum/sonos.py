@@ -37,6 +37,8 @@ LINK = re.compile(r"(?:https?://open\.spotify\.com/(?:intl-[a-z]+/)?playlist/|sp
                   r"([A-Za-z0-9]+)/?(?:\?\S*)?")
 ACTIVE = ("PLAYING", "TRANSITIONING")
 BUDGET = 8.0  # seconds one call spends waiting on playback checks, inside the 15 s direct-task timeout
+SETTLE = 2.5  # seconds a start may stay stopped, or PLAYING with a frozen track, before the next fallback
+GAP = 2  # seconds between the two position readings that show a moving track
 
 
 def _tool_errors(fn):
@@ -134,14 +136,19 @@ def _seconds(position):
         return None
 
 
-def _check(groups, budget, started):
+def _check(groups, budget, started, settle=BUDGET):
     """Judge each (coordinator, members) group: is sound really coming out. Waits at most `budget` seconds for all of
     them together. `started` means a start was just accepted, so a speaker not yet PLAYING is read again too.
+    A group is given up after `settle` seconds stopped or PLAYING with no movement; one still TRANSITIONING, or not
+    answering, keeps the whole budget, so a slow start is not replaced while it comes up.
     Returns one {"playing", "reason", "title", "artist"} per group."""
-    end = time.monotonic() + budget
+    begun = time.monotonic()
+    end = begun + budget
     silent = [_silence(members) for _, members in groups]
     out = [{"playing": False, "reason": why, "title": "", "artist": ""} for why in silent]
     base = {}  # group index -> (when, track uri, position) the position is compared with
+    since = {}  # group index -> when it was first read PLAYING, dropped when it leaves PLAYING
+    give_up = {}  # group index -> when it is judged silent
     pending = set(range(len(groups)))
     while True:
         for i in sorted(pending):
@@ -168,12 +175,20 @@ def _check(groups, budget, started):
                 if first is None or first[1] != uri or position < first[2]:
                     base[i] = (now, uri, position)
                 else:
-                    moved = position > first[2] and now - first[0] >= 2
+                    moved = position > first[2] and now - first[0] >= GAP
             if state == "PLAYING" and (moved or LIVE.match(uri)):
                 got["playing"], got["reason"] = True, ""
                 pending.discard(i)
-        left = end - time.monotonic()
-        if not pending or left <= 0:
+            if state == "PLAYING":
+                since.setdefault(i, now)
+                give_up[i] = max(since[i], base[i][0] if i in base else 0) + settle
+            else:
+                since.pop(i, None)
+                give_up[i] = begun + settle if state not in (None, "TRANSITIONING") else end
+        if not pending:
+            return out
+        left = min(end, max(give_up[i] for i in pending)) - time.monotonic()
+        if left <= 0:
             return out
         time.sleep(min(1, left))
 
@@ -314,6 +329,8 @@ def _resume(coord, members):
         starts.append(("saved link", lambda: _play_link(coord, saved, None, _shuffle_on(coord))))
     left = BUDGET
     for i, (what, start) in enumerate(starts):
+        if i and left < GAP:  # too little time to hear it, so what is there is not replaced
+            break
         try:
             start()
             started = True
@@ -321,7 +338,7 @@ def _resume(coord, members):
             _log(f"{coord.player_name} refused {what}", e)
             started = False
         since = time.monotonic()
-        got = _check([(coord, members)], left / (len(starts) - i), started)[0]
+        got = _check([(coord, members)], left, started, SETTLE if i < len(starts) - 1 else BUDGET)[0]
         left = max(0.0, left - (time.monotonic() - since))
         if got["playing"]:
             playing = (f" {got['title']}" if got["title"] else "") + (f" by {got['artist']}" if got["artist"] else "")
