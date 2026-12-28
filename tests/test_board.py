@@ -4005,6 +4005,53 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((pid, sig), (4242, signal.SIGTERM))
         self.assertEqual((at_kill["stage"], at_kill.get("stalled"), at_kill.get("reason")), ("build", True, job["reason"]))
 
+    def test_set_two_heavy_jobs_at_once_park_one(self):
+        """Job 3368: two heavy jobs' own headless sessions leave spec at the same moment with one heavy slot free: the
+        heavy-slot.lock flock beside projects.json makes the second read the first's write, so exactly one is parked."""
+        others = self.heavy_cap_full(live=1)
+        a, b = self.spec_job("heavy a"), self.spec_job("heavy b")
+        reg = Path(self.tmp.name) / "reg" / "projects.json"
+        real = board.heavy_park
+
+        def slow(*args):  # both read the count before either writes, unless the lock orders them
+            out = real(*args)
+            time.sleep(0.5)
+            return out
+        errors = []
+
+        def leave(job_id):
+            try:
+                board.cmd_set(self.root, job_id, ["stage=build"], park=True)
+            except BaseException as e:  # noqa: BLE001 - reported below
+                errors.append(e)
+        with mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg), SCRUM_COOLDOWN=str(Path(self.tmp.name) / "no-flag")), \
+                mock.patch.object(board, "session_alive_fn", side_effect=lambda *x, **k: (lambda job: job["id"] != others[1])), \
+                mock.patch.object(board, "headless_caller_pid", return_value=4242, create=True), \
+                mock.patch.object(board, "heavy_park", side_effect=slow), mock.patch.object(board.os, "kill") as kill:
+            threads = [threading.Thread(target=leave, args=(i,)) for i in (a, b)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+        self.assertEqual(errors, [])
+        jobs = self.by_id()
+        self.assertEqual(sorted((jobs[i]["stage"], bool(jobs[i].get("stalled"))) for i in (a, b)),
+                         [("build", False), ("build", True)])
+        self.assertEqual(kill.call_count, 1)
+        self.assertTrue(reg.with_name("heavy-slot.lock").is_file())
+
+    def test_set_heavy_park_without_lock_file(self):
+        """Job 3368: a heavy-slot.lock that cannot be opened (projects.json's folder is a file) leaves today's unlocked
+        park: the job still parks at a full cap."""
+        self.heavy_cap_full()
+        job_id = self.spec_job("heavy")
+        blocker = Path(self.tmp.name) / "afile"
+        blocker.write_text("x")
+        with mock.patch.dict(os.environ, SCRUM_REGISTRY=str(blocker / "projects.json")):
+            job, killed = self.park_set(job_id, ["stage=build"])
+        self.assertEqual((job["stage"], job.get("stalled"), job.get("reason")), ("build", True, board.STALL + board.HEAVY_PARK))
+        self.assertIsNotNone(killed)
+
     def test_set_heavy_park_skips(self):
         """Job 3172: no park and no SIGTERM when a slot is free, the job is light after its spec, it has manual_run, the
         caller is not its headless session, the move does not start at spec or park is off; cool down parks as COOLDOWN_PARK."""

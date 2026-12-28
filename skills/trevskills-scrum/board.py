@@ -13039,6 +13039,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     if "stage" in given:
         hoist_feature(d)  # a Lane:/Complex: line below the first `## ` heading moves above it before a gate reads it (job 2338)
     park_pid = feature_at = heavy_why = cpu_why = None
+    heavy_lock = ExitStack()  # job 3368: heavy_slot_lock, held from before heavy_park through the board write
     if park and "stage" in given and cooling_down():
         park_pid = headless_caller_pid()  # ps before the lock, never under it
         try:
@@ -13052,9 +13053,15 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
             before = {}
         if before.get("stage") == "spec" and given["stage"] in WATCHED and given["stage"] != "spec":
             park_pid = headless_caller_pid()  # ps before the lock, never under it
-            heavy_why = park_pid is not None and heavy_park(root, before, given["stage"], park_pid)
-            cpu_why = park_pid is not None and not heavy_why and cpu_park(  # job 3343: a lane= in the same write counts
-                root, {**before, **({"lane": given["lane"]} if given.get("lane") else {})}, given["stage"], park_pid)
+            if park_pid is not None:
+                heavy_lock.enter_context(heavy_slot_lock())
+            try:
+                heavy_why = park_pid is not None and heavy_park(root, before, given["stage"], park_pid)
+                cpu_why = park_pid is not None and not heavy_why and cpu_park(  # job 3343: a lane= in the same write counts
+                    root, {**before, **({"lane": given["lane"]} if given.get("lane") else {})}, given["stage"], park_pid)
+            except BaseException:
+                heavy_lock.close()
+                raise
     if isinstance(spawn_pid, int) and "tty" in given and not given["tty"]:  # int: a mock Popen has a MagicMock pid
         pid = spawn_pid  # job 1274: spawn passes its child's pid (a keyword, not a set key), so a short-id prompt reads alive
     if given.get("stage") == "done":
@@ -13069,7 +13076,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                 msg = why and f"{msg}; with nothing to merge, {why}"
             if msg:
                 raise SystemExit(msg)
-    with locked_board(root) as board:
+    with heavy_lock, locked_board(root) as board:  # heavy_lock is released here, before the SIGTERM below
         job = live(board, check_id(job_id), unpause)
         was = job["stage"]
         if expect and was != expect:
@@ -16149,6 +16156,27 @@ def park_caller(job, new_stage, caller_pid, feature_at=None) -> bool:
     except OSError:
         return False  # not cooling down
     return not (job.get("started_by") == "hand" and feature_at is not None and feature_at > flag_at)
+
+
+@contextmanager
+def heavy_slot_lock():
+    """Job 3368: an exclusive flock on heavy-slot.lock beside projects.json (registry_path), machine-wide, so two jobs
+    leaving spec at once never both read a free heavy slot: cmd_set holds it from before heavy_park through its board
+    write (lock order: this, then the board lock). A lock file that cannot be opened yields unlocked (today's
+    behaviour), and so does a run under unittest with the registry not moved (SCRUM_REGISTRY unset)."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        yield
+        return
+    try:
+        path = registry_path().with_name("heavy-slot.lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = open(path, "w")
+    except OSError:
+        yield
+        return
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def heavy_park(root, job: dict, new_stage: str, caller_pid: int | None) -> str | None:
