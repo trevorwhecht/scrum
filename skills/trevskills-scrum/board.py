@@ -11531,14 +11531,15 @@ def heavy_count(root, skip=None) -> int:
     return heavy_counted(root, skip)[1]
 
 
-def heavy_cap_reason(root, job=None) -> str | None:
+def heavy_cap_reason(root, job=None, counted=None) -> str | None:
     """None, or why this Mac takes no more heavy work (job 1314): heavy_count(root), leaving out `job` itself, is
     heavy_limit() (job 3138: this Mac's adaptive heavy limit) or more; the text names the first N counted job ids (job 1381). With `job` (a board job or a backlog
     item) that is not heavy, or a board job at stage `spec`, None (job 3172: the cap gates the build, not the spec;
-    heavy_jobs counts no spec-stage job either)."""
+    heavy_jobs counts no spec-stage job either). `counted` is a heavy_counted(root) result the caller already read (job 3378:
+    auto_resume_pass reads it once per pass); a caller passing it holds only jobs with no live session, which it never counts."""
     if job is not None and (job.get("stage") == "spec" or not heavy_job(root, job)):
         return None
-    ids, n = heavy_counted(root, skip=(job or {}).get("id") if job is not None and "stage" in job else None)
+    ids, n = counted or heavy_counted(root, skip=(job or {}).get("id") if job is not None and "stage" in job else None)
     cap = heavy_limit()
     return f"heavy_cap({n}/{cap}): {n} heavy jobs on this Mac ({', '.join(ids[:n])})" if n >= cap else None
 

@@ -476,6 +476,51 @@ class IdleClaimHeavySlowCallTest(unittest.TestCase):
         log.assert_not_called()
 
 
+class AutoResumeHeavyReadTest(unittest.TestCase):
+    """Job 3378: auto_resume_pass reads the heavy count once per pass (timed as heavy_counted), again only after a launch."""
+
+    def run_pass(self, ids, counted, resume=None):
+        b = serve.board
+        jobs = [{"id": i, "stage": "build", "lane": "standard", "stalled": True, "reason": b.STALL + b.HEAVY_PARK,
+                 "updatedAt": "t"} for i in ids]
+        no, yes = mock.Mock(return_value=None), mock.Mock(return_value=True)
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        for i in ids:
+            (root / "jobs" / i).mkdir(parents=True)
+        with contextlib.ExitStack() as stack:
+            for name, fake in {"resume_refusal": no, "take_room": yes, "login_marker_clear": no, "claim_cause": no,
+                               "running": mock.Mock(return_value=False), "resume_job": resume or mock.Mock()}.items():
+                stack.enter_context(mock.patch.object(serve, name, fake))
+            for name, fake in {"heavy_counted": counted, "heavy_job": yes, "heavy_limit": mock.Mock(return_value=2),
+                               "cooling_down": mock.Mock(return_value=False), "no_pr_job": mock.Mock(return_value=False),
+                               "simple_in_checkout": mock.Mock(return_value=False), "approved_stall": mock.Mock(return_value=False),
+                               "stalled": yes}.items():
+                stack.enter_context(mock.patch.object(serve.board, name, fake))
+            stack.enter_context(mock.patch.dict(serve.AUTO_RESUME, clear=True))
+            names = []
+            timed = lambda name, fn, *a, **k: names.append(name) or fn(*a, **k)
+            serve.auto_resume_pass("app", root, jobs, timed)
+        return jobs, names, root
+
+    def test_three_parked_jobs_at_the_cap_read_the_count_once(self):
+        counted = mock.Mock(return_value=(["a", "b"], 2))
+        jobs, names, root = self.run_pass(["1", "2", "3"], counted)
+        self.assertEqual(counted.call_count, 1)
+        self.assertEqual(names.count("heavy_counted"), 1)
+        for j in jobs:
+            self.assertEqual((root / "jobs" / j["id"] / "stall-holds.txt").read_text(), "heavy_cap\n")
+
+    def test_a_resumed_job_counts_toward_the_cap_for_the_next(self):
+        live = ["a"]
+        counted = mock.Mock(side_effect=lambda root: (list(live), len(live)))
+        resume = mock.Mock(side_effect=lambda proj, root, job, jobs, **kw: live.append(job["id"]))
+        _, _, root = self.run_pass(["1", "2"], counted, resume)
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["1"])
+        self.assertEqual(counted.call_count, 2)
+        self.assertEqual((root / "jobs" / "2" / "stall-holds.txt").read_text(), "heavy_cap\n")
+
+
 class LogSlowestTest(unittest.TestCase):
     """Job 2316: log_slowest picks the call name with the largest summed seconds, and names `untimed` seconds when
     more ran outside every timed call than the picked total."""
