@@ -1768,7 +1768,7 @@ function stopBox(job) {
     ? `<a class="btn tall" data-page href="api/p/${enc(job.project)}/jobs/${enc(job.id)}/page/${job.page}" target="_blank" rel="noopener">Open the page ↗</a>` : "";
   const buttons = view + (job.play_queued ? "" : stopOptions(job).map((o, i) => {
     const armed = st.armed === o.key, top = i === 0 && !!rec && o.key === rec.key, gate = need && /^approve\b/.test(o.command || "");
-    return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${gate ? " data-approve" : /^approve\b/.test(o.command || "") ? " data-approve" : ""}${dis || gate ? " disabled" : ""}>${st.pending === o.key && !st.noteOpen ? "Sending…" : `${armed ? "Confirm: " : ""}${esc(o.label)}${top ? ' <span class="badge">Recommended</span>' : ""}`}</button>`
+    return `<button class="btn tall${armed ? " danger" : ""}" type="button" data-answer="${esc(o.key)}"${gate ? " data-approve disabled" : dis}>${st.pending === o.key && !st.noteOpen ? "Sending…" : `${armed ? "Confirm: " : ""}${esc(o.label)}${top ? ' <span class="badge">Recommended</span>' : ""}`}</button>`
       + (gate ? '<p class="note" data-pick-need>Pick one first</p>' : "")
       + (top && rec.why ? `<p class="note">${esc(rec.why)}</p>` : "");
   }).join(""));
