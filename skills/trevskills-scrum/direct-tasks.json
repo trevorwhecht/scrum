@@ -16,6 +16,15 @@
     "timeout": 15
   },
   {
+    "name": "box-labels",
+    "patterns": [
+      "(?:re)?print (?P<boxes>[0-9]+) box labels? for (?:order )?#?(?P<order>[0-9]+)(?: (?:on|to) (?:the )?(?P<printer>upstairs|downstairs)(?: printer)?)?",
+      "(?:re)?print (?:the )?box labels? for (?:order )?#?(?P<order>[0-9]+),? (?P<boxes>[0-9]+) box(?:es)?(?: (?:on|to) (?:the )?(?P<printer>upstairs|downstairs)(?: printer)?)?"
+    ],
+    "command": ["{python}", "{here}/box_labels.py", "--order={order}", "--boxes={boxes}", "--printer={printer?}"],
+    "timeout": 15
+  },
+  {
     "name": "take-note",
     "patterns": [
       "(?:(?:save|take|add) (?:a |this )?)?(?:shop|(?:ink )?mixing) (?:note|tip):\\s*(?P<text>.+)"
