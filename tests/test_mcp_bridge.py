@@ -13,6 +13,12 @@ import mcp_bridge  # noqa: E402
 from test_drafts import DRAFT, make_root, task_job  # noqa: E402
 
 PHONE_RULES_FILE = Path(mcp_bridge.__file__).resolve().parent / "phone-chat-rules.md"
+VENDOR_BULLET = ("- Exception to rules 6, 7 and 22: a reply to a vendor's email (supplier rep, support desk, integration team, "
+                 "SanMar included) needs no yes (Trevor 2026-11-16: \"For emails with vendors I give you full permission to "
+                 "respond on your own.\"). Draft it with message_draft, send it with message_send right away, then tell him "
+                 "what went out; a waiting draft that is such a reply goes the same way. His yes is still needed for a "
+                 "customer, any other message, and anything that buys, orders or commits money. Mike Flores is never "
+                 "covered: Trevor talks to him.")
 BOARD = {"jobs": [
     {"id": "101", "title": "Vanguard login", "stage": "needs-human", "reason": "Which auth?", "stopTitle": "AUTH",
      "question": "Which auth?", "options": [{"key": "a", "label": "Approve", "command": "approve 101"},
@@ -1160,7 +1166,7 @@ class BridgeTest(unittest.TestCase):
     def test_rules_file_keeps_newer_corrections(self):
         """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 11)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 12)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1179,9 +1185,23 @@ class BridgeTest(unittest.TestCase):
                  "say its order number", "with none, say there is no quote yet",
                  "builds the real quote unsent right away", "asks any open question after, with its link",
                  "only sending it needs his yes", "A change goes on that same quote, never a second",
-                 "(Trevor 2026-12-27)")), strict=True):
+                 "(Trevor 2026-12-27)"),
+                (VENDOR_BULLET,)), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
+
+    def test_phone_rules_vendor_reply_needs_no_yes(self):
+        """Job 3394: the vendor-reply carve-out is the last bullet, word for word; rules 6, 7 and 22 stay."""
+        rules = PHONE_RULES_FILE.read_text()
+        self.assertEqual(rules.rstrip("\n").splitlines()[-1], VENDOR_BULLET)
+        self.assertIn("22. Sends, buys, merges, price and live data changes need his spoken yes to that exact thing, not to something else.", rules)
+
+    def test_vendor_reply_exception_in_connector_text(self):
+        """Job 3394: the hint and the message_send description name the vendor-reply exception."""
+        src = Path(mcp_bridge.__file__).read_text()
+        self.assertIn("Sends, buys and merges need his spoken yes; a reply to a vendor's email needs none.", src)
+        self.assertIn("Send a Message Helper draft to its person, only after he said yes to the words message_draft showed; "
+                      "a reply to a vendor's email needs no yes.", mcp_bridge.TOOLS["message_send"][1])
 
     def test_phone_rules_no_cannot_remove(self):
         text = (Path(mcp_bridge.__file__).parent / "phone-chat-rules.md").read_text()
@@ -2496,6 +2516,7 @@ class BridgeTest(unittest.TestCase):
         for phrase in ("`message_draft`", "`message_send`", "`{draft_id, person, channel, message}`", "--to <person>"):
             self.assertIn(phrase, line)
         self.assertNotIn("{recipient, message}", line)
+        self.assertIn("sends that draft after his yes, or when he said right away; a reply to a vendor's email needs no yes", line)
 
     def test_phone_rules_note_and_instruction_lines(self):
         import open_order
@@ -3644,7 +3665,7 @@ class SessionsTest(unittest.TestCase):
                        "save_defect_photo with order, garment, color, size and defect", "saved only after it returns a path",
                        "says the shirt is fine, save it with fine=true", "kept apart and gets no supplier draft",
                        "the supplier is told every time, the same day", "Message Helper draft naming the saved path",
-                       "sent only on his yes", 'says "photo attached" unless that saved file exists',
+                       "sent only on his yes (none needed when it replies to the supplier's email).", 'says "photo attached" unless that saved file exists',
                        "message_send attaches no file: tell him so before his yes",
                        "a draft it sends says the photo follows, never that it is attached",
                        "he attaches the saved path himself"):

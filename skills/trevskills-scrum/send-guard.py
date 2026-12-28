@@ -22,7 +22,7 @@ REASON = ("send-guard: a job texts or emails only Trevor with gmail-send.py or i
           "else goes through Message Helper, run from ~/Developer/repos/python/messageManager: "
           "`uv run python -m message_manager.core.message_helper draft <who> --channel <text|instagram|gmail> "
           "--about \"<facts>\"`, then `message_helper send <id> --person --channel --text --yes` only after Trevor "
-          "said yes to those exact words.")
+          "said yes to those exact words (a reply to a vendor's email needs no yes).")
 
 
 def lex(s, commands, i=0, stop=""):

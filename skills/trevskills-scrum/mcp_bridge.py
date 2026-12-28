@@ -940,7 +940,7 @@ KNOW_THIS = ("Know this already. Trevor talks to this chat while he prints, and 
 TOOL_HINTS = ("This connector has three tools: read (action scrum_waiting, scrum_status, notes_read ...), act (action "
               "scrum_add, sonos_play, send_me_text ...) and decide (action scrum_answer or scrum_job_action); every name "
               "in these instructions is an action of one of them, passed as action. Wait until he stops talking, then "
-              "file once. Work out names and windows yourself. Sends, buys and merges need his spoken yes. A repo note "
+              "file once. Work out names and windows yourself. Sends, buys and merges need his spoken yes; a reply to a vendor's email needs none. A repo note "
               "edit is a docs-only scrum job. Never pass a lane to scrum_add: it picks one. Trevor's scrum pipeline. scrum_waiting shows what "
               "needs him. scrum_status shows why work is held and which Mac runs what. Read scrum_map to find the right "
               "project or folder, and scrum_find before adding work, so nothing runs twice. Before starting a job or "
@@ -2242,7 +2242,7 @@ TOOLS = {
                        "body": {"type": "string", "description": "A new email's exact words, a pipe table stays plain text"}},
                       [], RW),
     "message_send": (t_message_send, "Send a Message Helper draft to its person, only after he said yes to the words "
-                     "message_draft showed. Pass its draft_id, person, channel and exact words. send_right_away is his "
+                     "message_draft showed; a reply to a vendor's email needs no yes. Pass its draft_id, person, channel and exact words. send_right_away is his "
                      "own words, only when he said to send that one right away; then tell him what went out.",
                      {"draft_id": {"type": "string"}, "person": {"type": "string"},
                       "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
