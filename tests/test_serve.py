@@ -16064,6 +16064,7 @@ class WatchdogIdleParentTest(unittest.TestCase):
             self.assertEqual(ps.call_count, ps_calls)
 
     def test_skips_child_in_progress(self):
+        self.calm_machine()  # job 3397: cmd_ready read the loaded machine, so a loaded run changed which stages spawned
         for stage in ("build", "merging", "cloud"):
             with self.subTest(stage=stage):
                 self.write("running", {"002-busy": stage, "003-wait": "waiting"}, lane="bigboy")
