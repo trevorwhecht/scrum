@@ -4201,6 +4201,7 @@ class ServeTest(unittest.TestCase):
         pace, hours = account.pop("pace_pct"), account.pop("hours_left")
         self.assertAlmostEqual(pace, 57.14, delta=0.1)
         self.assertAlmostEqual(hours, 72.0, delta=0.1)
+        self.assertIsNone(account.pop("end_pct"), "no pulse.log readings to project from")
 
     def test_cached_machine_usage_reads_in_background(self):
         """Job 3350: the first call reads inline, a stale one returns the last value at once and starts one refresh,
@@ -4255,7 +4256,7 @@ class ServeTest(unittest.TestCase):
         fresh = {"written_at": now, "rate_limits": {"five_hour": {"used_percentage": 93, "resets_at": now + 3600},
                                                     "seven_day": {"used_percentage": 40, "resets_at": now + 3 * 86400}}}
         usage.write_text(json.dumps(fresh))
-        with mock.patch.dict(os.environ, SCRUM_USAGE=str(usage)):
+        with mock.patch.dict(os.environ, SCRUM_USAGE=str(usage), SCRUM_PULSE=str(usage.with_name("pulse.log"))):
             code, out = self.req("GET", "/api/machine")
             self.assertEqual(code, 200)
             self.assert_pace(out["usage"]["accounts"][0])
@@ -4291,12 +4292,13 @@ class ServeTest(unittest.TestCase):
         (base / "owa" / "usage.json").write_text(json.dumps({"written_at": now, "rate_limits": {
             "seven_day": {"used_percentage": 90, "resets_at": now + 2 * 86400}}}))
         accounts = json.dumps([["main", str(base / "main"), None], ["owa", str(base / "owa"), [80, 90]]])
-        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=accounts, SCRUM_USAGE=str(base / "main" / "usage.json")):
+        with mock.patch.dict(os.environ, SCRUM_ACCOUNTS=accounts, SCRUM_USAGE=str(base / "main" / "usage.json"),
+                             SCRUM_PULSE=str(base / "pulse.log")):
             self.assertEqual(self.serve.machine_usage(now), {
                 "accounts": [{"name": "main", "seven_day_pct": 49, "resets_at": now + 86400, "as_of": now - 86400, "stale": True, "max_pct": 98, "free_reset_at": None,
-                              "pace_pct": 85.71428571428571, "hours_left": 24.0},  # 6 of 7 days gone
+                              "pace_pct": 85.71428571428571, "hours_left": 24.0, "end_pct": None},  # 6 of 7 days gone
                              {"name": "owa", "seven_day_pct": 90, "resets_at": now + 2 * 86400, "as_of": now, "stale": False, "max_pct": 90, "free_reset_at": None,
-                              "pace_pct": 71.42857142857143, "hours_left": 48.0}],  # 5 of 7 days gone
+                              "pace_pct": 71.42857142857143, "hours_left": 48.0, "end_pct": None}],  # 5 of 7 days gone
                 "allowance": None, "fable": "unknown", "hold_until": None, "fable_account": "main"})
             (base / "owa" / "usage.json").write_text(json.dumps({"written_at": now - 5 * 3600, "rate_limits": {
                 "seven_day": {"used_percentage": 4, "resets_at": now + 2 * 86400}}}))  # job 1589: a 5-hour-old reading
@@ -4317,9 +4319,112 @@ class ServeTest(unittest.TestCase):
             (base / "owa" / "usage.json").unlink()
             self.assertEqual(self.serve.machine_usage(now)["accounts"][1],
                              {"name": "owa", "seven_day_pct": None, "resets_at": None, "as_of": None, "stale": False, "max_pct": 90, "free_reset_at": None,
-                              "pace_pct": None, "hours_left": None})
+                              "pace_pct": None, "hours_left": None, "end_pct": None})
             (base / "main" / "usage.json").unlink()
             self.assertEqual(self.serve.machine_usage(now), "unknown")
+
+    END_NOW = 1_700_000_000
+
+    def end_pct_setup(self, **current):
+        """SCRUM_ACCOUNTS, SCRUM_USAGE and SCRUM_PULSE in a temp dir: per account `current[name]` = (used %, seconds
+        from END_NOW to its weekly reset, its reading's age in seconds). Returns the pulse.log path."""
+        base = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        rows = []
+        for name, (used, to_reset, age) in current.items():
+            (base / name).mkdir()
+            (base / name / "usage.json").write_text(json.dumps({"written_at": self.END_NOW - age, "rate_limits": {
+                "seven_day": {"used_percentage": used, "resets_at": self.END_NOW + to_reset}}}))
+            rows.append([name, str(base / name), None])
+        env = mock.patch.dict(os.environ, SCRUM_ACCOUNTS=json.dumps(rows), SCRUM_PULSE=str(base / "pulse.log"),
+                              SCRUM_USAGE=str(base / rows[0][0] / "usage.json"))
+        env.start()
+        self.addCleanup(env.stop)
+        return base / "pulse.log"
+
+    def logged(self, age, to_reset, **used):
+        """One pulse.log line: each account's `used` % read `age` seconds before END_NOW."""
+        return json.dumps({"t": self.END_NOW - age, "accounts": {
+            name: {"u7d": pct, "resets_at": self.END_NOW + to_reset, "as_of": self.END_NOW - age}
+            for name, pct in used.items()}}) + "\n"
+
+    def end_pcts(self):
+        return {a["name"]: a["end_pct"] for a in self.serve.machine_usage(self.END_NOW)["accounts"]}
+
+    def test_machine_usage_end_pct_from_last_3_hours(self):
+        """Job 3174: the current % plus its rate over the last 3 hours, up to the weekly reset, at most 100."""
+        log = self.end_pct_setup(main=(50, 18000, 0), owa=(18, 32400, 3600), flat=(33, 18000, 0), fast=(80, 36000, 0))
+        log.write_text(
+            self.logged(10801, 18000, main=10)  # older than 3 hours
+            + self.logged(10800, 32400, owa=17)  # exactly 3 hours old still counts
+            + self.logged(7200, -500000, main=1, owa=1)  # the previous week's reset
+            + self.logged(3600, 18000, main=46, flat=33)
+            + self.logged(3600, 36000, fast=60)
+            + self.logged(1800, 18000, main=48, flat=33))
+        got = self.end_pcts()
+        self.assertAlmostEqual(got["main"], 70.0)  # 4 points an hour for 5 hours
+        self.assertAlmostEqual(got["owa"], 23.0)  # 1 point in 2 hours, 10 hours from its reading to its reset
+        self.assertEqual([got["flat"], got["fast"]], [33, 100])
+
+    def test_machine_usage_end_pct_left_out(self):
+        """Job 3174: no projection without a current reading and 30 minutes of readings from this week."""
+        log = self.end_pct_setup(main=(50, 18000, 0))
+        self.assertEqual(self.end_pcts(), {"main": None}, "no pulse.log")
+        log.write_text("")
+        self.assertEqual(self.end_pcts(), {"main": None}, "an empty pulse.log")
+        line = lambda entry: json.dumps({"accounts": entry}) + "\n"
+        good = {"u7d": 40, "resets_at": self.END_NOW + 18000, "as_of": self.END_NOW - 3600}
+        junk = ("{not json\n[1]\n" + json.dumps({"t": self.END_NOW - 3600, "u7d": 40}) + "\n"
+                + json.dumps({"t": self.END_NOW - 3600, "orphan_killed": 1}) + "\n" + line(None) + line([good])
+                + line({"main": None}) + line({"main": [40]}) + line({"main": {**good, "u7d": None}})
+                + line({"main": {**good, "u7d": "40"}}) + line({"main": {**good, "as_of": None}})
+                + line({"main": {**good, "as_of": "x"}}) + line({"other": good}))
+        log.write_text(junk)
+        self.assertEqual(self.end_pcts(), {"main": None}, "lines with nothing usable")
+        log.write_text(junk + line({"main": good}))
+        self.assertAlmostEqual(self.end_pcts()["main"], 100.0, msg="one good line among them projects")
+        log.write_text(self.logged(1799, 18000, main=49))
+        self.assertEqual(self.end_pcts(), {"main": None}, "a span under 30 minutes")
+        log.write_text(self.logged(1800, 18000, main=49))
+        self.assertAlmostEqual(self.end_pcts()["main"], 60.0, msg="30 minutes is enough")
+        log.write_text(self.logged(1800, 18000, main=49) + self.logged(-600, 18000, main=60))
+        self.assertAlmostEqual(self.end_pcts()["main"], 60.0, msg="a reading newer than the current one is left out")
+        log.write_text(self.logged(0, 18000, main=50) * 5)
+        self.assertEqual(self.end_pcts(), {"main": None}, "the current reading logged on several ticks is no span")
+
+    def test_machine_usage_end_pct_current_reading_missing(self):
+        """Job 3174: a reading with no time, no %, no reset, or a reset already here projects nothing."""
+        reset = self.END_NOW + 18000
+        log = self.end_pct_setup(ok=(50, 18000, 0), past=(50, -1, 0), due=(50, 0, 0), nopct=(50, 18000, 0),
+                                 noreset=(50, 18000, 0), notime=(50, 18000, 0))
+        base = log.parent
+        for name, window, extra in (("nopct", {"resets_at": reset}, {"written_at": self.END_NOW}),
+                                    ("noreset", {"used_percentage": 50}, {"written_at": self.END_NOW}),
+                                    ("notime", {"used_percentage": 50, "resets_at": reset}, {})):
+            (base / name / "usage.json").write_text(json.dumps({**extra, "rate_limits": {"seven_day": window}}))
+        log.write_text(self.logged(3600, 18000, ok=40, nopct=40, noreset=40, notime=40)
+                       + self.logged(3600, -1, past=40) + self.logged(3600, 0, due=40))
+        got = self.end_pcts()
+        self.assertAlmostEqual(got.pop("ok"), 100.0)
+        self.assertEqual(got, dict.fromkeys(("past", "due", "nopct", "noreset", "notime")))
+
+    def test_machine_usage_end_pct_after_a_drop(self):
+        """Job 3174: a free reset replaces the reading within the week; only readings from the last drop on set the rate."""
+        log = self.end_pct_setup(main=(15, 7200, 0), owa=(2, 7200, 0))
+        log.write_text(self.logged(9000, 7200, main=70, owa=40) + self.logged(7200, 7200, main=90, owa=50)
+                       + self.logged(3600, 7200, main=5, owa=60))
+        got = self.end_pcts()
+        self.assertAlmostEqual(got["main"], 35.0)  # 5 to 15 in an hour, 2 hours left
+        self.assertIsNone(got["owa"], "the drop is the current reading: nothing since it yet")
+
+    def test_machine_usage_reads_only_the_pulse_log_tail(self):
+        """Job 3174: only the last 1 MB of pulse.log is read."""
+        log = self.end_pct_setup(main=(50, 18000, 0))
+        filler = json.dumps({"t": 0, "pad": "x" * 990}) + "\n"
+        log.write_text(self.logged(3600, 18000, main=40) + filler * 1100)
+        self.assertEqual(self.end_pcts(), {"main": None}, "a reading over 1 MB before the end is ignored")
+        with open(log, "a") as f:
+            f.write(self.logged(3600, 18000, main=46))
+        self.assertAlmostEqual(self.end_pcts()["main"], 70.0)
 
     def test_machine_usage_pace_per_account(self):
         """Job 3129: each account's pace_pct (the share of its own week gone) and hours_left (to its own weekly reset)."""

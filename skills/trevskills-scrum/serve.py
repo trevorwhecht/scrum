@@ -13620,13 +13620,41 @@ def cached_machine_usage(now):
     return value
 
 
+PACE_RATE_WINDOW_S = 3 * 3600  # pace_end_pct: how old a logged reading may be to set an account's burn rate
+PACE_RATE_MIN_SPAN_S = 1800  # pace_end_pct: the % comes in whole steps, so a shorter span swings the projection widely
+PACE_TAIL_BYTES = 1_000_000  # machine_usage reads this much of the end of pulse.log, never the whole file
+
+
+def pace_end_pct(name: str, pct: float, resets_at: float, as_of: float, now: float, lines: list[dict]) -> float | None:
+    """The weekly % `name` will have used at `resets_at`: `pct` (read at `as_of`) plus its rate since the oldest reading
+    of the same week in `lines` (pulse.log's) from the last PACE_RATE_WINDOW_S, at most 100. A drop in the % (a free
+    reset replaced the reading) starts the rate over. None with no current reading, a reset already here, or readings
+    spanning under PACE_RATE_MIN_SPAN_S."""
+    if not all(map(board.is_num, (pct, resets_at, as_of))) or resets_at <= now:
+        return None
+    seen = []
+    for line in lines:
+        entry = line.get("accounts")
+        entry = entry.get(name) if isinstance(entry, dict) else None
+        if isinstance(entry, dict) and entry.get("resets_at") == resets_at and board.is_num(entry.get("u7d")) \
+                and board.is_num(entry.get("as_of")) and now - PACE_RATE_WINDOW_S <= entry["as_of"] < as_of:
+            seen.append((entry["as_of"], entry["u7d"]))
+    seen = sorted(seen) + [(as_of, pct)]
+    start = max((i for i in range(1, len(seen)) if seen[i][1] < seen[i - 1][1]), default=0)
+    since, first = seen[start]
+    if as_of - since < PACE_RATE_MIN_SPAN_S:
+        return None
+    return min(100, pct + (pct - first) / (as_of - since) * (resets_at - as_of))
+
+
 def machine_usage(now, timed=None):
     """The meter's usage segment: one weekly reading per board.accounts() account, {"name", "seven_day_pct",
-    "resets_at", "as_of", "stale", "max_pct", "free_reset_at", "pace_pct", "hours_left"} (claude_usage's weekly %, whatever its age; as_of its written_at, stale when
+    "resets_at", "as_of", "stale", "max_pct", "free_reset_at", "pace_pct", "hours_left", "end_pct"} (claude_usage's weekly %, whatever its age; as_of its written_at, stale when
     older than USAGE_STALE_SECS; fable_account is the account whose dir holds usage_path(), else "main"; max_pct, where its red starts, is its 7d
     board.account_reserve, else board.USAGE_HOLD_PCT; 100 while a free weekly reset ends the week early;
     pace_pct is board.elapsed_pct of its weekly reset, the share of its week already gone, and hours_left the hours to that reset, both None with no
-    weekly reset or one already past, job 3129), then board.pick_account's claims cap, board.fable_state and the later reset
+    weekly reset or one already past, job 3129;
+    end_pct is pace_end_pct's projected % at that reset from the last 3 hours of pulse.log's readings, else None), then board.pick_account's claims cap, board.fable_state and the later reset
     of a held window, which need usage.json under USAGE_STALE_SECS old (else null, "unknown", null). "unknown" when no
     account has a weekly reading. `timed` (step_timer's) times each account's claude_usage and the later reads."""
     timed = timed or (lambda _name, fn, *a, **kw: fn(*a, **kw))
@@ -13641,6 +13669,14 @@ def machine_usage(now, timed=None):
                 for a in board.accounts()]
     if all(a["seven_day_pct"] is None for a in accounts):
         return "unknown"
+    path = board.pulse_path()
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    lines, _, tail = timed("pulse_tail", board._json_lines_from, path, max(0, size - PACE_TAIL_BYTES))
+    for a in accounts:
+        a["end_pct"] = pace_end_pct(a["name"], a["seven_day_pct"], a["resets_at"], a["as_of"], now, lines + tail)
     usage = timed("read_usage", board.read_usage) or {}
     allow = timed("pick_account", board.pick_account, now)[1]  # job 1184: the real claims cap, None while the primary has room; stale holds stay hidden
     held = [w["resets_at"] for _, _, w in board.held_windows(usage, now)] if allow is not None else []
