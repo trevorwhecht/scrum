@@ -1,7 +1,7 @@
 """owa_quote.py against a local stub of the One With Arts agent routes (job 3421). The stub keeps one quote in memory and
 answers as the routes in onewitharts src/app/api/quotes/agent/ do: GET lines, POST update, GET link?mockups=1, POST clone and
 the POST discount preview."""
-import contextlib, io, json, os, re, sys, tempfile, threading, time, unittest  # noqa: E401
+import contextlib, io, json, os, sys, tempfile, threading, time, unittest  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
