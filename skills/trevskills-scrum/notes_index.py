@@ -184,7 +184,9 @@ class Index:
             now, had = stamp(real), old.get((path, secret))
             if had is None or had[0] != now:
                 text = notes.scan_text(real, secret)
-                text = "\n".join(text.splitlines()) if text is not None else had[1] if had else ""
+                if text is None:  # unreadable now: the last text stays, under a stamp no file has, so the next search reads it
+                    now, text = (), had[1] if had else ""
+                text = "\n".join(text.splitlines())
                 had = (now, text, mcp_bridge.words(clean(f"{path}\n{text}")))
             new[path, secret] = had
             out.append((path, had[1], had[2]))

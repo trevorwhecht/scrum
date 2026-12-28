@@ -2277,7 +2277,7 @@ TOOLS = {
                   ["project", "text"], RW),
     "notes_search": (t_notes_search, "Search Trevor's local notes on his Mac (memory notes, CLAUDE.md and rules files, "
                      "skills, the scrum map, each project's docs) and the text files under ~/Developer for words "
-                     "(not the scrum folders' jobs: use scrum_find). Returns at most 20, memory and screenprint notes first, then .md files first, each with its "
+                     "(not the scrum folders' jobs: use scrum_find). Returns at most 20, memory and screenprint notes ahead of the rest, .md files first, each with its "
                      "~/... path and up to 3 matching lines. Search before answering about his work, shop or setup.",
                      {"query": {"type": "string"}}, ["query"], RO),
     "notes_read": (t_notes_read, "Read one note by the ~/... path notes_search returned, or any text file under "

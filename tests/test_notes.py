@@ -1085,6 +1085,21 @@ class NotesIndexTest(unittest.TestCase):
             self.index.refresh()  # macOS refusing ~/Developer is a failed pass, not an empty tree
         self.assertEqual(lines()[1:], [["egret a three"], ["egret c two"], ["egret never read"]])
 
+    def test_notes_index_reads_a_shop_note_again_after_a_failed_read(self):
+        """One failed read of a changed or a new shop note must not hide its text from the searches after it."""
+        bird = put(self.mem / "bird.md", "egret note one\n")
+        self.index.refresh()
+        self.assertEqual([h["lines"] for h in self.indexed("egret")], [["egret note one"]])
+        bird.write_text("egret note two\n")
+        put(self.skill / "notes" / "flash.md", "egret flash\n")
+        with mock.patch.object(notes, "scan_text", return_value=None):
+            self.assertEqual([h["lines"] for h in self.indexed("egret")], [["egret note one"]])  # the last text stays
+        self.assertEqual(self.indexed("egret"), [
+            {"path": f"{self.mem_shown}/bird.md", "lines": ["egret note two"]},
+            {"path": "~/.claude/skills/trevskills-screenprint/notes/flash.md", "lines": ["egret flash"]}])
+        with mock.patch.object(notes, "scan_text", side_effect=AssertionError("read again")):  # unchanged: not read again
+            self.assertEqual(len(self.indexed("egret")), 2)
+
     def test_notes_index_cold_start_reply(self):
         """Before the first pass is complete the reply holds the shop's notes and says the rest is being indexed."""
         put(self.mem / "bird.md", "egret note\n")
