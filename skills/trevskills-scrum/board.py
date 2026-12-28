@@ -3006,7 +3006,7 @@ PROCESSES = (
     ("Stuck stops", ("stuck_tick",), ()),
     ("Port sweep", ("port_sweep_tick", "slow_ticks_bg", "cmd_port_sweep", "port_sweep"), ()),
     ("Actions alerts", ("actions_alert", "checkout_alert_refresh", "checkout_alert_bg"), ()),
-    ("Disk reclaim", ("reclaim_disk", "shop_reclaim_tick", "shop_reclaim",
+    ("Disk reclaim", ("reclaim_disk", "reclaim_regenerable", "free_disk_gb", "shop_reclaim_tick", "shop_reclaim",
                       "shop_stats", "refresh_shop_stats"), ()),
     ("Idle cleanup", ("idle_cleanup", "idle_cleanup_bg", "stop_dev_servers", "stop_orphans", "stop_headless_chrome",
                       "docker_tick", "prune_worktrees", "prune_worktrees_bg"), ()),
@@ -8626,7 +8626,7 @@ def main_only_reason(root, job_id: str, jobs: list | None = None) -> str | None:
     feature = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
     if shop_project_excluded(root, shop=True, tunnel=True):
         return "the shop Mac does not take this project"
-    if shop_excluded(root, job, jobs) and (why := shop_never(root, job, feature)):
+    if why := shop_never(root, job, feature):  # job 3395: shop_excluded is True whenever this gives a reason
         return why
     tag = stored_runs_on(root, job)
     if tag in (None, "main") and edit_kind(feature):
@@ -16481,6 +16481,39 @@ def prune_node_cache(project_dir: Path, keep: int = NODE_CACHE_KEEP) -> None:
         shutil.rmtree(old)
 
 
+def reclaim_node_cache(enough, keep: int = 1, in_use=None) -> list[str]:
+    """Job 3255: the disk reclaim's cache stage. For each project dir under node_cache_root(), delete its `<sha>` keys
+    beyond the `keep` most recently used, oldest first, calling enough() before each (true: stop) and skipping a
+    project whose `.lock` another process holds (an install in flight), a key `in_use(key)` says a process has open, a
+    symlink, and a delete that raises. Returns the key paths removed."""
+    root, removed = node_cache_root(), []
+    if not root.is_dir():
+        return removed
+    for proj in sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")):
+        try:
+            lk = open(proj / ".lock", "a")
+        except OSError:
+            continue
+        with lk:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue
+            keys = sorted((p for p in proj.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")),
+                          key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in reversed(keys[keep:]):
+                if enough():
+                    return removed
+                if in_use and in_use(old):
+                    continue
+                try:
+                    shutil.rmtree(old)
+                except OSError:
+                    continue
+                removed.append(str(old))
+    return removed
+
+
 def _install_log(project, target, mode, rc) -> None:
     """One tab-separated row (time, project, target, mode, rc) in `<cache root>/install.log`; `install-report` reads it."""
     try:
@@ -17282,6 +17315,31 @@ def _spec_model_score(root: Path, job_id: str) -> float:
     return 1.0
 
 
+def fable_night(now) -> bool:
+    """True from 22:00 to 07:00 local: the only hours a job marked `Fable overnight` gets Fable."""
+    return not 7 <= time.localtime(now).tm_hour < 22
+
+
+def fable_held(now) -> bool:
+    """True while the account's fable-hold file (beside its usage.json, one UTC ISO time) names a time after now."""
+    try:
+        until = free_reset_epoch(usage_path().with_name("fable-hold").read_text())
+    except (OSError, ValueError):
+        return False
+    return until is not None and now < until
+
+
+def fable_marked_overnight(root: Path, job_id: str) -> bool:
+    """True when feature.md's header block carries the marker `Complex: yes — ... Fable overnight` (a BigBoy child's
+    ticket line too); prose that only names the two, with no dash after yes, is no marker."""
+    try:
+        text = (Path(root) / "jobs" / job_id / "feature.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    head = re.split(r"^## ", text, maxsplit=1, flags=re.M)[0]
+    return bool(re.search(r"Complex:\s*yes\s*[—–-][^\n]*\bFable overnight\b", head, re.I))
+
+
 def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     """fable-ok: FABLE_AGENT or "none" for a new planner, spec-writer or builder spawn (the builder on any lane, only
     within FABLE_BUILDER_RESET_H of a known 7-day reset). Only a job on the board is eligible: for
@@ -17289,7 +17347,8 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
     header says `Complex: yes` (spec.md is the file it is about to rewrite), and only when the board lane is missing, empty
     or standard and jev.log's spec-model score is not under 0.5 (fully specified). An eligible call gets Fable
     only while fable_state is ok, and appends a tab-separated line to jobs/<id>/fable.log (skipped when that dir is
-    missing); an ineligible one writes nothing."""
+    missing); an ineligible one writes nothing. A live fable_held, or a fable_marked_overnight job outside fable_night,
+    answers none and logs `held` or `day` as its state."""
     if role not in ("planner", "spec-writer", "builder"):
         raise SystemExit(f"fable-ok: role must be planner, spec-writer or builder, not {role!r}")
     check_id(job_id)
@@ -17320,6 +17379,10 @@ def cmd_fable_ok(root: Path, job_id: str, role: str) -> str:
             left = 0
         if not 0 < left <= FABLE_BUILDER_RESET_H * 3600:
             return "none"
+    if fable_held(now):
+        state = "held"
+    elif fable_marked_overnight(root, job_id) and not fable_night(now):
+        state = "day"
     model = FABLE_AGENT if state == "ok" else "none"
     job = Path(root) / "jobs" / job_id
     if job.is_dir():

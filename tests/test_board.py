@@ -10444,6 +10444,13 @@ class QuickJobTest(unittest.TestCase):
         self.assertEqual(rb.call_count, 0)
         self.assertEqual(board.main_only_reason(self.root, "040-j"), "it is marked Runs on: main", "no list: reads it as before")
 
+    def test_main_only_reason_never_calls_shop_excluded(self):
+        """Job 3395: shop_never alone gives the answer; shop_excluded's second pass and gate file reads are skipped."""
+        self.write_board(self.job("041-j", urgent=True), "Look it up\nLane: task")
+        with mock.patch.object(board, "shop_excluded", side_effect=AssertionError("second pass")) as ex:
+            self.assertEqual(board.main_only_reason(self.root, "041-j"), "task jobs run only here")
+        self.assertEqual(ex.call_count, 0)
+
     def test_main_only_reason(self):
         """Job 3106: why only this Mac can run a job, by shop dispatch's own checks and with no model call."""
         base = self.root.parent.parent
@@ -10473,7 +10480,7 @@ class QuickJobTest(unittest.TestCase):
                 self.assertEqual(board.main_only_reason(self.root, "020-s"),
                                  "it needs Xcode, which the shop Mac cannot run")
             with self.subTest("a task job shop dispatch lets through"), \
-                    mock.patch.object(board, "shop_excluded", return_value=False):
+                    mock.patch.object(board, "shop_task", return_value=True):
                 self.write_board(self.job("021-t", "task", urgent=True), "Look it up\nLane: task")
                 self.assertIsNone(board.main_only_reason(self.root, "021-t"))
             with self.subTest("a simple job held here only for now"):
@@ -20892,6 +20899,53 @@ class FableTest(unittest.TestCase):
             data["written_at"] -= 17 * 3600
             self.usage_file.write_text(json.dumps(data))
             self.assertEqual(self.cli("001-std", "planner").stdout.strip(), want, (five, seven))
+
+    def test_fable_night_hours(self):
+        for hour, want in ((22, True), (23, True), (0, True), (6, True), (7, False), (15, False), (21, False)):
+            at = time.mktime((2026, 12, 27, hour, 30, 0, 0, 0, -1))
+            self.assertEqual(board.fable_night(at), want, hour)
+
+    def test_fable_overnight_job_gets_no_fable_by_day(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        marked = "Complex: yes \u2014 Trevor 2026-12-22: Fable overnight. Keep screens.\n"
+        folder = self.root / "jobs" / "001-std"
+        for text in (f"# Item\n{marked}", f"# Item\nTicket T1 of BigBoy 9: {marked}Complex: yes\n"):
+            (folder / "feature.md").write_text(text)
+            with mock.patch.object(board, "fable_night", return_value=False):
+                self.assertEqual(board.cmd_fable_ok(self.root, "001-std", "planner"), "none", text)
+                self.assertEqual(board.cmd_fable_ok(self.root, "002-empty", "planner"), "fable", "unmarked job")
+            with mock.patch.object(board, "fable_night", return_value=True):
+                self.assertEqual(board.cmd_fable_ok(self.root, "001-std", "planner"), "fable", text)
+        self.assertIn("\topus\t5h 10%\t7d 10%\tday\n", (folder / "fable.log").read_text())
+
+    def test_fable_overnight_words_outside_the_marker_do_not_count(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        prose = "Fable only does a Complex: yes job, and the jobs marked Fable overnight only run overnight.\nComplex: yes\n"
+        below = "Complex: yes\n\n## Notes\nComplex: yes \u2014 Trevor 2026-12-22: Fable overnight.\n"
+        for text in (prose, below):
+            with self.subTest(text), mock.patch.object(board, "fable_night", return_value=False):
+                (self.root / "jobs" / "001-std" / "feature.md").write_text(text)
+                self.assertEqual(board.cmd_fable_ok(self.root, "001-std", "planner"), "fable")
+
+    def test_fable_hold_time_with_no_zone_is_utc(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        past = datetime.fromtimestamp(time.time() - 1800, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        self.usage_file.with_name("fable-hold").write_text(past + "\n")
+        with mock.patch.dict(os.environ, {"TZ": "America/Los_Angeles"}):  # the child process takes TZ at start
+            self.assertEqual(self.cli("001-std", "planner").stdout.strip(), "fable")
+
+    def test_fable_hold_file_stops_fable_until_its_time(self):
+        self.setup_jobs()
+        self.write_usage(10, 10)
+        hold = self.usage_file.with_name("fable-hold")
+        for text, want in (("2999-01-01T00:00:00Z", "none"), ("2999-01-01T00:00:00", "none"),
+                           ("2000-01-01T00:00:00Z", "fable"), ("junk", "fable")):
+            hold.write_text(text + "\n")
+            self.assertEqual(self.cli("001-std", "planner").stdout.strip(), want, text)
+        self.assertIn("\theld\n", (self.root / "jobs" / "001-std" / "fable.log").read_text())
 
     def test_fable_ok_logs_decision(self):
         self.setup_jobs()
