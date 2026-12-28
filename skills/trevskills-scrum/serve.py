@@ -16539,7 +16539,7 @@ SPOOL_DRAINING: set[str] = set()  # str(scrum root) whose spool a drain is empty
 
 
 def spool_path(root) -> Path:
-    """The async backlog-add spool: one JSON line {"text", "top", "points"?} per add not yet applied."""
+    """The async backlog-add spool: one JSON line {"text", "top", "id", "points"?, "phase"?} per add not yet applied."""
     return Path(root) / "backlog-spool.jsonl"
 
 
@@ -16588,8 +16588,10 @@ def _drain_spool(root) -> None:
                 if not isinstance(entry, dict):
                     raise ValueError("not a JSON object")
                 top = entry.get("top") is True
+                ph = entry.get("phase")  # job 3391: the phase the queued reply named, never picked again
+                phase = (ph[0], str(ph[1])) if isinstance(ph, list) and len(ph) == 2 and type(ph[0]) is int else None
                 items = board.backlog_op(root, "add", text=entry.get("text"), top=top, by="t", id=entry.get("id"),  # Trevor's own item
-                                         **({"points": entry["points"]} if "points" in entry else {}))
+                                         phase=phase, **({"points": entry["points"]} if "points" in entry else {}))
             except (ValueError, SystemExit) as e:
                 print(f"backlog spool: dropped {line}: {e}", file=sys.stderr, flush=True)
             except Exception as e:  # noqa: BLE001  (an OSError mid-write): keep the line, stop this drain
@@ -19192,7 +19194,9 @@ class Handler(BaseHTTPRequestHandler):
                             return replied(200, {"direct": entry["name"], "ok": ok, "output": output,
                                                  "seconds": seconds, "say": say})
                         size, failed = "quick", {"direct_failed": output}
-                    job_id = board.cmd_new(root, board.short_title(text), urgent=True)
+                    phase = board.pick_phase(root, text)  # job 3391: from the whole request, before any lock
+                    job_id = board.cmd_new(root, board.short_title(text), urgent=True, phase=phase)
+                    landed.update(board.phase_fields(root, phase))  # every reply below names it
                     if customer:  # before the start, so a held launch is ranked first by held_order from its first tick
                         with board.locked_board(root) as b:
                             board.find(b, job_id)["customer_waiting"] = True
@@ -19251,8 +19255,11 @@ class Handler(BaseHTTPRequestHandler):
                     if "points" in body:
                         board.check_points(body["points"])
                         entry["points"] = body["points"]
+                    phase = board.pick_phase(root, text)  # job 3391: picked before the answer; the drain writes this one
+                    if phase:
+                        entry["phase"] = list(phase)
                     spool_backlog_add(root, entry)
-                    return replied(202, {"queued": True, "id": entry["id"]})
+                    return replied(202, {"queued": True, "id": entry["id"], **board.phase_fields(root, phase)})
                 items = board.backlog_op(root, "add", text=body.get("text"), top=top, by="t",  # Trevor's own item
                                          **({"points": body["points"]} if "points" in body else {}))
                 new = items[0] if top else items[-1]
@@ -19270,7 +19277,10 @@ class Handler(BaseHTTPRequestHandler):
                 kwargs["delta"] = body.get("delta")
                 if "to" in body:  # top, bottom and drag: move to that item's place
                     kwargs["to"] = body["to"]
-            return 200, board.backlog_op(root, op, **kwargs)
+            items = board.backlog_op(root, op, **kwargs)
+            if op == "edit" and isinstance(body.get("id"), str) and board.assign_phases(root, ids=[body["id"]]):
+                items = board.backlog_items(root)  # job 3391: words merged into an item without a phase give it one
+            return 200, items
         if rest in ("/backlog/run", "/backlog/run-all"):
             askme = body.get("askme")
             if askme is not None and (type(askme) is not int or askme not in (1, 2, 3)):  # bool is an int subclass; reject it

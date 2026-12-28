@@ -1,7 +1,8 @@
 """Job 3391: a phased project (project.md `- Phases: <plan file>`) gives every new backlog line a `{phase:N}` marker
 and every job made directly a `phase` on its board row; phase_tick marks the lines still without one; phase-set and
 phase-check correct and report them. Jev is always mocked: a test never reaches the network or the Keychain."""
-import os, re, sys, tempfile, unittest
+import io, os, re, sys, tempfile, time, unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +24,7 @@ os.environ["SCRUM_CPU_BUSY_PCT"] = "1"
 os.environ["SCRUM_CPU_LOAD_PCT"] = "1"
 os.environ["SCRUM_NET_UP"] = "1"
 os.environ["SCRUM_FREE_DISK_GB"] = "1000"
+os.environ["SCRUM_SIZE_JEV"] = os.devnull  # a now add sorts to build with no live Jev call
 import board, jev  # noqa: E402
 
 PLAN = """# billmeez — Master Plan (phased)
@@ -266,6 +268,87 @@ class PickPhaseTest(PhaseBase):
         board.backlog_op(self.root, "add", text="Google sign-in")
         board.cmd_new(self.root, "Owner signup")
         self.assertEqual(held, [False, False])
+
+
+class ReplyPhaseTest(PhaseBase):
+    # criterion 3
+    def setUp(self):
+        super().setUp()
+        import serve
+        self.serve = serve
+        for p in (mock.patch.object(serve, "estimate"), mock.patch.object(serve, "spawn", return_value="runs/x.log"),
+                  mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal in tests")),
+                  mock.patch.object(board, "spawn_estimates")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def route(self, body):
+        return self.serve.Handler.route(None, "billmeez", self.root, "/backlog", body)
+
+    def wait_line(self, text):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if hit := [l for l in self.lines() if f"] {text} " in l]:
+                return hit[0]
+            time.sleep(0.05)
+        self.fail(f"no line for {text!r}: {self.lines()}")
+
+    def test_async_add_reply_and_line_share_phase(self):
+        self.choice.side_effect = [picked("Phase 2"), picked("Phase 4")]  # a second pick would answer Phase 4
+        code, out = self.route({"op": "add", "text": "Google sign-in", "async": True})
+        self.assertEqual((code, out["queued"], out["phase"], out["phaseWhy"], out["phaseLabel"]),
+                         (202, True, 2, "", "Phase 2: signup and isolation"))
+        line = self.wait_line("Google sign-in")
+        self.assertTrue(line.endswith(" {phase:2}"), line)
+        self.assertIn(f"{{#{out['id']}}}", line)
+        self.assertEqual(self.choice.call_count, 1)
+        # the plain dashboard add answers the item list, its new item naming the phase
+        self.choice.side_effect = [picked("Phase 5", 0.2)]
+        code, items = self.route({"op": "add", "text": "AI help chat"})
+        self.assertEqual((code, items[-1]["phaseLabel"], items[-1]["phaseWhy"]),
+                         (200, "Phase 5: AI builder", "no phase clearly covers it"))
+        # a digest add goes through the same add
+        self.choice.side_effect = [picked("Phase 4")]
+        self.serve.queue_digest_item(self.root, "Digest: Stripe billing retries", "# spec\n")
+        self.assertTrue(self.wait_line("Digest: Stripe billing retries").endswith(" {phase:4}"))
+
+    def test_new_job_gets_phase(self):
+        self.choice.side_effect = None
+        self.choice.return_value = picked("Phase 2")
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            board.main(["--dir", str(self.root), "new", "Owner signup"])
+        job_id = out.getvalue().strip()
+        self.assertRegex(job_id, r"^\d{3,}-owner-signup$")  # stdout is the id alone
+        self.assertIn("Phase 2: signup and isolation", err.getvalue())
+        row = board.find(board.read_board(self.root), job_id)
+        self.assertEqual((row["phase"], row["phaseWhy"]), (2, ""))
+        # CLI backlog-add names the phase on stderr too
+        self.choice.return_value = picked("Phase 6", 0.3)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            board.main(["--dir", str(self.root), "backlog-add", "Suggest an art rate"])
+        self.assertIn("Phase 6: growth surface (closest: no phase clearly covers it)", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+        # a phone add started now: picked from the whole request, on the row and in the reply
+        self.choice.return_value = picked("Phase 3", 0.3)
+        text = "Theme the storefront sections so each owner can pick colours. (via phone chat)"
+        code, reply = self.route({"op": "add", "text": text, "urgency": "now"})
+        self.assertEqual((code, reply["phase"], reply["phaseWhy"], reply["phaseLabel"]),
+                         (202, 3, "no phase clearly covers it", "Phase 3: theming and storefront sections"))
+        self.assertEqual(self.choice.call_args.args[0], text)
+        row = board.find(board.read_board(self.root), reply["id"])
+        self.assertEqual((row["phase"], row["phaseWhy"]), (3, "no phase clearly covers it"))
+
+    def test_merge_edit_assigns_missing_phase(self):
+        self.write_backlog("- [ ] Dark mode toggle {#x1ab}")
+        self.choice.side_effect = [picked("Phase 3")]
+        code, items = self.route({"op": "edit", "id": "x1ab", "text": "Dark mode toggle Also: on the storefront"})
+        self.assertEqual((code, items[0]["text"], items[0]["phase"], items[0]["phaseLabel"]),
+                         (200, "Dark mode toggle Also: on the storefront", 3, "Phase 3: theming and storefront sections"))
+        code, items = self.route({"op": "edit", "id": "x1ab", "text": "Dark mode toggle Also: and the footer"})
+        self.assertEqual(items[0]["phase"], 3)  # it has one: kept, no second pick
+        self.assertEqual(self.choice.call_count, 1)
 
 
 if __name__ == "__main__":

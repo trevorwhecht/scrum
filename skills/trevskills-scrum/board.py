@@ -883,6 +883,36 @@ def pick_phase(root, text, plan=None) -> tuple[int, str] | None:
     return best[0], PHASE_NO_JEV
 
 
+def assign_phases(root, ids=None, limit=PHASE_TICK_LIMIT) -> list[dict]:
+    """Give up to `limit` open, unclaimed backlog lines with no phase marker (only those whose {#id} is in `ids`, when
+    given) their pick_phase, picked outside the lock. Then, under the lock, re-read backlog.md and write each pick only
+    to a line that still has the same text and id, is still open and unclaimed, and still has no marker. Returns
+    [{"id", "text", "phase", "phaseWhy"}] for the lines written; [] when the project is not phased."""
+    if not (plan := phase_plan(root)):
+        return []
+    todo = [i for i in read_backlog(root)[1] if not i["done"] and not i["job"] and "phase" not in i
+            and (ids is None or i["id"] in ids)][:max(limit, 0)]
+    picks = [(i["text"], i["id"], pick_phase(root, i["text"], plan)) for i in todo]
+    out = []
+    if not picks:
+        return out
+    with locked_board(root):
+        lines, items = read_backlog(root)
+        used = set()
+        for text, item_id, (n, why) in picks:
+            item = next((i for i in items if i["index"] not in used and not i["done"] and not i["job"]
+                         and "phase" not in i and i["text"] == text and i["id"] == item_id), None)
+            if item is None:  # edited, ticked, claimed, deleted or marked meanwhile
+                continue
+            used.add(item["index"])
+            item.update(phase=n, phaseWhy=why)
+            lines[item["line"]] = format_item(item)
+            out.append({"id": item_id, "text": text, "phase": n, "phaseWhy": why})
+        if out:
+            write_backlog(root, lines)
+    return out
+
+
 def new_item_id(items):
     """4 random [a-z0-9] chars that no item in `items` carries as its id."""
     taken = {i.get("id") for i in items}
@@ -17918,7 +17948,10 @@ def main(argv=None):
     if a.cmd == "install":
         return cmd_install(a.dir, a.target, a.home)
     if a.cmd == "new":
-        print(cmd_new(a.dir, a.title, a.id, started_by=a.by, refuse=a.id is None))
+        new = cmd_new(a.dir, a.title, a.id, started_by=a.by, refuse=a.id is None)
+        print(new)
+        if (row := find(read_board(a.dir), new)).get("phase") is not None:  # job 3391: stdout stays the id alone
+            print(phase_words(phase_label(a.dir, row["phase"]), row.get("phaseWhy") or ""), file=sys.stderr)
     elif a.cmd == "set":
         cmd_set(a.dir, a.id, a.pairs, unpause=a.unpause, park=True)
     elif a.cmd == "sync":
@@ -18188,8 +18221,12 @@ def main(argv=None):
             raise SystemExit("backlog-add on a shop or cloud worker needs --job <id>: this machine's backlog.md never "
                              "syncs home, so the add goes to jobs/<id>/followups/ instead; nothing added")
         else:
-            spawn_estimates(a.dir, cmd_backlog_add(a.dir, a.items, a.setup, a.priority, a.top, by, a.critical,
-                                            later_of=a.later_of, dupe=True))
+            added = cmd_backlog_add(a.dir, a.items, a.setup, a.priority, a.top, by, a.critical,
+                                    later_of=a.later_of, dupe=True)
+            for item in backlog_items(a.dir) if added else []:  # job 3391: name each new line's phase
+                if "phase" in item and not item["done"] and item["text"] in added:
+                    print(f"{item['text'][:60]}: {phase_words(item['phaseLabel'], item['phaseWhy'])}", file=sys.stderr)
+            spawn_estimates(a.dir, added)
 
 
 def spawn_estimates(root, texts):
