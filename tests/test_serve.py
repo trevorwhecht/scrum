@@ -31505,6 +31505,23 @@ class MachineAddTest(_OwnServer, unittest.TestCase):
                 self.assertNotIn("Runs on: main", self.feature(out["id"]))
                 self.assertEqual(self.spawn.call_count, had + 1)
 
+    def test_add_now_machine_guards(self):
+        with self.subTest("a quick size under a lane header goes to the worker, sized once"), \
+                mock.patch.object(self.serve, "now_size", return_value=("quick", None, None)) as sized:
+            code, out = self.add("Fix it Lane: fast", machine="mac2")
+            self.assertEqual((code, out.get("machine"), sized.call_count), (202, "mac2", 1), out)
+        with self.subTest("a failing shop pass still files the job"):
+            self.tick.side_effect = RuntimeError("no pass")
+            code, out = self.add("Fix the other Lane: fast", machine="mac2")
+            self.assertEqual((code, self.jobs()[out["id"]]["runs_on_worker"]), (202, "mac2"), out)
+        with self.subTest("cool down never refuses a replacing send to a worker"):
+            self.cool.write_text("")
+            code, again = self.add("Fix it again Lane: fast", machine="mac2", replaces=out["id"])
+            self.assertEqual((code, again.get("machine")), (202, "mac2"), again)
+        with self.subTest("cool down never refuses a replacing backlog add"):
+            code, later = self.add("Fix it later", urgency="later", replaces=again["id"])
+            self.assertEqual(code, 200, later)
+
     def test_waiting_shop_job_shows_its_shop_hold(self):
         """Job 3235: the board names why the shop passed a queued job over, for the phone's "Queued for" reply."""
         code, out = self.add("Fix the header Lane: fast", machine="mac2")

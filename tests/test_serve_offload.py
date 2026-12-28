@@ -1115,6 +1115,17 @@ class OffloadHeldLaunchTest(OffloadBase):
         self.tick("mm")
         self.assertEqual((self.jobs("mm")[0]["stage"], self.client.prompts), ("spec", []))
 
+    def test_held_launch_a_claim_or_shop_pass_holds_is_not_offloaded(self):
+        for name, extra, sent in (("cc", {"cloudClaim": {"at": time.time()}}, set()),
+                                  ("ss", {}, {("ss", "1903-held")})):
+            with self.subTest(name), mock.patch.object(self.serve, "SHOP_SENT", sent):
+                self.project(name, items=())
+                root = self.projects[name] / "scrum"
+                (root / "board.json").write_text(json.dumps({"jobs": [dict(
+                    {"reason": None}, **self.held(root, "1903-held", "swap", **extra))]}))
+                self.tick(name)
+                self.assertEqual((self.jobs(name)[0]["stage"], self.client.prompts), ("spec", []))
+
     def test_held_on_each_gate_goes_before_new_work(self):
         for n, gate in enumerate(("swap", "vm_pressure", "cpu_load", "cpu_busy", "shop_full:alpha", "shop_heavy:alpha")):
             self.client.prompts.clear()

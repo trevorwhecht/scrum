@@ -2544,15 +2544,15 @@ def tag_machine(feature: str, tag: str) -> str:
 
 def pin_gates(root, jobs, pins, why):
     """Job 3235: the queue gate of each pinned job in `jobs` its own worker (pins[id]) passed over, naming that worker
-    only: a failed step's hold (shop_unheld), else shop_full, else shop_unready with `why`'s text (shop_worker's) or its
-    cool down."""
+    only: a failed step's hold (shop_unheld), else shop_full, else shop_unready with `why`'s text (shop_worker's, a cool
+    down included)."""
     for job in jobs:
         alias = pins[job["id"]]
         if not shop_unheld(root, [job], alias):
             continue
         if alias in shop_full(quick=board.quick_job(root, job)):
             passed_over(root, [job], [f"shop_full:{alias}"])
-        elif reason := why.get(alias) or ("cooled down" if board.cooling_down(alias) else None):
+        elif reason := why.get(alias):
             gate = f"shop_unready:{alias}"
             passed_over(root, [job], [gate], {gate: f"{gate} ({reason})"})
 

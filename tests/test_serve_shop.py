@@ -1009,6 +1009,64 @@ class ShopTickTest(unittest.TestCase):
             self.project("mm", [self.fast("056-p", urgent=True, runs_on_worker="gone")])
             self.assertEqual(self.tick(), self.started("056-p"))
 
+    def test_shop_tick_pin_leaves_other_jobs_their_worker(self):
+        """Job 3235: a pin moves the pass to another worker only when the first one can take no pool job."""
+        two = "shopmac 8 owa,main\nmac2 8 owa,main\n"
+        self.workers(two)
+        pinned = lambda n="062-p": self.fast(n, urgent=True, runs_on_worker="mac2")
+        with self.subTest("a main job is not work for the first worker"):
+            self.project("mm", [self.fast("060-m", urgent=True, runs_on="main"), pinned()])
+            self.assertEqual(self.tick(), self.started("062-p", "mac2"))
+        with self.subTest("a job held on the first worker is not work for it"):
+            self.project("mm", [self.fast("061-u", urgent=True), pinned()])
+            self.serve.SHOP_JOB_HOLD[("shopmac", "061-u")] = (time.time() + 600, "clone")
+            self.assertEqual(self.tick(), self.started("061-u", "mac2"))
+        with self.subTest("with no pin the first worker stays chosen"):
+            self.project("mm", [self.fast("080-u", urgent=True)])
+            self.serve.SHOP_JOB_HOLD[("shopmac", "080-u")] = (time.time() + 600, "clone")
+            self.assertEqual(self.tick(), (False, "", ""))
+        self.serve.SHOP_JOB_HOLD.clear()
+        heavy = lambda: self.queued("070-h", lane="standard", likely=["src/h.py"])
+        with self.subTest("a heavy job is work for a worker with a heavy slot"):
+            self.project("mm", [heavy(), pinned("071-p")])
+            self.assertEqual(self.tick(), self.started("070-h"))
+        self.limit(limit=3, why="x")
+        with self.subTest("a heavy job is no work for a heavy-full worker"):
+            self.running_builds(1, lane="standard")
+            self.project("mm", [heavy(), pinned("071-p")])
+            self.assertEqual(self.tick(), self.started("071-p", "mac2"))
+        with self.subTest("a light job is still work for a heavy-full worker"):
+            self.running_builds(1, lane="standard")
+            self.project("mm", [pinned("071-p"), self.fast("072-l", urgent=True)])
+            self.assertEqual(self.tick(), self.started("072-l"))
+
+    def test_shop_tick_pinned_quick_job_takes_the_reserved_slot(self):
+        self.workers("shopmac 8 owa,main\nmac2 2 owa,main\n")
+        self.running_builds(1, worker="mac2")
+        self.project("mm", [self.fast("063-q", urgent=True, runs_on_worker="mac2")])
+        self.assertEqual(self.tick(), self.started("063-q", "mac2"))
+        with self.subTest("a long job is no work for a worker with only its quick slot left"):
+            self.workers("shopmac 2 owa,main\nmac2 8 owa,main\n")
+            self.running_builds(1)
+            self.project("mm", [self.fast("090-b"), self.fast("091-q", urgent=True, runs_on_worker="mac2")])
+            self.assertEqual(self.tick(), self.started("091-q", "mac2"))
+
+    def test_shop_tick_new_work_goes_to_the_first_spare_worker(self):
+        """Job 3235: a pinned job whose worker is full leaves new backlog work to the first other worker."""
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\nmac3 1 owa,main\n")
+        self.running_builds(1, worker="mac3")
+        root = self.project("mm", [self.fast("064-p", runs_on_worker="mac3")], profile=AUTO)
+        (root / "backlog.md").write_text("# Backlog\n- [ ] [1] Reword the widget label\n")
+        self.assertEqual(self.tick(), self.started("065-reword-the-widget-label"))
+
+    def test_shop_tick_cooled_pinned_worker_says_so(self):
+        self.workers("shopmac 8 owa,main\nmac2 8 owa,main\n")
+        root = self.project("mm", [self.fast("081-u", urgent=True), self.fast("082-p", runs_on_worker="mac2")])
+        with mock.patch.object(self.board, "cooling_down", side_effect=lambda worker=None: worker == "mac2"):
+            self.assertEqual(self.tick(), self.started("081-u"))
+        self.assertEqual(self.serve.gate_entries(root, {"id": "082-p"})["shop_unready:mac2"],
+                         "shop_unready:mac2 (cooled down)")
+
     def test_quick_slot_holds_new_backlog_work(self):
         self.running_builds(1)  # limit 2: the free slot is the quick one
         root = self.project("mm", [], profile=AUTO)
