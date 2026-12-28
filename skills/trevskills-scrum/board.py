@@ -15759,10 +15759,10 @@ def resume_gate(root, job: dict, manual=False, memo: dict | None = None, pace_li
     So does a stalled job at review or later whose decision.md says APPROVE (approved_stall): only its light merge is
     left, so it never waits behind new work's CPU hold (job 2480). RAM and disk still hold it.
     pace_light (serve.py auto_resume's behind-pace pace-light job, job 3343) skips the CPU busy and load checks only.
-    `memo`, one dict per board build, keeps each machine_ok result by its (manual, own_load, pace_light) arguments, so a
-    board of many resumable jobs reads the machine once, not once per job."""
+    `memo`, one dict per board build, keeps each machine_ok result by its (manual, own_load) arguments, plus True for
+    pace_light, so a board of many resumable jobs reads the machine once, not once per job."""
     def gate(**kw):
-        key = (manual, bool(kw), pace_light)
+        key = (manual, bool(kw)) + ((True,) if pace_light else ())  # serve.py's shared board memo reads 2-tuple keys
         if memo is not None and key in memo:
             return memo[key]
         why = machine_ok(root, manual=manual, **kw, **({"pace_light": True} if pace_light else {}))

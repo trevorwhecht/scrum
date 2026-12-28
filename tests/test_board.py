@@ -4070,6 +4070,20 @@ class BoardTest(unittest.TestCase):
                 job, killed = self.park_set(job_id, ["reason=still writing"])
             self.assertEqual((job.get("cpu_ahead"), job.get("stalled"), killed), (True, None, None))
 
+    def test_resume_gate_pace_light_skips_cpu_and_keeps_its_own_memo(self):
+        """Job 3343: resume_gate(pace_light=True) passes CPU load 400% but not free RAM 14%; a memo the plain call
+        filled with the CPU refusal is never reused for the pace-light one, and the plain key stays a 2-tuple."""
+        job = {"id": "001-a", "stage": "build", "stalled": True, "reason": board.STALL + "no live session"}
+        mac = {"SCRUM_CPU_LOAD_PCT": "400", "SCRUM_CPU_BUSY_PCT": "10", "SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
+               "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500"}
+        memo = {}
+        with mock.patch.dict(os.environ, mac), mock.patch.object(board, "live_sessions", return_value=0):
+            self.assertEqual(board.resume_gate(self.tmp.name, job, memo=memo), f"CPU load 400% of {os.cpu_count()} cores (> 300%)")
+            self.assertIsNone(board.resume_gate(self.tmp.name, job, memo=memo, pace_light=True))
+            self.assertEqual(sorted(memo, key=len), [(False, False), (False, False, True)])
+            with mock.patch.dict(os.environ, SCRUM_FREE_RAM="14"):
+                self.assertEqual(board.resume_gate(self.tmp.name, job, pace_light=True), "free RAM 14% (< 20%)")
+
     def test_resume_waits_skips_cpu_park(self):
         """Job 3343: a CPU_PARK stall waits for CPU room on its own, so it holds no new claim; a plain stall still does."""
         parked = {"id": "001-a", "stage": "build", "stalled": True, "reason": board.STALL + board.CPU_PARK}
