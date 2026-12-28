@@ -1850,6 +1850,22 @@ def t_photos_view(a):
 
 
 TRASH_SCRIPT = Path.home() / ".claude" / "skills" / "trevskills-mac-cleanup" / "trevskills-mac-cleanup.sh"
+TRASH_LINES = 20  # removed or not removed items a reply names, then "and N more"
+TRASH_RESULT = re.compile(r"\d+ item\(s\) removed, [\d.]+ GB|Trash is empty, 0\.00 GB")
+
+
+def capped(lines):
+    return lines[:TRASH_LINES] + ([f"and {len(lines) - TRASH_LINES} more"] if len(lines) > TRASH_LINES else [])
+
+
+def trash_reply(out):
+    """The reply for one run of the cleanup script, from its own output."""
+    lines = out.splitlines()
+    result = next((ln for ln in lines if TRASH_RESULT.fullmatch(ln)), None)
+    free = next((ln for ln in lines if ln.startswith("Free: ")), None)
+    notes = [ln.strip() for ln in lines if ln.startswith("   note: ")]
+    removed = [ln.strip() for ln in lines if ln.startswith("   removed ")]
+    return "\n".join([f"{result}. {free}" if free else result, *notes, *capped(removed)])
 
 
 def t_empty_trash(_a):
@@ -1857,7 +1873,7 @@ def t_empty_trash(_a):
     # MAC_CLEANUP_VOLUMES stands in for /Volumes in the script: /dev/null lists no drive, so their Trash is left alone.
     done = subprocess.run([str(TRASH_SCRIPT), "empty-trash", "--apply"], stdin=subprocess.DEVNULL, capture_output=True,
                           env={**os.environ, "MAC_CLEANUP_VOLUMES": os.devnull})
-    return done.stdout.decode("utf-8", "replace")
+    return trash_reply(done.stdout.decode("utf-8", "replace"))
 
 
 def t_contacts_search(a):

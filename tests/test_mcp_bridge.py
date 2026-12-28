@@ -4612,6 +4612,29 @@ class EmptyTrashTest(unittest.TestCase):
         self.assertIn("Permanently deletes", entry["description"])
         self.assertIn("empty_trash", mcp_bridge.__doc__)
 
+    def test_empty_trash_reports_removed_and_gb(self):
+        self.fake("print('   note: /t/.Trash is a symlink; skipped')\n" + self.DONE)
+        error, text = self.empty()
+        self.assertFalse(error, text)
+        said = json.loads(text)
+        self.assertTrue(said["say"].startswith("2 item(s) removed, 1.00 GB. Free: 3.00 GB before, 4.00 GB after. At "))
+        self.assertEqual(said["reply"], "2 item(s) removed, 1.00 GB. Free: 3.00 GB before, 4.00 GB after\n"
+                                        "note: /t/.Trash is a symlink; skipped\n"
+                                        "removed 4.0K  /t/.Trash/a\nremoved 1.0G  /t/.Trash/b")
+
+    def test_empty_trash_already_empty(self):
+        self.fake("print('>>> APPLY')\nprint('Trash is empty, 0.00 GB')")
+        error, text = self.empty()
+        self.assertFalse(error, text)
+        self.assertTrue(json.loads(text)["say"].startswith("Trash is empty, 0.00 GB. At "), text)
+
+    def test_empty_trash_caps_a_long_list(self):
+        self.fake("for i in range(23):\n    print(f'   removed 1.0K  /t/f{i:02}')\n"
+                  "print('23 item(s) removed, 0.00 GB')\nprint('Free: 3.00 GB before, 3.00 GB after')")
+        lines = json.loads(self.empty()[1])["reply"].splitlines()
+        self.assertEqual(len(lines), 22)
+        self.assertEqual(lines[20:], ["removed 1.0K  /t/f19", "and 3 more"])
+
 
 if __name__ == "__main__":
     unittest.main()
