@@ -1,6 +1,6 @@
 """Job 1497: e2e_runaway_tick stops a job E2E lock holder's group on a runaway footprint or low disk, disk_alert_tick
 texts low disk, claude_missing_tick texts a missing claude CLI. Real `sleep`-like processes stand in for holders."""
-import io, json, os, signal, subprocess, sys, tempfile, threading, time, unittest
+import contextlib, io, json, os, re, signal, subprocess, sys, tempfile, threading, time, unittest
 from datetime import datetime
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -731,6 +731,36 @@ class AccountAlertTest(AlertBase):
         self.assertEqual(len(self.reads), 2)
         serve.account_check_tick(1060.0, read=self.read, background=False)
         self.assertEqual(len(self.reads), 4)
+        serve.account_check_tick(500.0, read=self.read, background=False)  # the Mac's clock stepped back: still checks
+        self.assertEqual(len(self.reads), 6)
+
+    def watchdog(self):
+        """One real watchdog_tick with no project and every other step stubbed, so only the sign-in check can act."""
+        steps = [n for n in serve.watchdog_tick.__code__.co_names if n != "account_check_tick" and re.search(
+            r"_(tick|bg|reap|sessions|tests)$|^(stop_|report_|cooldown_|publish_|write_|shop_stats)", n)
+            and callable(getattr(serve, n, None))]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(serve.board, "projects", return_value={}))
+            stack.enter_context(mock.patch.object(serve.board, "record_cpu_sample"))
+            stubs = {n: stack.enter_context(mock.patch.object(serve, n, return_value=set())) for n in steps}
+            err = stack.enter_context(mock.patch("sys.stderr", new=io.StringIO()))
+            serve.watchdog_tick()
+            for t in serve.ACCOUNT_CHECK_THREADS:
+                t.join(30)
+        return stubs, err.getvalue()
+
+    def test_first_watchdog_tick_checks_the_accounts(self):
+        with mock.patch.object(serve, "signed_in_email", side_effect=self.read):
+            self.watchdog()
+        self.assertEqual(self.reads, ["main", "owa"])
+        self.assertEqual(json.loads((self.dir / "account-emails.json").read_text()),
+                         {"main": "main@example.com", "owa": "owa@example.com"})
+
+    def test_failed_account_check_skips_no_later_watchdog_step(self):
+        with mock.patch.object(serve, "account_check_tick", side_effect=RuntimeError("boom")):
+            stubs, err = self.watchdog()
+        self.assertIn("watchdog: account check: boom", err)
+        self.assertTrue(stubs["hard_stop_tick"].called)
 
     def test_unreadable_sign_in_neither_flags_nor_clears(self):
         bad = [CompletedProcess([], 0, stdout=out, stderr="") for out in
