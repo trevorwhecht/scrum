@@ -430,5 +430,36 @@ class Restore(Base):
         ctx.exception.close()
 
 
+class CheckScript(unittest.TestCase):
+    """closed_triage_check.py, the live check: 75 before the first finished run, 1 when a chat idle before it is unsorted."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        sys.path.insert(0, str(SKILL))
+        import closed_triage_check
+        self.check = closed_triage_check
+
+    def write(self, state=None, rows=None):
+        if state is not None:
+            (self.folder / "closed-triage.json").write_text(json.dumps(state))
+        if rows is not None:
+            (self.folder / "closed-chats.json").write_text(json.dumps(rows))
+
+    def test_exit_codes(self):
+        run = lambda: self.check.main(now=NOW, folder=self.folder)
+        self.assertEqual(run(), 75)
+        self.write({"last_try": NOW - 100}, [])
+        self.assertEqual(run(), 75, "a started run that has not finished is not yet")
+        state = {"last_start": NOW - 3600, "last_done": NOW - 3000}
+        self.write(state, [{"session": "a", "idleSince": NOW - 7200, "sorted": True}, {"session": "b", "idleSince": NOW - 100}])
+        self.assertEqual(run(), 0, "a chat closed after the run started is not due yet")
+        self.write(state, [{"session": "c", "idleSince": NOW - 7200, "reason": "retry tomorrow"}])
+        self.assertEqual(run(), 1)
+        self.write({"last_start": NOW - 3 * DAY, "last_done": NOW - 3 * DAY + 60}, [])
+        self.assertEqual(run(), 1, "no run for over 48 h")
+
+
 if __name__ == "__main__":
     unittest.main()
