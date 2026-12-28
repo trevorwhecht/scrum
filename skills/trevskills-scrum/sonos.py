@@ -9,8 +9,10 @@ so the bridge starts, and every other tool works, when SoCo is missing. Errors a
 """
 import functools
 import random
-import types
+import re
 import sys
+import time
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -22,6 +24,11 @@ ACTIONS = {"pause": "pause", "resume": "play", "next": "next"}
 # Sonos play modes as (shuffle, repeat), so turning shuffle on or off keeps the repeat setting
 MODES = {"NORMAL": (False, False), "REPEAT_ALL": (False, True), "REPEAT_ONE": (False, "ONE"),
          "SHUFFLE_NOREPEAT": (True, False), "SHUFFLE": (True, True), "SHUFFLE_REPEAT_ONE": (True, "ONE")}
+# radio streams, line-in and TV have no moving track position
+LIVE = re.compile(r"(x-rincon-mp3radio|x-sonosapi-stream|x-sonosapi-radio|x-sonosapi-hls|aac|hls-radio|"
+                  r"x-rincon-stream|x-sonos-htastream):")
+ACTIVE = ("PLAYING", "TRANSITIONING")
+BUDGET = 8.0  # seconds one call spends waiting on playback checks, inside the 15 s direct-task timeout
 
 
 def _tool_errors(fn):
@@ -89,6 +96,78 @@ def _set_shuffle(coord, on):
     """Turn shuffle on or off on a group coordinator, keeping its repeat setting."""
     repeat = MODES[coord.play_mode][1]
     coord.play_mode = next(m for m, sr in MODES.items() if sr == (on, repeat))
+
+
+def _log(what, e):
+    print(f"sonos: {what}: {e.__class__.__name__}: {e}", file=sys.stderr)
+
+
+def _silence(members):
+    """Why nothing in these rooms can be heard, or "" when one is unmuted with volume above 0."""
+    read = []
+    for s in members:
+        try:
+            read.append((s.volume, s.mute))
+        except Exception as e:
+            _log("volume not read", e)
+    if any(volume > 0 and not mute for volume, mute in read):
+        return ""
+    if not read:
+        return "no room answered"
+    return "every room is at volume 0" if all(volume == 0 for volume, _ in read) else "every room with volume is muted"
+
+
+def _seconds(position):
+    """A track position "H:MM:SS" in seconds, or None when the speaker gives none."""
+    try:
+        h, m, sec = str(position).split(":")
+        return int(h) * 3600 + int(m) * 60 + int(sec)
+    except ValueError:
+        return None
+
+
+def _check(groups, budget, started):
+    """Judge each (coordinator, members) group: is sound really coming out. Waits at most `budget` seconds for all of
+    them together. `started` means a start was just accepted, so a speaker not yet PLAYING is read again too.
+    Returns one {"playing", "reason", "title", "artist"} per group."""
+    end = time.monotonic() + budget
+    silent = [_silence(members) for _, members in groups]
+    out = [{"playing": False, "reason": why, "title": "", "artist": ""} for why in silent]
+    base = {}  # group index -> (when, track uri, position) the position is compared with
+    pending = set(range(len(groups)))
+    while True:
+        for i in sorted(pending):
+            coord, now, got = groups[i][0], time.monotonic(), out[i]
+            try:
+                state = coord.get_current_transport_info().get("current_transport_state")
+                info = coord.get_current_track_info()
+            except Exception as e:
+                _log("playback not read", e)
+                state, info = None, {}
+            got["title"], got["artist"] = info.get("title") or "", info.get("artist") or ""
+            if silent[i]:
+                pending.discard(i)
+                continue
+            got["reason"] = ("no track is moving" if state in ACTIVE else
+                             "the speaker did not answer" if state is None else "it is stopped")
+            if state not in ACTIVE and not started:
+                pending.discard(i)
+                continue
+            uri, position = info.get("uri") or "", _seconds(info.get("position"))
+            moved = False
+            if position is not None:
+                first = base.get(i)
+                if first is None or first[1] != uri or position < first[2]:
+                    base[i] = (now, uri, position)
+                else:
+                    moved = position > first[2] and now - first[0] >= 2
+            if state == "PLAYING" and (moved or LIVE.match(uri)):
+                got["playing"], got["reason"] = True, ""
+                pending.discard(i)
+        left = end - time.monotonic()
+        if not pending or left <= 0:
+            return out
+        time.sleep(min(1, left))
 
 
 def _room(name):

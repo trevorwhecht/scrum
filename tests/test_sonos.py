@@ -14,7 +14,21 @@ class Item:
         self.resource_meta_data = "META-" + title
 
 
+class Clock:
+    def __init__(self):
+        self.now, self.slept = 0.0, 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, secs):
+        self.now += secs
+        self.slept += secs
+
+
 class Spk:
+    clock = None  # setUp gives every fake speaker the test's clock
+
     def __init__(self, name, vol=20, lib=None):
         self.player_name, self.volume, self.calls = name, vol, []
         self.group = types.SimpleNamespace(coordinator=self)
@@ -23,6 +37,15 @@ class Spk:
         self.playlists = []
         self.mode = "NORMAL"
         self.queue_size = 0
+        self.mute, self.state = False, "PLAYING"
+        self.uri, self.title, self.artist = "x-sonos-spotify:spotify%3atrack%3a1", "Song", "Band"
+        self.moving, self.starts_at = True, 0.0  # before starts_at it is TRANSITIONING at 0:00:00
+        self.on = {}  # call name -> what the speaker does once it accepts that call
+
+    def get_current_track_info(self):
+        secs = max(0, int(self.clock.now - self.starts_at)) if self.moving else 83
+        return {"title": self.title, "artist": self.artist, "uri": self.uri,
+                "position": f"0:{secs // 60:02d}:{secs % 60:02d}"}
 
     def get_sonos_playlists(self):
         return self.playlists
@@ -41,13 +64,16 @@ class Spk:
         self.mode = mode
 
     def get_current_transport_info(self):
-        return {"current_transport_state": "PLAYING"}
+        if self.clock.now < self.starts_at:
+            return {"current_transport_state": "TRANSITIONING"}
+        return {"current_transport_state": self.state}
 
     def _rec(self, n):
         def f(*a, **k):
             if self.refuse == n:
                 raise RuntimeError("Illegal seek target")
             self.calls.append((n, a, k))
+            self.on.get(n, lambda: None)()
         return f
 
     def __getattr__(self, n):
@@ -71,6 +97,35 @@ class SonosTest(unittest.TestCase):
         p = unittest.mock.patch.dict(sys.modules, {"soco": fake})
         p.start()
         self.addCleanup(p.stop)
+        self.clock = Spk.clock = Clock()
+        t = unittest.mock.patch.object(sonos, "time", self.clock, create=True)
+        t.start()
+        self.addCleanup(t.stop)
+
+    def check(self, **attrs):
+        """Judge a one-room group whose speaker is set to `attrs`: (playing, seconds waited)."""
+        self.clock.now = 0.0
+        spk = Spk("Kitchen")
+        spk.__dict__.update(attrs)
+        got = sonos._check([(spk, [spk])], 8, started=False)[0]
+        return got["playing"], self.clock.now
+
+    def test_sonos_really_playing(self):
+        self.assertEqual(self.check(), (True, 2.0))
+        self.assertEqual(self.check(moving=False), (False, 8.0))
+        vli = "x-sonos-vli:RINCON_1:2,spotify:abc"
+        self.assertEqual(self.check(moving=False, uri=vli), (False, 8.0))
+        self.assertEqual(self.check(mute=True), (False, 0.0))
+        self.assertEqual(self.check(volume=0), (False, 0.0))
+        for uri in ("x-rincon-mp3radio://kbsu", "x-sonosapi-stream:s1", "x-rincon-stream:RINCON_1",
+                    "x-sonos-htastream:RINCON_1:spdif"):
+            self.assertEqual(self.check(moving=False, uri=uri), (True, 0.0), uri)
+        self.assertEqual(self.check(moving=False, uri="x-sonosapi-hls-static:t"), (False, 8.0))
+        self.assertEqual(self.check(starts_at=3.0), (True, 5.0))
+        self.assertEqual(self.check(state="STOPPED"), (False, 0.0))
+        quiet, loud = Spk("Kitchen", 0), Spk("Den", 20)
+        self.clock.now = 0.0
+        self.assertTrue(sonos._check([(quiet, [quiet, loud])], 8, started=False)[0]["playing"])
 
     def test_sonos_rooms(self):
         self.assertEqual(sonos.rooms(), [
