@@ -834,18 +834,6 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([j["id"] for j in out], ["101", "102"])
         self.assertEqual(FakeDashboard.seen[-1][1], "/p/owner%2Frepo/board.json")
 
-    def test_board_include_done_keeps_open_jobs_and_the_50_newest_finished(self):
-        jobs = [{"id": f"d{n}", "title": "t", "stage": "done" if n % 2 else "aborted", "updatedAt": f"2026-12-01T00:{n:02d}:00Z"} for n in range(60)]
-        jobs += [{"id": f"o{n}", "title": "t", "stage": "build", "updatedAt": "2020-01-01T00:00:00Z"} for n in range(3)]
-        FakeDashboard.boards["big"] = {"jobs": jobs}
-        self.addCleanup(FakeDashboard.boards.pop, "big", None)
-        out = json.loads(self.call("scrum_board", {"project": "big", "include_done": True})["content"][0]["text"])
-        ids = {j["id"] for j in out}
-        self.assertEqual(len(out), 53)
-        self.assertTrue({"o0", "o1", "o2", "d59", "d10"} <= ids)
-        self.assertFalse({"d0", "d9"} & ids)
-        self.assertIn("scrum_job", mcp_bridge.TOOLS["scrum_board"][1])
-
     def test_answer_forwards_like_a_click(self):
         r = self.call("scrum_answer", {"project": "vanguard", "job_id": "101", "key": "b", "note": "use magic links"})
         self.assertFalse(r["isError"])

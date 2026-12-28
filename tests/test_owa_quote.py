@@ -426,6 +426,19 @@ class QuoteTest(unittest.TestCase):
         self.assertIn("nothing to do", out)
         self.assertIn("Say which", self.run_ask("version", "--order=598", "--color=Red", f"--art={self.art}", "--yes=yes"))
 
+    def test_second_version_never_takes_over_a_line_with_other_sizes(self):
+        """A Navy line the customer ordered (other sizes, same art) is not a half-done add: the app's refusal is printed."""
+        self.stub.lines = [line(1), line(2, color="Navy", sizes={"L": 7})]
+        self.stub.mockups = {}
+        for ln in self.stub.lines:
+            self.stub.remake(ln)
+        self.stub.refuse = (400, {"error": "A garment and colour already there with other sizes"})
+        out = self.run_ask("version", "--order=598", "--line=1", "--color=Navy", f"--art={self.art}", "--yes=yes")
+        self.assertIn("One With Arts said no (400): A garment and colour already there with other sizes", out)
+        self.assertEqual([r["body"].get("changePrints") for r in self.writes() if r["body"].get("changePrints")], [])
+        self.assertEqual(self.stub.lines[1]["prints"][0]["imageUrl"], OLD_ART)
+        self.assertIn("add a Navy line like line 1", self.run_ask("version", "--order=598", "--line=1", "--color=Navy", f"--art={self.art}"))
+
     # --- criterion 6 ---
 
     def test_copy_reports_totals(self):

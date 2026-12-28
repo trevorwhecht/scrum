@@ -334,7 +334,8 @@ def plan_version(args, lines, base):
     if not sizes:
         raise Refuse(f"Line {n} has no sizes to copy; give them with sizes. Nothing was saved.")
     earlier = [x for x in lines if x["lineId"] != source["lineId"] and norm(x["color"]) == norm(color)
-               and norm(x["style"]) == norm(source["style"])]
+               and norm(x["style"]) == norm(source["style"])
+               and {k.upper(): v for k, v in x["sizes"].items()} == sizes]  # only a line this ask would have added
     reuse = earlier[0] if earlier else None
     if reuse and art_at(reuse, where) != art_at(source, where):
         raise Refuse(f"Line {lines.index(reuse) + 1} ({color}) is already on the quote with different art; nothing to do. "

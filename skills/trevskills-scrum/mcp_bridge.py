@@ -366,17 +366,10 @@ def waiting_line():
         return WAITING_CACHE["line"]
 
 
-BOARD_DONE_MAX = 50
-
-
 def t_board(a):
     jobs = jobs_of(a.get("project"))
-    finished = lambda j: j.get("stage") in ("done", "aborted")
     if not a.get("include_done"):
-        jobs = [j for j in jobs if not finished(j)]
-    else:  # a whole board was 1.2 million characters: every open job, only the newest BOARD_DONE_MAX finished ones
-        keep = {id(j) for j in sorted((j for j in jobs if finished(j)), key=lambda j: str(j.get("updatedAt") or ""), reverse=True)[:BOARD_DONE_MAX]}
-        jobs = [j for j in jobs if not finished(j) or id(j) in keep]
+        jobs = [j for j in jobs if j.get("stage") not in ("done", "aborted")]
     return [brief(j) for j in jobs]
 
 
@@ -2426,7 +2419,7 @@ TOOLS = {
     "scrum_drafts": (t_drafts, "Message drafts waiting for Trevor's OK, each with who it goes to, the channel and the "
                      "full text. Read them to him word for word.", {}, [], RO),
     "scrum_board": (t_board, "A project's jobs (id, title, stage, reason, PR). Done and aborted jobs are left out "
-                    "unless include_done, which adds only the 50 newest finished ones: older ones are read with scrum_job."
+                    "unless include_done."
                     " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
     "scrum_job": (t_job, "One job in full, including its question and options when it is stopped."
                   " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.",
