@@ -77,6 +77,7 @@ class BoxLabelsTest(ink_tests.ShopCase):
         for reply, said in (
                 ({"crash": "box-label-render: load failed"},
                  "The label renderer failed: box-label-render: load failed. Nothing printed."),
+                ({"crash": ""}, "The label renderer failed: 1. Nothing printed."),
                 ({"ok": False, "error": "There is no order 598."}, "There is no order 598. Nothing printed."),
                 ({"say": ""}, "The label renderer gave no answer. Nothing printed."),
                 ({"say": "not json\n"}, "The label renderer gave no answer. Nothing printed.")):
@@ -110,10 +111,12 @@ class BoxLabelsTest(ink_tests.ShopCase):
         self.assertEqual(list(self.tmp.iterdir()), [])
 
     def test_cli_says_the_result_or_the_refusal(self):
-        for boxes, code, out, err in (("2", 0, "Printed 2 box labels for order 598 on upstairs", ""),
-                                      ("21", 1, "", "boxes must be from 1 to 20. Nothing printed.\n")):
+        for boxes, printer, code, out, err in (
+                ("2", "", 0, "Printed 2 box labels for order 598 on upstairs", ""),
+                ("2", "Downstairs", 0, "Printed 2 box labels for order 598 on downstairs", ""),
+                ("21", "", 1, "", "boxes must be from 1 to 20. Nothing printed.\n")):
             r = subprocess.run([ink_tests.sys.executable, str(ink_tests.SKILL / "box_labels.py"), "--order=598",
-                                f"--boxes={boxes}", "--printer="], capture_output=True, text=True, timeout=120)
+                                f"--boxes={boxes}", f"--printer={printer}"], capture_output=True, text=True, timeout=120)
             self.assertEqual((r.returncode, r.stderr), (code, err))
             self.assertTrue(r.stdout.startswith(out) and bool(r.stdout) == bool(out), r.stdout)
 

@@ -10,14 +10,13 @@ answer says how many came out. A guest's order is refused. A dry run keeps the P
 Stdlib only. Env: SCRUM_OWA_DIR, SCRUM_BOX_LABEL_RENDER (a command run instead of `node box-label-render.mjs`), and
 ink_label.py's SCRUM_INK_LABEL_BIN and SCRUM_INK_LABEL_WAIT for the printer.
 """
-import argparse, json, os, shlex, shutil, subprocess, sys, tempfile  # noqa: E401
+import argparse, json, os, shlex, subprocess, sys, tempfile  # noqa: E401
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import ink_label  # noqa: E402  the named queues, the send and the wait for CUPS
-from ink_label import LabelError  # noqa: E402
+import ink_label  # the named queues, the send and the wait for CUPS
+from ink_label import LabelError
 
+HERE = Path(__file__).resolve().parent
 BOXES_MAX = 20
 RENDER_TIMEOUT = 10  # s
 CUPS_WAIT = "3"  # s: render and wait together stay under the direct task's 15, or a print would read as failed
@@ -27,7 +26,7 @@ def _render(order, boxes, pdf):
     """Write the labels to `pdf` and return its page count."""
     custom = os.environ.get("SCRUM_BOX_LABEL_RENDER")
     path = os.pathsep.join([os.environ.get("PATH", ""), *ink_label.UV_EXTRA_DIRS])  # node, npx and pdfunite
-    cmd = shlex.split(custom) if custom else [shutil.which("node", path=path) or "node", str(HERE / "box-label-render.mjs")]
+    cmd = shlex.split(custom) if custom else ["node", str(HERE / "box-label-render.mjs")]
     cmd += ["--owa-dir", str(ink_label.owa_dir()), "--order", str(order), "--boxes", str(boxes), "--out", str(pdf)]
     try:
         # Its own session, so a slow run is stopped with its Chromium.
@@ -41,7 +40,7 @@ def _render(order, boxes, pdf):
         ink_label._stop_group(proc)
         raise LabelError(f"The label renderer ran over {RENDER_TIMEOUT} s. Nothing printed.") from None
     if proc.returncode:
-        said = (err or out).strip().splitlines()
+        said = err.strip().splitlines()
         raise LabelError(f"The label renderer failed: {said[-1] if said else proc.returncode}. Nothing printed.")
     try:
         answer = json.loads(out.strip().splitlines()[-1])
@@ -60,9 +59,8 @@ def box_labels(order, boxes, printer="upstairs", dry_run=False):
         raise LabelError(f"boxes must be from 1 to {BOXES_MAX}. Nothing printed.")
     if printer not in ink_label.QUEUES:
         raise LabelError("printer must be upstairs or downstairs. Nothing printed.")
-    fd, name = tempfile.mkstemp(prefix=f"box-labels-{order}-", suffix=".pdf")
-    os.close(fd)
-    pdf = Path(name)
+    with tempfile.NamedTemporaryFile(prefix=f"box-labels-{order}-", suffix=".pdf", delete=False) as f:
+        pdf = Path(f.name)
     keep = False
     try:
         pages = _render(order, boxes, pdf)

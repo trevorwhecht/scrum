@@ -7,12 +7,13 @@
 // its QR needs a token only the app's server signs.
 //
 // node box-label-render.mjs --owa-dir DIR --order N --boxes N --out PDF [--rows JSON]
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 
 const ORIGIN = "https://www.onewitharts.com";
 const ESBUILD = "0.28.2";
@@ -145,7 +146,8 @@ async function main(args) {
   const design = pageDesigns(order, env.NEXT_PUBLIC_FILES_BASE_URL);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "box-label-"));
-  let browser;
+  const launching = req("@playwright/test").chromium.launch(); // starts while the bundle is built
+  launching.catch(() => {}); // awaited below
   try {
     const entry = path.join(tmp, "entry.ts");
     const bundle = path.join(tmp, "label.js");
@@ -153,10 +155,10 @@ async function main(args) {
 import { generateShippingLabel } from ${JSON.stringify(path.join(owa, "src/utils/generateShippingLabel"))}
 ;(window as any).owaLabel = { jsPDF, generateShippingLabel }\n`);
     const [tool, ...toolArgs] = esbuildCommand();
-    execFileSync(tool, [...toolArgs, entry, "--bundle", "--format=iife", "--platform=browser",
+    await promisify(execFile)(tool, [...toolArgs, entry, "--bundle", "--format=iife", "--platform=browser",
       `--tsconfig=${owa}/tsconfig.json`, "--external:html2canvas", "--external:dompurify", "--external:canvg",
-      '--define:process.env.NODE_ENV="production"', "--define:process.env={}", "--log-level=error", `--outfile=${bundle}`], { cwd: owa, stdio: "pipe" });
-    browser = await req("@playwright/test").chromium.launch();
+      '--define:process.env.NODE_ENV="production"', "--define:process.env={}", "--log-level=error", `--outfile=${bundle}`], { cwd: owa });
+    const browser = await launching;
     const files = Array.from({ length: boxes }, (_, i) => path.join(tmp, `box-${i + 1}.pdf`));
     let next = 1;
     let pages = 0;
@@ -174,7 +176,7 @@ import { generateShippingLabel } from ${JSON.stringify(path.join(owa, "src/utils
     else execFileSync("pdfunite", [...files, args.out]);
     return { ok: true, order: id, boxes, pages };
   } finally {
-    await browser?.close();
+    await (await launching.catch(() => null))?.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
