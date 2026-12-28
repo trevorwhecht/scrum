@@ -431,6 +431,89 @@ class SonosTest(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, {"SCRUM_SONOS_LINK": str(blocked)}):
             self.assertEqual(play(uri), "Playing the Spotify playlist on Kitchen.")
 
+    def silent_kitchen(self, queue=0, link=None):
+        """A stopped Kitchen with `queue` tracks and `link` saved; nothing it starts plays until a test says so."""
+        k = self.kitchen
+        k.calls, k.tracks, k.queue_size, k.refuse, k.on = [], ["old"] * queue, queue, None, {}
+        k.state, k.moving, k.mode, k.volume, k.starts_at = "STOPPED", True, "NORMAL", 15, 0.0
+        self.clock.slept = 0.0
+        self.link_file.parent.mkdir(parents=True, exist_ok=True)
+        self.link_file.write_text(link + "\n" if link else "")
+        return k
+
+    def plays_after(self, call):
+        self.kitchen.on[call] = lambda: setattr(self.kitchen, "state", "PLAYING")
+
+    def names(self):
+        return [c[0] for c in self.kitchen.calls]
+
+    def test_sonos_resume_falls_back(self):
+        link, ok = "spotify:playlist:saved", "Playing Song by Band on Kitchen."
+        resume = lambda: sonos.transport("Den", "resume")  # noqa: E731
+        error = "Nothing is playing on Kitchen: it is stopped. Send a Spotify playlist link to sonos_play."
+
+        self.silent_kitchen(3, link)  # it just resumes
+        self.plays_after("play")
+        self.assertEqual((resume(), self.names()), (ok, ["play"]))
+        k = self.silent_kitchen(3, link)  # already playing, the speaker refuses a second play
+        k.state, k.refuse = "PLAYING", "play"
+        self.assertEqual((resume(), self.names()), (ok, []))
+
+        self.silent_kitchen(3, link)  # accepted but silent: the queue, from the top
+        self.plays_after("play_from_queue")
+        self.assertEqual((resume(), self.kitchen.calls[1:]), (ok, [("play_from_queue", (0,), {})]))
+        k = self.silent_kitchen(3, link)  # refused: the queue, a random track when shuffle is on
+        k.refuse, k.mode = "play", "SHUFFLE"
+        self.plays_after("play_from_queue")
+        with unittest.mock.patch.object(sonos.random, "randrange", return_value=2) as rr:
+            self.assertEqual(resume(), ok)
+        rr.assert_called_once_with(3)
+        self.assertEqual(self.kitchen.calls, [("play_from_queue", (2,), {})])
+
+        self.silent_kitchen(0, link)  # empty queue: the saved link
+        self.kitchen.on["add_link"] = lambda: self.plays_after("play_from_queue")
+        self.assertEqual((resume(), self.names()), (ok, ["play", "add_link", "play_from_queue"]))
+        self.assertEqual(self.kitchen.tracks, [link + " 1", link + " 2"])
+        self.silent_kitchen(3, link)  # silent queue: the saved link
+        self.kitchen.on["add_link"] = lambda: self.plays_after("play_from_queue")
+        self.assertEqual(resume(), ok)
+        self.assertEqual(self.names(), ["play", "play_from_queue", "add_link", "remove_range", "play_from_queue"])
+        k = self.silent_kitchen(3, link)  # a refused queue start still reaches the link
+        k.refuse = "play_from_queue"
+        k.on["add_link"] = lambda: (setattr(k, "refuse", None), self.plays_after("play_from_queue"))
+        self.assertEqual(resume(), ok)
+
+        self.silent_kitchen(3, link)  # everything silent
+        self.assertEqual(self.refused(resume), error)
+        self.assertEqual(self.names(), ["play", "play_from_queue", "add_link", "remove_range", "play_from_queue"])
+        self.silent_kitchen()  # nothing to fall back to
+        self.assertEqual(self.refused(resume), error)
+        self.assertEqual(self.names(), ["play"])
+        k = self.silent_kitchen(3, link)  # link refused
+        k.refuse = "link"
+        self.assertEqual(self.refused(resume), error)
+        self.assertEqual(self.link_file.read_text(), link + "\n")
+
+        k = self.silent_kitchen(3, link)  # volume 0: at once, nothing replaced
+        k.volume = self.den.volume = 0
+        self.assertEqual(self.refused(resume), "Nothing is playing on Kitchen: every room is at volume 0.")
+        self.assertEqual((self.names(), k.tracks, self.clock.slept), ([], ["old"] * 3, 0.0))
+
+    def test_sonos_check_budget(self):
+        resume = lambda: sonos.transport("Den", "resume")  # noqa: E731
+        k = self.silent_kitchen(3, "spotify:playlist:saved")
+        k.state, k.moving = "PLAYING", False  # the resume, the queue and the link all stay silent
+        self.refused(resume)
+        self.assertEqual(self.names(), ["play", "play_from_queue", "add_link", "remove_range", "play_from_queue"])
+        self.assertAlmostEqual(self.clock.slept, 8.0)
+        k = self.silent_kitchen(3, "spotify:playlist:saved")
+        k.moving = False
+        self.refused(resume)
+        self.assertLessEqual(self.clock.slept, 8.0 + 1e-9)
+        self.clock.slept = 0.0
+        self.refused(lambda: sonos.play("Den", "playlist", "spotify:playlist:saved"))
+        self.assertAlmostEqual(self.clock.slept, 8.0)
+
     def test_sonos_next_refusal(self):
         self.kitchen.refuse = "next"
         with self.assertRaisesRegex(mcp_bridge.ToolError, "Illegal seek target"):

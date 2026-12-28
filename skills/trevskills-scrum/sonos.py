@@ -280,22 +280,58 @@ def _verify(coord, members):
         raise ToolError(f"Nothing is playing on {coord.player_name}: {got['reason']}.")
 
 
+def _resume_queue(coord):
+    with _queue_lock(coord):
+        try:
+            on = MODES[coord.play_mode][0]
+        except Exception as e:
+            _log("play mode not read", e)
+            on = False
+        _start_queue(coord, on)
+
+
+def _resume_link(coord, uri):
+    try:
+        on = MODES[coord.play_mode][0]
+    except Exception as e:
+        _log("play mode not read", e)
+        on = False
+    _play_link(coord, uri, None, on)
+
+
 def _resume(coord, members):
+    """Resume, else start the speaker's own queue, else the last link that played, until something is heard."""
     _unmute(members)
     silent = _silence(members)
     if silent:
         raise ToolError(f"Nothing is playing on {coord.player_name}: {silent}.")
+    saved = _saved_link()
     try:
-        coord.play()
-        started = True
+        queued = coord.queue_size
     except Exception as e:
-        _log(f"{coord.player_name} refused resume", e)
-        started = False
-    got = _check([(coord, members)], BUDGET, started)[0]
-    if not got["playing"]:
-        raise ToolError(f"Nothing is playing on {coord.player_name}: {got['reason']}.")
-    what = (f" {got['title']}" if got["title"] else "") + (f" by {got['artist']}" if got["artist"] else "")
-    return f"Playing{what} on {coord.player_name}."
+        _log("queue not read", e)
+        queued = 0
+    starts = [("resume", coord.play)]
+    if queued:
+        starts.append(("queue", lambda: _resume_queue(coord)))
+    if saved:
+        starts.append(("saved link", lambda: _resume_link(coord, saved)))
+    left = BUDGET
+    for i, (what, start) in enumerate(starts):
+        try:
+            start()
+            started = True
+        except Exception as e:
+            _log(f"{coord.player_name} refused {what}", e)
+            started = False
+        since = time.monotonic()
+        got = _check([(coord, members)], left / (len(starts) - i), started)[0]
+        left = max(0.0, left - (time.monotonic() - since))
+        if got["playing"]:
+            playing = (f" {got['title']}" if got["title"] else "") + (f" by {got['artist']}" if got["artist"] else "")
+            return f"Playing{playing} on {coord.player_name}."
+    raise ToolError(f"Nothing is playing on {coord.player_name}: {got['reason']}. "
+                    "Send a Spotify playlist link to sonos_play.")
 
 
 @_tool_errors
