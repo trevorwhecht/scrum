@@ -153,6 +153,21 @@ class SonosTest(unittest.TestCase):
         self.assertEqual(self.check(moving=False, uri="x-sonosapi-hls-static:t"), (False, 8.0))
         self.assertEqual(self.check(starts_at=3.0), (True, 4.0))
         self.assertEqual(self.check(state="STOPPED"), (False, 0.0))
+        self.assertEqual(self.check(state="TRANSITIONING"), (False, 8.0))
+        for readings, playing in ([("a", 0), ("b", 200)], False), ([("a", 100), ("a", 0), ("a", 1), ("a", 2)], True):
+            left = list(readings)
+
+            def info():
+                uri, secs = left.pop(0) if len(left) > 1 else left[0]
+                return {"uri": uri, "position": f"0:{secs // 60:02d}:{secs % 60:02d}"}
+
+            self.assertIs(self.check(get_current_track_info=info)[0], playing, readings)
+        for uri, playing in (("x-rincon-stream:1", True), ("x-sonos-spotify:1", False)):
+            unknown = lambda: {"uri": uri, "position": "NOT_IMPLEMENTED"}  # noqa: B023, E731
+            self.assertIs(self.check(get_current_track_info=unknown)[0], playing, uri)
+        spk, self.clock.now = Spk("Kitchen"), 0.0
+        spk.get_current_transport_info = lambda: {"current_transport_state": "STOPPED" if self.clock.now < 1 else "PLAYING"}
+        self.assertTrue(sonos._check([(spk, [spk])], 8, started=True)[0]["playing"])
         quiet, loud = Spk("Kitchen", 0), Spk("Den", 20)
         self.clock.now = 0.0
         self.assertTrue(sonos._check([(quiet, [quiet, loud])], 8, started=False)[0]["playing"])
@@ -354,7 +369,7 @@ class SonosTest(unittest.TestCase):
         done = "Playing the Spotify playlist on Kitchen."
         for name, kind in [("https://open.spotify.com/playlist/37i9dQZF1x", "station"),
                            (" https://open.spotify.com/playlist/37i9dQZF1x?si=a1-b_2&pt=3 ", "favorite"),
-                           (uri, "nonsense")]:
+                           (uri, "nonsense"), ("https://open.spotify.com/intl-de/playlist/37i9dQZF1x", "station")]:
             self.kitchen.tracks, self.kitchen.calls = ["old 1", "old 2", "old 3"], []
             self.assertEqual(sonos.play("Den", kind, name), done, name)
             self.assertEqual(self.kitchen.tracks, [uri + " 1", uri + " 2"], name)
@@ -382,7 +397,8 @@ class SonosTest(unittest.TestCase):
         """A second request for the same group touches the queue only once the first has started playing."""
         uri = "spotify:playlist:first"
         for what, second in [("link", lambda: sonos.play("Den", "playlist", "spotify:playlist:second")),
-                             ("sonos playlist", lambda: sonos.play("Den", "playlist", "mix"))]:
+                             ("sonos playlist", lambda: sonos.play("Den", "playlist", "mix")),
+                             ("resumed queue", lambda: sonos._resume_queue(self.kitchen))]:
             self.kitchen.calls, self.kitchen.tracks, threads, early = [], ["old"], [], []
 
             def mid_add():

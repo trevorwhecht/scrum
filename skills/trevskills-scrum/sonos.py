@@ -282,23 +282,17 @@ def _verify(coord, members):
         raise ToolError(f"Nothing is playing on {coord.player_name}: {got['reason']}.")
 
 
-def _resume_queue(coord):
-    with _queue_lock(coord):
-        try:
-            on = MODES[coord.play_mode][0]
-        except Exception as e:
-            _log("play mode not read", e)
-            on = False
-        _start_queue(coord, on)
-
-
-def _resume_link(coord, uri):
+def _shuffle_on(coord):
     try:
-        on = MODES[coord.play_mode][0]
+        return MODES[coord.play_mode][0]
     except Exception as e:
         _log("play mode not read", e)
-        on = False
-    _play_link(coord, uri, None, on)
+        return False
+
+
+def _resume_queue(coord):
+    with _queue_lock(coord):
+        _start_queue(coord, _shuffle_on(coord))
 
 
 def _resume(coord, members):
@@ -317,7 +311,7 @@ def _resume(coord, members):
     if queued:
         starts.append(("queue", lambda: _resume_queue(coord)))
     if saved:
-        starts.append(("saved link", lambda: _resume_link(coord, saved)))
+        starts.append(("saved link", lambda: _play_link(coord, saved, None, _shuffle_on(coord))))
     left = BUDGET
     for i, (what, start) in enumerate(starts):
         try:

@@ -2284,7 +2284,8 @@ TOOLS = {
                       "send_right_away": {"type": "string", "description": "His words, only when he said to send a to "
                                                                           "do now while he prints, e.g. just send it"}},
                      ["message"], RW),
-    "sonos_rooms": (t_sonos_rooms, "List Trevor's Sonos rooms with play state, volume and group.", {}, [], RO),
+    "sonos_rooms": (t_sonos_rooms, "List Trevor's Sonos rooms with play state, volume, group, mute, whether sound is "
+                    "really playing, and the track.", {}, [], RO),
     "sonos_play": (t_sonos_play, "Play a Sonos favorite, Sonos playlist or radio station by name in a room. Names "
                    "match case-insensitively; a wrong or ambiguous name returns the choices. Shuffle applies only to "
                    "a playlist. Also takes a Spotify playlist link as name, whatever kind says, with no "
