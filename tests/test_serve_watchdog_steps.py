@@ -521,6 +521,42 @@ class AutoResumeHeavyReadTest(unittest.TestCase):
         self.assertEqual((root / "jobs" / "2" / "stall-holds.txt").read_text(), "heavy_cap\n")
 
 
+class AutoResumeLaneReadTest(unittest.TestCase):
+    """Job 3456: auto_resume_pass reads no feature.md for a done or aborted job, reads another job's lane once a pass,
+    and times that read as no_pr_job so a slow one is named."""
+
+    def run_pass(self, jobs):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        for j in jobs:
+            (root / "jobs" / j["id"]).mkdir(parents=True)
+            (root / "jobs" / j["id"] / "feature.md").write_text("Lane: standard\n", encoding="utf-8")
+        names = []
+        with contextlib.ExitStack() as stack:
+            for name, fake in {"login_marker_clear": mock.Mock(return_value=None), "claim_cause": mock.Mock(),
+                               "running": mock.Mock(return_value=False)}.items():
+                stack.enter_context(mock.patch.object(serve, name, fake))
+            for name, fake in {"cooling_down": mock.Mock(return_value=False),
+                               "simple_in_checkout": mock.Mock(return_value=False),
+                               "approved_stall": mock.Mock(return_value=False),
+                               "stalled": mock.Mock(return_value=False)}.items():
+                stack.enter_context(mock.patch.object(serve.board, name, fake))
+            read = stack.enter_context(mock.patch.object(serve.board, "header_value", return_value=None))
+            stack.enter_context(mock.patch.dict(serve.AUTO_RESUME, clear=True))
+            serve.auto_resume_pass("app", root, jobs, lambda name, fn, *a, **k: names.append(name) or fn(*a, **k))
+        return read, names
+
+    def test_done_and_aborted_jobs_read_no_feature_md(self):
+        read, names = self.run_pass([{"id": "1", "stage": "done"}, {"id": "2", "stage": "aborted"}])
+        read.assert_not_called()
+        self.assertNotIn("no_pr_job", names)
+
+    def test_a_live_job_reads_its_lane_once_and_it_is_named(self):
+        read, names = self.run_pass([{"id": "3", "stage": "build", "stalled": True}])
+        self.assertEqual(read.call_count, 2)  # feature.md then spec.md, once each: the second no_pr_job use hits the cache
+        self.assertEqual(names.count("no_pr_job"), 1)
+
+
 class LogSlowestTest(unittest.TestCase):
     """Job 2316: log_slowest picks the call name with the largest summed seconds, and names `untimed` seconds when
     more ran outside every timed call than the picked total."""

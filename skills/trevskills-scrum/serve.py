@@ -4716,14 +4716,21 @@ def auto_resume_pass(project, root, jobs, timed):
                     break
             except (OSError, ValueError, KeyError, TypeError, AttributeError, SystemExit):
                 continue
-    prev_id, caused = None, False
+    prev_id, caused, no_pr = None, False, {}
+
+    def no_pr_job(job):  # job 3456: board.no_pr_job read once per job a pass, timed so a slow feature.md read is named
+        if job.get("id") not in no_pr:
+            no_pr[job.get("id")] = timed("no_pr_job", board.no_pr_job, job, root)
+        return no_pr[job.get("id")]
     jobs = sorted(jobs, key=lambda j: not board.approved_stall(root, j))  # job 2480: approved stalls first, stable
     for job in jobs:
         if busy and not caused:  # the previous job turned the claim off (job 1638)
             caused = True
             claim_cause(prev_id, project)
         prev_id = job.get("id")
-        if job.get("paused") or board.no_pr_job(job, root):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
+        if job.get("stage") in ("done", "aborted"):  # job 3456: nothing resumes a finished job: no lane read for it
+            continue
+        if job.get("paused") or no_pr_job(job):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
             continue
         if job.get("limitResetAt") and job["stage"] in board.WATCHED:
             busy = timed("resume_held", resume_held, project, root, job, jobs, now, **light(job)) or busy
@@ -4770,7 +4777,7 @@ def auto_resume_pass(project, root, jobs, timed):
                     check_resumed = True
                 relaunch(job, **light(job))
             continue
-        if not board.stalled(job) or board.simple_in_checkout(job) or board.no_pr_job(job, root) or running(project, job["id"]):
+        if not board.stalled(job) or board.simple_in_checkout(job) or no_pr_job(job) or running(project, job["id"]):
             continue
         key = f"{project}/{job['id']}"
         if str(job.get("reason") or "").startswith(board.STALL + board.COOLDOWN_PARK) and board.cooling_down():
@@ -5186,6 +5193,8 @@ def shop_crawl_check(project, root, job, now) -> None:
         return
     since = max(at, board._epoch(job.get("updatedAt")) or 0)
     lane = job.get("lane") or "standard"
+    if now - since <= shoplimit.CRAWL_MIN_S:  # job 3456: crawl_after is never below this: skip the eta_medians read
+        return
     if now - since <= shoplimit.crawl_after(eta_medians(root), lane):
         return
     try:
@@ -5273,7 +5282,7 @@ def cloud_tick(project, root, jobs, now=None, ended_probe=None):
             for j in jobs:  # job 3264: a session still running far past its usual stage times lowers its worker's limit once
                 if j.get("stage") == "cloud" and j.get("shop") and j.get("id") in ended and ended[j["id"]] is None:
                     try:
-                        shop_crawl_check(project, root, j, now)
+                        timed("shop_crawl_check", shop_crawl_check, project, root, j, now)
                     except (Exception, SystemExit) as e:
                         print(f"cloud-sync: {project}: {j.get('id')}: crawl check: {e}", file=sys.stderr, flush=True)
         if not due and not api_gone and all(t is None for t in ended.values()):  # an ended session syncs at once
