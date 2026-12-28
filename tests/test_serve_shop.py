@@ -1062,6 +1062,10 @@ class ShopTickTest(unittest.TestCase):
         with self.subTest("a light pinned job still goes there"):
             self.project("mm", [self.fast("076-l", runs_on_worker="mac2")])
             self.assertEqual(self.tick(), self.started("076-l", "mac2"))
+        with self.subTest("the heavy one starts there once the slot is free"):
+            self.running_builds(1, worker="mac2")
+            self.project("mm", [heavy()])
+            self.assertEqual(self.tick(), self.started("074-h", "mac2"))
 
     def test_shop_tick_pinned_quick_job_takes_the_reserved_slot(self):
         self.workers("shopmac 8 owa,main\nmac2 2 owa,main\n")
