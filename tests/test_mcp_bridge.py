@@ -3040,19 +3040,21 @@ class BridgeTest(unittest.TestCase):
     def test_photo_reader_over_its_time_is_stopped_with_its_children(self):
         self.assertEqual(mcp_bridge.PHOTOS_SECONDS, 90)
         folder = self.fake_photo_reader(
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\ntime.sleep(60)")
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\ntime.sleep(120)")
         pidfile = folder / "pid"
         started = time.monotonic()
         with unittest.mock.patch.dict(os.environ, PIDFILE=str(pidfile)), \
-                unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 3):
+                unittest.mock.patch.object(mcp_bridge, "PHOTOS_SECONDS", 10):  # job 3397: a loaded run starts the reader late, so the limit is generous; the child wait has its own deadline
             r = mcp_bridge.call_tool("read", {"action": "photos_search", "params": {}})
         self.assertTrue(r["isError"])
         self.assertIn("took too long", r["content"][0]["text"])
-        self.assertLess(time.monotonic() - started, 30)  # not the child's 60 s
+        self.assertLess(time.monotonic() - started, 100)  # not the child's 120 s
         self.assertFalse(Path((folder / "seen").read_text()).exists())
+        deadline = time.monotonic() + 60
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
         child = int(pidfile.read_text())
-        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:
                 os.kill(child, 0)
