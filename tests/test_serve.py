@@ -1294,6 +1294,35 @@ class ServeTest(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: [f"/trevskills-scrum resume {a}"] in [x[1:2] for x in self.calls()]))
         self.assertEqual(self.wait_until(lambda: self.stage_of(c), lambda j: j["stage"] == "waiting")["stage"], "waiting")
 
+    def test_play_task_job_reruns_task_lane(self):
+        """Job 3179: Play on a paused task job and Resume on a stalled one spawn `resume`; a click the machine guard
+        queued starts once it clears."""
+        b = self.serve.board
+        self.calm_machine()
+        made = {}
+        for name, fields in (("paused", {"paused": True}), ("stalled", {"stalled": True}), ("queued", {"paused": True})):
+            made[name] = b.cmd_new(self.root, f"Task {name}")
+            self.edit_job(made[name], lane="task", stage="build", reason=None, runlog="runs/x.log", **fields)
+        path = lambda j: f"/api/p/repo/jobs/{j}/resume"
+        want = lambda j: ("repo", self.root, j, "resume", f"/trevskills-scrum resume {j}")
+        with mock.patch.object(self.serve, "spawn") as spawn:
+            for name in ("paused", "stalled"):
+                with self.subTest(name):
+                    spawn.reset_mock()
+                    self.assertEqual(self.raw_post(path(made[name]), {"manual": True}),
+                                     (202, {"id": made[name], "action": "resume"}))
+                    self.assertEqual([c.args for c in spawn.call_args_list], [want(made[name])])
+            queued = made["queued"]
+            spawn.reset_mock()
+            with mock.patch.object(b, "free_ram_pct", return_value=5):
+                code, out = self.raw_post(path(queued), {"manual": True})
+            self.assertEqual((code, out.get("queued")), (202, True))
+            spawn.assert_not_called()
+            self.assertTrue(self.stage_of(queued)["play_queued_manual"])
+            self.serve.play_queue_tick("repo", self.root, [self.stage_of(queued)])
+            self.assertEqual([c.args for c in spawn.call_args_list], [want(queued)])
+        self.assertNotIn("play_queued", self.stage_of(queued))
+
     def test_resume_endpoint_only_for_stalled_jobs(self):
         b = self.serve.board
         stalled, blocked, active = (b.cmd_new(self.root, t) for t in ("Resume me", "Blocked one", "Active one"))
