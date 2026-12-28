@@ -74,6 +74,10 @@ with pymobiledevice3 and pillow): the iPhone over USB when it is plugged into th
 photos_search returns at most 20 photos by date, place, words or a point, never hidden or deleted ones; photos_view
 returns one as a text block and a JPEG image block. Each call gets its own temp folder, removed afterwards, and
 PHOTOS_SECONDS to answer.
+empty_trash permanently deletes what is in this Mac's Trash and iCloud Drive Trash when Trevor asks: it runs the mac
+cleanup skill's `empty-trash --apply` itself (TRASH_SCRIPT), with no job, Claude launch or dashboard call, so it works
+under the scrum launch floor, and leaves external drives' Trash alone. It removes nothing any other way. A second call while
+one run is alive is refused (a flock on empty-trash.lock beside projects.json, which the script holds too).
 send_me_text sends an iMessage from this Mac's Messages app to the one number or Apple ID in
 ~/.claude/trevskills-scrum/notify-to (or SCRUM_NOTIFY_TO). It only ever texts that one recipient, and the message
 goes to osascript as an argument, never pasted into the script.
@@ -1846,6 +1850,85 @@ def t_photos_view(a):
                    {"type": "image", "data": photo["jpeg"], "mimeType": "image/jpeg"}])
 
 
+TRASH_SCRIPT = Path.home() / ".claude" / "skills" / "trevskills-mac-cleanup" / "trevskills-mac-cleanup.sh"
+TRASH_SECONDS = 300  # a longer run is stopped, with its whole process group
+TRASH_LINES = 20  # removed or not removed items a reply names, then "and N more"
+TRASH_RESULT = re.compile(r"\d+ item\(s\) removed, [\d.]+ GB|Trash is empty, 0\.00 GB")
+
+
+def capped(lines):
+    return lines[:TRASH_LINES] + ([f"and {len(lines) - TRASH_LINES} more"] if len(lines) > TRASH_LINES else [])
+
+
+def trash_reply(code, out, err):
+    """The reply for one run of the cleanup script, from its own output; a ToolError opening "Not done:" when it failed.
+    code is None for a run stopped at TRASH_SECONDS."""
+    lines = out.splitlines()
+    result = next((ln for ln in lines if TRASH_RESULT.fullmatch(ln)), None)
+    free = next((ln for ln in lines if ln.startswith("Free: ")), None)
+    notes = [ln.strip() for ln in lines if ln.startswith("   note: ")]
+    removed = [ln.strip() for ln in lines if ln.startswith("   removed ")]
+    if code == 0 and result:
+        return "\n".join([f"{result}. {free}" if free else result, *notes, *capped(removed)])
+    stuck = [ln.strip() for ln in lines if ln.startswith("   [not removed] ")]
+    if code is None:
+        why = ("emptying the Trash took over 5 minutes and was stopped. It did not finish and may have removed some "
+               "items.")
+    elif code == 3:
+        why = "a Trash folder cannot be read, so the Trash may not be empty."
+    elif code == 0:
+        why = "the cleanup script printed no result line, so nothing shows what it did."
+    else:
+        why = f"the cleanup script failed (exit {code})."
+    body = [ln.strip() for ln in lines if ln.lstrip().startswith(("cannot read ", "Open System Settings"))]
+    body += notes + capped(stuck)
+    if code not in (None, 3) and not (code == 1 and stuck):
+        body.append((err.strip() or out.strip())[-600:])
+    total = re.match(r"(\d+) item\(s\) removed, ([\d.]+ GB)", result or "")
+    if removed or (total and total[1] != "0"):
+        body += [f"Removed in this run: {total[1]} item(s), {total[2]}" if total else "Removed in this run before it stopped:",
+                 *capped(removed)]
+    return ToolError("\n".join([f"Not done: {why}", *body]))
+
+
+def run_trash_script(lock):
+    """(exit code or None when stopped at TRASH_SECONDS, stdout, stderr) of one run, which holds the lock while alive."""
+    # MAC_CLEANUP_VOLUMES stands in for /Volumes in the script: /dev/null lists no drive, so their Trash is left alone.
+    try:  # its own process group, so a late one is killed with its children; unbuffered, so their lines are kept
+        script = subprocess.Popen([str(TRASH_SCRIPT), "empty-trash", "--apply"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, pass_fds=(lock,),
+                                  env={**os.environ, "MAC_CLEANUP_VOLUMES": os.devnull, "PYTHONUNBUFFERED": "1"})
+    except OSError as e:
+        raise ToolError(f"Not done: nothing was removed. Could not run {TRASH_SCRIPT} ({e.strerror}).")
+    try:
+        out, err = script.communicate(timeout=TRASH_SECONDS)
+        code = script.returncode
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(script.pid, signal.SIGKILL)
+        out, err = script.communicate()
+        code = None
+    return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def t_empty_trash(_a):
+    """The mac cleanup script's own `empty-trash --apply`, one run at a time; this connector removes nothing itself."""
+    lock_path = state_dir() / "empty-trash.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:  # never unlocked here: the script holds the same lock, so it lasts as long as a script this connector left
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ToolError("Not done: the Trash is already being emptied, so nothing more was started.")
+        reply = trash_reply(*run_trash_script(lock))
+    finally:
+        os.close(lock)
+    if isinstance(reply, ToolError):
+        raise reply
+    return reply
+
+
 def t_contacts_search(a):
     q = (a.get("query") or "").strip()
     if not q:
@@ -2559,6 +2642,9 @@ TOOLS = {
                       "Needs you lane, with project, job title, what is asked and how long it has waited. Read-only; "
                       "a Mac that is asleep is said so. Say the names as given.",
                       {"person": {"type": "string", "description": "One name (e.g. chang); omit for everyone"}}, [], RO),
+    "empty_trash": (t_empty_trash, "Permanently deletes everything in the main Mac's Trash and iCloud Drive Trash "
+                    "(external drives' Trash is left alone), right away, with no dry run or second yes: run it when "
+                    "Trevor asks.", {}, [], RW),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
 }
