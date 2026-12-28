@@ -1166,7 +1166,7 @@ class BridgeTest(unittest.TestCase):
     def test_rules_file_keeps_newer_corrections(self):
         """Job 3156: what was added to the old rules after the approval stays, one bullet each, without a number."""
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 12)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 13)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1186,9 +1186,19 @@ class BridgeTest(unittest.TestCase):
                  "builds the real quote unsent right away", "asks any open question after, with its link",
                  "only sending it needs his yes", "A change goes on that same quote, never a second",
                  "(Trevor 2026-12-27)"),
+                ("Answer what he just asked first",),
                 (VENDOR_BULLET,)), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
+
+    def test_phone_rule_55_press_question_first(self):
+        """Job 3242: a press question comes before every lookup, save and filing (rule 55 of the old numbering)."""
+        rules = PHONE_RULES_FILE.read_text().splitlines()
+        self.assertLess(len(rules), 150)
+        rule = next((ln for ln in rules if "Answer what he just asked first" in ln), "")
+        for phrase in ("A question asked while he is on press is answered first, on its own, before any other lookup, save or filing",
+                       "from the press cheat sheet when it covers it"):
+            self.assertIn(phrase, rule)
 
     def test_phone_rules_vendor_reply_needs_no_yes(self):
         """Job 3394: the vendor-reply carve-out is the last bullet, word for word; rules 6, 7 and 22 stay."""
