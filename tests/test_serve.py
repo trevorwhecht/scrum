@@ -13343,6 +13343,35 @@ class ClaimOffRefusedResumeTest(unittest.TestCase):
                 got = self.queued_sweep(lambda: s.play_queue_tick("p", self.root, [job]))
                 self.assertEqual(got[:2], (holds, ["010-queued"] if holds else []))
 
+    def test_queued_resume_guards_keep_claims_off(self):
+        """A launch that started holds claims even if the board still shows its old queued_launch; a later job that does
+        not hold never clears an earlier job's hold; a job gone from the board holds them."""
+        s = self.serve
+        old = s.WAIT_CLAIM_SECS + 60
+        self.assertTrue(s.queued_holds_claims(self.root, "999-gone"))
+        job = self.queued(old, reason=s.board.STALL + s.board.COOLDOWN_PARK)
+        with mock.patch.object(s, "resume_refusal", return_value=None), mock.patch.object(s, "resume_job", return_value=True), \
+                mock.patch.object(s.board, "cooling_down", return_value=False), \
+                mock.patch.object(s.board, "projects", return_value={"p": self.root.parent}):
+            self.assertEqual(self.sweep([job]), (True, ["010-queued"]))
+            s.AUTO_RESUME.clear()
+            self.assertEqual(s.parked_resume_tick(), {"p"})
+        waiting = {"id": "005-waits", "stage": "build", "limitResetAt": self.RESET}
+        refused = self.family({"id": "002-refused", "stage": "build", "limitResetAt": self.RESET})
+        later = self.limit_hit("040-later")
+        with mock.patch.object(s, "take_room", return_value=False), mock.patch.object(s, "resume_job"):
+            self.assertEqual(self.sweep([waiting] + self.write(waiting, dict(later, parent="001-parent"), *refused)[2:]),
+                             (True, ["005-waits"]))
+        for later in (self.queued(old), self.limit_hit("010-queued")):
+            s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
+            refusal = s.Refusal("can't resume yet: a sibling")
+            refusal.blocker = s.board.Blocker("a sibling", ["003"])
+            self.write(waiting, later)
+            with self.subTest(later["reason"]), mock.patch.object(s, "resume_job", return_value=None), \
+                    mock.patch.object(s, "take_room", side_effect=[False, True]), \
+                    mock.patch.object(s, "resume_refusal", side_effect=lambda p, r, j: refusal if "plan" in j.get("reason", "") else None):
+                self.assertEqual(self.sweep([waiting, later]), (True, ["005-waits"]))
+
     def test_auto_resume_slot_and_solo_waits_still_hold_claims(self):
         s = self.serve
         alone = s.Refusal("can't resume yet: this job runs alone.")
