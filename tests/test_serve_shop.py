@@ -3434,6 +3434,115 @@ class ShopTickTest(unittest.TestCase):
             err, out = self.cloud_out()
         self.assertEqual(out, "shop limit: shopmac 3 -> 2: lowered to 2: mm job 050-x ended unfinished\n")
 
+    # --- job 3264: a shop session that runs far past its usual stage times ---
+    def crawl_job(self, hours, shop_at_hours=None, **extra):
+        """A stage-cloud shop job on mac2 whose updatedAt and shop-at.txt are `hours` old; the crawl time is the 8 h cap
+        (no past spans). Returns its root."""
+        now = time.time()
+        stamp = datetime.fromtimestamp(now - hours * 3600, timezone.utc).isoformat(timespec="seconds")
+        root = self.project("mm", [{"id": "050-x", "stage": "cloud", "shop": "4242", "worker": "mac2",
+                                    "updatedAt": stamp, **extra}])
+        if shop_at_hours is not None:
+            (root / "jobs" / "050-x" / "shop-at.txt").write_text(f"{now - shop_at_hours * 3600}\n")
+        self.workers("shopmac 4 owa,main\nmac2 4 main\n")
+        self.seed_limit("mac2", 3)
+        self.sh.probe.return_value = {"up": True, "load": None, "tools": {}}
+        self.serve.ETA_MEDIANS.clear()
+        gh = mock.patch.object(self.board, "gh_api", return_value=[])  # the sync finds no PR
+        gh.start()
+        self.addCleanup(gh.stop)
+        return root
+
+    def test_crawling_shop_session_lowers_the_limit_once(self):
+        root = self.crawl_job(9, 9)
+        crawl = root / "jobs" / "050-x" / "shop-crawl.txt"
+        err, out = self.cloud_out()
+        self.assertEqual((err, out), ("", "shop limit: mac2 3 -> 2: lowered to 2: mm job 050-x crawling 9h\n"))
+        self.assertEqual(crawl.read_text().strip(), "4242")
+        self.assertEqual(self.stored("mac2")["limit"], 2)
+        self.seed_limit("mac2", 3)
+        self.serve.SHOP_PROBE_LAST.clear()
+        err, out = self.cloud_out(now=time.time() + 400)  # a later probe, and a restarted serve.py reads the same file
+        self.assertEqual((err, out, self.stored("mac2")["limit"]), ("", "", 3), "once per session")
+        with self.board.locked_board(root) as b:  # resumed: a new pid, its own wait
+            self.board.find(b, "050-x").update(shop="5555")
+        self.serve.SHOP_PROBE_LAST.clear()
+        err, out = self.cloud_out(now=time.time() + 800)
+        self.assertEqual(out, "shop limit: mac2 3 -> 2: lowered to 2: mm job 050-x crawling 9h\n")
+        self.assertEqual(crawl.read_text().strip(), "5555")
+
+    def test_crawl_check_skips_and_never_breaks_the_tick(self):
+        def run(label, **kw):
+            with self.subTest(label):
+                self.serve.CLOUD_LAST.clear()
+                self.serve.SHOP_PROBE_LAST.clear()
+                root = self.crawl_job(kw.pop("hours", 9), kw.pop("shop_at", 9), **kw.pop("extra", {}))
+                setup = kw.pop("setup", None)
+                if setup:
+                    setup(root)
+                err, out = self.cloud_out()
+                self.assertNotIn("shop limit", out)
+                self.assertEqual(self.stored("mac2")["limit"], 3)
+                self.assertFalse((root / "jobs" / "050-x" / "shop-crawl.txt").exists())
+                return err
+        run("inside its crawl time", hours=7, shop_at=7)
+        run("just resumed: old shop-at.txt, fresh updatedAt", hours=0, shop_at=20)
+        run("no shop-at.txt", shop_at=None)
+        run("unreadable shop-at.txt", setup=lambda r: (r / "jobs" / "050-x" / "shop-at.txt").write_text("soon\n"))
+        run("parked", extra={"reason": self.board.COOLDOWN_PARK})
+        with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(self.base / "cooldown")):  # a cooled worker is never probed
+            (self.base / "cooldown-mac2").touch()
+            run("cooled worker")
+        (self.base / "cooldown-mac2").unlink()
+        run("worker down", setup=lambda r: setattr(self.sh.probe, "return_value", {"up": False, "load": None, "tools": {}}))
+        real = Path.write_text
+
+        def refuse(path, *a, **kw):
+            if path.name == "shop-crawl.txt":
+                raise OSError("read-only")
+            return real(path, *a, **kw)
+        with mock.patch.object(Path, "write_text", refuse):
+            run("shop-crawl.txt cannot be written")
+        with self.subTest("an error in the check"):
+            self.serve.CLOUD_LAST.clear()
+            self.serve.SHOP_PROBE_LAST.clear()
+            self.crawl_job(9, 9)
+            self.sh.ended.side_effect = lambda *a, **kw: None
+            with mock.patch.object(self.serve, "shop_crawl_check", side_effect=RuntimeError("boom")), \
+                    mock.patch.object(self.board, "cmd_cloud_sync", wraps=self.board.cmd_cloud_sync) as sync:
+                err, out = self.cloud_out()
+            self.assertEqual(err.count("crawl check: boom"), 1)
+            self.assertEqual(err.count("\n"), 1)
+            sync.assert_called()  # the rest of cloud_tick ran
+
+    def test_counted_crawl_is_not_counted_again_when_it_ends(self):
+        for why in ("abort", "brought home"):
+            with self.subTest(why):
+                self.serve.CLOUD_LAST.clear()
+                self.serve.SHOP_PROBE_LAST.clear()
+                root = self.crawl_job(9, 9)
+                self.sh.ended.side_effect = lambda *a, **kw: None
+                self.cloud_out()
+                self.assertEqual(self.stored("mac2")["limit"], 2)
+                self.seed_limit("mac2", 3)
+                self.serve.CLOUD_LAST.clear()
+                self.serve.SHOP_PROBE_LAST.clear()
+                self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+                prs = [self.pr("050-x", 11)] if why == "brought home" else []
+                with mock.patch.object(self.board, "gh_api", side_effect=lambda repo, ep, *f: {} if f else prs), \
+                        mock.patch.object(self.board, "cloud_worktree", return_value="/wt"), \
+                        mock.patch.object(self.board, "artifacts_pushed", return_value=True):
+                    err, out = self.cloud_out()
+                self.assertEqual((err, out, self.stored("mac2")["limit"]), ("", "", 3))
+                self.assertEqual(self.job(root, "050-x")["stage"], "aborted" if why == "abort" else "spec")
+        with self.subTest("an uncounted session still lowers"):
+            self.serve.CLOUD_LAST.clear()
+            root = self.crawl_job(1, 1)
+            self.sh.ended.side_effect = lambda *a, **kw: "Session over\n"
+            with mock.patch.object(self.board, "gh_api", return_value=[]):
+                err, out = self.cloud_out()
+            self.assertIn("ended unfinished", out)
+
     def test_deliberate_and_account_ends_keep_the_limit(self):
         cases = [
             ("merged PR", "Done\n", [], {"sync": "done"}),
@@ -4350,6 +4459,147 @@ class ShopTickTest(unittest.TestCase):
                         mock.patch.object(board, "pick_account", return_value=(None, None)):
                     serve.auto_continue_tick({"mm": False})
                 self.assertEqual(spawn.call_count, 1 if started else 0)
+
+
+class ShopTunnelStampTest(unittest.TestCase):
+    """Job 3264: shop_tunnel_stamp keeps a confirmed live tunnel's marker fresh between watchdog ticks."""
+
+    class Proc:
+        def __init__(self, pid, code=None):
+            self.pid, self.code = pid, code
+
+        def poll(self):
+            return self.code
+
+        def terminate(self):
+            self.code = -15
+
+        kill = terminate
+
+        def wait(self, timeout=None):
+            return self.code
+
+    def setUp(self):
+        import serve
+        self.serve = serve
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.key = (5434, "shopmac")
+        self.marker = self.base / "shop-tunnel-5434-shopmac.json"
+        for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.base / "projects.json")),
+                  mock.patch.dict(serve.SHOP_TUNNELS, clear=True),
+                  mock.patch.dict(serve.SHOP_TUNNEL_CONFIRMED, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def confirm(self, proc, key=None, at=None):
+        """The state shop_tunnel_tick leaves for a tunnel it confirmed: Popen held, marker written at `at`."""
+        key = key or self.key
+        self.serve.SHOP_TUNNELS[key] = proc
+        self.serve.SHOP_TUNNEL_CONFIRMED[key] = proc
+        self.serve.board._write_json(self.serve.board.shop_tunnel_path(*key), {"at": time.time() - 600 if at is None else at,
+                                     "alias": key[1], "pid": proc.pid, "port": key[0]}, indent=None)
+
+    def test_live_tunnel_stays_fresh_through_a_long_tick(self):
+        proc = self.Proc(777)
+        self.confirm(proc)
+        self.assertFalse(self.serve.board.shop_tunnel_fresh(5434, "shopmac"), "a 600 s tick left it stale")
+        self.serve.shop_tunnel_stamp()
+        data = json.loads(self.marker.read_text())
+        self.assertEqual((data["alias"], data["pid"], data["port"]), ("shopmac", 777, 5434))
+        self.assertLess(abs(time.time() - data["at"]), 30)
+        self.assertTrue(self.serve.board.shop_tunnel_fresh(5434, "shopmac"))
+
+    def test_exited_stopped_or_new_tunnel_gets_no_stamp(self):
+        old = 12345.0
+        def untouched(label):
+            self.assertEqual(json.loads(self.marker.read_text())["at"], old, label)
+        self.confirm(self.Proc(1, code=255), at=old)
+        self.serve.shop_tunnel_stamp()
+        untouched("exited")
+        self.confirm(self.Proc(2), at=old)
+        self.serve.shop_tunnel_stop(*self.key, self.serve.SHOP_TUNNELS[self.key])
+        self.assertFalse(self.marker.exists())
+        self.serve.shop_tunnel_stamp()
+        self.assertFalse(self.marker.exists(), "stopped: its marker stays absent")
+        self.confirm(self.Proc(3), at=old)
+        self.serve.SHOP_TUNNELS[self.key] = self.Proc(4)  # started by the last tick, not confirmed by a later one
+        self.serve.shop_tunnel_stamp()
+        untouched("new, unconfirmed")
+        self.serve.SHOP_TUNNELS[self.key] = self.Proc(3)  # a replacement process under the same (port, alias)
+        self.serve.shop_tunnel_stamp()
+        untouched("replacement")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SCRUM_REGISTRY")
+            self.serve.SHOP_TUNNELS[self.key] = self.serve.SHOP_TUNNEL_CONFIRMED[self.key]
+            self.serve.shop_tunnel_stamp()
+            untouched("unittest without SCRUM_REGISTRY")
+
+    def test_stamp_never_recreates_a_removed_marker(self):
+        """The stop removes the confirmation, under the lock, before it unlinks the file and without holding the lock
+        while it waits for ssh; a stamp that was waiting for the lock then finds no confirmation."""
+        proc = self.Proc(9)
+        self.confirm(proc)
+        waited = []
+        real_wait = proc.wait
+
+        def wait(timeout=None):
+            waited.append(self.serve.SHOP_TUNNEL_LOCK.locked())
+            self.assertNotIn(self.key, self.serve.SHOP_TUNNEL_CONFIRMED, "confirmation goes before ssh is waited for")
+            self.assertTrue(self.marker.exists(), "the file goes after the confirmation")
+            return real_wait(timeout)
+        proc.wait = wait
+        self.serve.SHOP_TUNNEL_LOCK.acquire()  # a stamp holds the lock: the stop's pop must wait for it
+        t = threading.Thread(target=self.serve.shop_tunnel_stop, args=(*self.key, proc))
+        t.start()
+        t.join(0.2)
+        self.assertTrue(t.is_alive(), "the stop waits for a stamp that holds the lock")
+        self.serve.SHOP_TUNNEL_LOCK.release()
+        t.join(30)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(waited, [False], "the lock is not held while ssh is waited for")
+        self.serve.shop_tunnel_stamp()
+        self.assertFalse(self.marker.exists())
+        # the tick's marker write holds the lock too
+        seen = []
+        real_write = self.serve.board._write_json
+        with mock.patch.object(self.serve.board, "_write_json", side_effect=lambda *a, **k: (
+                seen.append(self.serve.SHOP_TUNNEL_LOCK.locked()), real_write(*a, **k))):
+            self.confirm(self.Proc(10))
+            self.serve.shop_tunnel_stamp()
+        self.assertEqual(seen, [False, True], "confirm() writes outside the lock; the stamp's write holds it")
+
+    def test_stamp_loop_survives_a_failed_write(self):
+        other = (5434, "mini2")
+        self.confirm(self.Proc(1), at=1.0)
+        self.confirm(self.Proc(2), key=other, at=1.0)
+        real = self.serve.board._write_json
+
+        def write(path, data, **kw):
+            if "shopmac" in str(path):
+                raise OSError("disk full")
+            return real(path, data, **kw)
+
+        class Stop(BaseException):
+            pass
+        sleeps = []
+
+        def sleep(s):
+            sleeps.append(s)
+            if len(sleeps) == 3:
+                raise Stop
+        err = io.StringIO()
+        with mock.patch.object(self.serve.board, "_write_json", side_effect=write), \
+                mock.patch.object(self.serve.time, "sleep", side_effect=sleep), mock.patch("sys.stderr", new=err):
+            with self.assertRaises(Stop):
+                self.serve.shop_tunnel_stamp_loop()
+        self.assertEqual(sleeps, [60, 60, 60])
+        self.assertEqual(self.serve.SHOP_TUNNEL_STAMP_S, 60)
+        self.assertEqual(err.getvalue().count("shop tunnel 5434 to shopmac: stamp failed: disk full"), 2, "one line per pass")
+        self.assertGreater(json.loads((self.base / "shop-tunnel-5434-mini2.json").read_text())["at"], 1000, "the other tunnel is stamped")
+        src = (Path(self.serve.__file__)).read_text()
+        self.assertIn("threading.Thread(target=shop_tunnel_stamp_loop, daemon=True).start()", src)
 
 
 class ShopTunnelStderrTest(unittest.TestCase):
