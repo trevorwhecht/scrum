@@ -2568,7 +2568,7 @@ PICK_STALE = "the files changed, pick again"
 def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False, by=None, pick=None):
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
-    A non-blank note replaces a rework option's preset text and goes into a resume option's command (kept as the job's
+    A non-blank note replaces a rework option's preset text and goes into a resume or shell: option's command (kept as the job's
     answer_note while that launch waits); other options ignore it.
     raise_window: Trevor's own click brings the job's Ghostty window to the front; watchdog opens stay in the background.
     auto: the watchdog picked it (terminal_batch_tick), so board.cmd_answer marks the pick line "auto": true.
@@ -2655,14 +2655,16 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     elif verb == "rework":
         started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""))
     elif verb == "resume":
+        prompt = f"/trevskills-scrum resume {job_id} {json.dumps(said)}"
         started = resume_job(project, root, job, jobs, manual=True, note=said)
-        if started is None and said:  # spawn's gate queued it: this prompt replaces an older queued one
-            with board.locked_board(root) as b:
-                if (live := board.find(b, job_id)).get("queued_launch"):
-                    live["queued_launch"]["prompt"] = f"/trevskills-scrum resume {job_id} {json.dumps(said)}"
     else:
-        note = f'Trevor picked "{picked.get("label")}": run {arg}, then continue'
-        started = spawn(project, root, job_id, "resume", f"/trevskills-scrum resume {job_id} {json.dumps(note)}", manual=True)
+        note = f'Trevor picked "{picked.get("label")}": run {arg}, then continue' + (f" {said}" if said else "")
+        prompt = f"/trevskills-scrum resume {job_id} {json.dumps(note)}"
+        started = spawn(project, root, job_id, "resume", prompt, manual=True)
+    if verb in ("resume", "shell") and started is None and said:  # spawn's gate queued it: replace an older queued prompt
+        with board.locked_board(root) as b:
+            if (live := board.find(b, job_id)).get("queued_launch"):
+                live["queued_launch"]["prompt"] = prompt
     return 202, {"id": job_id, "action": "answer", "command": verb, **queued(started)}
 
 

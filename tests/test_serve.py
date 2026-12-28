@@ -2956,6 +2956,79 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual([c.args[4] for c in spawn.call_args_list],
                                  [f"/trevskills-scrum resume {job_id} {json.dumps(said)}"])
 
+    SAID = "Trevor's typed answer (add it to this job's feature.md before you re-run the step): "
+
+    def pick(self, job_id, body, gate=None, spawned="runs/x.log"):
+        """POST an answer with resume_gate reading `gate` and spawn returning `spawned`; returns the spawn mock."""
+        s, b = self.serve, self.serve.board
+        self.calm_machine()
+        with mock.patch.object(b, "resume_gate", return_value=gate), \
+                mock.patch.object(b, "cooling_down", return_value=False), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "spawn", return_value=spawned) as spawn:
+            code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a", **body})
+        self.assertEqual(code, 202, out)
+        return spawn
+
+    def picked_job(self, command, **fields):
+        job_id = self.asked("resume 77", lane="task")
+        self.edit_job(job_id, options=[{"key": "a", "label": "Answer", "command": command.format(id=job_id)}], **fields)
+        return job_id
+
+    def test_answer_shell_passes_typed_note(self):
+        job_id = self.picked_job("shell: npm run seed")
+        spawn = self.pick(job_id, {"note": "Seed only the dev shop"})
+        prompt = 'Trevor picked "Answer": run npm run seed, then continue ' + self.SAID + "Seed only the dev shop"
+        self.assertEqual([c.args[4] for c in spawn.call_args_list],
+                         [f"/trevskills-scrum resume {job_id} {json.dumps(prompt)}"])
+
+    def test_answer_note_replaces_older_queued_prompt(self):
+        """Job 3380: spawn's gate queues a pick while an older launch waits; the older prompt lacks the note."""
+        shell = 'Trevor picked "Answer": run ls, then continue ' + self.SAID + "Phase 6"
+        for command, said in (("resume {id}", self.SAID + "Phase 6"), ("shell: ls", shell)):
+            with self.subTest(command=command):
+                job_id = self.picked_job(command)
+                old = {"action": "resume", "prompt": f"/trevskills-scrum resume {job_id}", "stage": "needs-human"}
+                self.edit_job(job_id, play_queued="2020-01-01T00:00:00+00:00", queued_launch=old)
+                self.pick(job_id, {"note": "Phase 6"}, spawned=None)
+                self.assertEqual(self.stage_of(job_id)["queued_launch"]["prompt"],
+                                 f"/trevskills-scrum resume {job_id} {json.dumps(said)}")
+
+    def test_answer_pick_replaces_an_earlier_picks_note(self):
+        """Job 3380: a new pick drops an older queued launch and older words, with or without a note of its own."""
+        s, b = self.serve, self.serve.board
+        for gate in (None, "swap used 80% (limit 70%)"):
+            for note in ("", "Phase 6"):
+                with self.subTest(queued=bool(gate), note=note):
+                    job_id = self.picked_job("resume {id}")
+                    old = {"action": "resume", "prompt": f'/trevskills-scrum resume {job_id} "old"', "stage": "needs-human"}
+                    fields = {"play_queued": "2020-01-01T00:00:00+00:00", "queued_launch": old} if gate else {}
+                    self.edit_job(job_id, answer_note="old words", **fields)
+                    spawn = self.pick(job_id, {"note": note}, gate=gate)
+                    if gate:
+                        with mock.patch.object(b, "resume_gate", return_value=None), \
+                                mock.patch.object(s, "take_room", return_value=True), \
+                                mock.patch.object(s, "running", return_value=False), \
+                                mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
+                            s.play_queue_tick("repo", self.root, [self.stage_of(job_id)])
+                    said = f" {json.dumps(self.SAID + note)}" if note else ""
+                    self.assertEqual([c.args[4] for c in spawn.call_args_list],
+                                     [f"/trevskills-scrum resume {job_id}{said}"])
+
+    def test_answer_note_dropped_once_launch_starts_or_is_unqueued(self):
+        s, b = self.serve, self.serve.board
+        for how in ("starts", "unqueued"):
+            with self.subTest(how):
+                job_id = self.picked_job("resume {id}", play_queued="2020-01-01T00:00:00+00:00", answer_note="words")
+                if how == "starts":
+                    self.calm_machine()
+                    with mock.patch.dict(s.RUNS, {}, clear=True), \
+                            mock.patch.object(b, "spawn", return_value=(mock.Mock(), "runs/x.log")):
+                        s.spawn("repo", self.root, job_id, "resume", f"/trevskills-scrum resume {job_id}", manual=True)
+                else:
+                    s.unqueue(self.root, self.stage_of(job_id))
+                self.assertNotIn("answer_note", self.stage_of(job_id))
+
     def test_task_lane_option_commands_are_accepted(self):
         """Job 3122: every `--a/--b/--c <Label>=<command>` lanes/task.md writes is answerable on a needs-human task job."""
         text = (Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum" / "lanes" / "task.md").read_text()
