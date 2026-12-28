@@ -31465,7 +31465,7 @@ class DraftCardTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def fake_resume(self, project, root, job, jobs, manual=False):
+    def fake_resume(self, project, root, job, jobs, manual=False, note=None):
         self.started.append((job["id"], manual))
         self.board.cmd_set(root, job["id"], ["stage=build"])  # the launched session leaves needs-human
         return True
