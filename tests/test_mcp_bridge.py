@@ -4749,6 +4749,17 @@ class EmptyTrashTest(unittest.TestCase):
         (self.folder / "release").touch()
         self.wait_for(lambda: not self.empty()[0], "the lock was never freed")
 
+    def test_phone_rules_and_readme_name_empty_trash(self):
+        rules = PHONE_RULES_FILE.read_text()
+        self.assertLess(len(rules.splitlines()), 150)
+        newer = rules.split("\n## Newer than the 27\n", 1)[1]
+        bullet = next((ln for ln in newer.splitlines() if "`empty_trash`" in ln), "")
+        for phrase in ("do it right away", "Trevor asking is the yes", "no dry run and no second yes",
+                       "what the reply says was removed and the GB freed, or that it failed"):
+            self.assertIn(phrase, bullet)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        self.assertIn("`empty_trash` (permanent", readme)
+
     def test_empty_trash_reports_removed_and_gb(self):
         self.fake("print('   note: /t/.Trash is a symlink; skipped')\n" + self.DONE)
         error, text = self.empty()
