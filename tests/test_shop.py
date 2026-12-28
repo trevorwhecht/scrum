@@ -2430,7 +2430,7 @@ START = ('cd ~/scrum-work/onewitharts && (umask 077 && mkdir -p .git/scrum-shop 
          'TYPESAFE_API_KEY="$(cat "$HOME/.config/typesafe/key")"; export SCRUM_PW_CHANNEL=chrome SCRUM_CHROME='
          '"$HOME/.local/share/chrome-for-testing-150.0.7871.125/chrome-mac-x64/Google Chrome for Testing.app/Contents/'
          'MacOS/Google Chrome for Testing" SCRUM_SHOP=1 '
-         'CLAUDE_NOTIFIER_DISABLE=1 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0; [ ! -f scrum/backlog.md ] || : > scrum/backlog.md; '
+         'CLAUDE_NOTIFIER_DISABLE=1 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 CLAUDE_CODE_ARTIFACT=1; [ ! -f scrum/backlog.md ] || : > scrum/backlog.md; '
          'nohup claude -p "$(cat '
          '.git/scrum-shop/964-shop-x.prompt)" --permission-mode acceptEdits --model \'claude-opus-4-5[1m]\' < /dev/null > '
          '.git/scrum-shop/964-shop-x.log 2>&1 & echo $!')
