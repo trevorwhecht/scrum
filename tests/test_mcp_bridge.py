@@ -1493,6 +1493,13 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(([e["session"] for e in out["left"]], len(out["dismissed"])), ([f"s{n}" for n in range(20)], 20))
         self.assertEqual((out["left_total"], out["dismissed_total"]), (30, 30))
 
+    def test_closed_chats_non_list_is_an_error(self):
+        FakeDashboard.gets = {"/api/closed-chats": (200, []), "/api/closed-chats/dismissed": (200, {"ok": True})}
+        self.addCleanup(setattr, FakeDashboard, "gets", {})
+        r = self.call("closed_chats", {})
+        self.assertTrue(r["isError"], r)
+        self.assertEqual(r["content"][0]["text"], "the dashboard gave no list for /api/closed-chats/dismissed")
+
     def test_closed_chats_dashboard_error(self):
         for bad in ("/api/closed-chats", "/api/closed-chats/dismissed"):
             with self.subTest(bad=bad):
@@ -1632,6 +1639,12 @@ class BridgeTest(unittest.TestCase):
                 FakeDashboard.seen.clear()
                 self.assertTrue(self.add_json(text, **extra)["added"])
                 self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog", want)])
+        FakeDashboard.boards = {"vanguard": {"jobs": [{"id": "301", "title": "Print ink label black", "stage": "build"}]}}
+        for urgency in ("later", "next"):  # an explicit urgency keeps the open work check
+            with self.subTest(open_work=urgency):
+                self.forget_adds()
+                self.assertEqual(self.add_json(ask, urgency=urgency)["add_to"], "301")
+        FakeDashboard.boards = {}
         FakeDashboard.seen.clear()
         self.assertTrue(self.add_json(ask, approved_by_trevor=approval)["isError"])  # urgency left out: still later
         self.assertEqual(self.backlog_posts(), [])
