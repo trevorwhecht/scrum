@@ -938,11 +938,12 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
             reinstall_short = installing == "wait"
             net_short = not manual and not reinstall_short and timed("launch_queued.spawn.net_down", net_down)  # job 1675: read before the lock, a failing lookup can take seconds
             click = action == "rework" and manual and not on_watchdog  # an HTTP request must answer, never wait it out
-            locked = timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire, True, LAUNCH_CLICK_WAIT_S if click else -1)
+            wait = (True, LAUNCH_CLICK_WAIT_S) if click else ()
+            locked = timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire, *wait)
         except BaseException:
             reinstall_hold.close()
             raise
-        if not locked:
+        if click and not locked:
             reinstall_hold.close()
             queue_busy_rework(project, root, job_id, prompt)
             return None
