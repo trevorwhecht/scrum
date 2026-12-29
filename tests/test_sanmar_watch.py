@@ -691,18 +691,17 @@ class Watch(unittest.TestCase):
         self.thread_errors = {"a1": 404}
 
     def test_deleted_thread_does_not_stop_the_watch(self):
-        self.handle()
-        self.started_job()
+        self.started_job()  # no handle, so a notice made by mistake stays in the state
         self.delete_thread()
         self.tick(now=NOW + 700)
         self.assertEqual(self.err, "watchdog: sanmar: thread a1 is gone from Gmail\n")
         self.assertEqual(len(self.started), 2)
         self.assertIn("Message: b11\n", self.feature(self.started[1]))
-        self.assertEqual((self.texts, self.kinds()), ([], []))
+        self.assertEqual(self.kinds(), [])
         self.calls = []
         self.tick(now=NOW + 760)
         self.assertEqual([u for u, _, _ in self.calls if "/threads/a1" in u], [])
-        self.assertEqual((self.err, self.texts, self.kinds()), ("", [], []))
+        self.assertEqual((self.err, self.kinds()), ("", []))
 
     def test_deleted_thread_drops_a_queued_nothing_notice(self):
         self.started_job()
