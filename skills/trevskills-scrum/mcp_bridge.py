@@ -41,7 +41,7 @@ when it matches, unless force is true, so the same work is not done twice. The c
 the Lilguy lane (`Lane: task. <text>`, urgency now, lanes/task.md) for a one-off task, else the normal pipeline.
 The exception is a direct ask, one a command in direct-tasks.json answers, with urgency left out or now (and no
 for_later, replaces or approved_by_trevor): it is posted now with no lane or kind lead and no open work check, so
-serve.py runs the command; only its whole text within 10 minutes of a failed or timed out run is held.
+serve.py runs the command; only the same whole ask, filed or timed out in the last 10 minutes, is held.
 closed_chats lists the closed chats left for Trevor and the dismissed ones (read only), and closed_chat_restore brings
 one dismissed chat back.
 notes_search and notes_read find and read the local notes (notes.py: the home memory folder, the home repo's Claude
@@ -2601,7 +2601,8 @@ TOOLS = {
     "scrum_add": (t_add, "Add a backlog item. urgency later puts it at the bottom, next at the top, now starts a job "
                   "for it at once; leave urgency out and the connector picks it. With urgency left out, an ask a direct "
                   "command answers runs at once (print a label, list open orders, save a shop note), with no open work "
-                  "check; the same whole ask is held for 10 minutes only after a failed or timed out run. Never pass "
+                  "check; the same whole ask is held for 10 minutes only after a run that failed into a job or timed out, or "
+                  "a filed line. Never pass "
                   "lane: the connector picks it "
                   "(a one-off task such as sending a text or email, running a skill or checking something is a little guy "
                   "task; anything else is a scrum job, and a doubt is scrum). It looks at open work first: when the words "
