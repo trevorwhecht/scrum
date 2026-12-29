@@ -1520,6 +1520,137 @@ class BridgeTest(unittest.TestCase):
             self.assertTrue(self.call("closed_chat_restore", {"session": blank})["isError"], repr(blank))
         self.assertEqual(FakeDashboard.seen, [])
 
+    def backlog_posts(self):
+        return [(path, body) for m, path, _, body in FakeDashboard.seen if m == "POST"]
+
+    def reply_adds_with(self, reply):
+        FakeDashboard.add_reply = reply
+        self.addCleanup(setattr, FakeDashboard, "add_reply", None)
+
+    def test_direct_ask_defaults_to_now(self):
+        """Job 3444: an ask a direct command answers is posted now, with no lane or kind lead and no reroute."""
+        import serve
+        self.reply_adds_with({"direct": "label", "ok": True, "say": "black label sent"})
+        posted = []
+        with unittest.mock.patch.object(mcp_bridge, "kindless_edit_board", return_value=True), \
+                unittest.mock.patch.object(mcp_bridge, "owa_route", return_value=(("billmeez", None), False)):
+            for text in ("print ink label black", "list open orders", "save a shop note: mix it well",
+                         "save a shop note: add it to the README"):
+                for task_like, extra in ((False, {}), (True, {}), (False, {"urgency": "now"}),
+                                         (False, {"urgency": "", "customer_waiting": True, "machine": "best"})):
+                    with self.subTest(text=text, task_like=task_like, extra=extra), \
+                            unittest.mock.patch.object(mcp_bridge, "task_like", return_value=task_like):
+                        FakeDashboard.seen.clear()
+                        out = self.add_json(text, **extra)
+                        want = {"op": "add", "text": text + TAG, "urgency": "now"}
+                        if extra.get("machine"):
+                            want.update(customer_waiting=True, machine="best")
+                        self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog", want)])
+                        self.assertEqual((out["direct"], out["ok"]), ("label", True))
+                        self.assertTrue(out["say"].startswith("black label sent. At "), out["say"])
+                        posted.append(want["text"])
+        for text in posted:
+            self.assertEqual(serve.now_size(None, text, None)[0], "direct", text)
+
+    def test_direct_ask_is_no_message_helper_task(self):
+        """Job 3444: a direct command whose words read as a send stays on its project, with no lead."""
+        registry = Path(os.environ["HOME"]) / "direct.json"
+        registry.write_text(json.dumps([{"name": "ping", "patterns": ["text Nick ping"], "command": ["true"]}]))
+        self.reply_adds_with({"direct": "ping", "ok": True, "say": "sent"})
+        FakeDashboard.projects = [{"name": "vanguard"}, {"name": "messageManager"}]
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_DIRECT_TASKS": str(registry)}):
+            self.add_json("text Nick ping")
+        self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog",
+                                                 {"op": "add", "text": "text Nick ping" + TAG, "urgency": "now"})])
+
+    def test_direct_ask_ignores_open_work(self):
+        """Job 3444: an open job or backlog item with the same words neither absorbs nor refuses a direct ask."""
+        FakeDashboard.gets = {"/api/p/vanguard/backlog": (200, [{"id": "x2", "text": "print ink label black", "done": False},
+                                                               {"id": "n7", "text": "Lane: simple \u2014 knowledge save. A.", "done": False}])}
+        self.addCleanup(setattr, FakeDashboard, "gets", {})
+        FakeDashboard.boards = {"vanguard": {"jobs": [{"id": "301", "title": "Print ink label black", "stage": "build"}]}}
+        out = self.add_json("print ink label black")
+        self.assertNotIn("add_to", out)
+        self.add_json("save a shop note: add it to the README")
+        self.assertEqual([b["text"] for _, b in self.backlog_posts()],
+                         ["print ink label black" + TAG, "save a shop note: add it to the README" + TAG])
+
+    def test_failed_direct_not_refiled_and_other_count_runs(self):
+        """Job 3444: a direct command serve.py turned into a job is not run again by the same ask (case, spacing and end
+        punctuation aside), while another count, which words() drops, runs."""
+        self.reply_adds_with({"id": "900", "feature": "print 2 box labels for order 5", "direct_failed": "boom"})
+        self.assertTrue(self.add_json("print 2 box labels for order 5")["added"])
+        out = self.add_json("Print  2 box labels for order 5 !?.,:")
+        self.assertIs(out["added"], False)
+        self.assertIn("as 900", out["say"])
+        self.assertEqual(len(self.backlog_posts()), 1)
+        self.assertTrue(self.add_json("print 3 box labels for order 5")["added"])
+        self.assertTrue(self.add_json("print 2 box labels for order 5", force=True)["added"])
+        self.assertEqual(len(self.backlog_posts()), 3)
+
+    def test_timed_out_direct_not_rerun(self):
+        """Job 3444: a direct run that timed out may have gone through, so the same ask is held for 10 minutes."""
+        self.reply_adds_with({"direct": "box-labels", "ok": False, "say": "The command timed out and may already have gone through."})
+        ask = "print 2 box labels for order 5"
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018340):
+            self.assertIn("timed out", self.add_json(ask)["say"])
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018400):
+            out = self.add_json(ask.upper() + ".")
+            self.assertEqual((out["added"], out["say"]),
+                             (False, "That command timed out at 2027-03-14 1:59 am PST and may have gone through, "
+                                     "so it was not run again. At 2027-03-14 3:00 am PDT."))
+            self.assertEqual(len(self.backlog_posts()), 1)
+            self.add_json(ask, urgency="later")  # nothing was filed, so a backlog line is not a repeat
+            self.assertEqual(self.backlog_posts()[-1][1]["urgency"], "later")
+            self.add_json(ask, force=True)
+            self.assertEqual(len(self.backlog_posts()), 3)
+        self.forget_adds()
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018340):
+            self.add_json(ask)
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018340 + 601):
+            self.add_json(ask)
+        self.assertEqual(len(self.backlog_posts()), 5)
+
+    def test_non_direct_adds_unchanged(self):
+        """Job 3444: everything that is not a direct ask is posted as before."""
+        import task_size
+        ask = "print ink label black"
+        write_draft(self)
+        approval = APPROVAL
+        plain = {"op": "add", "text": ask + TAG}
+        cases = [(ask, {"urgency": "later"}, {**plain, "urgency": "later"}),
+                 (ask, {"urgency": "next"}, {**plain, "urgency": "next"}),
+                 (ask, {"for_later": True}, {"op": "add", "text": "Lane: task. {for-later} " + ask + TAG, "urgency": "now"}),
+                 (ask, {"replaces": "101"}, {**plain, "urgency": "later", "replaces": "101"}),
+                 (ask, {"urgency": "now", "approved_by_trevor": approval},
+                  {**plain, "urgency": "now", "approved_by_trevor": approval}),
+                 *((text, {}, {"op": "add", "text": text + TAG, "urgency": "later"}) for text in
+                   ("pause the music", "print ink label black\nthen tell me", "Print ink label black. Then tell me."))]
+        for text, extra, want in cases:
+            with self.subTest(text=text, extra=extra):
+                self.forget_adds()
+                FakeDashboard.seen.clear()
+                self.assertTrue(self.add_json(text, **extra)["added"])
+                self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog", want)])
+        FakeDashboard.seen.clear()
+        self.assertTrue(self.add_json(ask, approved_by_trevor=approval)["isError"])  # urgency left out: still later
+        self.assertEqual(self.backlog_posts(), [])
+        for error in (ValueError("broken registry"), SystemExit("refused")):
+            with self.subTest(error=error), unittest.mock.patch.object(task_size, "sort_ask", side_effect=error):
+                self.forget_adds()
+                FakeDashboard.seen.clear()
+                self.assertTrue(self.add_json(ask)["added"])
+                self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog", {**plain, "urgency": "later"})])
+
+    def test_closed_chat_and_direct_descriptions(self):
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
+        add = tools["scrum_add"]
+        self.assertIn("With urgency left out, an ask a direct command answers runs at once", add["description"])
+        self.assertIn("an ask a direct command answers runs at once",
+                      add["inputSchema"]["properties"]["urgency"]["description"])
+        self.assertIn("before closed_chat_restore", tools["closed_chats"]["description"])
+        self.assertIn("with closed_chats first", tools["closed_chat_restore"]["description"])
+
     def forget_adds(self):
         """Job 3157: drop the recent-adds record, so a test may file the same words again."""
         (mcp_bridge.state_dir() / "recent-adds.json").unlink(missing_ok=True)
