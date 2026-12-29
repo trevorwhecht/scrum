@@ -43,8 +43,8 @@ Never install Playwright or run `init-agents` for the user; when Playwright is m
 
 For each failing spec:
 
-1. Read only its trace/error-context (`test-results/**/error-context.md`, or the trace's error) and the page's `innerText` at the failure (from the error context, or `await page.locator('body').innerText()` in a one-off run).
-2. Outside the diff, on a `scrum/backlog.md` line with no merged fix: cite it, stop. Else retry once: only a pass is `flake`.
+1. Read only its trace/error-context (`test-results/**/error-context.md`, or the trace's error) and the page's `innerText` at the failure (from it, or a one-off `await page.locator('body').innerText()`).
+2. Outside the diff, on a `scrum/backlog.md` line with no merged fix: cite it, stop. Else retry once with `--workers=1`: only a pass is `flake`.
 3. Otherwise decide:
    - `real bug`: the app does the wrong thing (the asserted content is wrong or missing because of the code).
    - `stale test`: the app is right, the spec out of date (renamed label, moved route, new copy). Fix the spec and re-run it.
