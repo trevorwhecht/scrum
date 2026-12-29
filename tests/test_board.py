@@ -15743,6 +15743,22 @@ class GuardMutantsTest(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         report.assert_called_once_with("/job/wt", "origin/dev")
 
+    def test_explicit_dir_and_main_checkout_keep_their_folder(self):
+        linked = self.linked_worktree()
+        done, report = self.guard_from(linked, "--dir", "scrum", "guard-mutants", "007-guard")
+        self.assertEqual((done.returncode, done.stderr), (1, "no job '007-guard' on the board\n"))
+        report.assert_not_called()
+        other, _ = self.guard_from(linked, "db-unrun", "007-guard")  # every other command keeps `scrum` here
+        self.assertEqual((other.returncode, other.stderr), (1, "no job '007-guard' on the board\n"))
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        for folder, expected in ((self.repo, "/job/wt"), (self.repo / "tests", None), (outside, None)):
+            done, report = self.guard_from(folder, "guard-mutants", "007-guard")
+            if expected:
+                report.assert_called_once_with(expected, "origin/dev")
+            else:  # `scrum` under the current folder, which holds no board
+                self.assertEqual((done.returncode, done.stderr), (1, "no job '007-guard' on the board\n"))
+
 
 class GuardMutantsTsTest(unittest.TestCase):
     """board.py guard-mutants for .ts/.tsx: an added `&&`/`||` operand, `.filter(...)` or `if (...) return` no related
