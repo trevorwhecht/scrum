@@ -37,6 +37,10 @@
                                    (git merge --no-edit --ff, never a push, reset or rebase) and print {"outcome":
                                    none|joined|review|conflict, "why", "files", "prisma"}; review sets stage=check and
                                    conflict stage=build (lanes/merge.md Refused push)
+  board.py behind-drops <id>       fetch origin; print a JSON list of the base branch's prisma/migrations folders the branch
+                                   lacks whose SQL drops or renames a column or table (lanes/migrate.md Check gate)
+  board.py spec-check <id>         print each spec.md Likely files path marked (new) that exists on the base, each unmarked
+                                   one that does not, and each doc section it names that is no heading in that doc
   board.py migration-order <id> [--fix]
                                    fetch origin; print {"ok": true}, or {"ok": false, "why", "stale", "newest"} and exit 1
                                    when a prisma/migrations folder the branch adds does not sort after the newest one on
@@ -14226,6 +14230,114 @@ def cmd_migration_order(root, job_id, fix=False) -> dict:
     return {"ok": True, "renamed": renamed}
 
 
+DESTRUCTIVE_SQL_RE = re.compile(r"\bDROP\s+(?:COLUMN|TABLE)\b|^\s*ALTER\s+TABLE\b.*\bRENAME\s+(?:COLUMN|TO)\b", re.I | re.S)
+
+
+def destructive_sql(sql) -> bool:
+    """True when a migration's SQL drops a column or table, or renames a column or table (an index rename is not one)."""
+    sql = re.sub(r"--[^\n]*", "", sql)
+    return any(DESTRUCTIVE_SQL_RE.search(stmt) for stmt in sql.split(";"))
+
+
+def cmd_behind_drops(root, job_id) -> list:
+    """The prisma/migrations folders on the base branch at origin (fetched first) that the job's branch lacks and whose
+    migration.sql drops or renames a column or table, oldest first (jobs 3441, 3505: a branch behind a merged
+    DROP COLUMN got 401 on every sign-in on the shared dev DB). An ADD COLUMN folder is not listed."""
+    job = worktree_job(root, job_id)
+    wt = Path(job["worktree"])
+    ref = job["base"]
+    if not ref.startswith("origin/"):
+        branch = base_branch(root)
+        ref = f"origin/{branch}" if branch else default_head(wt)[0]
+    if not ref.startswith("origin/"):
+        raise SystemExit("no base branch at origin to compare with")
+    _git(wt, "fetch", "-q", "origin")
+
+    def folders(rev):
+        out = _git(wt, "ls-tree", "-d", "--name-only", "-z", rev, "prisma/migrations/").decode(errors="replace")
+        return {p.split("/")[2] for p in out.split("\0") if p.count("/") == 2}
+
+    lacking = sorted(folders(ref) - folders("HEAD"))
+    found = []
+    for f in lacking:
+        r = subprocess.run(["git", "-C", str(wt), "show", f"{ref}:prisma/migrations/{f}/migration.sql"],
+                           capture_output=True, timeout=60)
+        if r.returncode == 0 and destructive_sql(r.stdout.decode(errors="replace")):
+            found.append(f)
+    return found
+
+
+SPEC_NEW_RE = re.compile(r"`([^`\s]+)`\s*\(new\)")
+SPEC_SECTION_RES = (re.compile(r"`#{1,6}\s+([^`]+)`"), re.compile(r"\bsection\s+(?:\"([^\"]+)\"|\*\*([^*]+)\*\*|`([^`]+)`)", re.I))
+SPEC_DOC_RE = re.compile(r"`([^`\s]+\.md)`")
+
+
+def spec_check(spec_text, exists, read_doc) -> list:
+    """Lines naming each false repo fact in a spec: a Likely files path marked `(new)` that exists on the base, an
+    unmarked one that does not, and a doc section a line names (a backticked `## Heading`, or `section "X"`) that is not
+    a heading in the `.md` doc the same line names. exists(path) and read_doc(path) (text or None) read the base."""
+    out = []
+    for line in (md_section(spec_text, "Likely files") or "").splitlines():
+        new = set(SPEC_NEW_RE.findall(line))
+        if "`" in line:
+            paths = re.findall(r"`([^`\s]+)`", line)
+        elif line.startswith("- ") and line[2:].split():
+            paths = [re.sub(r"[:,]$", "", line[2:].split()[0])]
+            if "(new)" in line:
+                new.add(paths[0])
+        else:
+            continue
+        for p in paths:
+            if not PATH_RE.match(p) or not repo_path(p) or "*" in p:
+                continue
+            if p in new and exists(p):
+                out.append(f"{p} is marked (new) but already exists on the base")
+            elif p not in new and not exists(p):
+                out.append(f"{p} is not marked (new) but does not exist on the base")
+    for line in spec_text.splitlines():
+        names = [n for rx in SPEC_SECTION_RES for m in rx.findall(line) for n in ((m,) if isinstance(m, str) else m) if n]
+        for doc in dict.fromkeys(SPEC_DOC_RE.findall(line)):
+            text = read_doc(doc) if names else None
+            if text is None:
+                continue
+            heads = [h.strip() for h in re.findall(r"^#{1,6}\s+(.+?)\s*$", text, re.M)]
+            for n in names:
+                n = n.strip().lstrip("#").strip()
+                if not any(h.startswith(n) for h in heads):
+                    out.append(f"{doc} has no heading '{n}'")
+    return out
+
+
+def cmd_spec_check(root, job_id, repo=None, ref=None) -> list:
+    """spec_check of jobs/<id>/spec.md against the base branch's tree: the job's base, else origin's default branch."""
+    repo = Path(repo or Path(root).parent)
+    if not ref:
+        job = find(read_board(root), check_id(job_id))
+        ref = job.get("base")
+        if not ref:
+            branch = base_branch(root)
+            ref = f"origin/{branch}" if branch else default_head(repo)[0]
+    spec = (Path(root) / "jobs" / job_id / "spec.md").read_text(encoding="utf-8", errors="replace")
+    tree = None
+
+    def exists(p):
+        return subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{ref}:{p}"], capture_output=True).returncode == 0
+
+    def read_doc(p):
+        nonlocal tree
+        cands = [p.lstrip("./")]
+        if tree is None:
+            tree = _git(repo, "ls-tree", "-r", "--name-only", ref).decode(errors="replace").splitlines()
+        cands += [t for t in tree if t.endswith("/" + cands[0])]
+        for c in cands:
+            r = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{c}"], capture_output=True)
+            if r.returncode == 0:
+                return r.stdout.decode(errors="replace")
+        return None
+
+    return spec_check(spec, exists, read_doc)
+
+
 PRISMA_PATH_RE = re.compile(r"(^|/)prisma/")  # join-branch's `prisma` flag: Merge step 1's Schema guard runs again
 JOIN_STAGES = {"review": "check", "conflict": "build"}  # join-branch outcome -> the stage it sends the job back to
 JOIN_KEYS = ("stage", "limit", "outcome", "limitResetAt", "stalled", "soloRun", "soloAt", "updatedAt")
@@ -18073,6 +18185,8 @@ def main(argv=None):
     mo = sub.add_parser("migration-order")
     mo.add_argument("id")
     mo.add_argument("--fix", action="store_true")
+    sub.add_parser("behind-drops").add_argument("id")
+    sub.add_parser("spec-check").add_argument("id")
     sub.add_parser("unblock-log").add_argument("id")
     ac = sub.add_parser("approval-check")
     ac.add_argument("id")
@@ -18325,6 +18439,11 @@ def main(argv=None):
         print(json.dumps(out))
         if not out["ok"]:
             sys.exit(1)
+    elif a.cmd == "behind-drops":
+        print(json.dumps(cmd_behind_drops(a.dir, a.id)))
+    elif a.cmd == "spec-check":
+        for line in cmd_spec_check(a.dir, a.id):
+            print(line)
     elif a.cmd == "dev-orphans":
         try:
             print(json.dumps(cmd_dev_orphans(a.dir, a.id)))
