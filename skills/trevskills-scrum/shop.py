@@ -21,7 +21,7 @@ Render auth file (and the shop's home the out-of-repo Conventions files that pro
 headless cloud-job session there (the prompt only on stdin) and ended() to read a finished session's log tail. See
 lanes/shop.md.
 """
-import argparse, base64, io, json, os, posixpath, re, shlex, subprocess, sys, tarfile, time
+import argparse, base64, fcntl, io, json, math, os, posixpath, re, shlex, subprocess, sys, tarfile, time
 from collections import namedtuple
 from pathlib import Path
 
@@ -111,9 +111,10 @@ OWA_LINKS = ("agents", "CLAUDE.md", "commands", "history.jsonl", "hooks", "plugi
 OWA_CHECK = ('mkdir -p "$HOME/.claude-owa" || exit 1; for n in ' + " ".join(OWA_LINKS) + '; do [ -e "$HOME/.claude/$n" ]'
              ' && [ ! -e "$HOME/.claude-owa/$n" ] && [ ! -L "$HOME/.claude-owa/$n" ] && echo "$n"; done; true')
 SHOP_ACCOUNTS = {"main": None, "owa": "$HOME/.claude-owa"}  # account: its CLAUDE_CONFIG_DIR (None: claude's default)
-ACCOUNT_CHECK = "claude -p 'Reply with the single word ok' --model haiku --max-turns 1"
+ACCOUNT_CHECK = ("claude -p 'Reply with the single word ok' --model haiku --max-turns 1 --output-format stream-json "
+                 "--verbose")
+RESET_MATCH_S = 60  # job 3443: two weekly resets this close are the same account's
 NO_TOKEN = 3  # the account check's exit code when the account's oauth-token file is missing
-TOKEN_HINT = " (run claude setup-token in the shop GUI)"
 # Codex logs in from a token file saved on the shop, read in the shop's own shell; never this Mac's ~/.codex/auth.json
 # (a ChatGPT refresh token used on two machines can log this Mac out).
 CODEX_LOGIN = f'f="$HOME/.codex/access-token"; [ -r "$f" ] || exit {NO_TOKEN}; codex login --with-access-token < "$f"'
@@ -429,14 +430,147 @@ def _token_file(name: str) -> str:
     return f'"{SHOP_ACCOUNTS[name] or "$HOME/.claude"}/oauth-token"'
 
 
+def state_path(name: str) -> Path:
+    """`name` beside pulse.log: SCRUM_PULSE's folder, else the folder of _registry() (board.pulse_path's rule)."""
+    return Path(os.environ.get("SCRUM_PULSE") or _registry().parent / "pulse.log").with_name(name)
+
+
+def _epoch(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def expected_emails(path: Path | None = None) -> dict:
+    """{account: email} from account-emails.json beside pulse.log (or `path`); missing or malformed: {}."""
+    try:
+        data = json.loads((path or state_path("account-emails.json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, str) and v} if isinstance(data, dict) else {}
+
+
+def token_weeks() -> dict:
+    """{(alias, account): weekly reset epoch} from shop-token-weeks.json beside pulse.log; missing or malformed: {}."""
+    try:
+        data = json.loads(state_path("shop-token-weeks.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {(a, n): _epoch(v) for a, row in data.items() if isinstance(row, dict)
+            for n, v in row.items() if _epoch(v) is not None}
+
+
+def _read_check(stdout: str) -> tuple[bool | None, float | None]:
+    """(the check's answer ok or not from the last `result` line, None when there is none; the last rate_limit_event's
+    seven_day resetsAt, None when unreadable) from ACCOUNT_CHECK's stream-json stdout. Lines that are not JSON are skipped."""
+    answer = reset = None
+    for line in stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") == "result":
+            answer = "ok" in str(row.get("result", "")).lower()
+        elif row.get("type") == "rate_limit_event":
+            try:
+                reset = _epoch(row["rate_limit_info"]["unifiedWindows"]["seven_day"]["resetsAt"])
+            except (KeyError, TypeError):
+                reset = None
+    return answer, reset
+
+
+def _save_week(alias: str, name: str, reset: float) -> None:
+    """Merge `reset` into shop-token-weeks.json under flock on shop-token-weeks.lock, replacing the file with
+    os.replace. A failed write is dropped."""
+    path = state_path("shop-token-weeks.json")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_name("shop-token-weeks.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            row = data.get(alias) if isinstance(data.get(alias), dict) else {}
+            data[alias] = {**row, name: reset}
+            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _local_resets() -> dict:
+    """{account: this Mac's seven_day resets_at or None} from each SHOP_ACCOUNTS config dir's usage.json."""
+    home, out = os.environ.get("HOME") or str(Path.home()), {}
+    for n, conf in SHOP_ACCOUNTS.items():
+        folder = conf.replace("$HOME", home) if conf else f"{home}/.claude"
+        try:
+            out[n] = _epoch(json.loads(Path(folder, "usage.json").read_text(encoding="utf-8"))["rate_limits"]["seven_day"]["resets_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            out[n] = None
+    return out
+
+
+def token_account(name: str, reset, now: float) -> tuple[str, str | None]:
+    """Which account the token of `name` is on, from its weekly `reset`: ("ok", None) when only `name`'s own local
+    reset (usage.json) is within RESET_MATCH_S of it, ("wrong", other) when exactly one other account's is and `name`'s
+    is not, else ("unknown", None): a missing, malformed or past reset on the token or on `name`, two accounts sharing
+    the match, or no match."""
+    reset, local = _epoch(reset), _local_resets()
+    if reset is None or reset <= now or local.get(name) is None or local[name] <= now:
+        return "unknown", None
+    hits = [n for n, r in local.items() if r is not None and r > now and abs(r - reset) <= RESET_MATCH_S]
+    if hits == [name]:
+        return "ok", None
+    if name not in hits and len(hits) == 1:
+        return "wrong", hits[0]
+    return "unknown", None
+
+
+def _label(name: str, emails: dict) -> str:
+    return emails.get(name) or f"the Claude {name} account"
+
+
+def token_path(name: str) -> str:
+    return f"{SHOP_ACCOUNTS[name] or '~/.claude'}/oauth-token".replace("$HOME", "~")
+
+
+def token_steps(name: str, alias: str, emails: dict | None = None) -> str:
+    """From `Run claude setup-token` on: the steps that sign `name`'s shop token in and read the email back."""
+    want = _label(name, expected_emails() if emails is None else emails)
+    return (f"claude setup-token in the shop GUI signed in to claude.ai as {want}, save the token to {token_path(name)} "
+            f"on the shop, then run python3 ~/.claude/skills/trevskills-scrum/shop.py setup {alias} on this Mac and "
+            f"check account {name} reads signed in as {want}")
+
+
+def token_hint(name: str, alias: str) -> str:
+    """The note after a setup `account` line that needs a new token."""
+    return f" (run {token_steps(name, alias)})"
+
+
+def _account_read(name: str, alias: str) -> tuple[str, float | None]:
+    """("ok" | "no token" | "not ready", the token's weekly reset or None). The check runs once; its reset, when
+    readable whatever the exit code, is saved with _save_week."""
+    r = run(f"[ -r {_token_file(name)} ] || exit {NO_TOKEN}; {account_env(name)}{ACCOUNT_CHECK}", ACCOUNT_TIMEOUT,
+            alias=alias)
+    answer, reset = _read_check(r.stdout)
+    if reset is not None:
+        _save_week(alias, name, reset)
+    if answer is None:
+        answer = "ok" in r.stdout.lower()
+    if r.returncode == 0 and answer:
+        return "ok", reset
+    return ("no token" if r.returncode == NO_TOKEN else "not ready"), reset
+
+
 def _account(name: str, alias: str) -> str:
     """"ok" when shop account `name` answers a headless `claude -p`, "no token" when its token file is missing, else
     "not ready"."""
-    r = run(f"[ -r {_token_file(name)} ] || exit {NO_TOKEN}; {account_env(name)}{ACCOUNT_CHECK}", ACCOUNT_TIMEOUT,
-            alias=alias)
-    if r.returncode == 0 and "ok" in r.stdout.lower():
-        return "ok"
-    return "no token" if r.returncode == NO_TOKEN else "not ready"
+    return _account_read(name, alias)[0]
 
 
 def _permissions_script() -> str:
@@ -506,8 +640,22 @@ def _permissions(alias: str) -> tuple[str, str]:
 
 
 def _account_step(name: str, alias: str) -> tuple[str, str]:
-    a = _account(name, alias)
-    return ("ok", "") if a == "ok" else ("not ready", TOKEN_HINT if a == "no token" else "")
+    """The setup `account <name>` result and note: ok or not ready as the check says, then what this call's weekly reset
+    says of the token's account (job 3443)."""
+    a, reset = _account_read(name, alias)
+    result = "ok" if a == "ok" else "not ready"
+    if a == "no token":
+        return result, token_hint(name, alias)
+    if reset is None:
+        return result, ""
+    emails = expected_emails()
+    verdict, other = token_account(name, reset, time.time())
+    if verdict == "ok":
+        return result, f" (signed in as {_label(name, emails)}, by its weekly reset)"
+    if verdict == "wrong":
+        return result, (f" (signed in as {_label(other, emails)}, not {_label(name, emails)}, by its weekly reset)"
+                        + token_hint(name, alias))
+    return result, " (email not confirmed by its weekly reset)"
 
 
 def _codex_login(alias: str) -> tuple[str, str]:
