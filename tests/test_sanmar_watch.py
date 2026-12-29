@@ -706,12 +706,14 @@ class Watch(unittest.TestCase):
         self.assertFalse(sanmar_watch.chat_open(NOW + 1))
 
     def test_parts_cut_at_a_space_or_line(self):
-        out = sanmar_watch.parts("word " * 700)
+        out = sanmar_watch.parts("longer " * 600)
         self.assertTrue(all(p.endswith(" ") for p in out), [p[-10:] for p in out])
         self.assertEqual(len(sanmar_watch.parts("z" * 3000)), 3)
 
     def test_draft_ids_and_files(self):
         self.assertIsNone(sanmar_watch.draft_record(5))
+        (self.tmp / "outside.json").write_text("{}")
+        self.assertIsNone(sanmar_watch.draft_record("../outside"))
         (self.drafts / "0123456789abcdef.json").write_text("{not json")
         self.assertIsNone(sanmar_watch.draft_record("0123456789abcdef"))
         os.environ.pop("MESSAGE_HELPER_DRAFTS")
