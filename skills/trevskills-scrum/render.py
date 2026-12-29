@@ -855,8 +855,12 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                 manifest["pages"].append(load_page(path, []))
             for i, page in enumerate(manifest["pages"]):
                 if page["status"] == "timeout":  # once more, after the other pages, inside the same BUDGET
+                    first = {name: (out_dir / name).read_bytes() for name in page["shots"]}
                     # the same fails list, so a FAIL both loads find is written once
-                    manifest["pages"][i] = min(page, load_page(page["path"], page["fails"]), key=score)
+                    manifest["pages"][i] = kept = min(page, load_page(page["path"], page["fails"]), key=score)
+                    if kept is page:  # the retry wrote its shots to the same file names
+                        for name, png in first.items():
+                            (out_dir / name).write_bytes(png)
         return manifest
     except OSError as e:  # the websocket dropped mid-run
         manifest["error"] = f"cannot connect to the CDP websocket: {e}"

@@ -1,5 +1,5 @@
 """render.py: the shared review render (job 652). Headless Chrome over a stdlib CDP websocket client."""
-import io, json, os, signal, subprocess, sys, tempfile, threading, time, unittest
+import io, json, os, signal, subprocess, sys, tempfile, threading, time, unittest, zlib
 from collections import deque
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -115,6 +115,8 @@ BUSY_PAGES = {k: (LAYOUT_HEAD + "<style>button{min-width:44px;min-height:44px}</
     "/busy-nav": "<form><button type=button onclick=\"fetch('/hit-nav'); location.reload()\">Reload</button></form>",
 }.items()}
 STUCK_PAGE = PAGE + b"<img src=/hang>"  # the load event waits on the held image, so the load times out
+RED_PAGE = b"<!doctype html><title>r</title><body style=background:#f00>"
+BLUE_PAGE = b"<!doctype html><title>b</title><body style=background:#00f>"
 REDIRECTS = {"/q?view=leads": "/q?view=orders", "/a": "/other", "/t/": "/t"}
 
 
@@ -135,12 +137,16 @@ class Page(BaseHTTPRequestHandler):
             self.server.release.wait(90)  # held open until the test ends
             self.server.hangs_ended += 1
             return
-        if self.path in ("/", "/stuck", "/stuck-once", "/ok-once", "/ok-third", "/small-flaky"):
+        if self.path in ("/", "/stuck", "/stuck-once", "/ok-once", "/ok-third", "/small-flaky", "/red-tie",
+                         "/red-flaky"):
             self.server.gets.append(self.path)
         nth = self.server.gets.count(self.path)
         body = {"/stuck": STUCK_PAGE, "/stuck-once": STUCK_PAGE if nth == 1 else PAGE,
                 "/ok-once": PAGE if nth == 2 else STUCK_PAGE, "/ok-third": PAGE if nth == 3 else STUCK_PAGE,
-                "/small-flaky": LAYOUT_PAGES["/lay-small"] + (b"<img src=/hang>" if nth == 2 else b""), "/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES, **LAYOUT_PAGES,
+                "/small-flaky": LAYOUT_PAGES["/lay-small"] + (b"<img src=/hang>" if nth == 2 else b""),
+                "/red-tie": {1: RED_PAGE, 3: BLUE_PAGE}.get(nth, STUCK_PAGE),
+                "/red-flaky": {1: RED_PAGE, 2: STUCK_PAGE}.get(nth, BLUE_PAGE),
+                "/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES, **LAYOUT_PAGES,
                 **BUSY_PAGES}.get(self.path, PAGE)
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -152,6 +158,17 @@ class Page(BaseHTTPRequestHandler):
 
 
 REAL_REAP = render.reap
+
+
+def first_pixel(png):
+    """(r, g, b) of a PNG's top left pixel; every row filter leaves that one pixel as it is."""
+    data, at = b"", 8
+    while at < len(png):
+        size = int.from_bytes(png[at:at + 4], "big")
+        if png[at + 4:at + 8] == b"IDAT":
+            data += png[at + 8:at + 8 + size]
+        at += 12 + size
+    return tuple(zlib.decompress(data)[1:4])
 
 
 def run_main(argv, env=None):
@@ -1119,6 +1136,17 @@ class RenderChromeTest(unittest.TestCase):
     def test_retry_with_more_shots_replaces_the_first_result(self):
         code, pages = self._timeout_render("/ok-third", LOAD_CAP=8)  # only the retry's 430 px load ever ends
         self.assertEqual((pages["/ok-third"]["status"], pages["/ok-third"]["shots"]), ("timeout", ["ok-third-430.png"]))
+
+    def test_kept_first_result_keeps_its_own_picture(self):
+        _, pages = self._timeout_render("/red-tie", LOAD_CAP=8)  # 430 px: red, then blue on the retry; 1920 px hangs
+        self.assertEqual((pages["/red-tie"]["status"], pages["/red-tie"]["shots"]), ("timeout", ["red-tie-430.png"]))
+        self.assertEqual(self.srv.gets, ["/red-tie"] * 4)
+        self.assertEqual(first_pixel((self.out / "red-tie-430.png").read_bytes()), (255, 0, 0))
+
+    def test_better_retry_keeps_its_own_picture(self):
+        _, pages = self._timeout_render("/red-flaky", LOAD_CAP=8)  # the first 1920 px load hangs, the retry is blue
+        self.assertEqual(pages["/red-flaky"]["status"], "ok")
+        self.assertEqual(first_pixel((self.out / "red-flaky-430.png").read_bytes()), (0, 0, 255))
 
     def test_layout_fail_found_by_both_loads_is_written_once(self):
         code, pages = self._timeout_render("/small-flaky", LOAD_CAP=8)  # first pass: the 1920 px load times out
