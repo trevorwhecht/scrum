@@ -15537,6 +15537,18 @@ class GuardMutantsTest(unittest.TestCase):
         self.assertIn("left out, failing on the unmutated copy: tests/test_bad.py", err.getvalue())
         self.assertNotIn("test_mod.py", err.getvalue())
 
+    def test_modules_that_pass_alone_but_fail_together_still_stop(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        import os\n"
+                    "        os.environ['GM_CLASH'] = '1'\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        (self.repo / "tests/test_zclash.py").write_text(
+            self.HEAD + "    def test_c(self):\n        import os\n"
+            "        self.assertNotIn('GM_CLASH', os.environ)\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "clash")
+        with self.assertRaises(SystemExit) as cm:
+            board.guard_mutants(self.repo, "main")
+        self.assertEqual(str(cm.exception), "guard-mutants: the job's related tests already fail on the unmutated copy")
+
     def test_every_module_failing_still_stops(self):
         self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 1), 99)\n")
         with self.assertRaises(SystemExit) as cm:

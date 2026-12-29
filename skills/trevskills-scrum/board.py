@@ -7575,6 +7575,9 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
                     # run each module (or picked case) alone and keep the passing ones
                     good_units = [u for u in py_units if run([sys.executable, "-m", "unittest", u])[0] == 0]
                     if good_units:
+                        rc2, _ = run([sys.executable, "-m", "unittest", *good_units])  # kept modules may clash together
+                        if rc2 != 0:
+                            raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
                         print("guard-mutants: left out, failing on the unmutated copy: "
                               + ", ".join(u for u in py_units if u not in good_units), file=sys.stderr)
                 elif rc:
