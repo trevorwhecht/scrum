@@ -12,6 +12,10 @@
 
 When `$WT/prisma/schema.prisma` exists, run `B migration-order $ID --fix` before anything else in Check gate step 2; it commits any folder rename. A non-zero exit adds the check.md line `Migration order: <why>`, which makes `CHECK: FAIL` only when no earlier round's check.md has a `Migration order:` line (a folder that may be applied is never renamed, so a second round goes on).
 
+## Behind a column drop (Check gate)
+
+In Check gate step 2, before the E2E run and whether or not the branch has a schema change (Dev migrate's condition does not apply), when `$WT/prisma/schema.prisma` exists and `project.md` has an `E2E:` line that isn't `none`, run `B behind-drops $ID`. When it prints a non-empty list, a merged migration drops or renames a column or table the branch still uses (jobs 3441 and 3505 got 401 on every sign-in after job 3417 dropped `User.markupTier` on the shared dev DB): merge `origin/$DEFAULT` into `$WT` as **Conflicts** sub-steps 1-4 do (never rebase), then run the E2E command on the merged branch. On `[]`, go on.
+
 ## Dev migrate (Check gate)
 
 Applies in Check gate step 2, before the E2E run, when `git -C "$WT" diff --name-only "$BASE"...HEAD` lists a path under `prisma/migrations/` or `prisma/schema.prisma`, `project.md` has an `E2E:` line that isn't `none`, and this is not a **Cloud lane** session.

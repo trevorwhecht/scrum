@@ -14198,7 +14198,9 @@ def set_volume(level, muted) -> tuple[int, dict]:
 
 SELF_FILES = (HERE / "serve.py", HERE / "board.py", Path(route.__file__).resolve(), HERE / "shop.py",
               *(HERE / f"{n}.py" for n in ("buildlock", "cloud_runner", "drafts", "jev", "limit_reset", "note_queue", "render", "replay",
-                                           "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sanmar_watch", "sessions")))  # job 3486: every repo module serve.py imports
+                                           "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sanmar_watch", "sessions", "jetsam",
+                                           "botwork_needs", "claude_map", "defect_photo", "ink_label", "note_contradiction", "notes_index",
+                                           "open_order", "owa_read", "session_send", "sonos", "spotify")))  # job 3486: every repo module serve.py imports, directly or through another module
 
 
 def code_stamp() -> tuple:
@@ -14306,7 +14308,7 @@ def _err(msg: str) -> None:
 
 
 def reload_if_changed(execv=os.execv, check=subprocess.run, force: bool = False) -> bool:
-    """Re-exec this server in place when serve.py or any repo module it imports (SELF_FILES: board, route, shop, task_size, ...) changed on disk since it started (or `force`,
+    """Re-exec this server in place when serve.py or any repo module it imports, directly or through another module (SELF_FILES), changed on disk since it started (or `force`,
     the loop guard's repair, job 3237) and the new
     code imports (a --help pre-flight), whatever runs are live: RUNS goes to the new process in RELOAD_RUNS
     (restore_runs), so live sessions stay tracked and are never killed, and a full E2E run in flight (E2E_FULL pid,

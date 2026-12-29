@@ -230,24 +230,42 @@ class SelfReloadTest(unittest.TestCase):
 
     def test_every_imported_repo_module_is_a_self_file(self):
         import ast
-        tree = ast.parse((serve.HERE / "serve.py").read_text(encoding="utf-8"))
-        names = set()
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Import):
-                names.update(a.name.split(".")[0] for a in n.names)
-            elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
-                names.add(n.module.split(".")[0])
-        repo = {}
-        for name in names:
-            for d in (serve.HERE, serve.HERE.parent.parent / "local"):
-                if (d / f"{name}.py").is_file():
-                    repo[name] = (d / f"{name}.py").resolve()
-        self.assertIn("task_size", repo)
-        self.assertIn("notes_backup", repo)  # a function-level import
+        dirs = (serve.HERE, serve.HERE.parent.parent / "local")
+        repo, queue = {"serve": (serve.HERE / "serve.py").resolve()}, ["serve"]
+        while queue:  # each module once: session_send and mcp_bridge import each other
+            tree = ast.parse(repo[queue.pop()].read_text(encoding="utf-8"))
+            for n in ast.walk(tree):  # walk reaches function-level imports too
+                if isinstance(n, ast.Import):
+                    names = [a.name.split(".")[0] for a in n.names]
+                elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
+                    names = [n.module.split(".")[0]]
+                else:
+                    continue
+                for name in names:
+                    for d in dirs:
+                        if name not in repo and (d / f"{name}.py").is_file():
+                            repo[name] = (d / f"{name}.py").resolve()
+                            queue.append(name)
+        for name in ("task_size", "notes_backup", "jetsam", "claude_map", "note_contradiction", "notes_index"):
+            self.assertIn(name, repo)
         with mock.patch.object(serve, "SELF_FILES", REAL_SELF_FILES):
             for name, f in sorted(repo.items()):
-                self.assertEqual(serve.SELF_FILES.count(f), 1, f"{name}.py must be in SELF_FILES once")
-            self.assertEqual(serve.SELF_FILES.count(serve.HERE / "serve.py"), 1)
+                with self.subTest(name):
+                    self.assertEqual(serve.SELF_FILES.count(f), 1, f"{name}.py must be in SELF_FILES once")
+
+    def test_reload_when_only_a_transitively_loaded_module_changes(self):
+        base = (1_000_000_000,) * len(REAL_SELF_FILES)
+        for name in ("jetsam", "botwork_needs", "claude_map", "defect_photo", "ink_label", "note_contradiction",
+                     "notes_index", "open_order", "owa_read", "session_send", "sonos", "spotify"):
+            with self.subTest(name):
+                i = REAL_SELF_FILES.index(serve.HERE / f"{name}.py")
+                stamp = base[:i] + (2_000_000_000,) + base[i + 1:]
+                with mock.patch.object(serve, "SELF_FILES", REAL_SELF_FILES), \
+                        mock.patch.object(serve, "CODE_STAMP", base), \
+                        mock.patch.object(serve, "code_stamp", return_value=stamp):
+                    execv = mock.Mock()
+                    self.assertTrue(self.call(execv, mock.Mock(side_effect=ok_check)))
+                    execv.assert_called_once()
 
     def test_reload_when_only_task_size_py_changes(self):
         tmp = tempfile.TemporaryDirectory()
