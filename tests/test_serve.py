@@ -3542,12 +3542,14 @@ class ServeTest(unittest.TestCase):
             job_id = self.picked_job('rework 77 "preset"')
             self.addCleanup(self.edit_job, job_id, stage="done")
             self.edit_job(job_id, ram_hold="2026-01-01T00:00:00+00:00")
+            s.REWORK_PROMPTS["repo", job_id] = "new words"  # a later click's: an older click that queues last keeps them
             s.LAUNCH_LOCK.acquire()
             try:
-                self.assertIsNone(s.spawn("repo", self.root.resolve(), job_id, "rework", "new words", manual=True))
+                self.assertIsNone(s.spawn("repo", self.root.resolve(), job_id, "rework", "old words", manual=True))
             finally:
                 s.LAUNCH_LOCK.release()
             self.assertNotIn("ram_hold", self.stage_of(job_id))
+            self.assertEqual(self.stage_of(job_id)["queued_launch"]["prompt"], "new words")
             self.assertIn("launch_busy", (self.root / "jobs" / job_id / "queue-gates.txt").read_text(encoding="utf-8"))
 
     def test_answer_shell_passes_typed_note(self):
