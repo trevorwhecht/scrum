@@ -198,7 +198,8 @@ class BridgeTest(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()  # job 3156: initialize reads, and may create, the left off note under HOME
         self.addCleanup(home.cleanup)
-        patch = unittest.mock.patch.dict(os.environ, {"HOME": home.name, "SCRUM_CHEAT_SHEET": ""})  # no press cheat sheet (job 3242)
+        registry = str(Path(home.name) / ".claude" / "trevskills-scrum" / "projects.json")  # other modules set one per shard at import, so recent adds leaked between tests (job 3504)
+        patch = unittest.mock.patch.dict(os.environ, {"HOME": home.name, "SCRUM_REGISTRY": registry, "SCRUM_CHEAT_SHEET": ""})  # no press cheat sheet (job 3242)
         patch.start()
         self.addCleanup(patch.stop)
         import notes
