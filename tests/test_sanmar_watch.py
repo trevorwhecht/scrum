@@ -243,35 +243,26 @@ class Watch(unittest.TestCase):
         self.assertIn("already answered", why)
 
     def helper(self, watched=None):
-        """Message Helper as `draft` uses it: it replies in the newest thread with the address unless told another."""
+        """Message Helper as `draft` uses it: it replies in the newest thread with the address unless given a thread."""
         mail = lambda mid, body: types.SimpleNamespace(id=mid, body=body)
         threads = {"a1": watched or [mail("a10", "Can you turn on our access?"), mail("a11", "Your key is live.\n> quoted"),
                                      mail("a12", "unsent words")],
                    "b1": [mail("b10", "Visit our tradeshow booth.")]}
         asked = self.asked = []
         gmail = types.SimpleNamespace(get_thread=lambda t, token: threads[t],
-                                      own_words=lambda b: b.split("\n>")[0] + "\n",
                                       search_thread_ids=lambda *a, **k: ["b1"])
 
-        def newest(p, now):
-            tid = gmail.search_thread_ids("q", "tok")[0]
-            last = gmail.get_thread(tid, "tok")[-1]
-            return {"to": "sanmarintegrations@sanmar.com", "thread": tid, "reply_to": last.id, "from_them": True,
-                    "context": last.body}
-
-        def draft(query, channel, about):
+        def draft(query, channel, about, *, thread=None):
             if not about.strip():
                 return {"status": "refused", "reason": "--about or --body is needed"}
-            reply = it._gmail_to({}, None)
-            recent = [m.body for t in gmail.search_thread_ids("q", "tok") for m in gmail.get_thread(t, "tok")]
-            asked.append((query, channel, about, reply["from_them"], reply["context"], recent))
-            record = {"id": "00112233aabbccdd", "person": query, "channel": channel, "to": reply["to"],
-                      "thread": reply["thread"], "reply_to": reply["reply_to"], "text": "Thank you.", "sent": None}
+            asked.append((query, channel, about, thread))
+            record = {"id": "00112233aabbccdd", "person": query, "channel": channel, "to": query,
+                      "thread": thread or gmail.search_thread_ids()[0], "text": "Thank you.", "sent": None}
             (self.drafts / f"{record['id']}.json").write_text(json.dumps(record))
             return {"status": "drafted", **record}
 
-        it = types.SimpleNamespace(gmail=gmail, _gmail_access=lambda: "tok", _gmail_to=newest, draft=draft)
-        return it
+        return types.SimpleNamespace(gmail=gmail, _gmail_access=lambda: "tok", _gmail_to=lambda p, now: {},
+                                     draft=draft)
 
     def run_draft(self, job, helper, about="It's on, café"):
         out = io.StringIO()
@@ -283,11 +274,14 @@ class Watch(unittest.TestCase):
         """A broadcast newer than the reply, in another thread, never takes the draft."""
         job = self.started_job()
         self.threads["b1"] = [msg("b10", at=NOW - 10, subject="Tradeshow")]
-        code, made = self.run_draft(job, self.helper())
+        helper = self.helper()
+        newest, search = helper._gmail_to, helper.gmail.search_thread_ids
+        code, made = self.run_draft(job, helper)
         self.assertEqual(code, 0)
-        self.assertEqual((made["thread"], made["reply_to"], made["to"]), ("a1", "a11", "sanmarintegrations@sanmar.com"))
-        self.assertEqual(self.asked, [("sanmarintegrations@sanmar.com", "gmail", "It's on, café", True, "Your key is live.",
-                                       ["Can you turn on our access?", "Your key is live.\n> quoted", "unsent words"])])
+        self.assertEqual(made["thread"], "a1")
+        self.assertEqual(self.asked, [("sanmarintegrations@sanmar.com", "gmail", "It's on, café", "a1")])
+        self.assertIs(helper._gmail_to, newest)  # Message Helper is asked for the thread, never patched
+        self.assertIs(helper.gmail.search_thread_ids, search)
         (self.root / "jobs" / job / "reply-draft.json").write_text(json.dumps({"draft_id": made["id"]}))
         self.assertEqual(self.sendable(job), (0, "sendable\n"))
 

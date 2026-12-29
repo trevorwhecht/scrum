@@ -467,23 +467,18 @@ def message_helper():
 
 def draft(job_id: str, about: str, helper) -> dict:
     """Message Helper's saved draft answering the job's SanMar message in that message's own thread, or its refusal.
-    Alone it would reply in the newest thread with ADDRESS, often a broadcast. This changes `helper` for the rest of
-    the process, so call it once per run."""
+    Without `thread` it would reply in the newest thread with ADDRESS, often a broadcast."""
     msg_id, entry = next(((i, e) for i, e in read_state()["messages"].items() if e.get("job") == job_id), ("", {}))
     if not msg_id:
         return {"status": "refused", "reason": f"no SanMar reply is waiting on job {job_id}"}
     thread = entry["thread"]
     try:
-        mail = next((m for m in helper.gmail.get_thread(thread, helper._gmail_access()) if m.id == msg_id), None)
+        msgs = helper.gmail.get_thread(thread, helper._gmail_access())
     except Exception as e:
         return {"status": "failed", "reason": f"Gmail could not be read ({_reply_why(e)})"}
-    if mail is None:
+    if all(m.id != msg_id for m in msgs):
         return {"status": "refused", "reason": "the SanMar message is not in its thread any more"}
-    reply = {"to": ADDRESS, "thread": thread, "reply_to": msg_id, "from_them": True,
-             "context": helper.gmail.own_words(mail.body).strip()}
-    helper._gmail_to = lambda p, now: reply
-    helper.gmail.search_thread_ids = lambda *a, **k: [thread]  # its "recent messages" come from this thread too
-    return helper.draft(ADDRESS, "gmail", about)
+    return helper.draft(ADDRESS, "gmail", about, thread=thread)
 
 
 def why_not_sendable(job_id: str, fetch) -> str | None:
