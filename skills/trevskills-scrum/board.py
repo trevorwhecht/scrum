@@ -343,7 +343,8 @@
   board.py statusline              Claude Code status line: save stdin's rate_limits to <CLAUDE_CONFIG_DIR or ~/.claude>/usage.json, print "5h N% · 7d N%"
 
 Verdicts are never typed in by hand: sync derives them from the first line of each file, so the board can't drift
-from the files. --dir points at the project's scrum/ folder (default ./scrum).
+from the files. --dir points at the project's scrum/ folder (default ./scrum; for guard-mutants
+in a linked worktree, the main checkout's scrum/).
 """
 import argparse, fcntl, fnmatch, functools, glob, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
