@@ -5588,8 +5588,8 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         approval = steps["Final approval"]
         self.assertLess(approval.index("blackdetect"), approval.index("View: Edits"))
         self.assertLess(approval.index("View: Edits"), approval.index("B ask $ID"))
-        # Criterion 5: the headless computer-use proof, measured once, decides whether step 6 may drive Edits.
-        proof = re.findall(r"^\*\*Headless computer use \(measured 2026-11-\d\d\):\*\* (works|does not work)", reel, re.M)
+        # Job 3246: the headless computer-use proof, measured again, decides whether the lane session drives itself.
+        proof = re.findall(r"^\*\*Headless computer use \(measured 2026-12-\d\d\):\*\* (works|does not work)", reel, re.M)
         self.assertEqual(len(proof), 1, proof)
         config = skill / "edit" / "computer-use.mcp.json"
         edits = steps["Edits build"]
@@ -5598,16 +5598,46 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
             self.assertIn("skills/trevskills-scrum/edit/computer-use.mcp.json", reel)
         else:
             self.assertFalse(config.exists())
-            for phrase in ("The driven path is off", "--a \"I exported it=resume $ID\"",
-                           "--b \"Send back with a note=rework $ID", "--c \"Remove this job=abort $ID --cascade\"",
-                           "With no new export, ask the same question again: never a silent stop"):
-                self.assertIn(phrase, edits, phrase)
-        # Criterion 4: the Edits step never takes Trevor's cursor unasked.
-        for phrase in ("stepped away", "--a \"I have stepped away, go=resume $ID\"", "computer-use.lock",
-                       "Never remove the lock", "HIDIdleTime", "Never an idle timer"):
+        line = next(l for l in preamble.splitlines() if l.startswith("**Headless computer use"))
+        for phrase in ("`claude -p`", "`--strict-mcp-config`", "`$HOME`", "No matching deferred tools found", "Trust this folder?"):
+            self.assertIn(phrase, line, phrase)
+        # Job 3246: a session with no computer use opens a Terminal chat; the chat does the step and then ends itself.
+        chat = self.section(preamble, "**Computer use.**", "\n**Song.**")
+        for phrase in ("never in `edit-builder`", "drives itself and opens no window", "opens no other window",
+                       'job-window.applescript "$HOME" $ID keep \'\' env SCRUM_JOB_WINDOW=$ID claude "/trevskills-scrum resume $ID',
+                       "first run cd $REPO", "serve.py --remember-terminal $ID <tid> --dir $F",
+                       "no second session is started on it while the chat lives", "Never a silent stop",
+                       "or the chat has no computer use tools", "runs `kill -TERM $PPID` as its very last command",
+                       "the computer use lock is freed"):
+            self.assertIn(phrase, chat, phrase)
+        no_chat = self.section(chat, "- **No Edits chat:**", "\n")
+        for phrase in ("hand steps to stop.md", '--a "Try again=resume $ID"', "--title BUILDER_BLOCKED"):
+            self.assertIn(phrase, no_chat, phrase)
+        # Job 3246: the Song step adds the song itself and cuts with the reel folder's own copy.
+        song = self.section(preamble, "**Song.**", "\n")
+        for phrase in ("then add nothing", "the highest `lastAccessedAt`", "the job does not stop", "never `edit-builder`",
+                       '"Claude does this step"', "does not ask him to step away", "takes the **Lock** ask",
+                       '`{"entries": {"<id>": <that entry>}}`', "`Song: <title> — entry <id>`",
+                       "the next title on feature.md's Song lines, in order", "which song failed and which was used",
+                       "With no fallback left, or no song named", "Never pick a song feature.md or his notes do not name"):
+            self.assertIn(phrase, song, phrase)
+        self.assertIn("run **Song**, then start round", steps["Cut"])
+        self.assertIn("`<folder>/beats.json` (`<beats.json>` below", preamble)
+        # Job 3246: after the go scrum builds it; he is no longer asked to tap "I exported it".
+        for phrase in ("means he built it himself", "After 2 rejected exports in a row since the last go", "no Edits line has marked `rejected`",
+                       "Without it (the first time", 'the old "I exported it" card with no new export',
+                       "allow Edits access if asked, then step away", "leaving Edits on the finished project",
+                       "asks the stepped-away question again", "Never press Share"):
             self.assertIn(phrase, edits, phrase)
+        self.assertNotIn('--a "I exported it', reel)
+        self.assertNotIn("The driven path is off", reel)
+        # Criterion 4: the Edits step never takes Trevor's cursor unasked.
+        for phrase in ("stepped away", "--a \"I have stepped away, go=resume $ID\"", "HIDIdleTime", "Never an idle timer"):
+            self.assertIn(phrase, edits, phrase)
+        for phrase in ("computer-use.lock", "Never remove the lock"):
+            self.assertIn(phrase, chat, phrase)
         self.assertLess(edits.index("to stop.md"), edits.index("B ask $ID"))
-        self.assertLess(edits.index("B ask $ID"), edits.index("--mcp-config"))
+        self.assertLess(edits.index("I have stepped away, go=resume"), edits.index("With the go, the session"))
         # Criterion 8: a rerun or resume never redoes finished work.
         resume = self.section(preamble, "**Resume:**", "\n")
         for phrase in ("the shared **Resume** rule holds", "reads `reel.md` and continues at its last unfinished step",
