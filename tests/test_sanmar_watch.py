@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
@@ -63,6 +64,7 @@ class Watch(unittest.TestCase):
         self.started = []
         self.texts = []
         self.boom = None
+        self.thread_errors = {}
 
     def fetch(self, url, data=None, token=None):
         self.calls.append((url, data, token))
@@ -74,6 +76,8 @@ class Watch(unittest.TestCase):
         if path.endswith("/messages"):
             return {"messages": [{"id": m["id"], "threadId": t} for t, ms in self.threads.items() for m in ms
                                  if "sanmar" in str(m["payload"]["headers"])]}
+        if path.rsplit("/", 1)[1] in self.thread_errors:
+            raise urllib.error.HTTPError(url, self.thread_errors[path.rsplit("/", 1)[1]], "no", {}, None)
         return {"id": path.rsplit("/", 1)[1], "messages": self.threads[path.rsplit("/", 1)[1]]}
 
     def tick(self, now=NOW, repo=None, send_ok=True):
@@ -678,6 +682,44 @@ class Watch(unittest.TestCase):
     def test_chat_carries_only_what_waits(self):
         self.seed(notices=[self.note("m1", delivered="text"), self.note("m2")])
         self.assertEqual(sanmar_watch.notice(now=NOW), "SanMar notice for Trevor, say it first.\n\U0001F916 m2")
+
+    def delete_thread(self):
+        """a1 is gone from Gmail for good; a new SanMar reply waits in b1."""
+        self.threads = {"b1": [mine("b10"), msg("b11")]}
+        self.thread_errors = {"a1": 404}
+
+    def test_deleted_thread_does_not_stop_the_watch(self):
+        self.handle()
+        self.started_job()
+        self.delete_thread()
+        self.tick(now=NOW + 700)
+        self.assertEqual(self.err, "watchdog: sanmar: thread a1 is gone from Gmail\n")
+        self.assertEqual(len(self.started), 2)
+        self.assertIn("Message: b11\n", self.feature(self.started[1]))
+        self.assertEqual((self.texts, self.kinds()), ([], []))
+        self.calls = []
+        self.tick(now=NOW + 760)
+        self.assertEqual([u for u, _, _ in self.calls if "/threads/a1" in u], [])
+        self.assertEqual((self.err, self.texts, self.kinds()), ("", [], []))
+
+    def test_deleted_thread_drops_a_queued_nothing_notice(self):
+        self.started_job()
+        self.tick(now=NOW + 600)  # no handle yet, so the notice waits
+        self.assertEqual(self.kinds(), [("a11", "nothing")])
+        self.handle()
+        self.delete_thread()
+        self.tick(now=NOW + 660)
+        self.assertEqual((self.texts, self.kinds()), ([], []))
+
+    def test_other_thread_error_changes_nothing(self):
+        self.handle()
+        self.started_job()
+        before = self.state()
+        self.delete_thread()
+        self.thread_errors = {"a1": 500}
+        self.tick(now=NOW + 700)
+        self.assertEqual(self.err, "watchdog: sanmar: HTTPError 500\n")
+        self.assertEqual((len(self.started), self.state(), self.texts), (1, before, []))
 
     def test_closed_threads_are_not_fetched(self):
         entry = {"subject": "s", "at": 1, "job": "", "made": NOW, "replaced": False, "told": True}

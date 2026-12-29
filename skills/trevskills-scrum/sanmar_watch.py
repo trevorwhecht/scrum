@@ -2,7 +2,7 @@
 """SanMar's integration team's replies (job 3245): a reply from that one address in a thread Trevor wrote in gets a task
 job that drafts and sends the answer, and Trevor is told what went out. serve.py's watchdog runs tick() for
 onewitharts; `sanmar_watch.py sendable <job id>` is the job's gate before it sends, `check` the live check."""
-import base64, contextlib, email.utils, fcntl, html, json, os, re, subprocess, sys, time, urllib.request  # noqa: E401
+import base64, contextlib, email.utils, fcntl, html, json, os, re, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -78,7 +78,8 @@ def counting(msgs: list) -> list:
 
 
 def read_threads(fetch, token: str, also=()) -> dict:
-    """{thread id: its messages} for every thread the query lists, plus the threads in `also`."""
+    """{thread id: its messages} for every thread the query lists, plus the threads in `also`. A thread deleted
+    from Gmail (404) is left out, so it never stops the rest; any other error raises."""
     ids, page = dict.fromkeys(also), ""
     for _ in range(5):
         found = fetch(f"{GMAIL_API}?{urlencode({'q': QUERY, **({'pageToken': page} if page else {})})}", token=token)
@@ -86,7 +87,15 @@ def read_threads(fetch, token: str, also=()) -> dict:
         page = found.get("nextPageToken", "")
         if not page:
             break
-    return {t: fetch(f"{THREADS_API}{t}?format=full", token=token).get("messages", []) for t in ids}
+    threads = {}
+    for t in ids:
+        try:
+            threads[t] = fetch(f"{THREADS_API}{t}?format=full", token=token).get("messages", [])
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            log(f"thread {t} is gone from Gmail")
+    return threads
 
 
 def state_path() -> Path | None:
@@ -237,9 +246,11 @@ def quoted(entry: dict) -> str:
 
 
 def stale(state: dict, notice: dict) -> bool:
-    """A "nothing went out" or reminder notice whose reason no longer holds: answered, sent or replaced since."""
+    """A "nothing went out" or reminder notice whose reason no longer holds: answered, sent or replaced since,
+    or its thread deleted."""
     entry = state["messages"].get(notice["msg"], {})
-    return notice["kind"] != "sent" and bool(entry.get("answered") or entry.get("told") or entry.get("replaced"))
+    return notice["kind"] != "sent" and bool(entry.get("answered") or entry.get("told") or entry.get("replaced")
+                                               or entry.get("gone"))
 
 
 def note_sends(state: dict, root: Path, now: float) -> None:
@@ -256,7 +267,7 @@ def note_unanswered(state: dict, threads: dict, now: float) -> None:
     for msg_id, entry in state["messages"].items():
         if sent_after(threads.get(entry["thread"], []), entry["at"]):
             entry["answered"] = True
-        if entry.get("answered") or entry.get("told") or entry.get("replaced"):
+        if entry.get("answered") or entry.get("told") or entry.get("replaced") or entry.get("gone"):
             continue
         if not entry.get("warned") and now >= entry["made"] + NOTHING_AFTER:
             entry["warned"] = True
@@ -381,7 +392,7 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
     with locked_state() as state:
         note_sends(state, root, now)
         open_threads = [e["thread"] for e in state["messages"].values()
-                        if not (e.get("answered") or e.get("replaced") or e.get("reminded"))]
+                        if not (e.get("answered") or e.get("replaced") or e.get("reminded") or e.get("gone"))]
     try:
         token = gmail_token(repo, fetch)
         if token is None:
@@ -393,6 +404,9 @@ def tick(repo, root, now=None, fetch=None, send_text=None, start_job=None) -> bo
         deliver(now, send_text, ("sent",))
         return False
     with locked_state() as state:
+        for entry in state["messages"].values():
+            if entry["thread"] in open_threads and entry["thread"] not in threads:
+                entry["gone"] = True  # deleted in Gmail: nothing left to answer
         claimed = claim(state, threads, now)
         note_unanswered(state, threads, now)
     for msg_id, thread in claimed:
