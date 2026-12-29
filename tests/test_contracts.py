@@ -5610,6 +5610,15 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "or the chat has no computer use tools", "runs `kill -TERM $PPID` as its very last command",
                        "the computer use lock is freed"):
             self.assertIn(phrase, chat, phrase)
+        # Job 3246 round 1: the chat resumes a job still in stage=build, which a plain resume refuses.
+        accept = self.section(chat, "- **In the Edits chat**", "\n")
+        for phrase in ("**resume** accepts this job at `stage=build`", "continue at the last unfinished step of `reel.md`",
+                       "A plain resume of a running job is still refused"):
+            self.assertIn(phrase, accept, phrase)
+        self.assertIn("a refused resume included", self.section(chat, "- **Ending the chat.**", "\n"))
+        rule = next(l for l in self.lane("commands").splitlines() if l.startswith("- **`/trevskills-scrum resume <id>`**"))
+        self.assertIn("or be a `lane=edit` job at `stage=build` when `$SCRUM_JOB_WINDOW` is `<id>` and the note starts "
+                      "`Edits chat for job <id>:` (**Computer use** in its kind's file); otherwise **refuse** and stop", rule)
         no_chat = self.section(chat, "- **No Edits chat:**", "\n")
         for phrase in ("hand steps to stop.md", '--a "Try again=resume $ID"', "--title BUILDER_BLOCKED"):
             self.assertIn(phrase, no_chat, phrase)
@@ -5622,9 +5631,13 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "With no fallback left, or no song named", "Never pick a song feature.md or his notes do not name"):
             self.assertIn(phrase, song, phrase)
         self.assertIn("run **Song**, then start round", steps["Cut"])
+        self.assertIn("run `rm -f $F/jobs/$ID/edits-asked`, so an older round's ask never counts for this one", steps["Cut"])
         self.assertIn("`<folder>/beats.json` (`<beats.json>` below", preamble)
         # Job 3246: after the go scrum builds it; he is no longer asked to tap "I exported it".
-        for phrase in ("means he built it himself", "After 2 rejected exports in a row since the last go", "no Edits line has marked `rejected`",
+        for phrase in ("means he built it himself", "After 2 rejected exports in a row in this round since his newest answer",
+                       "a go, a `Try again` or a send back each start the count again",
+                       "only when `$F/jobs/$ID/edits-asked` exists", "no Edits line of any round records, exported or rejected",
+                       "on a new Edits line of the round, never over a `rejected` one",
                        "Without it (the first time", 'the old "I exported it" card with no new export',
                        "allow Edits access if asked, then step away", "leaving Edits on the finished project",
                        "asks the stepped-away question again", "Never press Share"):
@@ -5654,7 +5667,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         for phrase in ("any `black_start` line marks that round's Edits line `rejected` and sends it back to step 6",
                        "a shot that differs marks that round's Edits line `rejected` and goes back to step 6 too"):
             self.assertIn(phrase, approval, phrase)
-        self.assertIn("replacing any `rejected` mark", edits)
+        self.assertIn("never over a `rejected` one", edits)  # both rejections stay countable
         for kind, skill_name, app, ledger in (("edit-vector", "trevskills-vectorcraft", "VectorCraft", "vector.md"),
                                               ("edit-photo", "trevskills-photocraft", "PhotoCraft", "photo.md"),
                                               ("edit-embroidery", "trevskills-digitize", "Preview", "embroidery.md")):
