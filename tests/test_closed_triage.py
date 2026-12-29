@@ -400,6 +400,18 @@ class Restore(Base):
         serve.closed_triage_run()
         self.assertEqual(self.log()[-1]["session"], u)
 
+    def test_parked_chat_is_listed_at_once_and_never_judged(self):
+        s = self.chat(0)
+        row = self.row(s)
+        self.assertEqual(serve.add_closed_chat({**row, "reason": " Parked: the smog plan "})[0], 200)
+        self.assertEqual(self.row(s), {**row, "reason": "Parked: the smog plan", "sorted": True})
+        self.ask_many.reset_mock()
+        serve.closed_triage_run()
+        self.ask_many.assert_not_called()
+        self.assertEqual(self.row(s)["reason"], "Parked: the smog plan")
+        serve.add_closed_chat({**row, "reason": " "})  # no reason: triage judges it as before
+        self.assertEqual(self.row(s), row)
+
     def test_restore_brings_back_and_stays(self):
         s = self.chat(0)
         row = self.row(s)
