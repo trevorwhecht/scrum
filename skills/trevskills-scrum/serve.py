@@ -13678,7 +13678,8 @@ def write_closed_chats(rows):
 
 def add_closed_chat(body) -> tuple[int, dict]:
     """POST /api/closed-chats: the idle-chat closer reports an unresolved chat before it kills it. One entry per
-    session (a repeat replaces it). A bad session, configDir or cwd stores nothing."""
+    session (a repeat replaces it). A bad session, configDir or cwd stores nothing. A `reason` (/park, auto-clear.py: where the
+    chat stopped) lists it at once and marks it sorted, so triage never dismisses it."""
     session, config, cwd = body.get("session"), body.get("configDir"), body.get("cwd")
     if not isinstance(session, str) or not UUID_RE.fullmatch(session):
         return 400, {"error": "session must be a UUID"}
@@ -13690,6 +13691,8 @@ def add_closed_chat(body) -> tuple[int, dict]:
     entry = {"session": session, "configDir": config, "cwd": cwd,
              "status": str(body.get("status") or ""), "first": str(body.get("first") or ""), "end": str(body.get("end") or ""),
              "idleSince": idle if board.is_num(idle) else time.time()}
+    if isinstance(body.get("reason"), str) and body["reason"].strip():
+        entry |= {"reason": body["reason"].strip()[:400], "sorted": True}
     with CLOSED_CHATS_LOCK:
         write_closed_chats([r for r in read_closed_chats() if r["session"] != session] + [entry])
     board.play(board.sound("needs-human"))
