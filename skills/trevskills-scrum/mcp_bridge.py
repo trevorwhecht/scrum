@@ -1346,6 +1346,55 @@ def t_run_next(a):
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog/run", {}))
 
 
+CLOSED_SHOWN = 20  # entries each closed_chats list holds
+CLOSED_TEXT = 200  # characters of an entry's first ask and end
+
+
+def closed_rows(path):
+    """The list a closed-chats GET answers; any other answer is an error, never an empty list."""
+    rows = ok_or_raise(*call_dashboard("GET", path))
+    if not isinstance(rows, list):
+        raise ToolError(f"the dashboard gave no list for {path}")
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def closed_entry(row, time_key, at):
+    """One closed chat as closed_chats shows it, first and end redacted but not yet cut; `at` is its ISO or epoch time."""
+    if isinstance(at, (int, float)):
+        at = datetime.fromtimestamp(at, ZoneInfo("UTC")).isoformat()
+    redact = notes_mod().redact
+    return {"session": row.get("session"), "first": redact(str(row.get("first") or "")),
+            "end": redact(str(row.get("end") or "")), "reason": str(row.get("reason") or ""),
+            "project": Path(str(row.get("cwd") or "")).name, time_key: pacific(at)}
+
+
+def t_closed_chats(a):
+    rows = closed_rows("/api/closed-chats")
+    gone = closed_rows("/api/closed-chats/dismissed")
+    left = [closed_entry(r, "idle_since", r.get("idleSince")) for r in rows if r.get("reason")]
+    dismissed = [{**closed_entry(r, "dismissed_at", r.get("dismissedAt")),
+                  **({"board": r.get("project"), "item": r["item"]} if r.get("item") else {})} for r in gone]
+    query = (a.get("query") or "").strip().casefold()
+
+    def kept(entries):
+        return [e for e in entries
+                if any(query in str(e.get(k, "")).casefold() for k in ("first", "end", "reason", "project", "item"))]
+
+    def shown(entries):
+        return [{**e, "first": e["first"][:CLOSED_TEXT], "end": e["end"][:CLOSED_TEXT]} for e in entries[:CLOSED_SHOWN]]
+    left, dismissed = kept(left), kept(dismissed)
+    return {"left": shown(left), "not_sorted": sum(1 for r in rows if not r.get("reason")), "dismissed": shown(dismissed),
+            "left_total": len(left), "dismissed_total": len(dismissed)}
+
+
+def t_closed_chat_restore(a):
+    session = str(a.get("session") or "").strip()
+    if not session:
+        raise ToolError("session is required: closed_chats lists it")
+    ok_or_raise(*call_dashboard("POST", "/api/closed-chats/restore", {"session": session}))
+    return {"say": "It's back in closed chats."}
+
+
 def notes_mod():
     import notes  # beside this file, imported on first use (it imports this module)
     return notes
@@ -2845,6 +2894,14 @@ TOOLS = {
                     "Trevor asks.", {}, [], RW),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
+    "closed_chats": (t_closed_chats, "The closed chats left for Trevor (left, with why each was left and a not_sorted "
+                     "count of those not yet sorted) and the ones the daily triage or he dismissed (dismissed), newest "
+                     "first, at most 20 of each with totals. Use it to find a chat's session before closed_chat_restore.",
+                     {"query": {"type": "string", "description": "Words the chat's first ask, end, reason, folder or "
+                                                                 "backlog item holds; omit for all"}}, [], RO),
+    "closed_chat_restore": (t_closed_chat_restore, "Bring a dismissed chat back into closed chats. Find its session with "
+                            "closed_chats first.", {"session": {"type": "string", "description": "The full session id "
+                                                                "closed_chats lists"}}, ["session"], RW),
 }
 
 

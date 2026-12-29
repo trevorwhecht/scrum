@@ -127,6 +127,7 @@ class FakeDashboard(BaseHTTPRequestHandler):
     seen = []
     hang = threading.Event()
     add_reply = None  # when set, the reply to a backlog add POST
+    gets = {}  # path -> (code, obj) it answers a GET with
     projects = [{"name": "vanguard"}, {"name": "owner/repo"}]
     boards = {}  # project -> the board.json it answers, else BOARD
     board_delay = 0  # seconds a board.json GET waits
@@ -144,6 +145,8 @@ class FakeDashboard(BaseHTTPRequestHandler):
 
     def do_GET(self):
         FakeDashboard.seen.append(("GET", self.path, dict(self.headers), None))
+        if self.path in FakeDashboard.gets:
+            return self.send_json(*FakeDashboard.gets[self.path])
         if self.path == "/api/projects":
             return self.send_json(200, FakeDashboard.projects)
         if self.path == "/api/machine":
@@ -167,6 +170,10 @@ class FakeDashboard(BaseHTTPRequestHandler):
         FakeDashboard.seen.append(("POST", self.path, dict(self.headers), body))
         if self.path.endswith("/backlog") and (why := board.chat_only_reason(body.get("text") or "")):  # serve.py's own refusal
             return self.send_json(400, {"error": why})
+        if self.path == "/api/closed-chats/restore":  # serve.py's two answers
+            if body.get("session") == "known-session":
+                return self.send_json(200, {"ok": True})
+            return self.send_json(404, {"error": "no such dismissed chat"})
         if self.path.endswith("/jobs/102/approve"):
             return self.send_json(409, {"error": "job isn't waiting on you, or is already running"})
         if self.path.endswith("/backlog") and FakeDashboard.add_reply is not None:
@@ -1434,6 +1441,84 @@ class BridgeTest(unittest.TestCase):
     def test_phone_rules_note_routing(self):
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertIn("routed for him to a docs-only scrum job", tools["scrum_add"]["description"])
+
+    def closed(self, left, dismissed, **args):
+        """closed_chats against a dashboard holding these two lists; the parsed reply (the tool result on an error)."""
+        FakeDashboard.gets = {"/api/closed-chats": (200, left), "/api/closed-chats/dismissed": (200, dismissed)}
+        self.addCleanup(setattr, FakeDashboard, "gets", {})
+        r = self.call("read", {"action": "closed_chats", "params": args})
+        return r if r["isError"] else json.loads(r["content"][0]["text"])
+
+    def test_closed_chats_lists_left_and_dismissed(self):
+        """Job 3444: the sorted rows left for him, the unsorted count and the dismissed ones, redacted, cut and in
+        Pacific time (1:59 am PST and 3:00 am PDT around the 2027 spring change)."""
+        key = "ghp_" + "a" * 36
+        left = [{"session": "s-new", "first": "x" * 180 + " " + key, "end": "password: hunter2", "reason": "needs money",
+                 "cwd": "/Users/t/Developer/repos/onewitharts", "idleSince": 1805018400},
+                {"session": "s-old", "first": "f" * 300, "end": "bye", "reason": "asks a question", "cwd": "/tmp/billmeez/",
+                 "idleSince": 1805018340},
+                {"session": "s-unsorted", "first": "new", "end": "e", "cwd": "/tmp/a", "idleSince": 1}]
+        dismissed = [{"session": "d-filed", "dismissedAt": "2027-03-14T09:59:00+00:00", "reason": "Filed to repo: Finish it",
+                      "first": key, "end": None, "cwd": "/tmp/scrum", "project": "repo", "item": "Finish it"},
+                     {"session": "d-plain", "dismissedAt": "2027-03-14T10:00:00+00:00", "reason": "Dismissed by request",
+                      "first": "f", "end": "e", "cwd": "/tmp/scrum"}]
+        out = self.closed(left, dismissed)
+        self.assertEqual(out["left"], [
+            {"session": "s-new", "first": "x" * 180 + " [redacted]", "end": "password: [redacted]", "reason": "needs money",
+             "project": "onewitharts", "idle_since": "2027-03-14 3:00 am PDT"},
+            {"session": "s-old", "first": "f" * 200, "end": "bye", "reason": "asks a question", "project": "billmeez",
+             "idle_since": "2027-03-14 1:59 am PST"}])
+        self.assertEqual(out["dismissed"], [
+            {"session": "d-filed", "first": "[redacted]", "end": "", "reason": "Filed to repo: Finish it", "project": "scrum",
+             "dismissed_at": "2027-03-14 1:59 am PST", "board": "repo", "item": "Finish it"},
+            {"session": "d-plain", "first": "f", "end": "e", "reason": "Dismissed by request", "project": "scrum",
+             "dismissed_at": "2027-03-14 3:00 am PDT"}])
+        self.assertEqual((out["not_sorted"], out["left_total"], out["dismissed_total"]), (1, 2, 2))
+        self.assertEqual([m for m, *_ in FakeDashboard.seen if m != "GET"], [])
+
+    def test_closed_chats_query_before_cap(self):
+        """Job 3444: the query (any of first, end, reason, folder, item; any case) filters before the cap of 20, and the
+        totals count the matches; not_sorted ignores it."""
+        def row(n, **kw):
+            return {"session": f"s{n}", "first": "plain", "end": "plain", "reason": "plain", "cwd": "/tmp/plain",
+                    "idleSince": 100 - n, "dismissedAt": "2026-12-01T18:30:00+00:00", **kw}
+        rows = [row(n) for n in range(25)] + [row(25, first="NEEDLE"), row(26, end="a needle"), row(27, reason="Needle"),
+                                              row(28, cwd="/tmp/needle-repo"), row(29, item="the needle")]
+        out = self.closed(rows + [row(30, reason="")], rows, query="needle")
+        want = ["s25", "s26", "s27", "s28"]
+        self.assertEqual([e["session"] for e in out["left"]], want)  # an item is only a dismissed row's
+        self.assertEqual([e["session"] for e in out["dismissed"]], [*want, "s29"])
+        self.assertEqual((out["left_total"], out["dismissed_total"], out["not_sorted"]), (4, 5, 1))
+        out = self.closed(rows, rows)
+        self.assertEqual(([e["session"] for e in out["left"]], len(out["dismissed"])), ([f"s{n}" for n in range(20)], 20))
+        self.assertEqual((out["left_total"], out["dismissed_total"]), (30, 30))
+
+    def test_closed_chats_dashboard_error(self):
+        for bad in ("/api/closed-chats", "/api/closed-chats/dismissed"):
+            with self.subTest(bad=bad):
+                FakeDashboard.gets = {"/api/closed-chats": (200, []), "/api/closed-chats/dismissed": (200, []),
+                                      bad: (500, {"error": "dashboard broke"})}
+                self.addCleanup(setattr, FakeDashboard, "gets", {})
+                r = self.call("closed_chats", {})
+                self.assertTrue(r["isError"], r)
+                self.assertEqual(r["content"][0]["text"], "dashboard broke")
+
+    def test_closed_chat_restore(self):
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018400):
+            r = self.call("act", {"action": "closed_chat_restore", "params": {"session": "known-session"}})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(json.loads(r["content"][0]["text"])["say"], "It's back in closed chats. At 2027-03-14 3:00 am PDT.")
+        self.assertEqual([(path, body) for m, path, _, body in FakeDashboard.seen if m == "POST"],
+                         [("/api/closed-chats/restore", {"session": "known-session"})])
+
+    def test_closed_chat_restore_unknown_and_blank(self):
+        r = self.call("closed_chat_restore", {"session": "nope"})
+        self.assertTrue(r["isError"])
+        self.assertEqual(r["content"][0]["text"], "no such dismissed chat")
+        FakeDashboard.seen.clear()
+        for blank in ("", "   "):
+            self.assertTrue(self.call("closed_chat_restore", {"session": blank})["isError"], repr(blank))
+        self.assertEqual(FakeDashboard.seen, [])
 
     def forget_adds(self):
         """Job 3157: drop the recent-adds record, so a test may file the same words again."""
@@ -3600,13 +3685,13 @@ class BridgeTest(unittest.TestCase):
                        "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
                        "sessions_read", "sessions_search", "botwork_needs", "owa_orders", "photos_search", "photos_view",
                        "scrum_drafts", "owa_top_customers", "owa_schema", "owa_query",
-                       "owa_customer", "owa_order_detail", "owa_recent_quotes"}
+                       "owa_customer", "owa_order_detail", "owa_recent_quotes", "closed_chats"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "take_note", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send",
                    "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo", "handoff", "mistake",
-                   "empty_trash"}
+                   "empty_trash", "closed_chat_restore"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
