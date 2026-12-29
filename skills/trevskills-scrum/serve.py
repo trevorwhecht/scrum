@@ -13844,6 +13844,38 @@ def dismiss_closed_chat(session) -> tuple[int, dict]:
 RESTORED_REASON = "You brought it back"
 
 
+def closed_log_records():
+    """closed-triage.log's usable lines, newest first: a JSON object with a string `session` and an object `row` that has
+    its own string `session`. None with no log."""
+    try:
+        lines = closed_log_path().read_text(errors="replace").splitlines()
+    except OSError:
+        return
+    for text in reversed(lines):
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and isinstance(rec.get("session"), str) and isinstance(rec.get("row"), dict) \
+                and isinstance(rec["row"].get("session"), str):
+            yield rec
+
+
+def read_dismissed_chats() -> list[dict]:
+    """GET /api/closed-chats/dismissed (job 3444): the dismissed chats a restore can bring back, newest first, one entry
+    per session (its latest usable log line), leaving out every session in closed-chats.json. Writes nothing."""
+    out = {}
+    with CLOSED_CHATS_LOCK:
+        listed = {r["session"] for r in read_closed_chats()}
+        for rec in closed_log_records():
+            session, row = rec["session"], rec["row"]
+            if session not in listed and session not in out:
+                out[session] = {"session": session, "dismissedAt": rec.get("time"), "reason": rec.get("reason"),
+                                **{k: row.get(k) for k in ("first", "end", "cwd")},
+                                **{k: rec[k] for k in ("project", "item") if k in rec}}
+    return list(out.values())
+
+
 def restore_closed_chat(session) -> tuple[int, dict]:
     """POST /api/closed-chats/restore {session}: put the row closed-triage.log last logged for the session back in
     closed-chats.json, marked sorted with reason RESTORED_REASON (so triage never dismisses it), and take the session out of
@@ -13854,20 +13886,7 @@ def restore_closed_chat(session) -> tuple[int, dict]:
         rows = read_closed_chats()
         if any(r["session"] == session for r in rows):
             return 200, {"ok": True}
-        row = None
-        try:
-            lines = closed_log_path().read_text().splitlines()
-        except OSError:
-            lines = []
-        for text in reversed(lines):
-            try:
-                rec = json.loads(text)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and rec.get("session") == session and isinstance(rec.get("row"), dict) \
-                    and isinstance(rec["row"].get("session"), str):
-                row = rec["row"]
-                break
+        row = next((rec["row"] for rec in closed_log_records() if rec["session"] == session), None)
         if row is None:
             return 404, {"error": "no such dismissed chat"}
         write_closed_chats(rows + [{**row, "sorted": True, "reason": RESTORED_REASON}])
@@ -19114,6 +19133,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "claude": claude_usage(t), "jev": jev_usage(board.projects().values(), t)})
         if path == "/api/closed-chats":
             return self.send_json(200, read_closed_chats())
+        if path == "/api/closed-chats/dismissed":
+            return self.send_json(200, read_dismissed_chats())
         if path == "/api/notes":
             return self.send_json(*notes_log())
         if path == "/api/machine":
