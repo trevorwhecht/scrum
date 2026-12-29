@@ -544,7 +544,7 @@ class BoardTest(unittest.TestCase):
             out, job = self.vask(send, draft, ["Send these words=resume {id}", "Remove this job=abort {id} --cascade"])
         self.assertEqual((job["question"], out[0]["label"]), (draft, "Send these words"))
         job_id = self.task_job()  # an approve option keeps its own options
-        job = self.vask(job_id, q, [f"Approve=approve {{id}}", "Remove this job=abort {id} --cascade"])[1]
+        job = self.vask(job_id, q, ["Approve=approve {id}", "Remove this job=abort {id} --cascade"])[1]
         self.assertEqual(job["options"][0]["command"], f"approve {job_id}")
         job_id = self.task_job()  # no live chat text: resume/abort-only is still refused
         with self.assertRaises(SystemExit), mock.patch.object(board, "play"):
