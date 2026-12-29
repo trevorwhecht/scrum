@@ -15736,6 +15736,13 @@ class GuardMutantsTest(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         report.assert_called_once_with("/job/wt", "origin/dev")
 
+    def test_from_a_worktree_subfolder_reads_the_main_checkout_board(self):
+        linked = self.linked_worktree()
+        (linked / "sub").mkdir()
+        done, report = self.guard_from(linked / "sub", "guard-mutants", "007-guard")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        report.assert_called_once_with("/job/wt", "origin/dev")
+
 
 class GuardMutantsTsTest(unittest.TestCase):
     """board.py guard-mutants for .ts/.tsx: an added `&&`/`||` operand, `.filter(...)` or `if (...) return` no related
