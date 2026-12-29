@@ -1,6 +1,6 @@
 """Closed chats triage (job 3259): serve.py sorts every stored closed chat once a day, duplicates by code, the rest by
 Jev, then one Claude call files a backlog item; every dismiss is logged and can be restored."""
-import json, os, re, subprocess, sys, tempfile, threading, time, unittest
+import json, os, re, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -428,6 +428,43 @@ class Restore(Base):
             urllib.request.urlopen(req, timeout=60)
         self.assertEqual(ctx.exception.code, 404)
         ctx.exception.close()
+
+    def test_dismissed_list(self):
+        """Job 3444: one entry per dismissed session, its latest log line, newest first; a listed chat is left out."""
+        s, t, u = (self.chat(n, idle=10 + n) for n in range(3))
+        serve.drop_closed_chat(self.row(s), "first reason")
+        serve.drop_closed_chat(self.row(t), "Filed to repo: Finish it", "repo", "Finish it")
+        serve.restore_closed_chat(s)
+        serve.drop_closed_chat(self.row(s), "second reason")
+        serve.drop_closed_chat(self.row(u), "gone for u")
+        serve.restore_closed_chat(u)
+        before = {p.name: p.read_bytes() for p in self.dir.iterdir()}
+        server = serve.make_server(0)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        import urllib.request
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/api/closed-chats/dismissed", timeout=60) as res:
+            got = json.loads(res.read())
+        stamps = [r["time"] for r in self.log()]
+        self.assertEqual(got, [
+            {"session": s, "dismissedAt": stamps[2], "reason": "second reason", "first": "do job number 0 for the shop please",
+             "end": "**Action Needed**", "cwd": str(self.cwd)},
+            {"session": t, "dismissedAt": stamps[1], "reason": "Filed to repo: Finish it",
+             "first": "do job number 1 for the shop please", "end": "**Action Needed**", "cwd": str(self.cwd),
+             "project": "repo", "item": "Finish it"}])
+        self.assertEqual({p.name: p.read_bytes() for p in self.dir.iterdir()}, before)
+
+    def test_dismissed_list_empty_and_bad_lines(self):
+        self.assertEqual(serve.read_dismissed_chats(), [])
+        self.dir.mkdir(parents=True, exist_ok=True)
+        good = {"time": "2026-12-01T10:00:00", "session": SESSIONS[0], "reason": "ok", "row": {"session": SESSIONS[0]}}
+        bad = ["not json", "[1]", '"text"', json.dumps({**good, "session": 5}), json.dumps({**good, "session": SESSIONS[1], "row": "x"}),
+               json.dumps({**good, "session": SESSIONS[2], "row": {"first": "no session"}}),
+               json.dumps({**good, "reason": "later but unusable", "row": {"session": 7}})]
+        (self.dir / "closed-triage.log").write_text("\n".join([json.dumps(good), *bad]) + "\n")
+        self.assertEqual(serve.read_dismissed_chats(), [{"session": SESSIONS[0], "dismissedAt": "2026-12-01T10:00:00",
+                                                         "reason": "ok", "first": None, "end": None, "cwd": None}])
 
 
 class CheckScript(unittest.TestCase):

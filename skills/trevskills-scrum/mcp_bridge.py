@@ -39,6 +39,11 @@ note "index" and follows its [[links]] by name. A name holding a path is refused
 scrum_find searches every project's jobs and backlog for a phrase, and scrum_add looks at open work first (job titles, job feature.md text, backlog) and files nothing
 when it matches, unless force is true, so the same work is not done twice. The chat never passes a lane: scrum_add picks
 the Lilguy lane (`Lane: task. <text>`, urgency now, lanes/task.md) for a one-off task, else the normal pipeline.
+The exception is a direct ask, one a command in direct-tasks.json answers, with urgency left out or now (and no
+for_later, replaces or approved_by_trevor): it is posted now with no lane or kind lead and no open work check, so
+serve.py runs the command; only the same whole ask, filed or timed out in the last 10 minutes, is held.
+closed_chats lists the closed chats left for Trevor and the dismissed ones (read only), and closed_chat_restore brings
+one dismissed chat back.
 notes_search and notes_read find and read the local notes (notes.py: the home memory folder, the home repo's Claude
 files, the scrum map, each linked skill, the repos' .claude folders and each project's CLAUDE.md, AGENTS.md, README.md,
 .claude, docs, skills and agents) and, read-only, any text file under ~/Developer, which notes_list lists by folder:
@@ -885,6 +890,21 @@ def with_raise(out, said):
     return {**out, "say": f"{out.get('say', '')} {said}".strip()}
 
 
+def ask_key(text):
+    """The whole ask as a direct ask's repeat check compares it (words() drops single digits, so a count would not count)."""
+    return " ".join(str(text).lower().split()).rstrip(" .!?,:")
+
+
+def direct_ask(text):
+    """True when a registry command (direct-tasks.json) answers the whole ask; a sorter error is no."""
+    try:
+        import task_size  # beside this file
+        return task_size.sort_ask(None, text, ask_jev=False)[0] == "direct"
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - the add goes on as any other
+        print(f"scrum_add: sorting failed, so not direct: {e}", file=sys.stderr, flush=True)
+        return False
+
+
 def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks it
     if not (a.get("text") or "").strip():
         raise ToolError("text is required")
@@ -899,18 +919,23 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
     away = machine not in (None, "best", "main")
     if away and send_only(a["text"]):
         raise ToolError(f"a message is sent from the main Mac, so it cannot go to {machine}; nothing was filed")
+    # job 3444: a direct command runs now, posted with no lane or kind lead and no reroute, so serve.py runs it
+    direct = (not a.get("for_later") and replaces is None and a.get("approved_by_trevor") is None
+              and a.get("urgency") in (None, "", "now") and direct_ask(a["text"]))
     send = False  # job 3134: a send-only text is a Message Helper task, not a scrum job with nothing to build
-    if not a.get("for_later") and send_only(a["text"]) and (replaces is None or project == MESSAGE_HELPER_PROJECT):
+    if not direct and not a.get("for_later") and send_only(a["text"]) and (replaces is None or project == MESSAGE_HELPER_PROJECT):
         import board  # beside this file
         send = board.chat_only_reason(f"Lane: task. {a['text']}") is None and MESSAGE_HELPER_PROJECT in project_names()
     if send:
         project = MESSAGE_HELPER_PROJECT
     routed = False  # job 3064: a repo note edit is a docs-only scrum job (the task lane refuses repo edits); a read stays `Lane: task`, which serve.py refuses (job 3014)
-    if not send and not a.get("for_later") and repo_note_edit(a["text"]):
+    if not direct and not send and not a.get("for_later") and repo_note_edit(a["text"]):
         import board  # beside this file
         routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
     lane = "lilguy" if send or routed or a.get("for_later") or task_like(a["text"]) else "scrum"  # job 3157: unsure is scrum
-    urgency = a.get("urgency") or ("now" if machine or lane == "lilguy" else "later")  # job 2976: a Lilguy task runs at once
+    if direct:
+        lane = "direct"
+    urgency = a.get("urgency") or ("now" if machine or lane in ("lilguy", "direct") else "later")  # job 2976: a Lilguy task runs at once
     if urgency not in ("now", "next", "later"):
         raise ToolError("urgency must be now, next or later")
     if machine and urgency != "now":
@@ -938,14 +963,18 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
     with ADD_LOCK:  # jobs 3126, 3302: check, merge and add are one step, so two phone adds cannot both pass the check or edit the same old note
         marker = "{for-later} " if a.get("for_later") else ""
         file = note_file(a["text"]) if routed else None
-        words_now, day = frozenset(words(a["text"])), pacific_day(_now())
+        words_now, day, ask = frozenset(words(a["text"])), pacific_day(_now()), ask_key(a["text"])
         if not a.get("force") and replaces is None:
             repeat = None
             with recent_adds() as recent:
                 for e in sorted(recent.get(project, []), key=lambda e: -e["t"]):
-                    if sorted(words_now) == e.get("words") and _now() - e["t"] <= RECENT_WINDOW:
+                    same_ask = e.get("ask") == ask if direct else sorted(words_now) == e.get("words")
+                    if same_ask and _now() - e["t"] <= RECENT_WINDOW:
                         when = pacific(datetime.fromtimestamp(e["t"], ZoneInfo("UTC")).isoformat())
-                        repeat = e, {"added": False, "say": f"That was already filed at {when}{' as ' + str(e['id']) if e.get('id') else ''}; nothing new was added."}
+                        said = (f"That command timed out at {when} and may have gone through, so it was not run again."
+                                if e.get("timed_out") else
+                                f"That was already filed at {when}{' as ' + str(e['id']) if e.get('id') else ''}; nothing new was added.")
+                        repeat = e, {"added": False, "say": said}
                         break
                 same = next((e for e in sorted(recent.get(project, []), key=lambda e: -e["t"])
                              if file and e.get("file") == file and e.get("day") == day), None)
@@ -954,7 +983,7 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             if same and not unstarted_item(project, same["id"]) and (job := job_after(project, same["id"])):
                 out = refuse_add([{"project": project, "kind": "job", **brief(job)}], job["id"])  # one file, one day, one job
                 return with_raise(out, raise_job(project, job)) if customer else out
-        if not a.get("force") and (dupes := open_work(project, a["text"], skip=old)):
+        if not a.get("force") and not direct and (dupes := open_work(project, a["text"], skip=old)):
             job = next((d for d in dupes if d["kind"] == "job"), None) or next((d for d in dupes if d.get("job")), None)
             item = next((d for d in dupes if d["kind"] == "backlog" and d.get("id") and not d.get("job")), None)
             if job is None and item and approval is None and not machine:  # open and not started: his words join it
@@ -969,7 +998,7 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                        "say": f"Added to backlog item {item['id']}, which has not started."}
                 if named := item_phase(edited, item["id"]):  # job 3391: that item's phase, given one first if it had none
                     out["phase"] = named
-                self_record(project, words_now, out["id"], file, day)
+                self_record(project, words_now, out["id"], file, day, ask)
                 return with_phase(with_raise(out, raise_item(project, item["id"])) if customer else out)
             ref = (job["id"] if job["kind"] == "job" else job["job"]) if job else (item or {}).get("id")
             out = refuse_add(dupes, ref)
@@ -980,7 +1009,7 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
             text = f"Lane: task. {marker}{a['text']}{PHONE_TAG}" if lane == "lilguy" else f"{kind}{a['text']}{' OWA now.' if owa_now else ''}{PHONE_TAG}"  # Lilguy's board value is task; PHONE_TAG tells the spec writer (job 3084)
         if routed and replaces is None and not machine and (merged := merge_note(a, urgency, approval, kind, customer)):  # job 3084: one note job per project until it starts; a replace is its own item
             if merged.get("id"):
-                self_record(project, words_now, merged["id"], file, day)
+                self_record(project, words_now, merged["id"], file, day, ask)
             return with_phase(merged)
         into, path_project = None, project
         if target:  # job 3157: a feature for a project that sends them on goes to that project's backlog
@@ -996,13 +1025,15 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                                             **({"timeout": DIRECT_ADD_WAIT} if urgency == "now" else {})))  # job 3421: a Now add may run a 60 s quote edit
         out = added_summary(reply, urgency)
         if "direct" in out:
+            if out.get("ok") is False:  # job 3444: timed out, so it may have gone through: hold the same direct ask
+                self_record(project, None, None, None, day, ask, timed_out=True)
             return out  # job 3168: nothing was filed, so the same ask may run again
         if isinstance(out, dict):
             if into:
                 out["say"] = f"{ON_BACKLOG.rstrip('.')} on the {into} list. " + OWA_BOUNCE.format(name=into)
             elif customer and out.get("say") == ON_BACKLOG:
                 out["say"] = f"{ON_BACKLOG} {RAISED}"
-            self_record(project, words_now, out.get("id"), file, day)
+            self_record(project, words_now, out.get("id"), file, day, ask)
     if isinstance(out, dict) and out.get("machine") not in (None, "main"):  # job 3235: outside ADD_LOCK, so no other add waits
         worker, why = await_worker(path_project, out.get("id"))
         out = added_summary({**reply, "worker": worker, "why": why}, urgency)
@@ -1011,10 +1042,13 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
     return with_phase({**out, "routed": MESSAGE_HELPER_TASK} if send and isinstance(out, dict) else out)
 
 
-def self_record(project, words_now, item_id, file, day):
-    """Job 3157: remember a filed add (after the dashboard took it) for the same-words and one-file-one-day checks."""
+def self_record(project, words_now, item_id, file, day, ask, timed_out=False):
+    """Job 3157: remember a filed add (after the dashboard took it) for the same-words and one-file-one-day checks, and
+    the whole ask for a direct ask's (job 3444). words_now None (a timed-out direct run, nothing filed) matches no words."""
+    entry = {"words": None if words_now is None else sorted(words_now), "t": _now(), "id": item_id, "file": file, "day": day,
+             "ask": ask, **({"timed_out": True} if timed_out else {})}
     with recent_adds() as recent:
-        recent.setdefault(project, []).append({"words": sorted(words_now), "t": _now(), "id": item_id, "file": file, "day": day})
+        recent.setdefault(project, []).append(entry)
 
 
 ROUTING_MAX = 1500  # characters of the routing block (job 3235)
@@ -1344,6 +1378,55 @@ def t_find(a):
 
 def t_run_next(a):
     return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/backlog/run", {}))
+
+
+CLOSED_SHOWN = 20  # entries each closed_chats list holds
+CLOSED_TEXT = 200  # characters of an entry's first ask and end
+
+
+def closed_rows(path):
+    """The list a closed-chats GET answers; any other answer is an error, never an empty list."""
+    rows = ok_or_raise(*call_dashboard("GET", path))
+    if not isinstance(rows, list):
+        raise ToolError(f"the dashboard gave no list for {path}")
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def closed_entry(row, time_key, at):
+    """One closed chat as closed_chats shows it, first and end redacted but not yet cut; `at` is its ISO or epoch time."""
+    if isinstance(at, (int, float)):
+        at = datetime.fromtimestamp(at, ZoneInfo("UTC")).isoformat()
+    redact = notes_mod().redact
+    return {"session": row.get("session"), "first": redact(str(row.get("first") or "")),
+            "end": redact(str(row.get("end") or "")), "reason": str(row.get("reason") or ""),
+            "project": Path(str(row.get("cwd") or "")).name, time_key: pacific(at)}
+
+
+def t_closed_chats(a):
+    rows = closed_rows("/api/closed-chats")
+    gone = closed_rows("/api/closed-chats/dismissed")
+    left = [closed_entry(r, "idle_since", r.get("idleSince")) for r in rows if r.get("reason")]
+    dismissed = [{**closed_entry(r, "dismissed_at", r.get("dismissedAt")),
+                  **({"board": r.get("project"), "item": r["item"]} if r.get("item") else {})} for r in gone]
+    query = (a.get("query") or "").strip().casefold()
+
+    def kept(entries):
+        return [e for e in entries
+                if any(query in str(e.get(k, "")).casefold() for k in ("first", "end", "reason", "project", "item"))]
+
+    def shown(entries):
+        return [{**e, "first": e["first"][:CLOSED_TEXT], "end": e["end"][:CLOSED_TEXT]} for e in entries[:CLOSED_SHOWN]]
+    left, dismissed = kept(left), kept(dismissed)
+    return {"left": shown(left), "not_sorted": sum(1 for r in rows if not r.get("reason")), "dismissed": shown(dismissed),
+            "left_total": len(left), "dismissed_total": len(dismissed)}
+
+
+def t_closed_chat_restore(a):
+    session = str(a.get("session") or "").strip()
+    if not session:
+        raise ToolError("session is required: closed_chats lists it")
+    ok_or_raise(*call_dashboard("POST", "/api/closed-chats/restore", {"session": session}))
+    return {"say": "It's back in closed chats."}
 
 
 def notes_mod():
@@ -2516,7 +2599,11 @@ TOOLS = {
                    "already queued or running. Omit project for all projects.",
                    {"query": {"type": "string"}, "project": PROJECT}, ["query"], RO),
     "scrum_add": (t_add, "Add a backlog item. urgency later puts it at the bottom, next at the top, now starts a job "
-                  "for it at once; leave urgency out and the connector picks it. Never pass lane: the connector picks it "
+                  "for it at once; leave urgency out and the connector picks it. With urgency left out, an ask a direct "
+                  "command answers runs at once (print a label, list open orders, save a shop note), with no open work "
+                  "check; the same whole ask is held for 10 minutes only after a run that failed into a job or timed out, or "
+                  "a filed line. Never pass "
+                  "lane: the connector picks it "
                   "(a one-off task such as sending a text or email, running a skill or checking something is a little guy "
                   "task; anything else is a scrum job, and a doubt is scrum). It looks at open work first: when the words "
                   "match an open job it files nothing and returns add_to with that job id, so say \"add to job N\"; when they "
@@ -2533,7 +2620,8 @@ TOOLS = {
                   "Message Helper task in messageManager.",
                   {"project": PROJECT, "text": {"type": "string"},
                    "urgency": {"type": "string", "enum": ["later", "next", "now"],
-                               "description": "Leave out: the picked lane sets it (now for a task, later otherwise)"},
+                               "description": "Leave out: an ask a direct command answers runs at once, else the picked "
+                                              "lane sets it (now for a task, later otherwise)"},
                    "lane": {"type": "string", "enum": ["lilguy", "scrum"], "description": "Never pass it: ignored"},
                    "force": {"type": "boolean"},
                    "machine": {"type": "string", "description": "Which Mac does it, started now: best, main or a worker "
@@ -2845,6 +2933,14 @@ TOOLS = {
                     "Trevor asks.", {}, [], RW),
     "scrum_run_next": (t_run_next, "Start a job for the top open backlog item now (the dashboard's Run now).",
                        {"project": PROJECT}, ["project"], RW),
+    "closed_chats": (t_closed_chats, "The closed chats left for Trevor (left, with why each was left and a not_sorted "
+                     "count of those not yet sorted) and the ones the daily triage or he dismissed (dismissed), newest "
+                     "first, at most 20 of each with totals. Use it to find a chat's session before closed_chat_restore.",
+                     {"query": {"type": "string", "description": "Words the chat's first ask, end, reason, folder or "
+                                                                 "backlog item holds; omit for all"}}, [], RO),
+    "closed_chat_restore": (t_closed_chat_restore, "Bring a dismissed chat back into closed chats. Find its session with "
+                            "closed_chats first.", {"session": {"type": "string", "description": "The full session id "
+                                                                "closed_chats lists"}}, ["session"], RW),
 }
 
 

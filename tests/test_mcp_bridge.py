@@ -127,6 +127,7 @@ class FakeDashboard(BaseHTTPRequestHandler):
     seen = []
     hang = threading.Event()
     add_reply = None  # when set, the reply to a backlog add POST
+    gets = {}  # path -> (code, obj) it answers a GET with
     projects = [{"name": "vanguard"}, {"name": "owner/repo"}]
     boards = {}  # project -> the board.json it answers, else BOARD
     board_delay = 0  # seconds a board.json GET waits
@@ -144,6 +145,8 @@ class FakeDashboard(BaseHTTPRequestHandler):
 
     def do_GET(self):
         FakeDashboard.seen.append(("GET", self.path, dict(self.headers), None))
+        if self.path in FakeDashboard.gets:
+            return self.send_json(*FakeDashboard.gets[self.path])
         if self.path == "/api/projects":
             return self.send_json(200, FakeDashboard.projects)
         if self.path == "/api/machine":
@@ -167,6 +170,10 @@ class FakeDashboard(BaseHTTPRequestHandler):
         FakeDashboard.seen.append(("POST", self.path, dict(self.headers), body))
         if self.path.endswith("/backlog") and (why := board.chat_only_reason(body.get("text") or "")):  # serve.py's own refusal
             return self.send_json(400, {"error": why})
+        if self.path == "/api/closed-chats/restore":  # serve.py's two answers
+            if body.get("session") == "known-session":
+                return self.send_json(200, {"ok": True})
+            return self.send_json(404, {"error": "no such dismissed chat"})
         if self.path.endswith("/jobs/102/approve"):
             return self.send_json(409, {"error": "job isn't waiting on you, or is already running"})
         if self.path.endswith("/backlog") and FakeDashboard.add_reply is not None:
@@ -1434,6 +1441,257 @@ class BridgeTest(unittest.TestCase):
     def test_phone_rules_note_routing(self):
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         self.assertIn("routed for him to a docs-only scrum job", tools["scrum_add"]["description"])
+
+    def closed(self, left, dismissed, **args):
+        """closed_chats against a dashboard holding these two lists; the parsed reply (the tool result on an error)."""
+        FakeDashboard.gets = {"/api/closed-chats": (200, left), "/api/closed-chats/dismissed": (200, dismissed)}
+        self.addCleanup(setattr, FakeDashboard, "gets", {})
+        r = self.call("read", {"action": "closed_chats", "params": args})
+        return r if r["isError"] else json.loads(r["content"][0]["text"])
+
+    def test_closed_chats_lists_left_and_dismissed(self):
+        """Job 3444: the sorted rows left for him, the unsorted count and the dismissed ones, redacted, cut and in
+        Pacific time (1:59 am PST and 3:00 am PDT around the 2027 spring change)."""
+        key = "ghp_" + "a" * 36
+        left = [{"session": "s-new", "first": "x" * 180 + " " + key, "end": "password: hunter2", "reason": "needs money",
+                 "cwd": "/Users/t/Developer/repos/onewitharts", "idleSince": 1805018400},
+                {"session": "s-old", "first": "f" * 300, "end": "bye", "reason": "asks a question", "cwd": "/tmp/billmeez/",
+                 "idleSince": 1805018340},
+                {"session": "s-unsorted", "first": "new", "end": "e", "cwd": "/tmp/a", "idleSince": 1}]
+        dismissed = [{"session": "d-filed", "dismissedAt": "2027-03-14T09:59:00+00:00", "reason": "Filed to repo: Finish it",
+                      "first": key, "end": None, "cwd": "/tmp/scrum", "project": "repo", "item": "Finish it"},
+                     {"session": "d-plain", "dismissedAt": "2027-03-14T10:00:00+00:00", "reason": "Dismissed by request",
+                      "first": "f", "end": "e", "cwd": "/tmp/scrum"}]
+        out = self.closed(left, dismissed)
+        self.assertEqual(out["left"], [
+            {"session": "s-new", "first": "x" * 180 + " [redacted]", "end": "password: [redacted]", "reason": "needs money",
+             "project": "onewitharts", "idle_since": "2027-03-14 3:00 am PDT"},
+            {"session": "s-old", "first": "f" * 200, "end": "bye", "reason": "asks a question", "project": "billmeez",
+             "idle_since": "2027-03-14 1:59 am PST"}])
+        self.assertEqual(out["dismissed"], [
+            {"session": "d-filed", "first": "[redacted]", "end": "", "reason": "Filed to repo: Finish it", "project": "scrum",
+             "dismissed_at": "2027-03-14 1:59 am PST", "board": "repo", "item": "Finish it"},
+            {"session": "d-plain", "first": "f", "end": "e", "reason": "Dismissed by request", "project": "scrum",
+             "dismissed_at": "2027-03-14 3:00 am PDT"}])
+        self.assertEqual((out["not_sorted"], out["left_total"], out["dismissed_total"]), (1, 2, 2))
+        self.assertEqual([m for m, *_ in FakeDashboard.seen if m != "GET"], [])
+
+    def test_closed_chats_query_before_cap(self):
+        """Job 3444: the query (any of first, end, reason, folder, item; any case) filters before the cap of 20, and the
+        totals count the matches; not_sorted ignores it."""
+        def row(n, **kw):
+            return {"session": f"s{n}", "first": "plain", "end": "plain", "reason": "plain", "cwd": "/tmp/plain",
+                    "idleSince": 100 - n, "dismissedAt": "2026-12-01T18:30:00+00:00", **kw}
+        rows = [row(n) for n in range(25)] + [row(25, first="NEEDLE"), row(26, end="a needle"), row(27, reason="Needle"),
+                                              row(28, cwd="/tmp/needle-repo"), row(29, item="the needle")]
+        out = self.closed(rows + [row(30, reason="")], rows, query="needle")
+        want = ["s25", "s26", "s27", "s28"]
+        self.assertEqual([e["session"] for e in out["left"]], want)  # an item is only a dismissed row's
+        self.assertEqual([e["session"] for e in out["dismissed"]], [*want, "s29"])
+        self.assertEqual((out["left_total"], out["dismissed_total"], out["not_sorted"]), (4, 5, 1))
+        out = self.closed(rows, rows)
+        self.assertEqual(([e["session"] for e in out["left"]], len(out["dismissed"])), ([f"s{n}" for n in range(20)], 20))
+        self.assertEqual((out["left_total"], out["dismissed_total"]), (30, 30))
+
+    def test_closed_chats_missing_fields_read_blank(self):
+        out = self.closed([], [{"session": "d", "first": None, "end": None, "reason": None, "cwd": None, "dismissedAt": None}])
+        self.assertEqual(out["dismissed"], [{"session": "d", "first": "", "end": "", "reason": "", "project": "",
+                                             "dismissed_at": None}])
+
+    def test_closed_chats_non_list_is_an_error(self):
+        FakeDashboard.gets = {"/api/closed-chats": (200, []), "/api/closed-chats/dismissed": (200, {"ok": True})}
+        self.addCleanup(setattr, FakeDashboard, "gets", {})
+        r = self.call("closed_chats", {})
+        self.assertTrue(r["isError"], r)
+        self.assertEqual(r["content"][0]["text"], "the dashboard gave no list for /api/closed-chats/dismissed")
+
+    def test_closed_chats_dashboard_error(self):
+        for bad in ("/api/closed-chats", "/api/closed-chats/dismissed"):
+            with self.subTest(bad=bad):
+                FakeDashboard.gets = {"/api/closed-chats": (200, []), "/api/closed-chats/dismissed": (200, []),
+                                      bad: (500, {"error": "dashboard broke"})}
+                self.addCleanup(setattr, FakeDashboard, "gets", {})
+                r = self.call("closed_chats", {})
+                self.assertTrue(r["isError"], r)
+                self.assertEqual(r["content"][0]["text"], "dashboard broke")
+
+    def test_closed_chat_restore(self):
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018400):
+            r = self.call("act", {"action": "closed_chat_restore", "params": {"session": "known-session"}})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(json.loads(r["content"][0]["text"])["say"], "It's back in closed chats. At 2027-03-14 3:00 am PDT.")
+        self.assertEqual([(path, body) for m, path, _, body in FakeDashboard.seen if m == "POST"],
+                         [("/api/closed-chats/restore", {"session": "known-session"})])
+
+    def test_closed_chat_restore_unknown_and_blank(self):
+        r = self.call("closed_chat_restore", {"session": "nope"})
+        self.assertTrue(r["isError"])
+        self.assertEqual(r["content"][0]["text"], "no such dismissed chat")
+        FakeDashboard.seen.clear()
+        for blank in ({"session": ""}, {"session": "   "}, {}):
+            self.assertTrue(self.call("closed_chat_restore", blank)["isError"], repr(blank))
+        self.assertEqual(FakeDashboard.seen, [])
+
+    def backlog_posts(self):
+        return [(path, body) for m, path, _, body in FakeDashboard.seen if m == "POST"]
+
+    def reply_adds_with(self, reply):
+        FakeDashboard.add_reply = reply
+        self.addCleanup(setattr, FakeDashboard, "add_reply", None)
+
+    def test_direct_ask_defaults_to_now(self):
+        """Job 3444: an ask a direct command answers is posted now, with no lane or kind lead and no reroute."""
+        import serve
+        self.reply_adds_with({"direct": "label", "ok": True, "say": "black label sent"})
+        posted = []
+        with unittest.mock.patch.object(mcp_bridge, "kindless_edit_board", return_value=True), \
+                unittest.mock.patch.object(mcp_bridge, "owa_route", return_value=(("billmeez", None), False)):
+            for text in ("print ink label black", "list open orders", "save a shop note: mix it well",
+                         "save a shop note: add it to the README"):
+                for task_like, extra in ((False, {}), (True, {}), (False, {"urgency": "now"}),
+                                         (False, {"urgency": "", "customer_waiting": True, "machine": "best"})):
+                    with self.subTest(text=text, task_like=task_like, extra=extra), \
+                            unittest.mock.patch.object(mcp_bridge, "task_like", return_value=task_like):
+                        FakeDashboard.seen.clear()
+                        out = self.add_json(text, **extra)
+                        want = {"op": "add", "text": text + TAG, "urgency": "now"}
+                        if extra.get("machine"):
+                            want.update(customer_waiting=True, machine="best")
+                        self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog", want)])
+                        self.assertEqual((out["direct"], out["ok"]), ("label", True))
+                        self.assertTrue(out["say"].startswith("black label sent. At "), out["say"])
+                        posted.append(want["text"])
+        for text in posted:
+            self.assertEqual(serve.now_size(None, text, None)[0], "direct", text)
+
+    def test_add_merged_words_are_remembered(self):
+        """Job 3444: words added into an open item or note job are a repeat for the next 10 minutes."""
+        self.assertIn("merged", self.add_json("Vanguard dark mode toggle"))
+        self.assertIs(self.add_json("Vanguard dark mode toggle")["added"], False)
+        note = "add a line to docs/b.md saying B"
+        with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value={"id": "n7", "text": "Lane: simple \u2014 knowledge save. A."}):
+            self.assertIn("merged", self.add_json(note, urgency="later"))
+            self.assertIs(self.add_json(note, urgency="later")["added"], False)
+
+    def test_add_send_only_keeps_for_later_note_and_replace_rules(self):
+        """Job 3134's rules beside the direct gate: for_later is never a Message Helper task, a replace on
+        messageManager is one, and a send that reads as a note edit stays a send."""
+        FakeDashboard.projects = [{"name": "vanguard"}, {"name": "messageManager"}]
+        self.add_json("text Nick Poma hi", for_later=True, force=True)
+        self.assertEqual(self.backlog_posts()[-1][0], "/api/p/vanguard/backlog")
+        out = self.add_json("text Nick Poma hi", project="messageManager", replaces="101", force=True)
+        self.assertEqual(out["routed"], "Message Helper task in messageManager")
+        out = self.add_json("text Nick the note in the docs is ready", force=True)
+        self.assertEqual(out["routed"], "Message Helper task in messageManager")
+        self.assertEqual(self.backlog_posts()[-1], ("/api/p/messageManager/backlog",
+                         {"op": "add", "text": "Lane: task. text Nick the note in the docs is ready" + TAG, "urgency": "now"}))
+
+    def test_direct_ask_is_no_message_helper_task(self):
+        """Job 3444: a direct command whose words read as a send stays on its project, with no lead."""
+        registry = Path(os.environ["HOME"]) / "direct.json"
+        registry.write_text(json.dumps([{"name": "ping", "patterns": ["text Nick ping"], "command": ["true"]}]))
+        self.reply_adds_with({"direct": "ping", "ok": True, "say": "sent"})
+        FakeDashboard.projects = [{"name": "vanguard"}, {"name": "messageManager"}]
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_DIRECT_TASKS": str(registry)}):
+            self.add_json("text Nick ping")
+        self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog",
+                                                 {"op": "add", "text": "text Nick ping" + TAG, "urgency": "now"})])
+
+    def test_direct_ask_ignores_open_work(self):
+        """Job 3444: an open job or backlog item with the same words neither absorbs nor refuses a direct ask."""
+        FakeDashboard.gets = {"/api/p/vanguard/backlog": (200, [{"id": "x2", "text": "print ink label black", "done": False},
+                                                               {"id": "n7", "text": "Lane: simple \u2014 knowledge save. A.", "done": False}])}
+        self.addCleanup(setattr, FakeDashboard, "gets", {})
+        FakeDashboard.boards = {"vanguard": {"jobs": [{"id": "301", "title": "Print ink label black", "stage": "build"}]}}
+        out = self.add_json("print ink label black")
+        self.assertNotIn("add_to", out)
+        self.add_json("save a shop note: add it to the README")
+        self.assertEqual([b["text"] for _, b in self.backlog_posts()],
+                         ["print ink label black" + TAG, "save a shop note: add it to the README" + TAG])
+
+    def test_failed_direct_not_refiled_and_other_count_runs(self):
+        """Job 3444: a direct command serve.py turned into a job is not run again by the same ask (case, spacing and end
+        punctuation aside), while another count, which words() drops, runs."""
+        self.reply_adds_with({"id": "900", "feature": "print 2 box labels for order 5", "direct_failed": "boom"})
+        self.assertTrue(self.add_json("print 2 box labels for order 5")["added"])
+        out = self.add_json("Print  2 box labels for order 5 !?.,:")
+        self.assertIs(out["added"], False)
+        self.assertIn("as 900", out["say"])
+        self.assertEqual(len(self.backlog_posts()), 1)
+        self.assertTrue(self.add_json("print 3 box labels for order 5")["added"])
+        self.assertTrue(self.add_json("print 2 box labels for order 5", force=True)["added"])
+        self.assertEqual(len(self.backlog_posts()), 3)
+
+    def test_timed_out_direct_not_rerun(self):
+        """Job 3444: a direct run that timed out may have gone through, so the same ask is held for 10 minutes."""
+        self.reply_adds_with({"direct": "box-labels", "ok": False, "say": "The command timed out and may already have gone through."})
+        ask = "print 2 box labels for order 5"
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018340):
+            self.assertIn("timed out", self.add_json(ask)["say"])
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018400):
+            out = self.add_json(ask.upper() + ".")
+            self.assertEqual((out["added"], out["say"]),
+                             (False, "That command timed out at 2027-03-14 1:59 am PST and may have gone through, "
+                                     "so it was not run again. At 2027-03-14 3:00 am PDT."))
+            self.assertEqual(len(self.backlog_posts()), 1)
+            self.add_json(ask, urgency="later")  # nothing was filed, so a backlog line is not a repeat
+            self.assertEqual(self.backlog_posts()[-1][1]["urgency"], "later")
+            self.add_json(ask, force=True)
+            self.assertEqual(len(self.backlog_posts()), 3)
+        self.forget_adds()
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018340):
+            self.add_json(ask)
+        with unittest.mock.patch.object(mcp_bridge, "_now", return_value=1805018340 + 601):
+            self.add_json(ask)
+        self.assertEqual(len(self.backlog_posts()), 5)
+
+    def test_non_direct_adds_unchanged(self):
+        """Job 3444: everything that is not a direct ask is posted as before."""
+        import task_size
+        ask = "print ink label black"
+        write_draft(self)
+        approval = APPROVAL
+        plain = {"op": "add", "text": ask + TAG}
+        cases = [(ask, {"urgency": "later"}, {**plain, "urgency": "later"}),
+                 (ask, {"urgency": "next"}, {**plain, "urgency": "next"}),
+                 (ask, {"for_later": True}, {"op": "add", "text": "Lane: task. {for-later} " + ask + TAG, "urgency": "now"}),
+                 (ask, {"replaces": "101"}, {**plain, "urgency": "later", "replaces": "101"}),
+                 (ask, {"urgency": "now", "approved_by_trevor": approval},
+                  {**plain, "urgency": "now", "approved_by_trevor": approval}),
+                 *((text, {}, {"op": "add", "text": text + TAG, "urgency": "later"}) for text in
+                   ("pause the music", "print ink label black\nthen tell me", "Print ink label black. Then tell me."))]
+        for text, extra, want in cases:
+            with self.subTest(text=text, extra=extra):
+                self.forget_adds()
+                FakeDashboard.seen.clear()
+                self.assertTrue(self.add_json(text, **extra)["added"])
+                self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog", want)])
+        FakeDashboard.boards = {"vanguard": {"jobs": [{"id": "301", "title": "Print ink label black", "stage": "build"}]}}
+        for urgency in ("later", "next"):  # an explicit urgency keeps the open work check
+            with self.subTest(open_work=urgency):
+                self.forget_adds()
+                self.assertEqual(self.add_json(ask, urgency=urgency)["add_to"], "301")
+        FakeDashboard.boards = {}
+        FakeDashboard.seen.clear()
+        self.assertTrue(self.add_json(ask, approved_by_trevor=approval)["isError"])  # urgency left out: still later
+        self.assertEqual(self.backlog_posts(), [])
+        for error in (ValueError("broken registry"), SystemExit("refused")):
+            with self.subTest(error=error), unittest.mock.patch.object(task_size, "sort_ask", side_effect=error), \
+                    contextlib.redirect_stderr(io.StringIO()) as log:
+                self.forget_adds()
+                FakeDashboard.seen.clear()
+                self.assertTrue(self.add_json(ask)["added"])
+                self.assertIn(f"sorting failed, so not direct: {error}", log.getvalue())
+                self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog", {**plain, "urgency": "later"})])
+
+    def test_closed_chat_and_direct_descriptions(self):
+        tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
+        add = tools["scrum_add"]
+        self.assertIn("With urgency left out, an ask a direct command answers runs at once", add["description"])
+        self.assertIn("an ask a direct command answers runs at once",
+                      add["inputSchema"]["properties"]["urgency"]["description"])
+        self.assertIn("before closed_chat_restore", tools["closed_chats"]["description"])
+        self.assertIn("with closed_chats first", tools["closed_chat_restore"]["description"])
 
     def forget_adds(self):
         """Job 3157: drop the recent-adds record, so a test may file the same words again."""
@@ -3600,13 +3858,13 @@ class BridgeTest(unittest.TestCase):
                        "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
                        "sessions_read", "sessions_search", "botwork_needs", "owa_orders", "photos_search", "photos_view",
                        "scrum_drafts", "owa_top_customers", "owa_schema", "owa_query",
-                       "owa_customer", "owa_order_detail", "owa_recent_quotes"}
+                       "owa_customer", "owa_order_detail", "owa_recent_quotes", "closed_chats"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "take_note", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
                    "spotify_save_current", "sonos_shuffle", "spotify_shuffle", "print_ink_label", "open_order", "scrum_run_next", "message_draft", "message_send",
                    "sessions_send", "sessions_watch", "owa_order_discount", "save_defect_photo", "handoff", "mistake",
-                   "empty_trash"}
+                   "empty_trash", "closed_chat_restore"}
 
     def listed(self):
         return self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]
