@@ -15518,6 +15518,31 @@ class GuardMutantsTest(unittest.TestCase):
             self.assertEqual(board.guard_mutants(self.repo, "main"), [])
         self.assertFalse(marker.exists())
 
+    def test_a_related_test_that_runs_git_in_the_repo_passes_in_the_copy(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        import subprocess\n"
+                    "        r = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True)\n"
+                    "        self.assertEqual(r.returncode, 0)\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:2 dropped operand 1 of `and`"])
+
+    def test_a_failing_module_is_left_out_and_the_passing_one_still_runs_the_mutants(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        (self.repo / "tests/test_bad.py").write_text(
+            self.HEAD + "    def test_c(self):\n        self.assertEqual(mod.ok(1, 1), 99)\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "bad")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            missed = board.guard_mutants(self.repo, "main")
+        self.assertEqual(missed, ["mod.py:2 dropped operand 1 of `and`"])
+        self.assertIn("left out, failing on the unmutated copy: tests/test_bad.py", err.getvalue())
+        self.assertNotIn("test_mod.py", err.getvalue())
+
+    def test_every_module_failing_still_stops(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 1), 99)\n")
+        with self.assertRaises(SystemExit) as cm:
+            board.guard_mutants(self.repo, "main")
+        self.assertEqual(str(cm.exception), "guard-mutants: the job's related tests already fail on the unmutated copy")
+
     def test_usage_names_the_command(self):
         usage = board.__doc__[board.__doc__.index("board.py guard-mutants <id>"):board.__doc__.index("board.py simple-tests")]
         for phrase in ("chained comparison", "bare call", "over 1 MB is not run whole", "(unknown: tests timed out"):

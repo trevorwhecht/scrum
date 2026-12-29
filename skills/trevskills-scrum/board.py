@@ -7514,9 +7514,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
     ts_work = ts_work if ts_tests else []
     if not work and not ts_work:
         return sorted(missed), left_out
-    py_whole = [sys.executable, "-m", "unittest", *tests]
-    py_cmds = {}  # a .py mutant's index in work -> its command
-    unmutated = {"py": py_whole if work else None}
+    py_units = list(tests)  # what the unmutated run covers, and what is run alone when it fails
+    py_cases = {}  # a .py mutant's index in work -> the cases it runs (long modules only)
     if work and any((wt / t).stat().st_size > GUARD_LONG_TEST_BYTES for t in tests if (wt / t).is_file()):
         tadded = {t: _added_lines(wt, base, t) for t in tests}
         kept, union = [], set()
@@ -7525,11 +7524,11 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
             if not cases:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
                 continue
-            py_cmds[len(kept)] = [sys.executable, "-m", "unittest", *cases]
+            py_cases[len(kept)] = cases
             kept.append(w)
             union.update(cases)
         work = kept
-        unmutated["py"] = [sys.executable, "-m", "unittest", *sorted(union)] if work else None
+        py_units = sorted(union)
     if not work and not ts_work:
         return sorted(missed), left_out
     with tempfile.TemporaryDirectory() as tmp:
@@ -7538,6 +7537,10 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
         log = Path(tmp) / "stub.log"
         shutil.copytree(wt, copy, symlinks=True,
                         ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__", ".next"))
+        # a repo of its own, never a link to the real .git, so tests that run git in the repo work
+        for g in (["init", "-q"], ["add", "-A"], ["-c", "user.email=g@g", "-c", "user.name=g", "-c",
+                                                 "commit.gpgsign=false", "commit", "-q", "-m", "copy"]):
+            subprocess.run(["git", "-C", str(copy), *g], check=True, capture_output=True)
         if ts_work and (wt / "node_modules").exists():
             (copy / "node_modules").symlink_to((wt / "node_modules").resolve())
         _stub_bin(stubs, log)
@@ -7559,16 +7562,31 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
             plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
             return bool(re.search(r"error TS\d+:", plain)) and not re.search(r"Tests:[^\n]*\b\d+ failed", plain)
         ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath", *ts_tests]
-        for cmd in (unmutated["py"], ts_cmd if ts_work else None):
+        good_units = py_units
+        for cmd in ([sys.executable, "-m", "unittest", *py_units] if work else None, ts_cmd if ts_work else None):
             if cmd:
                 rc, _ = run(cmd)
                 if rc is None:
                     raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
                                      "unmutated copy")
-                if rc:
+                if rc and cmd is not ts_cmd:
+                    # run each module (or picked case) alone and keep the passing ones
+                    good_units = [u for u in py_units if run([sys.executable, "-m", "unittest", u])[0] == 0]
+                    if good_units:
+                        print("guard-mutants: left out, failing on the unmutated copy: "
+                              + ", ".join(u for u in py_units if u not in good_units), file=sys.stderr)
+                elif rc:
                     raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-        runs = [(w[:4], py_cmds.get(i, py_whole), False) for i, w in enumerate(work)] + \
-               [(w, ts_cmd, True) for w in ts_work]
+                if rc and cmd is not ts_cmd and not good_units:
+                    raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
+        runs = []
+        for i, w in enumerate(work):
+            units = [u for u in py_cases.get(i, py_units) if u in good_units]
+            if units:
+                runs.append((w[:4], [sys.executable, "-m", "unittest", *units], False))
+            else:
+                missed.append(f"{w[0]}:{w[1]} {w[2]}")
+        runs += [(w, ts_cmd, True) for w in ts_work]
         for (f, line, what, mutated), cmd, is_ts in runs:
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
