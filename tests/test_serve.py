@@ -3501,6 +3501,55 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(started, [f'/trevskills-scrum rework {job_id} "latest"'])
             self.assertNotIn("queued_launch", self.stage_of(job_id))
 
+    def test_only_a_rework_click_gives_up_on_a_busy_launch(self):
+        """Job 3246: an automatic rework, an approve click and a watchdog retry still wait for LAUNCH_LOCK."""
+        s, b = self.serve, self.serve.board
+        self.calm_machine()
+        started = []
+
+        def launch(root, jid, action, prompt, *a, **kw):
+            started.append(prompt)
+            return mock.Mock(pid=4242, account=None), "runs/x.log"
+        for p in (mock.patch.object(b, "cooling_down", return_value=False), mock.patch.object(s, "running", return_value=False),
+                  mock.patch.object(s, "note_run"), mock.patch.object(b, "spawn", side_effect=launch),
+                  mock.patch.object(s, "net_down", return_value=False), mock.patch.object(s, "LAUNCH_CLICK_WAIT_S", 0.1),
+                  mock.patch.object(s, "WATCHDOG_THREAD", None)):
+            p.start()
+            self.addCleanup(p.stop)
+        for case, action, manual, watchdog in (("automatic", "rework", False, False), ("approve", "approve", True, False),
+                                               ("watchdog", "rework", True, True)):
+            with self.subTest(case):
+                job_id = self.picked_job('rework 77 "preset"')
+                self.addCleanup(self.edit_job, job_id, stage="done")
+
+                def run(job_id=job_id, action=action, manual=manual, watchdog=watchdog):
+                    s.WATCHDOG_THREAD = threading.get_ident() if watchdog else None
+                    s.spawn("repo", self.root.resolve(), job_id, action, f"own {case}", manual=manual)
+                thread = threading.Thread(target=run, daemon=True)
+                started.clear()
+                s.REWORK_PROMPTS["repo", job_id] = f"own {case}" if action == "rework" else "old words"
+                s.LAUNCH_LOCK.acquire()
+                try:
+                    thread.start()
+                    thread.join(1)
+                    waiting = thread.is_alive()
+                finally:
+                    s.LAUNCH_LOCK.release()
+                    thread.join(30)
+                self.assertTrue(waiting)
+                self.assertEqual(started, [f"own {case}"])
+        with self.subTest("the queued click"):
+            job_id = self.picked_job('rework 77 "preset"')
+            self.addCleanup(self.edit_job, job_id, stage="done")
+            self.edit_job(job_id, ram_hold="2026-01-01T00:00:00+00:00")
+            s.LAUNCH_LOCK.acquire()
+            try:
+                self.assertIsNone(s.spawn("repo", self.root.resolve(), job_id, "rework", "new words", manual=True))
+            finally:
+                s.LAUNCH_LOCK.release()
+            self.assertNotIn("ram_hold", self.stage_of(job_id))
+            self.assertIn("launch_busy", (self.root / "jobs" / job_id / "queue-gates.txt").read_text(encoding="utf-8"))
+
     def test_answer_shell_passes_typed_note(self):
         job_id = self.picked_job("shell: npm run seed")
         spawn = self.pick(job_id, {"note": "Seed only the dev shop"})
