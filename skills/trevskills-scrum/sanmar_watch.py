@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """SanMar's integration team's replies (job 3245): a reply from that one address in a thread Trevor wrote in gets a task
 job that drafts and sends the answer, and Trevor is told what went out. serve.py's watchdog runs tick() for
-onewitharts; `sanmar_watch.py sendable <job id>` is the job's gate before it sends, `check` the live check."""
+onewitharts; `sanmar_watch.py draft <job id> --about <facts>`, run with `uv run python` from messageManager, has Message
+Helper write the answer in the reply's own thread, `sendable <job id>` is the gate before the job sends it, `check` the
+live check."""
 import base64, contextlib, email.utils, fcntl, html, json, os, re, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
 from pathlib import Path
 from urllib.parse import urlencode
@@ -455,6 +457,35 @@ def watched_repo() -> Path | None:
     return next((Path(p) for p in board.projects().values() if Path(p).name.lower() == PROJECT), None)
 
 
+def message_helper():
+    """Message Helper's module, from messageManager as the working directory (a script run by path leaves that off
+    sys.path)."""
+    sys.path.append(os.getcwd())
+    from message_manager.core import message_helper as helper
+    return helper
+
+
+def draft(job_id: str, about: str, helper) -> dict:
+    """Message Helper's saved draft answering the job's SanMar message in that message's own thread, or its refusal.
+    Alone it would reply in the newest thread with ADDRESS, often a broadcast. This changes `helper` for the rest of
+    the process, so call it once per run."""
+    msg_id, entry = next(((i, e) for i, e in read_state()["messages"].items() if e.get("job") == job_id), ("", {}))
+    if not msg_id:
+        return {"status": "refused", "reason": f"no SanMar reply is waiting on job {job_id}"}
+    thread = entry["thread"]
+    try:
+        mail = next((m for m in helper.gmail.get_thread(thread, helper._gmail_access()) if m.id == msg_id), None)
+    except Exception as e:
+        return {"status": "failed", "reason": f"Gmail could not be read ({_reply_why(e)})"}
+    if mail is None:
+        return {"status": "refused", "reason": "the SanMar message is not in its thread any more"}
+    reply = {"to": ADDRESS, "thread": thread, "reply_to": msg_id, "from_them": True,
+             "context": helper.gmail.own_words(mail.body).strip()}
+    helper._gmail_to = lambda p, now: reply
+    helper.gmail.search_thread_ids = lambda *a, **k: [thread]  # its "recent messages" come from this thread too
+    return helper.draft(ADDRESS, "gmail", about)
+
+
 def why_not_sendable(job_id: str, fetch) -> str | None:
     """Why the job's draft must not go out now; None when it may."""
     repo = watched_repo()
@@ -519,16 +550,20 @@ def check(fetch, now: float) -> int:
     return code
 
 
-def main(argv=None, fetch=None, now=None) -> int:
+def main(argv=None, fetch=None, now=None, helper=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     fetch = fetch or reply_fetch
     if len(argv) == 2 and argv[0] == "sendable":
         why = why_not_sendable(argv[1], fetch)
         print(why or "sendable")
         return 1 if why else 0
+    if len(argv) == 4 and argv[0] == "draft" and argv[2] == "--about":
+        made = draft(argv[1], argv[3], helper or message_helper())
+        print(json.dumps(made, ensure_ascii=False))
+        return 0 if made["status"] == "drafted" else 1
     if argv == ["check"]:
         return check(fetch, time.time() if now is None else now)
-    print("usage: sanmar_watch.py sendable <job id> | check", file=sys.stderr)
+    print("usage: sanmar_watch.py draft <job id> --about <facts> | sendable <job id> | check", file=sys.stderr)
     return 2
 
 

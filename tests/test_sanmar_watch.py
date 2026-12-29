@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import urllib.error
 from pathlib import Path
@@ -240,6 +241,79 @@ class Watch(unittest.TestCase):
         code, why = self.sendable(job)
         self.assertEqual(code, 1)
         self.assertIn("already answered", why)
+
+    def helper(self, watched=None):
+        """Message Helper as `draft` uses it: it replies in the newest thread with the address unless told another."""
+        mail = lambda mid, body: types.SimpleNamespace(id=mid, body=body)
+        threads = {"a1": watched or [mail("a10", "Can you turn on our access?"), mail("a11", "Your key is live.\n> quoted"),
+                                     mail("a12", "unsent words")],
+                   "b1": [mail("b10", "Visit our tradeshow booth.")]}
+        asked = self.asked = []
+        gmail = types.SimpleNamespace(get_thread=lambda t, token: threads[t],
+                                      own_words=lambda b: b.split("\n>")[0] + "\n",
+                                      search_thread_ids=lambda *a, **k: ["b1"])
+
+        def newest(p, now):
+            tid = gmail.search_thread_ids("q", "tok")[0]
+            last = gmail.get_thread(tid, "tok")[-1]
+            return {"to": "sanmarintegrations@sanmar.com", "thread": tid, "reply_to": last.id, "from_them": True,
+                    "context": last.body}
+
+        def draft(query, channel, about):
+            if not about.strip():
+                return {"status": "refused", "reason": "--about or --body is needed"}
+            reply = it._gmail_to({}, None)
+            recent = [m.body for t in gmail.search_thread_ids("q", "tok") for m in gmail.get_thread(t, "tok")]
+            asked.append((query, channel, about, reply["from_them"], reply["context"], recent))
+            record = {"id": "00112233aabbccdd", "person": query, "channel": channel, "to": reply["to"],
+                      "thread": reply["thread"], "reply_to": reply["reply_to"], "text": "Thank you.", "sent": None}
+            (self.drafts / f"{record['id']}.json").write_text(json.dumps(record))
+            return {"status": "drafted", **record}
+
+        it = types.SimpleNamespace(gmail=gmail, _gmail_access=lambda: "tok", _gmail_to=newest, draft=draft)
+        return it
+
+    def run_draft(self, job, helper, about="It's on, café"):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = sanmar_watch.main(["draft", job, "--about", about], helper=helper)
+        return code, json.loads(out.getvalue())
+
+    def test_draft_lands_in_the_watched_thread(self):
+        """A broadcast newer than the reply, in another thread, never takes the draft."""
+        job = self.started_job()
+        self.threads["b1"] = [msg("b10", at=NOW - 10, subject="Tradeshow")]
+        code, made = self.run_draft(job, self.helper())
+        self.assertEqual(code, 0)
+        self.assertEqual((made["thread"], made["reply_to"], made["to"]), ("a1", "a11", "sanmarintegrations@sanmar.com"))
+        self.assertEqual(self.asked, [("sanmarintegrations@sanmar.com", "gmail", "It's on, café", True, "Your key is live.",
+                                       ["Can you turn on our access?", "Your key is live.\n> quoted", "unsent words"])])
+        (self.root / "jobs" / job / "reply-draft.json").write_text(json.dumps({"draft_id": made["id"]}))
+        self.assertEqual(self.sendable(job), (0, "sendable\n"))
+
+    def test_draft_that_cannot_be_made_says_why(self):
+        job = self.started_job()
+        self.assertEqual(self.run_draft("999-other", self.helper()),
+                         (1, {"status": "refused", "reason": "no SanMar reply is waiting on job 999-other"}))
+        gone = self.helper(watched=[types.SimpleNamespace(id="a10", body="x")])
+        self.assertEqual(self.run_draft(job, gone),
+                         (1, {"status": "refused", "reason": "the SanMar message is not in its thread any more"}))
+        broken = self.helper()
+        broken.gmail.get_thread = mock.Mock(side_effect=OSError("secret-token"))
+        self.assertEqual(self.run_draft(job, broken),
+                         (1, {"status": "failed", "reason": "Gmail could not be read (OSError)"}))
+        self.assertEqual(self.run_draft(job, self.helper(), about=" ")[0], 1)
+        self.assertEqual(list(self.drafts.iterdir()), [])
+
+    def test_draft_loads_message_helper_from_the_working_directory(self):
+        core = self.tmp / "mm" / "message_manager" / "core"
+        core.mkdir(parents=True)
+        (core / "message_helper.py").write_text("NAME = 'from the working directory'\n")
+        code = ("import sys; sys.path[:] = [p for p in sys.path if p]; "
+                f"sys.path.insert(0, {str(SKILL_DIR)!r}); import sanmar_watch; "
+                "print(sanmar_watch.message_helper().NAME)")
+        run = subprocess.run([sys.executable, "-c", code], cwd=self.tmp / "mm", capture_output=True, text=True, timeout=120)
+        self.assertEqual((run.stdout, run.returncode), ("from the working directory\n", 0), run.stderr)
 
     def test_wrong_thread_not_sendable(self):
         job = self.started_job()
@@ -804,7 +878,7 @@ class Watch(unittest.TestCase):
         job = self.started_job()
         self.draft(job)
         self.assertEqual(self.sendable(job), (0, "sendable\n"))
-        for argv in (["sendable"], ["other", job], []):
+        for argv in (["sendable"], ["other", job], ["draft", job], ["draft", job, "--body", "x"], []):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 self.assertEqual(sanmar_watch.main(argv, fetch=self.fetch), 2, argv)
