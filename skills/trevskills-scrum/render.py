@@ -28,6 +28,8 @@ at a width, click each selector given for it in order (the first visible match),
 <slug>-clicked-<width>.png as well; the manifest page gets "clicks": [<selector>...]. A selector that matches no visible
 element sets the page status to click_failed and saves no clicked shot there (exit code unchanged).
 --cookies loads a Playwright storageState file's cookies first; no cookie name or value is ever written out.
+A page with status timeout is loaded once more after the other pages, inside the same BUDGET, and the better of the
+two results is kept (status first, then more shots); console.log keeps the lines of both loads.
 Exit 0 when every page is ok, redirected or http_error; 1 on a timeout or when Chrome cannot run (manifest "error");
 2 on a usage error. Every render first reaps (reap()) each scrum-render Chrome whose render.py is gone (ppid 1) and
 its temp dir; --reap does only that, prints {"reaped": [<pids>]} and exits 0.
@@ -791,9 +793,9 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
         deadline = start + BUDGET
         with open(out_dir / "console.log", "a", encoding="utf-8") as log, \
                 open(out_dir / "layout-fails.md", "a", encoding="utf-8") as fails_md:
-            for path in paths:
+            def load_page(path, fails):
                 page = {"path": path, "final_url": None, "http_status": None, "status": "ok", "shots": [],
-                        "console_errors": 0, "fails": []}
+                        "console_errors": 0, "fails": fails}
 
                 def measure(width, found=None):
                     for f in _measure(cdp) if found is None else found:
@@ -844,7 +846,21 @@ def render(url: str, out_dir: Path, paths: list[str], cookies: Path | None = Non
                     page["final_url"] = res["final_url"] or page["final_url"]
                     page["http_status"] = res["http_status"] or page["http_status"]
                     page["status"] = max(page["status"], res["status"], key=RANK.get)
-                manifest["pages"].append(page)
+                return page
+
+            def score(page):  # lower is better
+                return RANK[page["status"]], -len(page["shots"])
+
+            for path in paths:
+                manifest["pages"].append(load_page(path, []))
+            for i, page in enumerate(manifest["pages"]):
+                if page["status"] == "timeout":  # once more, after the other pages, inside the same BUDGET
+                    first = {name: (out_dir / name).read_bytes() for name in page["shots"]}
+                    # the same fails list, so a FAIL both loads find is written once
+                    manifest["pages"][i] = kept = min(page, load_page(page["path"], page["fails"]), key=score)
+                    if kept is page:  # the retry wrote its shots to the same file names
+                        for name, png in first.items():
+                            (out_dir / name).write_bytes(png)
         return manifest
     except OSError as e:  # the websocket dropped mid-run
         manifest["error"] = f"cannot connect to the CDP websocket: {e}"
