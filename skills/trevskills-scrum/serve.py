@@ -264,6 +264,8 @@ def proc_cwds(pids: list[int]) -> dict[int, str]:
 
 
 LAUNCH_LOCK = threading.Lock()  # spawn's room check and its Popen run as one step, so a burst of requests can't race the gate
+LAUNCH_CLICK_WAIT_S = 5  # job 3246: a Send back click waits this long for LAUNCH_LOCK, then its rework is queued
+REWORK_PROMPTS: dict = {}  # (project, job id) -> the newest rework prompt, so a slower earlier click never launches old words
 GATED = ("start", "resume", "approve", "rework")  # the job launches spawn's gate holds to board.ram_room(floor=0)
 
 
@@ -905,6 +907,8 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
     queued (marked manual for a click), its hot_mac gate noted by board.spawn (job 1780; a HardStop's
     hard_stop gate here), prints one `spawn held` line and returns None.
     A `resume` past the gates first stops a live-idle session (stop_live_idle); any launch of a board job first runs reinstall_pruned, before LAUNCH_LOCK is taken (job 2562).
+    A dashboard `rework` click waits LAUNCH_CLICK_WAIT_S for LAUNCH_LOCK, then is queued with the launch_busy gate (job 3246);
+    a `rework` launches REWORK_PROMPTS' newest words.
     A non-manual launch of a board job is queued with the net_down gate while net_down() (job 1675), and with the `reinstalling` gate while reinstall_async runs its npm install on a daemon thread (a dashboard click installs inline; a manual launch on the watchdog thread queues too).
     `timed` (launch_reserved's, as launch_queued takes one) times the gate work as launch_queued.spawn.<call>: read_board,
     reinstall_pruned, net_down, cpu_load_pct, ram_room, launch_lock (the LAUNCH_LOCK wait), cpu_ahead, cpu_exempt, cpu_first,
@@ -933,11 +937,18 @@ def spawn(project, root, job_id, action, prompt, flags=("--permission-mode", "ac
                 timed("launch_queued.spawn.reinstall_pruned", reinstall_pruned, root, job)  # job 2562: an ~18 s npm install runs before LAUNCH_LOCK, never inside it
             reinstall_short = installing == "wait"
             net_short = not manual and not reinstall_short and timed("launch_queued.spawn.net_down", net_down)  # job 1675: read before the lock, a failing lookup can take seconds
-            timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire)
+            click = action == "rework" and manual and not on_watchdog  # an HTTP request must answer, never wait it out
+            locked = timed("launch_queued.spawn.launch_lock", LAUNCH_LOCK.acquire, True, LAUNCH_CLICK_WAIT_S if click else -1)
         except BaseException:
             reinstall_hold.close()
             raise
+        if not locked:
+            reinstall_hold.close()
+            queue_busy_rework(project, root, job_id, prompt)
+            return None
         try:
+            if action == "rework":
+                prompt = REWORK_PROMPTS.get((project, job_id), prompt)
             board.reread_sessions()  # job 3398: another thread may have started a session since this pass read them
             now = action == "start" and board.now_task(root, job, manual)
             prints = print_launch(root, job, action, manual)  # job 3247: no machine gate, no one-now-task wait, no ceiling
@@ -2508,6 +2519,19 @@ def approve_job(project, root, job_id, migrated=False, picked=None):
     return spawn(project, root, job_id, "approve", f"/trevskills-scrum approve {job_id}{note}")
 
 
+def queue_busy_rework(project, root, job_id, prompt):
+    """Queue Trevor's rework while another launch holds LAUNCH_LOCK (job 3246); play_queue_tick starts it as his click.
+    The newest click's words win."""
+    board.note_queue_gate(root, job_id, "launch_busy", reason="launch_busy: another launch was still in progress")
+    with board.locked_board(root) as b:
+        live = next((j for j in b["jobs"] if j["id"] == job_id), {})  # {}: removed meanwhile, nothing to mark
+        live.setdefault("play_queued", board.now())
+        live["play_queued_manual"] = True
+        live["queued_launch"] = {"action": "rework", "stage": live.get("stage"),
+                                 "prompt": REWORK_PROMPTS.get((project, job_id), prompt)}
+        live.pop("ram_hold", None)
+
+
 def rework_job(project, root, job_id, feedback, manual=False):
     """The Send back button, and a `rework` answer. manual (Trevor's click or pick, job 3438) skips the CPU gates and
     queues with play_queued_manual when the RAM gate holds it."""
@@ -2515,7 +2539,9 @@ def rework_job(project, root, job_id, feedback, manual=False):
     feedback = board.clean(feedback or "", board.ITEM_MAX)
     if not feedback:
         raise SystemExit("feedback is empty")
-    return spawn(project, root, job_id, "rework", f"/trevskills-scrum rework {job_id} {json.dumps(feedback)}", manual=manual)
+    prompt = f"/trevskills-scrum rework {job_id} {json.dumps(feedback)}"
+    REWORK_PROMPTS[project, job_id] = prompt
+    return spawn(project, root, job_id, "rework", prompt, manual=manual)
 
 
 REPLACED_MSG = "job was replaced by a newer job and is on hold; click Play to release it first"
