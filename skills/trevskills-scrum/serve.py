@@ -35,7 +35,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import email.utils, urllib.error, urllib.request  # noqa: E401
+import email.utils
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 HERE = Path(__file__).resolve().parent
@@ -54,6 +54,8 @@ import route  # noqa: E402
 import shop  # noqa: E402
 import shoplimit  # noqa: E402
 import task_size  # noqa: E402
+import sanmar_watch  # noqa: E402
+from sanmar_watch import GMAIL_API, GMAIL_TOKEN_URL, REPLY_KEYS, _reply_why, reply_fetch  # noqa: E402
 
 CLAUDE = board.CLAUDE  # the cloud estimate and terminal launches; board.spawn reads board.CLAUDE
 LOCAL = {"localhost", "127.0.0.1"}
@@ -8678,30 +8680,6 @@ def prod_errors_tick(project, repo, root, now=None) -> None:
 
 REPLY_EVERY = 1800  # job 1922: seconds between one project's reply_tick Gmail checks, a failed one included
 REPLY_AT: dict[str, float] = {}  # project -> when reply_tick last checked its mail; memory only, a restart checks at once
-REPLY_KEYS = ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN")
-GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
-GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
-
-
-def reply_fetch(url, data=None, token=None) -> dict:
-    """GET url (POST the form `data` when given) with `token` as its Bearer token; the JSON object it answers. Raises
-    on a network or HTTP error, a 30 s timeout or a non-object answer (reply_tick's default fetch)."""
-    req = urllib.request.Request(url, data=data.encode() if data is not None else None,
-                                 headers={"Authorization": f"Bearer {token}"} if token else {})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        out = json.loads(r.read().decode())
-    if not isinstance(out, dict):
-        raise ValueError("answer is not a JSON object")
-    return out
-
-
-def _reply_why(e) -> str:
-    """A short reason for a failed Gmail or token call: the error's type and HTTP code, never its text (it may quote
-    a URL or body holding a token)."""
-    code = getattr(e, "code", None)
-    return f"{type(e).__name__}" + (f" {code}" if isinstance(code, int) else "")
-
-
 def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
     """Job 1922: for each open manual check with a dated {reply: <domain> <YYYY-MM-DD>} marker (board.reply_marker),
     ask Gmail for mail from that domain after that UTC day, Trash and Spam included, using repo/.env.local's
@@ -8768,11 +8746,15 @@ def reply_tick(project, repo, root, now=None, fetch=None) -> bool:
         if not any(not i["done"] and i["text"] == item["text"] for i in board.read_manual(root)[1]):
             continue  # job 1936: ticked (dashboard) or removed during the Gmail calls: no redundant backlog line, no hit
         text = board.reply_strip(item["text"])
-        board.cmd_backlog_add(root, [text], top=True, unless_open=text)  # first, so a failed tick below re-adds nothing
+        watched = sanmar_watch.holds(msg.get("id"))  # job 3245: the SanMar watch answers it, so only tick the check
+        if not watched:
+            board.cmd_backlog_add(root, [text], top=True, unless_open=text)  # first, so a failed tick below re-adds nothing
         with board.locked_board(root):  # re-found by its text: an index read before the lock may have moved
             lines, live = board.read_manual(root)
             if (cur := next((i for i in live if not i["done"] and i["text"] == item["text"]), None)) is not None:
                 board._manual_tick(root, lines, cur)
+        if watched:
+            continue
         path = root / "reply-hits.json"
         hits = board._health_file(path, list)
         hits.append({"item": text, "domain": domain, "subject": " ".join(heads.get("subject", "").split())[:300],
@@ -8816,6 +8798,31 @@ def reply_tick_bg(replies) -> bool:
         finally:
             REPLY_TICK_LOCK.release()
     return start_bg(REPLY_TICK_LOCK, REPLY_TICK_THREADS, "reply-tick", run)
+
+SANMAR_TICK_LOCK = threading.Lock()  # held while sanmar_tick's thread runs; one at a time
+SANMAR_TICK_THREADS: list[threading.Thread] = []  # sanmar_tick's threads still alive at the last start (tests join them)
+
+
+def sanmar_tick(replies) -> bool:
+    """Job 3245: sanmar_watch.tick(repo, root) for each tuple of `replies` (it acts for onewitharts only) on one daemon
+    thread, every watchdog tick, not every REPLY_EVERY. A job it makes starts as a Now add does. True when it started
+    the thread."""
+    if not replies or not SANMAR_TICK_LOCK.acquire(blocking=False):
+        return False
+    watch = sanmar_watch.tick
+
+    def run():
+        try:
+            for project, repo, root in replies:
+                try:
+                    watch(repo, root, start_job=lambda job_id: spawn(
+                        project, root, job_id, "start", f"/trevskills-scrum start {job_id}", manual=True))
+                except (Exception, SystemExit) as e:
+                    print(f"watchdog: {project}: sanmar: {e}", file=sys.stderr, flush=True)
+        finally:
+            SANMAR_TICK_LOCK.release()
+    return start_bg(SANMAR_TICK_LOCK, SANMAR_TICK_THREADS, "sanmar-tick", run)
+
 
 ACTIONS_ALERT_EVERY = 600  # seconds between one repo's actions_alert gh checks (run by the watchdog only)
 ACTIONS_ALERT: dict[str, tuple[float, str | None]] = {}  # str(repo) -> (checked at, alert or None)
@@ -10651,6 +10658,10 @@ def watchdog_tick():
         reply_tick_bg(replies)  # job 1922: vendor replies to manual checks, off the watchdog thread (Gmail calls)
     except (Exception, SystemExit) as e:
         print(f"watchdog: reply: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        sanmar_tick(replies)  # job 3245: SanMar integration replies, off the watchdog thread (Gmail calls)
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: sanmar: {e}", file=sys.stderr, flush=True)
     try:  # its own guard: a thread start failure must not skip the steps below
         prune_worktrees_bg(prunes)  # job 2115: every project's prune_worktrees, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
@@ -14136,7 +14147,7 @@ def set_volume(level, muted) -> tuple[int, dict]:
 
 SELF_FILES = (HERE / "serve.py", HERE / "board.py", Path(route.__file__).resolve(), HERE / "shop.py",
               *(HERE / f"{n}.py" for n in ("buildlock", "cloud_runner", "drafts", "jev", "limit_reset", "note_queue", "render", "replay",
-                                           "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sessions")))  # job 3486: every repo module serve.py imports
+                                           "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sanmar_watch", "sessions")))  # job 3486: every repo module serve.py imports
 
 
 def code_stamp() -> tuple:

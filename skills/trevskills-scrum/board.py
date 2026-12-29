@@ -3424,7 +3424,7 @@ PROCESSES = (
     ("Backlog phases", ("phase_tick", "assign_phases"), ()),
     ("Watchdog", ("timed_step", "watchdog_loop", "login_session_tick"), ()),
     ("Held items", (), ("held.md",)),
-    ("Vendor replies", ("reply_tick", "reply_tick_bg"), ("reply-hits.json",)),
+    ("Vendor replies", ("reply_tick", "reply_tick_bg", "sanmar_tick"), ("reply-hits.json",)),
     ("Note taker", ("note_tick", "note_tick_bg"), ()),
     ("Draft texts", ("draft_text_tick", "draft_text_bg"), ("jobs/*/draft-told.json",)),
     ("Closed chats triage", ("closed_triage_tick",), ()),

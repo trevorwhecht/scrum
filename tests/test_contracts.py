@@ -180,6 +180,15 @@ class Cross:
                        "a blank line, then the exact message", "a changed wording is written to the same file"):
             self.assertIn(phrase, bullet, phrase)
 
+    def test_phone_rule_sanmar_notice(self):
+        """Job 3245: a reply carrying a SanMar notice is said first, and it grants no new yes."""
+        lines = (SKILL_DIR / "phone-chat-rules.md").read_text().splitlines()
+        rule = next((ln for ln in lines if ln.startswith("- When a reply carries a SanMar notice")), "")
+        for phrase in ("say it first, before anything else", "read what went out word for word",
+                       "It adds no new yes: the vendor reply exception stands"):
+            self.assertIn(phrase, rule, phrase)
+        self.assertLess(len(lines), 150)
+
     def test_phone_rule_reads_a_waiting_draft(self):
         """Job 3104: the chat reads a waiting draft aloud at once and never approves the job too."""
         rules = (SKILL_DIR / "phone-chat-rules.md").read_text()
@@ -1802,6 +1811,20 @@ class Cross:
                        "A new email, a text, a customer message, any other message and a reply that buys, orders or commits "
                        "money still need his yes, and Mike Flores is never covered"):
             self.assertIn(phrase, send, phrase)
+
+    def test_task_lane_vendor_reply(self):
+        """Job 3245: a `Vendor reply: yes` job drafts to SanMar's integration address, checks `sendable`, then sends."""
+        job = next(l for l in self.lane("task").splitlines() if "**Vendor reply job.**" in l)
+        for phrase in ("`Vendor reply: yes`",
+                       "uv run python $HOME/.claude/skills/trevskills-scrum/sanmar_watch.py draft $ID --about '<the facts>'",
+                       "never with `message_helper draft`, which replies in SanMar's newest thread",
+                       '`{"draft_id": "<id>"}` to `$F/jobs/$ID/reply-draft.json`',
+                       "sanmar_watch.py sendable $ID", "On exit 0", "message_helper send <id>",
+                       "--yes`, with no `approval-check` and no ask", "append the `SENT ` line", "go to **Finish**",
+                       "A reply that would buy, order or commit money is not sent: it stops under **Send approval.**"):
+            self.assertIn(phrase, job, phrase)
+        self.assertLess(job.index("sanmar_watch.py draft"), job.index("sanmar_watch.py sendable"))
+        self.assertLess(job.index("sanmar_watch.py sendable"), job.index("message_helper send <id>"))
 
     def test_pick_resume_and_vector_lane_text(self):
         """Job 3258: resume reads a PICK answer with pick-note, and a task session writes `Customer has no vector:` only for the customer's own words."""

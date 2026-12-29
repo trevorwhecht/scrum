@@ -1198,7 +1198,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("Read a job's question and options to him and confirm before scrum_answer, approve or run. "
                       "A design pick with an artifact link: say only to open it, then wait.", mcp_bridge.TOOL_HINTS)
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 15)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 16)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1220,6 +1220,7 @@ class BridgeTest(unittest.TestCase):
                  "(Trevor 2026-12-27)"),
                 ("Answer what he just asked first",),
                 ("when he asks to empty the Trash", "`empty_trash`"),
+                ("When a reply carries a SanMar notice, say it first", "It adds no new yes"),
                 (VENDOR_BULLET,),
                 ("Whenever you make an artifact, say only to open it, then wait: never read out or explain the options or the page.",
                  "This beats reading a job's question and options aloud.",
@@ -3752,6 +3753,36 @@ class BridgeTest(unittest.TestCase):
                            "channel": "email", "text": DRAFT}])
         self.draft_board([task_job(1, stage="done")], {"101-job/draft-1.md": DRAFT})
         self.assertEqual(self.call("scrum_drafts")["content"], [{"type": "text", "text": "No draft is waiting."}])
+
+    def test_reply_carries_sanmar_notice(self):
+        """Job 3245: a waiting SanMar notice rides the next successful reply once, as its own block."""
+        state = Path(os.environ["HOME"]) / "sanmar"
+        state.mkdir()
+        (state / "sanmar-watch.json").write_text(json.dumps({"messages": {}, "notices": [
+            {"msg": "m1", "kind": "sent", "text": "\U0001F916 I replied: all good.", "created": time.time(),
+             "delivered": None}]}))
+        before = [t["name"] for t in self.post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[1]["result"]["tools"]]
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(state / "projects.json")}):
+            bad = self.call("scrum_job", {"project": "nope", "job": "1"})
+            self.assertTrue(bad["isError"])
+            first = self.call("scrum_status", {})
+            second = self.call("scrum_status", {})
+            after = [t["name"] for t in self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"]]
+        self.assertEqual(first["content"][-1]["text"],
+                         "SanMar notice for Trevor, say it first.\n\U0001F916 I replied: all good.")
+        self.assertGreaterEqual(len(first["content"]), 2)
+        self.assertEqual(len(second["content"]), len(first["content"]) - 1)
+        self.assertEqual(before, after)
+
+    def test_broken_sanmar_watch_breaks_no_reply(self):
+        """Job 3245: the notice is extra, so a failure in it is printed and the reply goes on."""
+        import sanmar_watch
+        plain = self.call("scrum_projects")["content"]
+        with unittest.mock.patch.object(sanmar_watch, "notice", side_effect=ValueError("sanmar broke")), \
+                unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
+            reply = self.call("scrum_projects")
+        self.assertEqual((reply.get("isError", False), reply["content"]), (False, plain))
+        self.assertIn("ValueError: sanmar broke", err.getvalue())
 
     def test_reply_carries_draft_notice_only_while_waiting(self):
         plain = self.call("scrum_projects")["content"]

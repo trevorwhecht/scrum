@@ -1546,6 +1546,17 @@ def t_drafts(a):
             for d in items] or "No draft is waiting."
 
 
+def sanmar_notice() -> str:
+    """Job 3245: what went out to SanMar, or that nothing did, for a chat to say first; "" when nothing waits or on any
+    error, so it never breaks a reply."""
+    try:
+        import sanmar_watch  # it imports this module
+        return sanmar_watch.notice()
+    except Exception:
+        traceback.print_exc()
+        return ""
+
+
 def draft_notice() -> str:
     """Job 3104: the line a reply carries while a Message Helper draft waits, one per draft; "" with none, or when they
     can't be read (logged), so a reply never fails over it."""
@@ -3031,6 +3042,8 @@ def _call_tool(name, args):
         content = [{"type": "text", "text": result if isinstance(result, str) else json.dumps(result, indent=1)}]
     if name != "scrum_drafts" and (notice := draft_notice()):
         content.append({"type": "text", "text": notice})
+    if text := sanmar_notice():
+        content.append({"type": "text", "text": text})
     return {"content": content, "isError": False}
 
 
