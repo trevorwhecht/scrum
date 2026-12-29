@@ -3434,6 +3434,124 @@ class ServeTest(unittest.TestCase):
         self.edit_job(job_id, options=[{"key": "a", "label": "Answer", "command": command.format(id=job_id)}], **fields)
         return job_id
 
+    def busy_rework(self, job_id, notes, release_after=None):
+        """POST one Send back answer per note, 0.5 s apart, while this thread holds LAUNCH_LOCK, as a slow launch
+        does. release_after frees the lock that many seconds in; else it is freed once every POST has returned, or
+        after 10 s. Returns (replies that came back within 10 s, the fake board.spawn's started prompts). The fake
+        refuses a second session on the job with LiveSession, as the real one does."""
+        s, b = self.serve, self.serve.board
+        self.calm_machine()
+        started, replies = [], []
+        self.addCleanup(self.edit_job, job_id, stage="done")  # the class board is shared: leave nothing queued
+
+        def launch(root, jid, action, prompt, *a, **kw):
+            if started:
+                raise b.LiveSession(f"job {jid} already has a live session")
+            started.append(prompt)
+            return mock.Mock(pid=4242, account=None), "runs/x.log"
+        for p in (mock.patch.object(b, "cooling_down", return_value=False), mock.patch.object(s, "running", return_value=False),
+                  mock.patch.object(s, "note_run"), mock.patch.object(b, "spawn", side_effect=launch)):
+            p.start()
+            self.addCleanup(p.stop)
+        threads = [threading.Thread(target=lambda n=n: replies.append(
+            self.raw_post(f"/api/p/repo/jobs/{job_id}/answer", {"key": "a", "note": n})), daemon=True) for n in notes]
+        s.LAUNCH_LOCK.acquire()
+        try:
+            for t in threads:
+                t.start()
+                time.sleep(0.5)
+            if release_after is None:
+                deadline = time.monotonic() + 10
+                for t in threads:
+                    t.join(max(0, deadline - time.monotonic()))
+            else:
+                time.sleep(release_after)
+            returned = list(replies)
+        finally:
+            s.LAUNCH_LOCK.release()
+            for t in threads:
+                t.join(30)
+        return returned, replies, started
+
+    def test_answer_rework_returns_while_launch_is_busy(self):
+        """Job 3246 (edit 058): the pick was logged, the POST hung 120 s and no session started."""
+        job_id = self.picked_job('rework 77 "preset"')
+        in_time, _, started = self.busy_rework(job_id, ["tighter"])
+        self.assertEqual([(c, o.get("queued")) for c, o in in_time], [(202, True)])
+        job = self.stage_of(job_id)
+        self.assertEqual(job["queued_launch"], {"action": "rework", "stage": "needs-human",
+                                                "prompt": f'/trevskills-scrum rework {job_id} "tighter"'})
+        self.assertIs(job["play_queued_manual"], True)
+        self.assertEqual(started, [])
+
+    def test_answer_rework_sent_twice_starts_one_session(self):
+        s = self.serve
+        with self.subTest("both gave up on the busy launch"):
+            job_id = self.picked_job('rework 77 "preset"')
+            in_time, _, started = self.busy_rework(job_id, ["first", "latest"])
+            self.assertEqual(len(in_time), 2)
+            with mock.patch.object(s.board, "resume_gate", return_value=None):
+                s.play_queue_tick("repo", self.root.resolve(), [self.stage_of(job_id)])  # the class board holds other tests' queued jobs
+            self.assertEqual(started, [f'/trevskills-scrum rework {job_id} "latest"'])
+            self.assertNotIn("queued_launch", self.stage_of(job_id))
+        with self.subTest("the launch freed while both still waited"):
+            job_id = self.picked_job('rework 77 "preset"')
+            _, replies, started = self.busy_rework(job_id, ["first", "latest"], release_after=0.5)
+            self.assertEqual(len(replies), 2)
+            self.assertEqual(started, [f'/trevskills-scrum rework {job_id} "latest"'])
+            self.assertNotIn("queued_launch", self.stage_of(job_id))
+
+    def test_only_a_rework_click_gives_up_on_a_busy_launch(self):
+        """Job 3246: an automatic rework, an approve click and a watchdog retry still wait for LAUNCH_LOCK."""
+        s, b = self.serve, self.serve.board
+        self.calm_machine()
+        started = []
+
+        def launch(root, jid, action, prompt, *a, **kw):
+            started.append(prompt)
+            return mock.Mock(pid=4242, account=None), "runs/x.log"
+        for p in (mock.patch.object(b, "cooling_down", return_value=False), mock.patch.object(s, "running", return_value=False),
+                  mock.patch.object(s, "note_run"), mock.patch.object(b, "spawn", side_effect=launch),
+                  mock.patch.object(s, "net_down", return_value=False), mock.patch.object(s, "LAUNCH_CLICK_WAIT_S", 0.1),
+                  mock.patch.object(s, "WATCHDOG_THREAD", None)):
+            p.start()
+            self.addCleanup(p.stop)
+        for case, action, manual, watchdog in (("automatic", "rework", False, False), ("approve", "approve", True, False),
+                                               ("watchdog", "rework", True, True)):
+            with self.subTest(case):
+                job_id = self.picked_job('rework 77 "preset"')
+                self.addCleanup(self.edit_job, job_id, stage="done")
+
+                def run(job_id=job_id, action=action, manual=manual, watchdog=watchdog):
+                    s.WATCHDOG_THREAD = threading.get_ident() if watchdog else None
+                    s.spawn("repo", self.root.resolve(), job_id, action, f"own {case}", manual=manual)
+                thread = threading.Thread(target=run, daemon=True)
+                started.clear()
+                s.REWORK_PROMPTS["repo", job_id] = f"own {case}" if action == "rework" else "old words"
+                s.LAUNCH_LOCK.acquire()
+                try:
+                    thread.start()
+                    thread.join(1)
+                    waiting = thread.is_alive()
+                finally:
+                    s.LAUNCH_LOCK.release()
+                    thread.join(30)
+                self.assertTrue(waiting)
+                self.assertEqual(started, [f"own {case}"])
+        with self.subTest("the queued click"):
+            job_id = self.picked_job('rework 77 "preset"')
+            self.addCleanup(self.edit_job, job_id, stage="done")
+            self.edit_job(job_id, ram_hold="2026-01-01T00:00:00+00:00")
+            s.REWORK_PROMPTS["repo", job_id] = "new words"  # a later click's: an older click that queues last keeps them
+            s.LAUNCH_LOCK.acquire()
+            try:
+                self.assertIsNone(s.spawn("repo", self.root.resolve(), job_id, "rework", "old words", manual=True))
+            finally:
+                s.LAUNCH_LOCK.release()
+            self.assertNotIn("ram_hold", self.stage_of(job_id))
+            self.assertEqual(self.stage_of(job_id)["queued_launch"]["prompt"], "new words")
+            self.assertIn("launch_busy", (self.root / "jobs" / job_id / "queue-gates.txt").read_text(encoding="utf-8"))
+
     def test_answer_shell_passes_typed_note(self):
         job_id = self.picked_job("shell: npm run seed")
         spawn = self.pick(job_id, {"note": "Seed only the dev shop"})
