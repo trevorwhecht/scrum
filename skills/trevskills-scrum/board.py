@@ -18149,9 +18149,20 @@ def task_prompt(root, job_id, action="start") -> str:
             f"begin at its step 1), reading no other lane or SKILL file except as that lane says.{lean}")
 
 
+def main_scrum_dir() -> Path:
+    """The main checkout's `scrum` in a linked worktree, whose own `scrum/` holds no board; else `scrum` here."""
+    try:
+        git_dir, common_dir = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+            capture_output=True, text=True, timeout=15, check=True).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return Path("scrum")
+    return Path(common_dir).parent / "scrum" if git_dir != common_dir else Path("scrum")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dir", type=Path, default=Path("scrum"))
+    p.add_argument("--dir", type=Path)
     sub = p.add_subparsers(dest="cmd", required=True)
     n = sub.add_parser("new")
     n.add_argument("title")
@@ -18359,6 +18370,8 @@ def main(argv=None):
     sp.add_argument("--cooldown-bypass", action="store_true")
     a = p.parse_args(argv)
     a.cmd = {"lilguy-fit": "simple-fit", "lilguy-tests": "simple-tests"}.get(a.cmd, a.cmd)  # legacy lilguy = simple
+    if a.dir is None:
+        a.dir = main_scrum_dir() if a.cmd == "guard-mutants" else Path("scrum")
     if a.cmd == "hook":
         # Never block Claude Code: no output, exit 0, whatever happens (exit 2 would block the tool call).
         try:

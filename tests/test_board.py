@@ -15711,6 +15711,31 @@ class GuardMutantsTest(unittest.TestCase):
         with mock.patch.object(board, "ts_mutations", return_value=muts):
             self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.ts:2 dropped A", "mod.ts:2 dropped D"])
 
+    def linked_worktree(self):
+        """A linked worktree with its own empty scrum/; job 007-guard sits on the main checkout's board only."""
+        linked = Path(self.tmp.name) / "linked"
+        self.git("worktree", "add", "-q", "-b", "scrum/007-guard", str(linked))
+        (linked / "scrum").mkdir()
+        (self.repo / "scrum").mkdir()
+        (self.repo / "scrum" / "board.json").write_text(json.dumps(
+            {"jobs": [{"id": "007-guard", "title": "t", "worktree": "/job/wt", "base": "origin/dev"}]}))
+        return linked
+
+    def guard_from(self, cwd, *argv):
+        """`board.main` run from `cwd`, shaped like run_board; returns it with the guard_mutants_report mock."""
+        back = os.getcwd()
+        os.chdir(cwd)
+        try:
+            with mock.patch.object(board, "guard_mutants_report", return_value=([], 0)) as report:
+                return run_board(*argv), report
+        finally:
+            os.chdir(back)
+
+    def test_from_a_linked_worktree_without_dir_reads_the_main_checkout_board(self):
+        done, report = self.guard_from(self.linked_worktree(), "guard-mutants", "007-guard")
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        report.assert_called_once_with("/job/wt", "origin/dev")
+
 
 class GuardMutantsTsTest(unittest.TestCase):
     """board.py guard-mutants for .ts/.tsx: an added `&&`/`||` operand, `.filter(...)` or `if (...) return` no related
