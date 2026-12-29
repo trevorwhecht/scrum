@@ -633,6 +633,35 @@ class MachineMeter(unittest.TestCase):
         self.assertEqual(page.count("account_alerts: renderAiUsage.alerts"), 3, "every re-render keeps the line")
         self.assertRegex(page, r"#meters \.wsi\{[^}]*white-space:normal")
 
+    def test_row_two_flags_a_wrong_shop_token(self):
+        """Job 3443: a shop entry adds a red line to that account's tile, with or without usage, beside a local line."""
+        main = {"name": "main", "seven_day_pct": 49, "resets_at": None, "max_pct": 90}
+        claude = {"accounts": [main], "allowance": None, "fable": "ok", "hold_until": None}
+        shop_owa = {"account": "owa", "email": "main@example.com", "expected": "owa@example.com", "same_as": None, "shop": "shopmac"}
+        shop_main = {"account": "main", "email": "the Claude owa account", "expected": None, "same_as": None, "shop": "shop<2>"}
+        local = {"account": "owa", "email": "x@example.com", "expected": "owa@example.com", "same_as": None}
+        cases = [[claude, [shop_owa]], [None, [shop_owa]], [claude, [shop_main]], [claude, [local, shop_owa]], [claude, []]]
+        out = self.node_meter(f"console.log(JSON.stringify({json.dumps(cases)}.map(([c, a]) => aiUsageHtml(c, undefined, null, a))));")
+        text = [re.sub(r' data-agent-hint="[^"]*"', "", h) for h in out]
+        bar = T("Claude main", acct("ok", 49, "main 49%"))
+        line = '<span class="danger wsi">Wrong sign-in on shopmac: main@example.com</span>'
+        self.assertEqual(text, [
+            bar + T("Claude owa", line), T("Claude owa", line),
+            T("Claude main", acct("ok", 49, "main 49%") + ' <span class="danger wsi">Wrong sign-in on shop&lt;2&gt;: the Claude owa account</span>'),
+            bar + T("Claude owa", '<span class="danger wsi">Wrong sign-in: x@example.com</span> ' + line), bar])
+        hint = re.search(r'data-agent-hint="([^"]*)"', out[0]).group(1).replace("&#39;", "'")
+        self.assertTrue(hint.startswith("The shop Mac shopmac Claude owa token should be signed in as owa@example.com. Run claude setup-token "
+                                        "in the shop GUI signed in to claude.ai as owa@example.com, save the token to ~/.claude-owa/oauth-token on "
+                                        "the shop, then run python3 ~/.claude/skills/trevskills-scrum/shop.py setup shopmac on this Mac and "
+                                        "check account owa reads signed in as owa@example.com."), hint)
+        self.assertNotIn("claude auth login", hint)
+        main_hint = re.search(r'data-agent-hint="([^"]*)"', out[2]).group(1)
+        self.assertIn("should be signed in as the Claude main account. Run claude setup-token", main_hint)
+        self.assertIn("save the token to ~/.claude/oauth-token on the shop", main_hint)
+        page = DASHBOARD.read_text()
+        usage_hint = re.search(r'id="aiUsage"[^>]*data-agent-hint="([^"]*)"', page).group(1)
+        self.assertIn("Wrong sign-in on shopmac", usage_hint)
+
     def test_reset_text(self):
         """Weekday, 12-hour time (minutes only off the hour) and AM/PM from the local Date getters; "" for no reset."""
         out = self.node_meter("console.log(JSON.stringify([1763830800, 1763474700, 1763424000, 1763467200, null, undefined, "

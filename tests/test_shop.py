@@ -28,6 +28,12 @@ class ShopCase(unittest.TestCase):
         patcher = mock.patch.object(shop, "subprocess", types.SimpleNamespace(**{**vars(subprocess), "run": self.sp}))
         patcher.start()
         self.addCleanup(patcher.stop)
+        state = tempfile.mkdtemp()  # job 3443: the token-week and expected-email files are never the real ones
+        self.addCleanup(shutil.rmtree, state, True)
+        self.state = Path(state)
+        env = mock.patch.dict(os.environ, SCRUM_PULSE=str(self.state / "pulse.log"))
+        env.start()
+        self.addCleanup(env.stop)
         shop._cache.clear()
         shop._ready.clear()
         self.addCleanup(shop._cache.clear)
@@ -460,8 +466,19 @@ ALL_OK = ["node: ok", "gh: ok", "gh login: ok", "gh git: ok", "git email: ok", "
 CODEX_HINT = " (save a Codex access token to ~/.codex/access-token or run codex login on the shop)"
 GH_LOGIN = ("gh auth login --hostname github.com --git-protocol https --with-token --insecure-storage"
             " && chmod 600 ~/.config/gh/hosts.yml")
-CHECK = "claude -p 'Reply with the single word ok' --model haiku --max-turns 1"
-HINT = " (run claude setup-token in the shop GUI)"
+CHECK = "claude -p 'Reply with the single word ok' --model haiku --max-turns 1 --output-format stream-json --verbose"
+
+
+def hint(name, label=None, alias="shopmac"):
+    """The setup-token hint of job 3443, written out in full; label: the expected email, else `the Claude <name> account`."""
+    label = label or f"the Claude {name} account"
+    path = "~/.claude/oauth-token" if name == "main" else "~/.claude-owa/oauth-token"
+    return (f" (run claude setup-token in the shop GUI signed in to claude.ai as {label}, save the token to {path} on the "
+            f"shop, then run python3 ~/.claude/skills/trevskills-scrum/shop.py setup {alias} on this Mac and check "
+            f"account {name} reads signed in as {label})")
+
+
+HINT = hint("owa")
 JEV = "tsk_FAKE1075KEY"  # this Mac's Keychain TypeSafe key in every faked read
 KEYCHAIN = ["/usr/bin/security", "find-generic-password", "-s", "TypeSafe", "-a", "typesafe", "-w"]
 JEV_CHECK = '[ -s "$HOME/.config/typesafe/key" ]'
@@ -547,7 +564,7 @@ class SetupTest(SetupCase):
         got, lines = self.setup_out()
         self.assertEqual(lines, ["node: ok (changed)", "gh: ok", "gh login: ok", "gh git: failed (exit 1)",
                                  "git email: ok", "permissions: ok (changed)", "owa links: ok (changed)", "account main: ok",
-                                 "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
+                                 "account owa: not ready" + HINT, "codex: ok (changed)",
                                  "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "agent links: ok", "jev key: ok"])
         self.assertEqual(got, {"node": "changed", "gh": "ok", "gh login": "ok", "gh git": "failed",
                                "git email": "ok", "permissions": "changed", "owa links": "changed", "account main": "ok",
@@ -566,7 +583,7 @@ class SetupTest(SetupCase):
             "node: ok (changed)", "gh: ok", "gh login: ok", "gh git: ok (changed)", "git email: ok",
             "permissions: ok (changed)",
             "owa links: ok (changed)", "account main: ok",
-            "account owa: not ready (run claude setup-token in the shop GUI)", "codex: ok (changed)",
+            "account owa: not ready" + HINT, "codex: ok (changed)",
             "codex login: not ready" + CODEX_HINT, "ruff: ok", "playwright: ok", "webkit: ok", "chrome: ok", "agent links: ok", "jev key: ok"]))
 
     def test_worker_accounts_only(self):
@@ -1094,16 +1111,16 @@ class SetupTest(SetupCase):
         (h / ".claude-owa").mkdir()
         (h / ".claude-owa" / "oauth-token").write_text("tok-owa-962\n")
         self.shop(("claude -p", LOCAL, ""), *DONE)
-        self.assertEqual(self.setup_out()[1][7:9], ["account main: not ready (run claude setup-token in the shop GUI)",
+        self.assertEqual(self.setup_out()[1][7:9], ["account main: not ready" + hint("main"),
                                                    "account owa: ok"])
         self.assertEqual((h / "calls").read_text(),
-                         f"{h}/.claude-owa|tok-owa-962|-p Reply with the single word ok --model haiku --max-turns 1\n")
+                         f"{h}/.claude-owa|tok-owa-962|-p Reply with the single word ok --model haiku --max-turns 1 --output-format stream-json --verbose\n")
         (h / ".claude").mkdir()
         (h / ".claude" / "oauth-token").write_text("tok-main-962\n")
         self.assertEqual(self.setup_out()[1][7:9], ["account main: ok", "account owa: ok"])
         self.assertEqual((h / "calls").read_text().splitlines()[1:], [
-            "unset|tok-main-962|-p Reply with the single word ok --model haiku --max-turns 1",
-            f"{h}/.claude-owa|tok-owa-962|-p Reply with the single word ok --model haiku --max-turns 1"])
+            "unset|tok-main-962|-p Reply with the single word ok --model haiku --max-turns 1 --output-format stream-json --verbose",
+            f"{h}/.claude-owa|tok-owa-962|-p Reply with the single word ok --model haiku --max-turns 1 --output-format stream-json --verbose"])
         self.assertEqual(self.cmds("claude -p")[-2:], [
             ('[ -r "$HOME/.claude/oauth-token" ] || exit 3; [ -r "$HOME/.claude/oauth-token" ] && export '
              'CLAUDE_CODE_OAUTH_TOKEN="$(cat "$HOME/.claude/oauth-token")"; ' + CHECK, 120, None),
@@ -1120,6 +1137,128 @@ class SetupTest(SetupCase):
                 rc, lines = self.setup_out(cli=True)
                 self.assertEqual(rc, 0)
                 self.assertEqual(lines[7:9], ["account main: not ready", owa_line])
+
+
+class TokenWeekTest(SetupCase):
+    """Job 3443: the account check reads each token's weekly reset, and setup reads the email back from it."""
+    NOW = 1_000_000.0
+    MAIN_RESET, OWA_RESET = 1_200_000, 1_300_000  # this Mac's usage.json weekly resets, both after NOW
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, HOME=self.home)
+        env.start()
+        self.addCleanup(env.stop)
+        self.local(self.MAIN_RESET, self.OWA_RESET)
+
+    def local(self, main, owa):
+        for folder, reset in ((".claude", main), (".claude-owa", owa)):
+            Path(self.home, folder).mkdir(exist_ok=True)
+            data = {"rate_limits": {"seven_day": {"used_percentage": 5, "resets_at": reset}}}
+            Path(self.home, folder, "usage.json").write_text(json.dumps(data))
+
+    @staticmethod
+    def stream(reset, result="ok", event=True):
+        rows = [{"type": "system", "subtype": "init"}]
+        if event:
+            rows.append({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "seven_day",
+                         "unifiedWindows": {"seven_day": {"resetsAt": reset}}}})
+        rows.append({"type": "result", "result": result})
+        return "\n".join(json.dumps(r) for r in rows) + "\n"
+
+    def weeks_file(self):
+        return json.loads((self.state / "shop-token-weeks.json").read_text())
+
+    def test_account_check_records_each_tokens_weekly_reset(self):
+        self.shop((".claude-owa/oauth-token", 0, self.stream(self.OWA_RESET)),
+                  ('"$HOME/.claude/oauth-token")"', 0, self.stream(self.MAIN_RESET)), *DONE)
+        self.assertEqual(shop._account("main", "shopmac"), "ok")
+        self.assertEqual(shop._account("owa", "shopmac"), "ok")
+        self.assertEqual(self.weeks_file(), {"shopmac": {"main": self.MAIN_RESET, "owa": self.OWA_RESET}})
+        self.assertEqual(shop.token_weeks(), {("shopmac", "main"): self.MAIN_RESET, ("shopmac", "owa"): self.OWA_RESET})
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), ["shop-token-weeks.json", "shop-token-weeks.lock"])
+        self.assertTrue(self.calls[-1][0].endswith(CHECK))
+        # the reset is read whatever the exit code, and the last result line judges: a refused answer is not ready
+        self.shop(("claude -p", 1, self.stream(self.MAIN_RESET + 5)))
+        self.assertEqual(shop._account("main", "shopmac"), "not ready")
+        self.assertEqual(shop.token_weeks()[("shopmac", "main")], self.MAIN_RESET + 5)
+        # a result line that does not say ok beats an "ok" elsewhere in the output
+        self.shop(("claude -p", 0, self.stream(self.MAIN_RESET + 5, result="Not logged in") + "ok\n"))
+        self.assertEqual(shop._account("main", "shopmac"), "not ready")
+        # no result line: the whole stdout is judged, as before
+        self.shop(("claude -p", 0, "Ok.\n"))
+        self.assertEqual(shop._account("main", "shopmac"), "ok")
+        # no readable reset (no event, a string, a bool) leaves the saved entry as it was
+        for out in (self.stream(0, event=False), self.stream("soon"), self.stream(True), "ok\n"):
+            self.shop(("claude -p", 0, out))
+            self.assertEqual(shop._account("main", "shopmac"), "ok")
+            self.assertEqual(shop.token_weeks()[("shopmac", "main")], self.MAIN_RESET + 5)
+        # the last rate_limit_event wins
+        self.shop(("claude -p", 0, self.stream(7777, result="x")[:-len('{"type": "result", "result": "x"}\n')]
+                   + self.stream(8888)))
+        shop._account("main", "shopmac")
+        self.assertEqual(shop.token_weeks()[("shopmac", "main")], 8888)
+
+    def test_a_failed_write_does_not_change_the_check(self):
+        self.shop(("claude -p", 0, self.stream(self.MAIN_RESET)))
+        (self.state / "shop-token-weeks.json").mkdir()  # os.replace onto a directory fails
+        self.assertEqual(shop._account("main", "shopmac"), "ok")
+        self.assertEqual(shop.token_weeks(), {})
+
+    def test_token_account_verdicts(self):
+        now, m, o = self.NOW, self.MAIN_RESET, self.OWA_RESET
+        v = shop.token_account
+        self.assertEqual(v("main", m, now), ("ok", None))
+        self.assertEqual(v("owa", o, now), ("ok", None))
+        self.assertEqual(v("main", m + 60, now), ("ok", None))  # the edge of RESET_MATCH_S
+        self.assertEqual(v("main", m + 61, now), ("unknown", None))
+        self.assertEqual(v("main", o, now), ("wrong", "owa"))
+        self.assertEqual(v("owa", m - 30, now), ("wrong", "main"))
+        self.assertEqual(v("main", m + 5000, now), ("unknown", None))  # no account matches
+        for bad in (None, "x", True, float("nan"), now, now - 1):  # missing, malformed, not after now
+            self.assertEqual(v("main", bad, now), ("unknown", None), bad)
+        self.local(None, o)  # name's own local reset missing: never flagged
+        self.assertEqual(v("main", o, now), ("unknown", None))
+        self.local("soon", o)
+        self.assertEqual(v("main", o, now), ("unknown", None))
+        self.local(now - 5, o)  # name's own local reset is already past
+        self.assertEqual(v("main", o, now), ("unknown", None))
+        self.local(m, None)
+        self.assertEqual(v("main", m, now), ("ok", None))
+        self.assertEqual(v("main", o, now), ("unknown", None))  # the other's reset missing: no match
+        self.local(m, m + 10)  # two accounts share the matched reset
+        self.assertEqual(v("main", m, now), ("unknown", None))
+        self.assertEqual(v("owa", m, now), ("unknown", None))
+        self.local(m, o)
+        Path(self.home, ".claude-owa", "usage.json").write_text("not json")
+        self.assertEqual(v("main", m, now), ("ok", None))
+
+    def test_setup_reads_back_each_tokens_email(self):
+        now = int(time.time())
+        self.local(now + 200_000, now + 300_000)
+        (self.state / "account-emails.json").write_text(json.dumps({"main": "main@example.com", "owa": "owa@example.com"}))
+        wrong_note = " (signed in as main@example.com, not owa@example.com, by its weekly reset)"
+        for label, main, owa, want in (
+                ("ok", now + 200_000, now + 300_000,
+                 [" (signed in as main@example.com, by its weekly reset)", " (signed in as owa@example.com, by its weekly reset)"]),
+                ("wrong", now + 200_000, now + 200_000 + 3,
+                 [" (signed in as main@example.com, by its weekly reset)", wrong_note + hint("owa", "owa@example.com")]),
+                ("unknown", now + 999_999, now + 400_000, [" (email not confirmed by its weekly reset)"] * 2),
+                ("none", None, None, ["", ""])):
+            with self.subTest(label):
+                self.shop((".claude-owa/oauth-token", 0, self.stream(owa, event=owa is not None)),
+                          ('"$HOME/.claude/oauth-token")"', 0, self.stream(main, event=main is not None)), *DONE)
+                got, lines = self.setup_out()
+                self.assertEqual(lines[7:9], [f"account main: ok{want[0]}", f"account owa: ok{want[1]}"])
+                self.assertEqual((got["account main"], got["account owa"]), ("ok", "ok"))  # dispatch is unchanged
+        os.remove(self.state / "account-emails.json")  # no saved email: the generic label
+        self.shop((".claude-owa/oauth-token", 0, self.stream(now + 200_000)), *DONE)
+        self.assertEqual(self.setup_out()[1][8],
+                         "account owa: ok (signed in as the Claude main account, not the Claude owa account, by its weekly reset)"
+                         + hint("owa"))
+        self.shop((".claude-owa/oauth-token", 3, ""), *DONE)  # no token file: the hint only
+        self.assertEqual(self.setup_out()[1][8], "account owa: not ready" + hint("owa"))
+        self.assertEqual(shop.token_hint("main", "shop2"), hint("main", alias="shop2"))
 
 
 class PermissionsMergeTest(unittest.TestCase):

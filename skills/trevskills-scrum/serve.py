@@ -11572,7 +11572,7 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
         except (OSError, ValueError):
             cur = {}
         clear = "dclear" if key == "dsent" else "clear"  # job 1497: the low-disk episode has its own clear count
-        own = (path.name in ("signin-alert.json", "free-reset-alert.json", "account-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
+        own = (path.name in ("signin-alert.json", "free-reset-alert.json", "account-alert.json", "shop-account-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
         own = own or key.startswith("stvsent:")  # starved_alert: its own episode
         if key == "dsent" and isinstance(cur, dict):  # job 3256: the last disk text's time and reading outlive the episode and a late send
@@ -12462,6 +12462,8 @@ ACCOUNT_CHECK_LOCK = threading.Lock()  # one check at a time
 ACCOUNT_CHECK_THREADS: list = []
 ACCOUNT_CHECK_AT = None
 ACCOUNT_ALERTS: list = []  # the last check's problems for machine_status, replaced whole, never edited
+SHOP_ACCOUNT_ALERTS: list = []  # job 3443: shop_token_check's problems (each with "shop": the alias), replaced whole
+SHOP_WRONG: dict = {}  # (alias, account) -> the other account its token is on; the source of SHOP_ACCOUNT_ALERTS
 
 
 def account_prefix(acc) -> str:
@@ -12490,8 +12492,9 @@ def signed_in_email(acc, run=subprocess.run, _real=subprocess.run) -> str | None
 
 
 def expected_emails(emails: dict | None = None) -> dict:
-    """{account: email} from account-emails.json beside pulse.log (malformed: none). With `emails` (this check's reads),
-    a missing file is first written from them when there are 2 or more accounts, all were read and all differ."""
+    """{account: email} from account-emails.json beside pulse.log (malformed: none; read by shop.expected_emails, job 3443).
+    With `emails` (this check's reads), a missing file is first written from them when there are 2 or more accounts, all
+    were read and all differ."""
     path = board.pulse_path().with_name("account-emails.json")
     if (emails and len(emails) >= 2 and all(emails.values()) and len({e.casefold() for e in emails.values()}) == len(emails)
             and not path.exists()):
@@ -12499,11 +12502,7 @@ def expected_emails(emails: dict | None = None) -> dict:
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(emails), encoding="utf-8")
         os.replace(tmp, path)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return {k: v for k, v in data.items() if isinstance(v, str) and v} if isinstance(data, dict) else {}
+    return shop.expected_emails(path)
 
 
 def account_problems(emails: dict, expected: dict) -> list:
@@ -12571,6 +12570,7 @@ def account_check_tick(now: float, read=None, send=None, background=None) -> Non
                 if not unread:
                     with STUCK_LOCK:
                         path.unlink(missing_ok=True)
+                shop_token_check(now, send, background)  # job 3443: only while this Mac's own sign-ins have no problem
                 return
             try:
                 sent = json.loads(path.read_text(encoding="utf-8"))
@@ -12590,6 +12590,57 @@ def account_check_tick(now: float, read=None, send=None, background=None) -> Non
         run()
     else:
         start_bg(ACCOUNT_CHECK_LOCK, ACCOUNT_CHECK_THREADS, "account-check", run)
+
+
+def shop_token_text(problems: list) -> str:
+    """Job 3443: one paragraph per shop token problem (alias, account, other), each naming the setup-token steps."""
+    emails = expected_emails()
+    label = lambda n: shop._label(n, emails)
+    return "\n\n".join(f"The shop Mac {alias} Claude {name} token is signed in as {label(other)}, not {label(name)}. "
+                        f"Run {shop.token_steps(name, alias, emails)}." for alias, name, other in problems)
+
+
+def shop_token_check(now: float, send=None, background=None) -> None:
+    """Job 3443: judge each shop worker's saved token weekly reset (shop-token-weeks.json) against this Mac's usage.json
+    resets (shop.token_account; local files only, no ssh or model call) for every alias in shop.workers() and the
+    accounts it lists. A wrong verdict raises an alert (SHOP_ACCOUNT_ALERTS for the dashboard) and one text per alias,
+    account and matched account, marked in shop-account-alert.json; an ok verdict removes the alert and its keys; unknown
+    keeps an alert already raised and raises none. A failed send is tried again on the next check."""
+    global SHOP_ACCOUNT_ALERTS, SHOP_WRONG
+    weeks, wrong = shop.token_weeks(), dict(SHOP_WRONG)
+    cleared = []
+    for w in shop.workers():
+        for name in w.accounts:
+            verdict, other = shop.token_account(name, weeks.get((w.alias, name)), now)
+            if verdict == "wrong":
+                wrong[(w.alias, name)] = other
+            elif verdict == "ok":
+                wrong.pop((w.alias, name), None)
+                cleared.append(f"{w.alias}|{name}|")
+    listed = {(w.alias, n) for w in shop.workers() for n in w.accounts}
+    wrong = {k: v for k, v in wrong.items() if k in listed}
+    emails = expected_emails()
+    SHOP_WRONG = wrong
+    SHOP_ACCOUNT_ALERTS = [{"account": n, "email": shop._label(o, emails), "expected": emails.get(n), "same_as": None,
+                            "shop": a} for (a, n), o in sorted(wrong.items())]
+    path = board.pulse_path().with_name("shop-account-alert.json")
+    if cleared:
+        with STUCK_LOCK:
+            try:
+                sent = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                sent = {}
+            if isinstance(sent, dict):
+                kept = {k: v for k, v in sent.items() if not any(k.startswith(c) for c in cleared)}
+                stuck_write_to(path, kept, sent)
+    try:
+        sent = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sent = {}
+    fresh = [(a, n, o) for (a, n), o in sorted(wrong.items()) if f"{a}|{n}|{o}" not in sent]
+    if fresh:
+        why = "Shop Claude token wrong: " + ", ".join(f"{a} {n}" for a, n, _ in fresh)
+        alert_dispatch(path, now, why, shop_token_text(fresh), tuple(f"{a}|{n}|{o}" for a, n, o in fresh), send, background)
 
 
 def signin_alert_tick(now: float, send=None, background=None) -> str | None:
@@ -14646,7 +14697,7 @@ def machine_status():
     "restart_waiting" is restart_blockers_cached(<its alias>) (job 2739: never a live restart_blockers call).
     "hogs" is the list the watchdog's last report_hogs stored (no scan here); "memory_holders" is memory_holders_cached's
     list (top runs in the background, never on this poll); "credits" is credit_status(); "account_alerts" (job 3384, only
-    while there is a problem) is account_check_tick's last view. Each read is timed into the
+    while there is a problem) is account_check_tick's last view, then shop_token_check's (job 3443; each has "shop"). Each read is timed into the
     GET's SLOW_CALLS (request_timer, project "machine"; job 2477)."""
     r = lambda v: None if v is None else round(v, 1)
     timed = request_timer("machine")
@@ -14673,7 +14724,7 @@ def machine_status():
             "memory_holders": timed("memory_holders_cached", memory_holders_cached),
             "ttd": timed("ttd_status", ttd_status), "credits": timed("credit_status", credit_status),
             **({"limits": mac_limits} if mac_limits else {}),
-            **({"account_alerts": ACCOUNT_ALERTS} if ACCOUNT_ALERTS else {})})
+            **({"account_alerts": [*ACCOUNT_ALERTS, *SHOP_ACCOUNT_ALERTS]} if ACCOUNT_ALERTS or SHOP_ACCOUNT_ALERTS else {})})
 
 
 MACHINE_USAGE_TTL = 15  # seconds between background machine_usage reads (0: every call reads inline); /api/machine never waits on one
