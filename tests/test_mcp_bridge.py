@@ -1493,6 +1493,11 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(([e["session"] for e in out["left"]], len(out["dismissed"])), ([f"s{n}" for n in range(20)], 20))
         self.assertEqual((out["left_total"], out["dismissed_total"]), (30, 30))
 
+    def test_closed_chats_missing_fields_read_blank(self):
+        out = self.closed([], [{"session": "d", "first": None, "end": None, "reason": None, "cwd": None, "dismissedAt": None}])
+        self.assertEqual(out["dismissed"], [{"session": "d", "first": "", "end": "", "reason": "", "project": "",
+                                             "dismissed_at": None}])
+
     def test_closed_chats_non_list_is_an_error(self):
         FakeDashboard.gets = {"/api/closed-chats": (200, []), "/api/closed-chats/dismissed": (200, {"ok": True})}
         self.addCleanup(setattr, FakeDashboard, "gets", {})
@@ -1523,8 +1528,8 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(r["isError"])
         self.assertEqual(r["content"][0]["text"], "no such dismissed chat")
         FakeDashboard.seen.clear()
-        for blank in ("", "   "):
-            self.assertTrue(self.call("closed_chat_restore", {"session": blank})["isError"], repr(blank))
+        for blank in ({"session": ""}, {"session": "   "}, {}):
+            self.assertTrue(self.call("closed_chat_restore", blank)["isError"], repr(blank))
         self.assertEqual(FakeDashboard.seen, [])
 
     def backlog_posts(self):
@@ -1558,6 +1563,28 @@ class BridgeTest(unittest.TestCase):
                         posted.append(want["text"])
         for text in posted:
             self.assertEqual(serve.now_size(None, text, None)[0], "direct", text)
+
+    def test_add_merged_words_are_remembered(self):
+        """Job 3444: words added into an open item or note job are a repeat for the next 10 minutes."""
+        self.assertIn("merged", self.add_json("Vanguard dark mode toggle"))
+        self.assertIs(self.add_json("Vanguard dark mode toggle")["added"], False)
+        note = "add a line to docs/b.md saying B"
+        with unittest.mock.patch.object(mcp_bridge, "open_note_item", return_value={"id": "n7", "text": "Lane: simple \u2014 knowledge save. A."}):
+            self.assertIn("merged", self.add_json(note, urgency="later"))
+            self.assertIs(self.add_json(note, urgency="later")["added"], False)
+
+    def test_add_send_only_keeps_for_later_note_and_replace_rules(self):
+        """Job 3134's rules beside the direct gate: for_later is never a Message Helper task, a replace on
+        messageManager is one, and a send that reads as a note edit stays a send."""
+        FakeDashboard.projects = [{"name": "vanguard"}, {"name": "messageManager"}]
+        self.add_json("text Nick Poma hi", for_later=True, force=True)
+        self.assertEqual(self.backlog_posts()[-1][0], "/api/p/vanguard/backlog")
+        out = self.add_json("text Nick Poma hi", project="messageManager", replaces="101", force=True)
+        self.assertEqual(out["routed"], "Message Helper task in messageManager")
+        out = self.add_json("text Nick the note in the docs is ready", force=True)
+        self.assertEqual(out["routed"], "Message Helper task in messageManager")
+        self.assertEqual(self.backlog_posts()[-1], ("/api/p/messageManager/backlog",
+                         {"op": "add", "text": "Lane: task. text Nick the note in the docs is ready" + TAG, "urgency": "now"}))
 
     def test_direct_ask_is_no_message_helper_task(self):
         """Job 3444: a direct command whose words read as a send stays on its project, with no lead."""
@@ -1649,10 +1676,12 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(self.add_json(ask, approved_by_trevor=approval)["isError"])  # urgency left out: still later
         self.assertEqual(self.backlog_posts(), [])
         for error in (ValueError("broken registry"), SystemExit("refused")):
-            with self.subTest(error=error), unittest.mock.patch.object(task_size, "sort_ask", side_effect=error):
+            with self.subTest(error=error), unittest.mock.patch.object(task_size, "sort_ask", side_effect=error), \
+                    contextlib.redirect_stderr(io.StringIO()) as log:
                 self.forget_adds()
                 FakeDashboard.seen.clear()
                 self.assertTrue(self.add_json(ask)["added"])
+                self.assertIn(f"sorting failed, so not direct: {error}", log.getvalue())
                 self.assertEqual(self.backlog_posts(), [("/api/p/vanguard/backlog", {**plain, "urgency": "later"})])
 
     def test_closed_chat_and_direct_descriptions(self):
