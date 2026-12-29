@@ -114,6 +114,7 @@ BUSY_PAGES = {k: (LAYOUT_HEAD + "<style>button{min-width:44px;min-height:44px}</
                         "id=go onclick=\"fetch('/hit-save')\">Save and continue</button></form>",
     "/busy-nav": "<form><button type=button onclick=\"fetch('/hit-nav'); location.reload()\">Reload</button></form>",
 }.items()}
+STUCK_PAGE = PAGE + b"<img src=/hang>"  # the load event waits on the held image, so the load times out
 REDIRECTS = {"/q?view=leads": "/q?view=orders", "/a": "/other", "/t/": "/t"}
 
 
@@ -134,7 +135,12 @@ class Page(BaseHTTPRequestHandler):
             self.server.release.wait(90)  # held open until the test ends
             self.server.hangs_ended += 1
             return
-        body = {"/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES, **LAYOUT_PAGES,
+        if self.path in ("/", "/stuck", "/stuck-once", "/ok-once", "/ok-third", "/small-flaky"):
+            self.server.gets.append(self.path)
+        nth = self.server.gets.count(self.path)
+        body = {"/stuck": STUCK_PAGE, "/stuck-once": STUCK_PAGE if nth == 1 else PAGE,
+                "/ok-once": PAGE if nth == 2 else STUCK_PAGE, "/ok-third": PAGE if nth == 3 else STUCK_PAGE,
+                "/small-flaky": LAYOUT_PAGES["/lay-small"] + (b"<img src=/hang>" if nth == 2 else b""), "/fetch": FETCH_PAGE, "/hung": HUNG_PAGE, **LOADING_PAGES, **CLICK_PAGES, **LAYOUT_PAGES,
                 **BUSY_PAGES}.get(self.path, PAGE)
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -752,6 +758,7 @@ class RenderChromeTest(unittest.TestCase):
         self.srv.release = threading.Event()
         self.srv.hangs_ended = 0
         self.srv.hits = []
+        self.srv.gets = []
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
@@ -1085,6 +1092,50 @@ class RenderChromeTest(unittest.TestCase):
         for blob in [out, err] + [p.read_bytes().decode("latin-1") for p in self.out.iterdir()]:
             self.assertNotIn(SENTINEL, blob)
             self.assertNotIn("session-652", blob)
+
+    def _timeout_render(self, *paths, **caps):
+        """(exit code, manifest pages by path) of one run with no harness retry, which would hide render's own."""
+        with mock.patch.multiple(render, **caps):
+            code, _, err = run_main([self.url, str(self.out), *paths])
+        m = json.loads((self.out / "manifest.json").read_text())
+        if m.get("error", "").startswith("Chrome failed to start"):
+            self.skipTest(m["error"])
+        return code, {p["path"]: p for p in m["pages"]}
+
+    def test_page_slow_only_on_first_load_is_retried_after_the_others(self):
+        code, pages = self._timeout_render("/stuck-once", "/", LOAD_CAP=8)
+        page = pages["/stuck-once"]
+        self.assertEqual((page["status"], page["shots"]), ("ok", ["stuck-once-430.png", "stuck-once-1920.png"]))
+        self.assertEqual((code, list(pages)), (0, ["/stuck-once", "/"]))
+        # first pass of both paths (two widths each), then one retry of the page that timed out
+        self.assertEqual(self.srv.gets, ["/stuck-once", "/stuck-once", "/", "/", "/stuck-once", "/stuck-once"])
+
+    def test_worse_retry_keeps_the_first_result(self):
+        code, pages = self._timeout_render("/ok-once", LOAD_CAP=8)  # only its second load (1920 px) ever ends
+        self.assertEqual(code, 1)
+        self.assertEqual((pages["/ok-once"]["status"], pages["/ok-once"]["shots"]), ("timeout", ["ok-once-1920.png"]))
+        self.assertEqual(self.srv.gets, ["/ok-once"] * 4)
+
+    def test_retry_with_more_shots_replaces_the_first_result(self):
+        code, pages = self._timeout_render("/ok-third", LOAD_CAP=8)  # only the retry's 430 px load ever ends
+        self.assertEqual((pages["/ok-third"]["status"], pages["/ok-third"]["shots"]), ("timeout", ["ok-third-430.png"]))
+
+    def test_layout_fail_found_by_both_loads_is_written_once(self):
+        code, pages = self._timeout_render("/small-flaky", LOAD_CAP=8)  # first pass: the 1920 px load times out
+        fail = 'button#save "Save" 30x30 (min 44x44)'
+        self.assertEqual((pages["/small-flaky"]["status"], pages["/small-flaky"]["fails"]), ("ok", [fail]))
+        self.assertEqual((self.out / "layout-fails.md").read_text().splitlines(), [f"/small-flaky 430: {fail}"])
+
+    def test_page_that_never_loads_is_retried_once_and_stays_timeout(self):
+        code, pages = self._timeout_render("/stuck", LOAD_CAP=3)
+        self.assertEqual(code, 1)
+        self.assertEqual((pages["/stuck"]["status"], pages["/stuck"]["shots"]), ("timeout", []))
+        self.assertEqual(self.srv.gets, ["/stuck"] * 4)
+
+    def test_retry_gets_no_budget_of_its_own(self):
+        code, pages = self._timeout_render("/stuck", BUDGET=10)
+        self.assertEqual((code, pages["/stuck"]["status"]), (1, "timeout"))
+        self.assertLessEqual(len(self.srv.gets), 1)
 
     def test_waits_for_network_idle(self):
         code, _, err = run_chrome([self.url, str(self.out), "/fetch"])
