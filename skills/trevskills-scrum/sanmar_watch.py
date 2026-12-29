@@ -168,7 +168,6 @@ def new_job(root: Path, msg_id: str, thread: str, msgs: list) -> str:
             job = board.find(b, job_id)
             job["runs_on"] = "main"  # sanmar-watch.json is on this Mac only
             board.log_task(root, job, job["stage"])
-        board.pin_main_only(root, job_id)
     except (Exception, SystemExit) as e:
         log(f"job {job_id}: {e}")
     return job_id
@@ -252,7 +251,8 @@ def note_sends(state: dict, root: Path, now: float) -> None:
 
 
 def note_unanswered(state: dict, threads: dict, now: float) -> None:
-    told_at = {n["msg"]: n["delivered_at"] for n in state["notices"] if n["kind"] == "nothing" and "delivered_at" in n}
+    # a delivered "sent" or reminder notice leaves its entry told or reminded, so only "nothing" times are ever read
+    told_at = {n["msg"]: n["delivered_at"] for n in state["notices"] if "delivered_at" in n}
     for msg_id, entry in state["messages"].items():
         if sent_after(threads.get(entry["thread"], []), entry["at"]):
             entry["answered"] = True

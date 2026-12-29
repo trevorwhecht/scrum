@@ -3774,6 +3774,16 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(len(second["content"]), len(first["content"]) - 1)
         self.assertEqual(before, after)
 
+    def test_broken_sanmar_watch_breaks_no_reply(self):
+        """Job 3245: the notice is extra, so a failure in it is printed and the reply goes on."""
+        import sanmar_watch
+        plain = self.call("scrum_projects")["content"]
+        with unittest.mock.patch.object(sanmar_watch, "notice", side_effect=ValueError("sanmar broke")), \
+                unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
+            reply = self.call("scrum_projects")
+        self.assertEqual((reply.get("isError", False), reply["content"]), (False, plain))
+        self.assertIn("ValueError: sanmar broke", err.getvalue())
+
     def test_reply_carries_draft_notice_only_while_waiting(self):
         plain = self.call("scrum_projects")["content"]
         self.assertEqual(len(plain), 1)

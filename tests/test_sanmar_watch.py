@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -101,6 +102,8 @@ class Watch(unittest.TestCase):
             "e1": [mine("e10"), msg("e11"), mine("e12", at=NOW - 50, labels=("DRAFT",))],
             "f1": [mine("f10", labels=("DRAFT",)), msg("f11")],
         }
+        (self.tmp / "billmeez").mkdir()
+        (self.tmp / "billmeez" / ".env.local").write_text((self.repo / ".env.local").read_text())
         self.tick(repo=self.tmp / "billmeez")
         self.assertEqual(self.calls, [])
         self.tick()
@@ -515,6 +518,273 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.check(NOW + 5000), 1)
         self.threads["a1"].append(mine("a14", at=NOW + 2100))
         self.assertEqual(self.check(NOW + 5000), 0)
+
+
+    # one case per guard: each fails when its guard alone is taken out
+
+    def seed(self, messages=None, notices=None):
+        (self.tmp / "state" / "sanmar-watch.json").write_text(
+            json.dumps({"messages": messages or {}, "notices": notices or []}))
+
+    def all_notices(self):
+        return json.loads((self.tmp / "state" / "sanmar-watch.json").read_text())["notices"]
+
+    def kinds(self):
+        return [(n["msg"], n["kind"]) for n in self.all_notices()]
+
+    def note(self, msg_id="m1", kind="sent", **over):
+        return {"msg": msg_id, "kind": kind, "text": "\U0001F916 " + msg_id, "created": NOW, "delivered": None, **over}
+
+    def register(self):
+        (self.tmp / "state" / "projects.json").write_text(json.dumps([str(self.repo)]))
+
+    def test_every_key_is_needed(self):
+        for env in ("GMAIL_CLIENT_ID=a\nGMAIL_CLIENT_SECRET=b\nOTHER=x\n",
+                    "GMAIL_CLIENT_ID=a\nGMAIL_CLIENT_SECRET=b\nGMAIL_REFRESH_TOKEN=\n"):
+            (self.repo / ".env.local").write_text(env)
+            self.tick()
+            self.assertIn("keys are missing", self.err, env)
+        self.assertEqual(self.calls, [])
+
+    def test_a_token_that_is_no_token(self):
+        for bad in (5, ""):
+            with mock.patch.object(Watch, "fetch", lambda s, url, data=None, token=None: {"access_token": bad}):
+                self.tick()
+            self.assertEqual(self.err, "watchdog: sanmar: ValueError\n", bad)
+
+    def test_state_folder_is_made(self):
+        with mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(self.tmp / "new" / "projects.json")}):
+            with sanmar_watch.locked_state() as state:
+                state["messages"]["a"] = {}
+        self.assertTrue((self.tmp / "new" / "sanmar-watch.json").is_file())
+
+    def test_state_path_outside_tests(self):
+        os.environ.pop("SCRUM_REGISTRY")
+        with mock.patch.object(sanmar_watch.mcp_bridge, "state_dir", lambda: self.tmp / "real"):
+            self.assertIsNone(sanmar_watch.state_path())
+            with mock.patch.dict(sys.modules):
+                del sys.modules["unittest"]
+                self.assertEqual(sanmar_watch.state_path(), self.tmp / "real" / "sanmar-watch.json")
+
+    def test_part_without_data(self):
+        self.assertEqual(sanmar_watch.part_text({"mimeType": "text/plain", "body": {"size": 0}}, "text/plain"), "")
+
+    def test_job_logs_its_ask(self):
+        job = self.started_job()
+        self.assertIn(f" ASK {job} ", (self.root / board.TASK_LOG).read_text())
+
+    def test_a_late_failure_keeps_the_job(self):
+        self.threads = {"a1": [mine("a10"), msg("a11")]}
+        with mock.patch.object(board, "log_task", side_effect=OSError("late")):
+            self.tick()
+        self.assertEqual(len(self.started), 1)
+        self.assertIn(f"watchdog: sanmar: job {self.started[0]}: late\n", self.err)
+
+    def test_failed_new_job_is_logged_and_not_started(self):
+        self.threads = {"a1": [mine("a10"), msg("a11")]}
+        with mock.patch.object(board, "cmd_new", side_effect=OSError("disk")):
+            self.tick()
+        self.assertEqual((self.started, self.err), ([], "watchdog: sanmar: disk\n"))
+
+    def test_start_failure_and_no_starter(self):
+        self.threads = {"a1": [mine("a10"), msg("a11")]}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            sanmar_watch.tick(self.repo, self.root, now=NOW, fetch=self.fetch)
+        self.assertEqual(err.getvalue(), "")
+        self.threads["b1"] = [mine("b10"), msg("b11")]
+
+        def boom(job_id):
+            raise OSError("no window")
+
+        with contextlib.redirect_stderr(err):
+            self.assertTrue(sanmar_watch.tick(self.repo, self.root, now=NOW + 60, fetch=self.fetch, start_job=boom))
+        job = self.jobs()[-1]["id"]
+        self.assertEqual(err.getvalue(), f"watchdog: sanmar: start {job}: no window\n")
+
+    def test_closed_older_message_stays_closed(self):
+        self.threads = {"a1": [mine("a10"), msg("a11", at=NOW - 300), msg("a12", at=NOW - 200)]}
+        self.tick()
+        self.threads["a1"].pop()  # the newer one is deleted
+        self.tick(now=NOW + 60)
+        self.assertEqual(len(self.started), 1)
+
+    def test_only_a_sent_gmail_draft_is_told(self):
+        self.handle()
+        job = self.started_job()
+        for over in ({"sent": None}, {"sent": NOW + 5, "channel": "text"}):
+            self.draft(job, **over)
+            self.tick(now=NOW + 30)
+            self.assertEqual(self.texts, [], over)
+
+    def test_claim_a_crash_left_is_skipped(self):
+        self.seed({"m1": {"thread": "a1", "subject": "s", "at": 1, "job": None, "made": NOW, "replaced": False}})
+        self.threads = {"a1": []}
+        self.tick(now=NOW + 1)
+        self.assertEqual(self.started, [])
+
+    def test_no_nothing_notice_once_told_answered_or_replaced(self):
+        base = {"subject": "s", "at": int((NOW - 100) * 1000), "job": "", "made": NOW - 900}
+        self.seed({"t": {**base, "thread": "t1", "told": True, "replaced": False},
+                   "a": {**base, "thread": "t2", "answered": True, "replaced": False},
+                   "r": {**base, "thread": "t3", "replaced": True}})
+        self.threads = {"t1": [], "t2": [], "t3": []}
+        self.tick()
+        self.assertEqual(self.all_notices(), [])
+
+    def test_replaced_drops_a_queued_nothing_notice_and_keeps_a_delivered_one(self):
+        entry = {"thread": "a1", "subject": "s", "at": 1, "job": "", "made": NOW}
+        self.seed({"m1": {**entry, "replaced": True}, "m2": {**entry, "answered": True, "replaced": False}},
+                  [self.note("m1", "nothing"), self.note("m2", "nothing", delivered="text", delivered_at=NOW)])
+        self.handle()
+        self.tick()
+        self.assertEqual((self.texts, self.kinds()), ([], [("m2", "nothing")]))
+
+    def test_gmail_down_sends_no_nothing_notice(self):
+        self.handle()
+        self.seed(notices=[self.note("m1", "nothing")])
+        self.threads = {}
+        self.boom = OSError("x")
+        self.tick()
+        self.assertEqual(self.texts, [])
+        (self.tmp / "state" / "alert-to.txt").unlink()
+        self.tick()
+        self.assertEqual(self.err, "watchdog: sanmar: OSError\n")
+
+    def test_a_text_being_sent_is_left_until_stale(self):
+        self.handle()
+        self.seed(notices=[self.note(delivered="texting", texting_at=NOW - 10)])
+        self.tick()
+        self.assertEqual(self.texts, [])
+        self.tick(now=NOW + 400)
+        self.assertEqual([t for t, _ in self.texts], ["\U0001F916 m1"])
+
+    def test_chat_cannot_carry_a_text_being_sent(self):
+        self.handle()
+        self.seed(notices=[self.note()])
+        carried = []
+        sanmar_watch.deliver(NOW, lambda text, to: carried.append(sanmar_watch.notice(now=NOW)) or True)
+        self.assertEqual(carried, [""])
+
+    def test_half_sent_text_goes_on_past_an_open_chat(self):
+        self.handle()
+        self.chat_call(NOW)
+        self.seed(notices=[self.note(done=1, text="x " * 1000)])
+        self.assertEqual(sanmar_watch.notice(now=NOW + 1), "")
+        self.tick(now=NOW + 1)
+        self.assertEqual(len(self.texts), 1)
+        self.assertTrue(self.texts[0][0].startswith("\U0001F916 SanMar reply, part 2 of 2\n"))
+
+    def test_chat_carries_only_what_waits(self):
+        self.seed(notices=[self.note("m1", delivered="text"), self.note("m2")])
+        self.assertEqual(sanmar_watch.notice(now=NOW), "SanMar notice for Trevor, say it first.\n\U0001F916 m2")
+
+    def test_closed_threads_are_not_fetched(self):
+        entry = {"subject": "s", "at": 1, "job": "", "made": NOW, "replaced": False, "told": True}
+        self.seed({"a": {**entry, "thread": "gone-answered", "answered": True},
+                   "p": {**entry, "thread": "gone-replaced", "replaced": True},
+                   "r": {**entry, "thread": "gone-reminded", "reminded": True},
+                   "o": {**entry, "thread": "open"}})
+        self.threads = {"open": [], "gone-answered": [], "gone-replaced": [], "gone-reminded": []}
+        self.tick()
+        fetched = [urlparse(u).path.rsplit("/", 1)[1] for u, _, _ in self.calls if "/threads/" in u]
+        self.assertEqual(fetched, ["open"])
+
+    def test_osascript_that_cannot_run(self):
+        for error in (OSError("x"), subprocess.TimeoutExpired("osascript", 60)):
+            with mock.patch.object(sanmar_watch.subprocess, "run", side_effect=error):
+                self.assertFalse(sanmar_watch.imessage("x", "+15550001111"), error)
+
+    def test_chat_open_reads_the_log_tail_and_skips_bad_lines(self):
+        log = self.tmp / "state" / "mcp-actions.log"
+        self.chat_call(NOW)
+        with open(log, "a") as fh:
+            fh.write('garbage\n{"x": 1}\n5\n')
+        self.assertTrue(sanmar_watch.chat_open(NOW + 1))
+        with open(log, "a") as fh:
+            fh.write("y" * 70000 + "\n")
+        self.assertFalse(sanmar_watch.chat_open(NOW + 1))
+
+    def test_parts_cut_at_a_space_or_line(self):
+        out = sanmar_watch.parts("word " * 700)
+        self.assertTrue(all(p.endswith(" ") for p in out), [p[-10:] for p in out])
+        self.assertEqual(len(sanmar_watch.parts("z" * 3000)), 3)
+
+    def test_draft_ids_and_files(self):
+        self.assertIsNone(sanmar_watch.draft_record(5))
+        (self.drafts / "0123456789abcdef.json").write_text("{not json")
+        self.assertIsNone(sanmar_watch.draft_record("0123456789abcdef"))
+        os.environ.pop("MESSAGE_HELPER_DRAFTS")
+        folder = self.tmp / "home" / ".claude" / "message-helper-drafts"
+        folder.mkdir(parents=True)
+        (folder / "0123456789abcdef.json").write_text('{"text": "from home"}')
+        with mock.patch.object(Path, "home", return_value=self.tmp / "home"):
+            self.assertIsNone(sanmar_watch.draft_record("0123456789abcdef"))
+            with mock.patch.dict(sys.modules):
+                del sys.modules["unittest"]
+                self.assertEqual(sanmar_watch.draft_record("0123456789abcdef"), {"text": "from home"})
+
+    def test_sendable_with_no_registered_project(self):
+        self.seed({"m1": {"thread": "a1", "at": 1, "job": "7", "replaced": False}})
+        self.assertEqual(self.sendable("7"), (1, "no SanMar reply is waiting on job 7\n"))
+
+    def test_check_says_why(self):
+        self.assertIn("no onewitharts project", self.said(NOW)[1])
+        self.register()
+        self.boom = OSError("x")
+        self.assertEqual(self.said(NOW), (75, "Gmail could not be checked (OSError)\n"))
+        self.boom = None
+        self.threads = {"a1": [mine("a10", at=NOW - 2000), msg("a11", at=NOW - 1900)],
+                        "b1": [mine("b10"), msg("b11")]}
+        code, out = self.said(NOW)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "a11: unanswered and he has not been told\n"
+                              "b11: unanswered and he has not been told yet\n")
+        (self.repo / ".env.local").write_text("")
+        self.assertEqual(self.said(NOW), (1, "the Gmail keys are missing from .env.local\n"))
+
+    def said(self, now):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return sanmar_watch.main(["check"], fetch=self.fetch, now=now), out.getvalue()
+
+    def test_command_line(self):
+        job = self.started_job()
+        self.draft(job)
+        self.assertEqual(self.sendable(job), (0, "sendable\n"))
+        for argv in (["sendable"], ["other", job], []):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(sanmar_watch.main(argv, fetch=self.fetch), 2, argv)
+            self.assertIn("usage: sanmar_watch.py", err.getvalue())
+        run = subprocess.run([sys.executable, str(SKILL_DIR / "sanmar_watch.py")], capture_output=True, timeout=120)
+        self.assertEqual(run.returncode, 2)
+
+    def test_a_test_reads_no_real_gmail_and_sends_no_text(self):
+        ran = []
+        with mock.patch.object(sanmar_watch, "reply_fetch", self.fetch), \
+                mock.patch.object(sanmar_watch.subprocess, "run", lambda *a, **k: ran.append(a) or mock.Mock(returncode=0)):
+            self.assertFalse(sanmar_watch.tick(self.repo, self.root, now=NOW))
+            self.assertEqual(self.calls, [])
+            self.handle()
+            self.seed(notices=[self.note()])
+            sanmar_watch.tick(self.repo, self.root, now=NOW, fetch=self.fetch)
+            self.assertEqual(ran, [])
+
+    def test_outside_tests_it_uses_real_gmail_and_osascript(self):
+        self.register()
+        self.handle()
+        self.seed(notices=[self.note()])
+        ran = []
+        with mock.patch.object(sanmar_watch, "reply_fetch", self.fetch), \
+                mock.patch.object(sanmar_watch.subprocess, "run", lambda argv, **k: ran.append(argv) or mock.Mock(returncode=0)), \
+                mock.patch.dict(sys.modules):
+            del sys.modules["unittest"]
+            self.assertTrue(sanmar_watch.tick(self.repo, self.root, now=NOW))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sanmar_watch.main(["check"], now=NOW), 0)
+        self.assertEqual([a[-2:] for a in ran], [["\U0001F916 m1", "+15550001111"]])
+        self.assertEqual(len([1 for u, d, _ in self.calls if d]), 2)
 
 
 if __name__ == "__main__":

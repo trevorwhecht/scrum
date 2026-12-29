@@ -30478,6 +30478,27 @@ class SanmarTickTest(unittest.TestCase):
                                      "/trevskills-scrum start 001-answer"), {"manual": True})])
         self.assertEqual(err.getvalue(), "watchdog: bad: sanmar: no disk\n")
 
+    def test_one_watch_thread_at_a_time_and_none_for_no_project(self):
+        with mock.patch.object(self.serve.sanmar_watch, "tick", lambda *a, **k: None):
+            self.assertFalse(self.serve.sanmar_tick([]))
+            for _ in range(2):
+                self.assertTrue(self.serve.sanmar_tick([("onewitharts", self.root.parent, self.root)]))
+                for t in list(self.serve.SANMAR_TICK_THREADS):
+                    t.join(60)
+
+    def test_watchdog_tick_survives_a_failing_watch(self):
+        (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+        env = mock.patch.dict(os.environ, SCRUM_USAGE=str(self.base / "no-usage.json"))
+        with env, mock.patch.object(self.serve.board, "projects", return_value={"onewitharts": self.root.parent}), \
+                mock.patch.object(self.serve, "idle_claim", return_value=False), \
+                mock.patch.object(self.serve, "resume_job"), mock.patch.object(self.serve, "spawn"), \
+                mock.patch.object(self.serve, "sanmar_tick", side_effect=OSError("boom")), \
+                mock.patch("sys.stdout", new=io.StringIO()), mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS):
+                t.join(30)
+        self.assertIn("watchdog: sanmar: boom\n", err.getvalue())
+
     def test_watchdog_tick_runs_the_watch(self):
         seen = []
         (self.root / "board.json").write_text(json.dumps({"jobs": []}))
