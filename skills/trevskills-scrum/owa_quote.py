@@ -276,14 +276,18 @@ def art_source(text):
         return place
     path = Path(place)
     mime = ART_TYPES.get(path.suffix.lower())
-    if not path.is_file():
-        raise Refuse(f"The art file {path} does not exist. Nothing was saved.")
-    if not mime:
-        raise Refuse(f"The art file {path.name} must be a png, jpg or svg. Nothing was saved.")
-    size = path.stat().st_size
-    if size > ART_MAX:
-        raise Refuse(f"The art file {path.name} is {size / 1048576:.1f} MB; the most is 3 MB. Nothing was saved.")
-    return f"data:{mime};base64," + base64.b64encode(path.read_bytes()).decode()
+    try:
+        info = art_stat(path)  # not is_file: from Python 3.14 that answers False for a path it may not check
+        if not info or not stat.S_ISREG(info.st_mode):
+            raise Refuse(f"The art file {path} does not exist. Nothing was saved.")
+        if not mime:
+            raise Refuse(f"The art file {path.name} must be a png, jpg or svg. Nothing was saved.")
+        if info.st_size > ART_MAX:
+            raise Refuse(f"The art file {path.name} is {info.st_size / 1048576:.1f} MB; the most is 3 MB. Nothing was saved.")
+        data = path.read_bytes()
+    except OSError:
+        raise Refuse(f"The art file {path} cannot be read. Nothing was saved.") from None
+    return f"data:{mime};base64," + base64.b64encode(data).decode()
 
 
 def parse_sizes(text):

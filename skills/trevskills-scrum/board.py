@@ -4880,7 +4880,8 @@ HEALTH_UNREADABLE_RE = re.compile(r"[\w.-]*/[\w.-]+\.[A-Za-z]{1,5}\b|\brule \d+\
 
 
 def unreadable_question(question):
-    """True when an ask question is over 40 words or names a path or "rule N"."""
+    """True when an ask question is over 40 words or names a path or "rule N"; an Artifact link counts as one word."""
+    question = ARTIFACT_LINK_RE.sub("link", question)  # job 3511: a design pick must carry the link, whose slashes read as a path
     return len(question.split()) > 40 or bool(HEALTH_UNREADABLE_RE.search(question))
 
 

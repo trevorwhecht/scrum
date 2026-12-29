@@ -23072,6 +23072,24 @@ class DesignPickLinkTest(ScratchBoardCase):
                 self.assertIn(question, (self.root / "questions.log").read_text())
                 (self.root / "questions.log").unlink()
 
+    def test_ask_command_counts_artifact_link_as_one_word(self):
+        def cli(question):
+            self.setup_job()
+            with mock.patch.object(board, "play"):
+                return run_board("--dir", str(self.root), "ask", "010-me", question, "--a", self.OPTS[0],
+                                 "--b", self.OPTS[1], "--title", "PICK", "--recommend", "a", "why")
+
+        for link in (self.LINK, "https://claude.ai/code/artifact/abc-123_X"):
+            with self.subTest(link=link):
+                done = cli(f"DESIGN PICK: {'w ' * 37}{link}.")  # 40 words
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.jobs()[0]["stage"], "needs-human")
+        for bad in (f"DESIGN PICK: {'w ' * 38}{self.LINK}", f"DESIGN PICK: see a/b.html {self.LINK}"):
+            with self.subTest(bad=bad):
+                done = cli(bad)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("ask refused", done.stderr)
+
     def test_ask_pick_link_only_for_design_picks(self):
         self.refused("PICK: 1) red 2) blue", picks=True)
         self.refused("PICK: 1) red 2) blue", feature="# Design Pick for the shirt\nbody\n")

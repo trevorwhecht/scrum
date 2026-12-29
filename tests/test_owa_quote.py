@@ -391,6 +391,32 @@ class QuoteTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": "", "HOME": str(self.tmp)}):
             self.assertTrue(owa_quote.art_source("mark").startswith("data:image/svg+xml;base64,"))
 
+    def test_an_unreadable_art_file_is_refused(self):
+        said = lambda path: f"The art file {path} cannot be read. Nothing was saved."  # noqa: E731
+        ask = lambda kind, art: self.run_ask(kind, "--order=598", "--color=Red", f"--art={art}", "--yes=yes")  # noqa: E731
+        locked = self.tmp / "locked.png"
+        locked.write_bytes(b"\x89PNG locked")
+        self.lock(locked)
+        self.assertEqual(ask("art", locked), said(locked))
+        shut = self.tmp / "shut"
+        shut.mkdir()
+        (shut / "inner.png").write_bytes(b"\x89PNG inner")
+        self.lock(shut)
+        self.assertEqual(ask("art", shut / "inner.png"), said(shut / "inner.png"))
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError(1, "Operation not permitted")):
+            self.assertEqual(ask("art", self.art), said(self.art))
+        (folder,) = self.art_folders("found")
+        (folder / "logo.png").write_bytes(b"\x89PNG logo")
+        self.lock(folder / "logo.png")
+        for kind in ("art", "version"):
+            with self.subTest(kind=kind):
+                self.assertEqual(ask(kind, "logo"), said(folder / "logo.png"))
+        (self.tmp / "dir.png").mkdir()
+        for gone in (self.art / "x.png", self.tmp / "dir.png"):  # under a plain file, a folder
+            with self.subTest(gone=gone.name):
+                self.assertEqual(ask("art", gone), f"The art file {gone} does not exist. Nothing was saved.")
+        self.assertEqual(self.stub.log, [])
+
     def test_bad_input_is_refused(self):
         bad = self.tmp / "x.gif"
         bad.write_bytes(b"GIF")
