@@ -8329,6 +8329,14 @@ def denied_stop(root, job):
     return any(p in text for p in AUTO_ANSWER_DENIED_PHRASES)
 
 
+def trevor_decides(root, job) -> bool:
+    """True when jobs/<id>/feature.md starts with `Trevor decides` (exact, case-sensitive; job 3486); False when unreadable."""
+    try:
+        return (Path(root) / "jobs" / str(job.get("id")) / "feature.md").read_text(encoding="utf-8", errors="replace").startswith("Trevor decides")
+    except OSError:
+        return False
+
+
 def auto_answer_blocked(root, job):
     """True when the auto answer must leave `job` to Trevor (a For later job's send approval, board.awaits_send_approval,
     job 3143; a message job's, board.message_send_ask, job 3109; job 2525, billmeez job 1008: 25 picks on one DATABASE_CHANGE stop,
@@ -8337,6 +8345,8 @@ def auto_answer_blocked(root, job):
     reworded DATABASE_CHANGE ask), or this same question text when the stop has no `stopTitle`. Also True (job 2994, messageManager job 421) when the
     recommended option is `resume` or (job 3042) `rework` and `denied_stop` matches the job's stop.md or question
     (AUTO_ANSWER_DENIED_PHRASES, any letter case): no retry passes it, so the unblocker gets it."""
+    if trevor_decides(root, job):  # job 3486: feature.md starts `Trevor decides`: the pick is Trevor's, whatever the stop
+        return True
     if board.awaits_send_approval(root, job, job.get("options") or []):
         return True
     if board.message_send_ask(root, job, job.get("stopTitle"), job.get("options")):
@@ -8505,6 +8515,8 @@ def stuck_eligible(root, job, now, project=None, last_sweep=None):
     auto_answer_blocked) waits until its sweep has offered it and left it open: `last_sweep` (auto-answer.json
     lastSweep) at or after the job's updatedAt, no sweep in flight (AUTO_ANSWER_LOCK) and not auto_answer_limited."""
     if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit" or job.get("stuck"):
+        return False
+    if trevor_decides(root, job):  # job 3486: a job that exists only for Trevor to decide gets no unblocker pass
         return False
     if not job.get("options") or job.get("stopTitle") in AUTO_ANSWER_HUMAN_TITLES:
         return False
@@ -11591,7 +11603,15 @@ def stuck_deliver(path: Path, now: float, why: str, argv: list, send=None, key: 
     except (OSError, subprocess.SubprocessError) as e:
         print(f"watchdog: stuck alert: {e}", file=sys.stderr, flush=True)
         board.log_process("Stuck alert", "failed", reason=why, **fields, error=str(e))
-        STUCK_FAILS.pop(fk, None)  # a timeout or exec error retries on the next pulse (job 1458)
+        if not isinstance(e, subprocess.TimeoutExpired):
+            STUCK_FAILS.pop(fk, None)  # an exec error retries on the next pulse (job 1458)
+            return None
+        same = bool(prev) and prev["error"] == "timed out"  # job 3486: timeouts in a row count like a repeated send error
+        STUCK_FAILS[fk] = {"error": "timed out", "n": prev["n"] + 1 if same else 1, "at": now,
+                            "notified": prev["notified"] if prev else set()}
+        if STUCK_FAILS[fk]["n"] >= 2 and "timed out" not in STUCK_FAILS[fk]["notified"]:  # one timeout shows nothing
+            STUCK_FAILS[fk]["notified"].add("timed out")
+            restart_notify(f"{argv[-1]} (text not sent: timed out)")
         return None
     if isinstance(result, subprocess.CompletedProcess) and result.returncode != 0:
         lines = [ln.strip() for ln in (result.stderr or "").splitlines() if ln.strip()] or \
@@ -14125,7 +14145,9 @@ def set_volume(level, muted) -> tuple[int, dict]:
     return 200, {"level": level, "muted": muted}
 
 
-SELF_FILES = (HERE / "serve.py", HERE / "board.py", Path(route.__file__).resolve(), HERE / "shop.py")
+SELF_FILES = (HERE / "serve.py", HERE / "board.py", Path(route.__file__).resolve(), HERE / "shop.py",
+              *(HERE / f"{n}.py" for n in ("buildlock", "cloud_runner", "drafts", "jev", "limit_reset", "note_queue", "render", "replay",
+                                           "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sessions")))  # job 3486: every repo module serve.py imports
 
 
 def code_stamp() -> tuple:
@@ -14233,7 +14255,7 @@ def _err(msg: str) -> None:
 
 
 def reload_if_changed(execv=os.execv, check=subprocess.run, force: bool = False) -> bool:
-    """Re-exec this server in place when serve.py, board.py or route.py changed on disk since it started (or `force`,
+    """Re-exec this server in place when serve.py or any repo module it imports (SELF_FILES: board, route, shop, task_size, ...) changed on disk since it started (or `force`,
     the loop guard's repair, job 3237) and the new
     code imports (a --help pre-flight), whatever runs are live: RUNS goes to the new process in RELOAD_RUNS
     (restore_runs), so live sessions stay tracked and are never killed, and a full E2E run in flight (E2E_FULL pid,

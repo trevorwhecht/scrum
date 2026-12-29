@@ -1,4 +1,4 @@
-"""serve.py re-execs itself when serve.py, board.py or route.py change on disk, once the new code imports, whatever
+"""serve.py re-execs itself when serve.py or any repo module it imports (board.py, route.py, shop.py, task_size.py, ...) changes on disk, once the new code imports, whatever
 runs are live: RUNS is handed to the new process (restore_runs)."""
 import io, json, os, signal, subprocess, sys, tempfile, time, unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -227,6 +227,40 @@ class SelfReloadTest(unittest.TestCase):
         with mock.patch.object(serve, "SELF_FILES", REAL_SELF_FILES):
             self.assertEqual(serve.SELF_FILES.count(shop), 1)
             self.assertEqual(len(serve.code_stamp()), len(REAL_SELF_FILES))
+
+    def test_every_imported_repo_module_is_a_self_file(self):
+        import ast
+        tree = ast.parse((serve.HERE / "serve.py").read_text(encoding="utf-8"))
+        names = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                names.update(a.name.split(".")[0] for a in n.names)
+            elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
+                names.add(n.module.split(".")[0])
+        repo = {}
+        for name in names:
+            for d in (serve.HERE, serve.HERE.parent.parent / "local"):
+                if (d / f"{name}.py").is_file():
+                    repo[name] = (d / f"{name}.py").resolve()
+        self.assertIn("task_size", repo)
+        self.assertIn("notes_backup", repo)  # a function-level import
+        with mock.patch.object(serve, "SELF_FILES", REAL_SELF_FILES):
+            for name, f in sorted(repo.items()):
+                self.assertEqual(serve.SELF_FILES.count(f), 1, f"{name}.py must be in SELF_FILES once")
+            self.assertEqual(serve.SELF_FILES.count(serve.HERE / "serve.py"), 1)
+
+    def test_reload_when_only_task_size_py_changes(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        files = tuple(Path(tmp.name) / n for n in ("serve.py", "board.py", "route.py", "shop.py", "task_size.py"))
+        for f in files:
+            f.write_text("x")
+            os.utime(f, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(files[4], ns=(2_000_000_000, 2_000_000_000))
+        with mock.patch.object(serve, "SELF_FILES", files), mock.patch.object(serve, "CODE_STAMP", (1_000_000_000,) * 5):
+            execv = mock.Mock()
+            self.assertTrue(self.call(execv, mock.Mock(side_effect=ok_check)))
+            execv.assert_called_once()
 
     def test_reload_when_only_shop_py_changes(self):
         tmp = tempfile.TemporaryDirectory()
