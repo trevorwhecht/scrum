@@ -77,7 +77,9 @@ class Watch(unittest.TestCase):
             return {"messages": [{"id": m["id"], "threadId": t} for t, ms in self.threads.items() for m in ms
                                  if "sanmar" in str(m["payload"]["headers"])]}
         if path.rsplit("/", 1)[1] in self.thread_errors:
-            raise urllib.error.HTTPError(url, self.thread_errors[path.rsplit("/", 1)[1]], "no", {}, None)
+            error = urllib.error.HTTPError(url, self.thread_errors[path.rsplit("/", 1)[1]], "no", {}, io.BytesIO())
+            self.addCleanup(error.close)  # an unclosed one prints a warning into the captured log
+            raise error
         return {"id": path.rsplit("/", 1)[1], "messages": self.threads[path.rsplit("/", 1)[1]]}
 
     def tick(self, now=NOW, repo=None, send_ok=True):
@@ -710,6 +712,13 @@ class Watch(unittest.TestCase):
         self.delete_thread()
         self.tick(now=NOW + 660)
         self.assertEqual((self.texts, self.kinds()), ([], []))
+
+    def test_a_thread_not_fetched_is_not_gone(self):
+        self.handle()
+        self.seed({"m1": {"thread": "old", "subject": "s", "at": 1, "job": "j", "made": NOW - 9000, "replaced": False,
+                          "warned": True, "reminded": True}}, [self.note("m1", "reminder")])
+        self.tick()  # the query no longer lists "old", and its reminder still waits
+        self.assertEqual([t for t, _ in self.texts], ["\U0001F916 m1"])
 
     def test_other_thread_error_changes_nothing(self):
         self.handle()
