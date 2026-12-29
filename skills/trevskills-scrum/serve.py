@@ -14147,7 +14147,7 @@ def set_volume(level, muted) -> tuple[int, dict]:
 
 SELF_FILES = (HERE / "serve.py", HERE / "board.py", Path(route.__file__).resolve(), HERE / "shop.py",
               *(HERE / f"{n}.py" for n in ("buildlock", "cloud_runner", "drafts", "jev", "limit_reset", "note_queue", "render", "replay",
-                                           "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sessions")))  # job 3486: every repo module serve.py imports
+                                           "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sanmar_watch", "sessions")))  # job 3486: every repo module serve.py imports
 
 
 def code_stamp() -> tuple:
