@@ -7482,7 +7482,9 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
     caught it, except a jest run with a TypeScript compile error (`error TS<n>:`) and no failed test. A run that
     times out is listed as `file:line what (unknown: tests timed out after <timeout> s)`. When a related .py test
     module is over GUARD_LONG_TEST_BYTES no module runs whole: a mutant runs only the cases `guard_cases` picks
-    (one with no case is listed as missed). SystemExit when the unmutated copy's tests already fail or time out."""
+    (one with no case is listed as missed). The copy is its own git repo with one commit. When the unmutated .py run
+    fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
+    SystemExit when none is left, or when the unmutated copy's tests time out."""
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     import ast
