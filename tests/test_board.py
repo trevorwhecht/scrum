@@ -15758,6 +15758,9 @@ class GuardMutantsTest(unittest.TestCase):
                 report.assert_called_once_with(expected, "origin/dev")
             else:  # `scrum` under the current folder, which holds no board
                 self.assertEqual((done.returncode, done.stderr), (1, "no job '007-guard' on the board\n"))
+        with mock.patch.dict(os.environ, {"PATH": str(outside)}):  # no git to ask: `scrum` here too
+            done, _ = self.guard_from(linked, "guard-mutants", "007-guard")
+        self.assertEqual((done.returncode, done.stderr), (1, "no job '007-guard' on the board\n"))
 
 
 class GuardMutantsTsTest(unittest.TestCase):
