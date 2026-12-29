@@ -23344,6 +23344,89 @@ class MigrationOrderTest(ScratchBoardCase):
         self.assertIn("git commit", out["why"])
 
 
+class BehindDropsTest(ScratchBoardCase):
+    """board.py behind-drops: base migration folders the branch lacks whose SQL drops or renames a column or table."""
+
+    BASE_NEWEST = MigrationOrderTest.BASE_NEWEST
+    git, commit, make = MigrationOrderTest.git, MigrationOrderTest.commit, MigrationOrderTest.make
+
+    def add_base(self, name, sql):
+        other = self.root / "other"
+        self.commit(other, {f"prisma/migrations/{name}/migration.sql": sql})
+        self.git(other, "push", "-q", "origin", "HEAD:main")
+
+    def test_drop_column_listed_add_column_not(self):
+        self.make()
+        self.add_base("20300201000000_drop", 'ALTER TABLE "User" DROP COLUMN "markupTier";\n')
+        self.add_base("20300301000000_add", 'ALTER TABLE "User" ADD COLUMN "x" TEXT;\n')
+        self.assertEqual(board.cmd_behind_drops(self.root, "010-me"), ["20300201000000_drop"])
+
+    def test_rename_and_drop_table_listed_index_rename_not(self):
+        self.make()
+        self.add_base("20300201000000_ren", 'ALTER TABLE "User" RENAME COLUMN "a" TO "b";\n')
+        self.add_base("20300202000000_idx", 'ALTER INDEX "i" RENAME TO "j";\n')
+        self.add_base("20300203000000_tbl", 'DROP TABLE "Gone";\n')
+        self.add_base("20300204000000_cmt", '-- DROP COLUMN later\nALTER TABLE "U" ADD COLUMN "y" INT;\n')
+        self.assertEqual(board.cmd_behind_drops(self.root, "010-me"), ["20300201000000_ren", "20300203000000_tbl"])
+
+    def test_folder_the_branch_has_is_not_listed(self):
+        self.make()
+        self.add_base("20300201000000_drop", 'ALTER TABLE "User" DROP COLUMN "m";\n')
+        wt = self.root / "wt"
+        self.git(wt, "fetch", "-q", "origin")
+        self.git(wt, "merge", "-q", "--no-edit", "origin/main")
+        self.assertEqual(board.cmd_behind_drops(self.root, "010-me"), [])
+
+    def test_cli_prints_json(self):
+        self.make()
+        self.add_base("20300201000000_drop", 'DROP TABLE "T";\n')
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            board.main(["--dir", str(self.root), "behind-drops", "010-me"])
+        self.assertEqual(json.loads(buf.getvalue()), ["20300201000000_drop"])
+
+
+class SpecCheckTest(ScratchBoardCase):
+    """board.py spec-check: false repo facts in a spec's Likely files and doc sections."""
+
+    def spec(self, likely, body=""):
+        return f"# T\n\n{body}\n## Likely files\n{likely}\n"
+
+    def check(self, text, files=("a/real.py", "docs/guide.md"), docs=None):
+        docs = docs if docs is not None else {"docs/guide.md": "# Guide\n\n## Setup steps\n"}
+        return board.spec_check(text, lambda p: p in files, lambda d: next((v for k, v in docs.items() if k.endswith(d)), None))
+
+    def test_new_path_that_exists(self):
+        self.assertEqual(self.check(self.spec("- `a/real.py` (new)")),
+                         ["a/real.py is marked (new) but already exists on the base"])
+
+    def test_unmarked_path_that_is_missing(self):
+        self.assertEqual(self.check(self.spec("- `a/real.py`, `a/ghost.py`")),
+                         ["a/ghost.py is not marked (new) but does not exist on the base"])
+
+    def test_section_not_a_heading(self):
+        text = self.spec("- `a/real.py`", "Edit section \"Nope\" of `docs/guide.md` and `## Setup steps` in `docs/guide.md`.")
+        self.assertEqual(self.check(text), ["docs/guide.md has no heading 'Nope'"])
+
+    def test_clean_spec_prints_nothing(self):
+        text = self.spec("- `a/real.py`\n- `a/fresh.py` (new)", "See section **Setup steps** in `docs/guide.md`.")
+        self.assertEqual(self.check(text), [])
+
+    def test_cli_against_a_repo(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+        run("init", "-q", "-b", "main")
+        (repo / "x.py").write_text("1\n")
+        run("add", "-A")
+        run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c")
+        self.put({"id": "010-me", "stage": "spec"})
+        (self.root / "jobs" / "010-me" / "spec.md").write_text(self.spec("- `x.py` (new)\n- `y.py`"))
+        self.assertEqual(board.cmd_spec_check(self.root, "010-me", repo=repo, ref="main"),
+                         ["x.py is marked (new) but already exists on the base",
+                          "y.py is not marked (new) but does not exist on the base"])
+
+
 class DevMigrationStateTest(unittest.TestCase):
     """board.dev_migration_state reads _prisma_migrations on dev with one read-only DO block."""
 
