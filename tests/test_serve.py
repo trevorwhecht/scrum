@@ -30632,6 +30632,45 @@ class CreditTest(_OwnServer, unittest.TestCase):
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["main"]["expires_at"],
                          "2027-01-24T18:51:00Z")
 
+    def test_save_and_renewal_use_the_time_given_else_the_clock(self):
+        entry = json.dumps({"owa": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2026-12-13T18:27:00Z"}})
+        later = datetime(2031, 5, 1, tzinfo=timezone.utc)
+        self.write("api-credit.json", entry)
+        self.serve.set_credit("api", 50, "owa", now=later)
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["owa"]["expires_at"], "2031-05-13T18:27:00Z")
+        self.write("api-credit.json", entry)
+        envfile = Path(self.tmp.name) / "cloud-runner.env"
+        envfile.write_text("ANTHROPIC_API_KEY=sk-owa-SECRET\n")
+        with mock.patch.dict(os.environ, SCRUM_CLOUD_RUNNER_ENV=str(envfile)):
+            self.serve.api_renew_tick(later, ping=lambda env: None)
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["owa"]["expires_at"], "2031-05-13T18:27:00Z")
+        self.write("api-credit.json", '{"owa": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2099-01-01T00:00:00Z"}}')
+        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 50})
+        self.assertEqual((code, out["api"]["owa"]["expires_at"]), (200, "2099-01-01T00:00:00Z"))
+
+    def test_api_renew_tick_bg_runs_one_at_a_time_and_reports_a_failure(self):
+        release, started, err = threading.Event(), threading.Event(), io.StringIO()
+        self.addCleanup(release.set)
+
+        def tick():
+            started.set()
+            release.wait(60)
+            raise RuntimeError("boom")
+
+        def join():
+            for t in list(self.serve.API_RENEW_THREADS):
+                t.join(30)
+        with mock.patch.dict(os.environ, SCRUM_CLOUD_RUNNER_ENV=str(Path(self.tmp.name) / "none.env")), \
+                mock.patch.object(self.serve, "api_renew_tick", tick), contextlib.redirect_stderr(err):
+            self.assertTrue(self.serve.api_renew_tick_bg())
+            self.assertTrue(started.wait(30))
+            self.assertFalse(self.serve.api_renew_tick_bg(), "the last one still runs")
+            release.set()
+            join()
+            self.assertTrue(self.serve.api_renew_tick_bg(), "a failed run frees the lock")
+            join()
+        self.assertIn("watchdog: api renew: boom", err.getvalue())
+
     def test_credit_status_reports_a_failed_renewal(self):
         entry = {"grant_usd": 200, "spent_usd": 10, "expires_at": "2026-12-13T18:27:00Z"}
         self.write("api-credit.json", json.dumps({"owa": {**entry, "renew_failed_at": "2026-12-14T00:00:00Z"},

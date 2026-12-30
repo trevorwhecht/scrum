@@ -1,7 +1,7 @@
 """Job 1889: cloud_runner.py, the overload offload's route pick, Managed Agents runner, cost math and spend write,
 `claude --cloud` dispatch and prove CLI. Every client is a fake and every subprocess run is injected: no test reaches
 the network, `claude` or a real credit file."""
-import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest
+import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest, urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -736,6 +736,45 @@ class RenewTest(Base):
         later = self.renew(now=self.AT + timedelta(seconds=3600))  # read from the file, as after a restart
         self.assertEqual(later, [("owa", None), ("main", None)])
         self.assertNotIn("renew_failed_at", self.saved()["main"])
+
+    def test_ping_key_sends_one_token_and_names_only_the_failure(self):
+        sent = []
+
+        def urlopen(req, timeout):
+            sent.append((req.get_method(), req.full_url, req.headers["X-api-key"], json.loads(req.data)["max_tokens"]))
+            if fail:
+                raise fail
+            return io.BytesIO(b"{}")
+        outside_unittest = mock.patch.object(cloud_runner, "sys", mock.Mock(modules={}))
+        with outside_unittest, mock.patch("urllib.request.urlopen", urlopen):
+            fail = None
+            cloud_runner.ping_key(self.BOTH_KEYS)
+            for fail, text in (
+                    (urllib.error.HTTPError("u", 400, "no", {}, None), "POST /v1/messages: HTTP 400"),
+                    (TimeoutError("slow"), "POST /v1/messages: TimeoutError")):
+                with self.assertRaises(RuntimeError) as caught:
+                    cloud_runner.ping_key(self.BOTH_KEYS)
+                self.assertEqual(str(caught.exception), text)
+        self.assertEqual(sent[0], ("POST", "https://api.anthropic.com/v1/messages", "sk-owa-SECRET", 1))
+
+    def test_renew_names_a_bare_error_and_drops_a_vanished_entry(self):
+        owa = {"grant_usd": 200, "spent_usd": 10, "expires_at": "2026-12-13T18:27:00Z"}
+        self.write(owa=owa)
+        self.assertEqual(self.renew(fail=ValueError()), [("owa", "ValueError")])
+        self.write(owa=owa)
+        self.assertEqual(cloud_runner.renew_credits(self.path, self.lock, self.BOTH_KEYS, self.AT,
+                                                    ping=lambda env: self.write()), [("owa", None)])
+        self.assertEqual(self.saved(), {})
+        self.assertEqual([l["result"] for l in self.log_lines()], ["credit renewal failed"])
+
+    def test_spend_out_leaves_a_grant_the_session_did_not_run_on(self):
+        entry = {"grant_usd": 200, "spent_usd": 10, "starts_at": "2026-12-13T18:27:00Z"}
+        self.write(owa=entry)
+        cloud_runner.spend_out(self.path, self.lock, "owa", born=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.assertEqual(self.saved(), {"owa": entry})
+        self.write(owa={**entry, "grant_usd": "200"})
+        cloud_runner.spend_out(self.path, self.lock, "owa")
+        self.assertEqual(self.saved()["owa"]["spent_usd"], 10)
 
     def test_settle_skips_an_earlier_grants_session(self):
         self.path.write_text(json.dumps({
