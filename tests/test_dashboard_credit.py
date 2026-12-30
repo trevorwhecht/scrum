@@ -57,7 +57,9 @@ class CreditGroupTest(unittest.TestCase):
                  {"cloud": CLOUD, "api": {"owa": {**OWA, "left": "12"}, "main": {**MAIN, "grant_usd": 0}}},
                  {"cloud": CLOUD, "api": OWA},
                  {"cloud": CLOUD, "api": None},
-                 {"cloud": CLOUD}]
+                 {"cloud": CLOUD},
+                 {"cloud": CLOUD, "api": {"owa": {**OWA, "expired": True, "renew_failed": True},
+                                          "main": {**MAIN, "expired": True, "renew_failed": True}}}]
         self.assertEqual(self.lines(cases), [
             [MAIN_LINE, OWA_LINE],
             [ASK, ASK],
@@ -66,7 +68,8 @@ class CreditGroupTest(unittest.TestCase):
             [ASK, ASK],
             [ASK, ASK],
             [ASK, ASK],
-            [ASK, ASK]])
+            [ASK, ASK],
+            [line(100, "API expired · renewal check failed")] * 2])
 
     def test_no_cloud_kind_on_the_meter(self):
         out = self.node(f"console.log(JSON.stringify([usagePart({json.dumps(USAGE)}, {json.dumps(FRESH)}), usagePart('unknown', {json.dumps({'cloud': CLOUD})})]));")

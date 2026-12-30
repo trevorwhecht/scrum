@@ -1,7 +1,7 @@
 """Job 1889: cloud_runner.py, the overload offload's route pick, Managed Agents runner, cost math and spend write,
 `claude --cloud` dispatch and prove CLI. Every client is a fake and every subprocess run is injected: no test reaches
 the network, `claude` or a real credit file."""
-import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, threading, unittest
+import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time, unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -644,6 +644,121 @@ class AccountSpendTest(Base):
         self.assertEqual(owa.interrupted, ["sesn_old"])
         self.assertEqual([(l["result"], l["job"]) for l in self.log_lines()], [("interrupted", "1-old")])
         self.assertNotIn("apiCost", self.job("1-old"), "costed once it goes idle, then cloud_tick requeues it")
+
+
+class RenewTest(Base):
+    """Job 3536: each account's API credit is a monthly grant; an expired entry rolls over after a 1 token call."""
+
+    AT = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+    BOTH_KEYS = {"ANTHROPIC_API_KEY": "sk-owa-SECRET", "ANTHROPIC_API_KEY_MAIN": "sk-main-SECRET", "GH_TOKEN": GH}
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.base / "api-credit.json"
+        self.pings, self.lock = [], HeldLock()
+
+    def write(self, **entries):
+        self.path.write_text(json.dumps(entries))
+
+    def saved(self):
+        return json.loads(self.path.read_text())
+
+    def renew(self, env=None, now=None, fail=None):
+        def ping(env):
+            self.pings.append((env["ANTHROPIC_API_KEY"], self.lock.held))
+            if fail:
+                raise fail
+        return cloud_runner.renew_credits(self.path, self.lock, self.BOTH_KEYS if env is None else env,
+                                          now or self.AT, ping=ping)
+
+    def test_next_expiry_rolls_calendar_months(self):
+        at = lambda *a: datetime(*a, tzinfo=timezone.utc)
+        self.addCleanup(time.tzset)
+        for stored, now, want in (
+                ("2026-12-13T18:27:00Z", at(2026, 12, 30), ("2026-12-13T18:27:00Z", "2027-01-13T18:27:00Z")),
+                ("2026-12-13T18:27:00Z", at(2027, 3, 1), ("2027-02-13T18:27:00Z", "2027-03-13T18:27:00Z")),
+                ("2027-01-31T10:00:00Z", at(2027, 2, 1), ("2027-01-31T10:00:00Z", "2027-02-28T10:00:00Z")),
+                ("2027-01-31T10:00:00Z", at(2027, 3, 1), ("2027-02-28T10:00:00Z", "2027-03-31T10:00:00Z")),
+                ("2026-12-13T18:27:00Z", at(2027, 1, 13, 18, 27), ("2027-01-13T18:27:00Z", "2027-02-13T18:27:00Z")),
+                # across both US clock changes the UTC time of day holds
+                ("2027-03-13T09:30:00Z", at(2027, 3, 14), ("2027-03-13T09:30:00Z", "2027-04-13T09:30:00Z")),
+                ("2027-10-07T08:30:00Z", at(2027, 11, 8), ("2027-11-07T08:30:00Z", "2027-12-07T08:30:00Z"))):
+            with mock.patch.dict(os.environ, TZ="America/Los_Angeles"):
+                time.tzset()
+                self.assertEqual(cloud_runner.next_expiry(stored, now), want, (stored, now))
+
+    def test_renew_rolls_expired_entry_after_ping(self):
+        owa = {"grant_usd": 200, "spent_usd": 150, "expires_at": "2027-01-13T18:27:00Z"}
+        self.write(owa=owa, main={"grant_usd": 200, "spent_usd": 180.5, "expires_at": "2026-12-24T18:51:00Z",
+                                  "renew_failed_at": "2026-12-30T10:00:00Z", "granted_at": "2026-11-24"})
+        self.assertEqual(self.renew(), [("main", None)])
+        self.assertEqual(self.pings, [("sk-main-SECRET", False)], "main's key, outside the lock")
+        self.assertEqual(self.saved(), {"owa": owa, "main": {
+            "grant_usd": 200, "spent_usd": 0, "expires_at": "2027-01-24T18:51:00Z",
+            "starts_at": "2026-12-24T18:51:00Z", "granted_at": "2026-11-24"}})
+        self.assertEqual([(l["result"], l["account"], l["expires_at"]) for l in self.log_lines()],
+                         [("credit renewed", "main", "2027-01-24T18:51:00Z")])
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")), \
+                self.assertRaisesRegex(RuntimeError, "never runs under unittest"):
+            cloud_runner.ping_key(self.BOTH_KEYS)
+
+    def test_renew_leaves_unexpired_entry_alone(self):
+        owa = {"grant_usd": 200, "spent_usd": 150, "expires_at": "2027-01-13T18:27:00Z"}
+        ended = "2026-12-24T18:51:00Z"
+        for main in ({"grant_usd": 200, "spent_usd": 1, "expires_at": "2026-12-30T12:00:00Z"},  # ends this second
+                     {"grant_usd": 0, "spent_usd": 0, "expires_at": ended},
+                     {"grant_usd": "200", "spent_usd": 0, "expires_at": ended},
+                     {"grant_usd": 200, "spent_usd": 0, "expires_at": "soon"}, "junk"):
+            self.write(owa=owa, main=main)
+            before = self.path.read_bytes()
+            self.assertEqual(self.renew(), [], main)
+            self.assertEqual((self.pings, self.path.read_bytes()), ([], before), main)
+        self.path.unlink()
+        self.assertEqual(self.renew(), [])
+        self.assertFalse(self.path.exists())
+
+    def test_renew_failure_stays_expired_and_retries_hourly(self):
+        main = {"grant_usd": 200, "spent_usd": 180, "expires_at": "2026-12-24T18:51:00Z"}
+        owa = {"grant_usd": 200, "spent_usd": 10, "expires_at": "2026-12-13T18:27:00Z"}
+        self.write(main=main, owa=owa)
+        env = {"ANTHROPIC_API_KEY": "sk-owa-SECRET", "GH_TOKEN": GH}  # no key for main
+        fail = RuntimeError("POST /v1/messages: HTTP 400 sk-owa-SECRET")
+        self.assertEqual(self.renew(env, fail=fail), [("owa", "POST /v1/messages: HTTP 400 ***"),
+                                                      ("main", "cloud-runner.env lacks ANTHROPIC_API_KEY_MAIN")])
+        self.assertEqual(self.pings, [("sk-owa-SECRET", False)], "no call without main's key")
+        stamp = {"renew_failed_at": "2026-12-30T12:00:00Z"}
+        self.assertEqual(self.saved(), {"main": {**main, **stamp}, "owa": {**owa, **stamp}})
+        self.assertEqual([(l["result"], l["account"], l["error"]) for l in self.log_lines()],
+                         [("credit renewal failed", "owa", "POST /v1/messages: HTTP 400 ***"),
+                          ("credit renewal failed", "main", "cloud-runner.env lacks ANTHROPIC_API_KEY_MAIN")])
+        self.assertEqual(self.renew(env, now=self.AT + timedelta(seconds=3599), fail=fail), [])
+        self.assertEqual(len(self.pings), 1)
+        later = self.renew(now=self.AT + timedelta(seconds=3600))  # read from the file, as after a restart
+        self.assertEqual(later, [("owa", None), ("main", None)])
+        self.assertNotIn("renew_failed_at", self.saved()["main"])
+
+    def test_settle_skips_an_earlier_grants_session(self):
+        self.path.write_text(json.dumps({
+            "owa": {"grant_usd": 200, "spent_usd": 10, "expires_at": "2027-01-13T18:27:00Z",
+                    "starts_at": "2026-12-13T18:27:00Z"},
+            "main": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2027-01-24T18:51:00Z"}}))
+        (self.root / "jobs").mkdir(parents=True)
+        job = lambda i, **kw: {"id": i, "stage": "cloud", "apiSession": "sesn_" + i, "apiCap": 8, **kw}
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            job("1"), job("2"), job("3"), job("4"), job("5", apiAccount="main")]}))
+        done = lambda usd, born, **kw: [{"ended": True, "cost_usd": usd, "created_at": born, **kw}]
+        client = FakeClient({
+            "sesn_1": done(1.0, "2026-12-13T18:26:59Z", billing_error=True),  # the earlier grant's
+            "sesn_2": done(2.0, "2026-12-13T18:26:59.500000Z"),
+            "sesn_3": done(3.0, "2026-12-13T18:27:00Z"),
+            "sesn_4": done(4.0, None),
+            "sesn_5": done(5.0, "2020-01-01T00:00:00Z")})  # main has no starts_at
+        self.assertEqual(cloud_runner.settle(lambda a: client, self.root, self.path, HeldLock()),
+                         [("1", 1.0), ("2", 2.0), ("3", 3.0), ("4", 4.0), ("5", 5.0)])
+        saved = self.saved()
+        self.assertEqual((saved["owa"]["spent_usd"], saved["main"]["spent_usd"]), (17, 5))
+        self.assertEqual(self.job("1")["apiCost"], 1.0)
+        self.assertNotIn("credit out", [l["result"] for l in self.log_lines()])
 
 
 class SettledSessionTest(Base):
