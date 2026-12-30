@@ -39,6 +39,7 @@ SHOP_SKILL = "trevskills-screenprint"  # the skill whose notes rank first in a s
 DEPLOY_COPY = "billmeez-deploy"  # folders named like this are deploy copies of a repo: readable by path, never searched
 SEARCH_MAX = 20  # notes in one search reply
 LINES_MAX = 3  # matching lines shown for each note
+LINE_MAX = 500  # characters of one shown line in a search reply
 PROJECT_ENTRIES = ("CLAUDE.md", "AGENTS.md", "README.md", ".claude", "docs", "skills", "agents")
 PART = mcp_bridge.MAP_MAX - 300  # characters of a long note in one notes_read reply, leaving room for its header
 NAME = re.compile(r"[a-z0-9_-]{1,80}")  # a memory note's file name, without .md
@@ -390,7 +391,42 @@ def search_hit(query, q, path, text, secret=False):
     if not mcp_bridge.matches(query, f"{path}\n{text}"):
         return None
     lines = [ln.strip() for ln in text.splitlines() if q & mcp_bridge.words(ln)]
-    return (-len(q & mcp_bridge.words(path)), -len(lines)), {"path": path, "lines": lines[:LINES_MAX]}
+    return (-len(q & mcp_bridge.words(path)), -len(lines)), {"path": path, "lines": [clip(ln, q) for ln in lines[:LINES_MAX]]}
+
+
+def first_word(line, q):
+    """(start, end) of the first word of `line` in `q`, split and lowered as mcp_bridge.words() does, else None."""
+    i, n = 0, len(line)
+    while i < n:
+        if not line[i].isalnum():
+            i += 1
+            continue
+        j = i
+        while j < n and line[j].isalnum():
+            j += 1
+        if "".join(c.lower() for c in line[i:j]) in q:
+            return i, j
+        i = j
+    return None
+
+
+def clip(line, q):
+    """`line` cut to at most LINE_MAX characters around its first word in `q` (the query's mcp_bridge.words), that word
+    starting near the middle, with an ellipsis (counted in) at each cut end. A line with no such word, or one too long
+    to fit, gives its first LINE_MAX - 1 characters and an ellipsis."""
+    if len(line) <= LINE_MAX:
+        return line
+    head = line[:LINE_MAX - 1] + "\u2026"
+    span = first_word(line, q)
+    if span is None or span[1] - span[0] > LINE_MAX - 2:
+        return head
+    s, e = span
+    start = max(0, s - LINE_MAX // 2, e - (LINE_MAX - 2))  # leaves room for a … on each side of the word
+    if start == 0:
+        return head
+    if s >= len(line) - (LINE_MAX - 1):
+        return "\u2026" + line[-(LINE_MAX - 1):]
+    return "\u2026" + line[start:start + LINE_MAX - 2] + "\u2026"
 
 
 def is_md(path):
