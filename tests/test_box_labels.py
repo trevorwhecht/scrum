@@ -1,7 +1,7 @@
 """box_labels.py and box-label-render.mjs: what gets refused, what reaches the printer, which design is fetched and what
 the label page can reach. The renderer, lp and lpstat are fakes in a temp folder; nothing reaches a real printer, the
 network or prod."""
-import json, os, subprocess, tempfile, unittest, unittest.mock  # noqa: E401
+import json, os, subprocess, tempfile, time, unittest, unittest.mock  # noqa: E401
 from pathlib import Path
 
 import test_ink_label as ink_tests  # the module, not its classes: its tests are not collected twice
@@ -98,9 +98,12 @@ class BoxLabelsTest(ink_tests.ShopCase):
         with unittest.mock.patch.object(box_labels, "RENDER_TIMEOUT", 4):
             self.assertEqual(self.refusal(598, 2), "The label renderer ran over 4 s. Nothing printed.")
         self.assert_not_printed()
-        for pid in json.loads((self.fake / "pids.json").read_text()):
-            with self.assertRaises(ProcessLookupError):
-                os.kill(pid, 0)
+        # a killed grandchild reparented to a late-reaping PID 1 lingers as a zombie, so poll as test_ink_label does
+        pids = json.loads((self.fake / "pids.json").read_text())
+        deadline = time.monotonic() + 300
+        while not all(ink_tests.gone(p) for p in pids) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual([ink_tests.gone(p) for p in pids], [True] * len(pids))
 
     def test_a_job_still_queued_is_not_called_printed(self):
         self.shop(done_after=None)

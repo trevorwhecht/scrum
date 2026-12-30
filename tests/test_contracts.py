@@ -5331,6 +5331,31 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         skill = ROOT / "skills" / "trevskills-scrum"
         return "\n".join([skill_text(), *(f.read_text() for f in sorted((skill / "lanes").glob("*.md")) if f.stem not in MOVED)])
 
+    def test_spec_check_runs_before_build(self):
+        """Job 3527: spec-check runs before the lane pick and Build, with at most one spec writer fix spawn."""
+        newjob = self.lane("newjob")
+        check = newjob.index("3b. **Spec check:**")
+        self.assertLess(newjob.index("3b. **Ask Trevor:**"), check)
+        self.assertLess(check, newjob.index("3c. **Lane:**"))
+        self.assertLess(check, newjob.index("5. **Build:**"))
+        line = newjob[check:newjob.index("\n", check)]
+        for phrase in ("unless step 3 copied feature.md, run `B spec-check $ID`",
+                       "spawn `scrum-spec-writer` once more (step 3's prompt and model override",
+                       "plus the lines", "`Fix these false repo facts in spec.md, change nothing else; "
+                       "mark a file this job creates (new).`", "`B set $ID specwriter=<id>`",
+                       "go to 3c without checking again", "No lines or a failing `spec-check` goes straight on",
+                       "never `B ask`"):
+            self.assertIn(phrase, line, phrase)
+
+    def test_behind_drops_regenerates_client_before_e2e(self):
+        """Job 3527: the client generated before the behind-drops merge is stale, so it is generated again."""
+        section = self.lane("migrate").split("## Behind a column drop (Check gate)")[1].split("\n## ")[0]
+        merge = section.index("merge `origin/$DEFAULT`")
+        generate = section.index("`npx prisma generate` in `$WT` to completion")
+        self.assertLess(merge, generate)
+        self.assertLess(generate, section.index("run the E2E command"))
+        self.assertIn("a non-zero exit is `CHECK: FAIL` and E2E is not run on the stale client", section)
+
     def test_lane_files_hold_moved_sections(self):
         steps = {
             "roadmap": ("Roadmap", ("1. **Draft**", "2. **Status**", "3. **Starting a step**", "4. **Stop rule.**", "5. **Resume.**")),
