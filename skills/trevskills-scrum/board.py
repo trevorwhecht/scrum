@@ -98,6 +98,8 @@
                                    skips it: prerequisite, after, loop guard or Human setup), pins Lane: bigboy in its text or
                                    pre-written spec (left for the local planner), has no pre-written spec with Likely files, or shares a
                                    Likely file with an earlier pick or a cloud/build job; print {"claimed": [{"id","feature"}, ...]}
+  board.py cloud-proof             print a Cloud database project's one proof job (scrum/cloud-proof.json) and its API cost;
+                                   exit 0 when it is done with a cost, else 75
   board.py home-test <id>          run project.md's `Home test` in the job worktree (540 s limit, one at a time) and record its
                                    HEAD and exit in jobs/<id>/home-test.json, which `set <id> stage=merging` needs for a
                                    Cloud database project's API job; a failure parks the job with stop.md; exit = the test's
@@ -9385,6 +9387,72 @@ def cloud_database(root) -> dict | None:
     return {"test": test, "home_test": home_test, "build": build or None}
 
 
+def _cloud_proof(root) -> dict | None:
+    """scrum/cloud-proof.json {"job", "reported"} (job 3535); None when missing, {} when unreadable or malformed."""
+    try:
+        proof = json.loads((Path(root) / "cloud-proof.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+    return proof if isinstance(proof, dict) and proof.get("job") and isinstance(proof["job"], str) else {}
+
+
+def _cloud_proof_job(root) -> dict:
+    """The recorded proof job's row on the board, {} when nothing is recorded or the board does not list it."""
+    job_id = (_cloud_proof(root) or {}).get("job")
+    return next((j for j in read_board(root)["jobs"] if job_id and j.get("id") == job_id), {})
+
+
+def cloud_proof_pending(root) -> bool:
+    """A cloud_database project whose project.md does not say `- Cloud proof: passed` yet: one proof job only (job 3535)."""
+    if not cloud_database(root):
+        return False
+    value = project_value((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"), "Cloud proof")
+    return value.strip("`").strip().lower() != "passed"
+
+
+def cloud_proof_hold(root) -> str | None:
+    """Why the offload may not claim a proof job here, else None: one is recorded and not aborted (one missing from the
+    board counts as not aborted), or the record cannot be read. None too for a project with no proof pending."""
+    proof = _cloud_proof(root) if cloud_proof_pending(root) else None
+    if proof is None or _cloud_proof_job(root).get("stage") == "aborted":
+        return None
+    return (f"cloud proof: job {proof['job']} is the one proof job until project.md says `- Cloud proof: passed`" if proof
+            else "cloud proof: cloud-proof.json is unreadable")
+
+
+def cloud_proof_record(root, job_id) -> None:
+    """Make job_id the project's proof job, not reported yet."""
+    _write_json(Path(root) / "cloud-proof.json", {"job": job_id, "reported": False})
+
+
+def cloud_proof_report(root) -> None:
+    """Once the pending proof job is done with an apiCost, add one manual checklist item naming its cost, once."""
+    proof = _cloud_proof(root) if cloud_proof_pending(root) else None
+    if not proof or proof.get("reported"):
+        return
+    job = _cloud_proof_job(root)
+    if job.get("stage") != "done" or not is_num(job.get("apiCost")):
+        return
+    cap = f"{job['apiCap']:g}" if is_num(job.get("apiCap")) else "unknown"
+    cmd_manual_add(root, [f"Cloud proof job {job['id']} merged; API cost ${job['apiCost']:.2f} (cap ${cap}). To open the rest of "
+                          f"the backlog to the cloud, add \"- Cloud proof: passed\" to {Path(root).resolve() / 'project.md'}."])
+    _write_json(Path(root) / "cloud-proof.json", {**proof, "reported": True})
+
+
+def cmd_cloud_proof(root) -> int:
+    """`cloud-proof` (job 3535): print the recorded proof job and its API cost. 0 when it is done with a cost, else 75."""
+    proof, job = _cloud_proof(root), _cloud_proof_job(root)
+    if not proof:
+        print("cloud proof: " + ("no proof job yet" if proof is None else "cloud-proof.json is unreadable"))
+        return 75
+    cost = job.get("apiCost")
+    print(f"cloud proof: job {proof['job']}, {job.get('stage') or 'not on the board'}, "
+          + (f"API cost ${cost:.2f}" if is_num(cost) else "no API cost yet"))
+    return 0 if job.get("stage") == "done" and is_num(cost) else 75
+
+
 CLOUD_HOME_RE = re.compile(r"prisma/|schema\.prisma|migration|migrate|e2e/", re.I)  # work that needs the database or a rendered page
 CLOUD_PAGE_RE = re.compile(r"\.(tsx|css|html)\b", re.I)
 
@@ -18397,6 +18465,7 @@ def main(argv=None):
     sub.add_parser("next").add_argument("--index", type=int)
     sub.add_parser("cloud-claim").add_argument("n", type=int)
     sub.add_parser("home-test").add_argument("id")
+    sub.add_parser("cloud-proof")
     sub.add_parser("held-clash").add_argument("id")
     sub.add_parser("late-clash").add_argument("id")
     ba = sub.add_parser("backlog-add")
@@ -18673,6 +18742,8 @@ def main(argv=None):
         print(json.dumps(cmd_cloud_claim(a.dir, a.n)))
     elif a.cmd == "home-test":
         return cmd_home_test(a.dir, a.id)
+    elif a.cmd == "cloud-proof":
+        return cmd_cloud_proof(a.dir)
     elif a.cmd in ("held-clash", "late-clash"):
         reason = (held_clash if a.cmd == "held-clash" else late_clash)(a.dir, a.id)
         print(reason or "clear")

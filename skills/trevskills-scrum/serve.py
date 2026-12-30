@@ -5653,7 +5653,10 @@ def offload_tick(project, repo, root, jobs, now=None):
     offload_setup_requeue requeues this board's CLOUD_SETUP stops whose account account_missing now passes, each tick.
     cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
     account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
-    logs its reason through offload_skip_log, with the held jobs offload_held left and why (job 3086). Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
+    logs its reason through offload_skip_log, with the held jobs offload_held left and why (job 3086). A
+    board.cloud_database project (job 3535) takes only the api route and no held launch, leaves the items
+    board.cloud_needs_home names, and until its cloud proof passes (board.cloud_proof_pending) claims one item whose
+    pre-written spec says `Lane: fast` and nothing more. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item, one naming a board.main_only_terms() term and, unless
     cloud_runner.behind_pace says owa's api credit is behind pace, one the local Simple scrum route takes. With the api route and
@@ -5682,6 +5685,10 @@ def offload_tick(project, repo, root, jobs, now=None):
             cloud_runner.settle(client_for, root, credit_dir() / "api-credit.json", CREDIT_LOCK)
         except (Exception, SystemExit) as e:
             print(f"offload: {project}: settle: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
+    try:
+        board.cloud_proof_report(root)  # job 3535: the finished proof job's cost, on the manual checklist once
+    except (Exception, SystemExit) as e:
+        print(f"offload: {project}: cloud proof: {e}", file=sys.stderr, flush=True)
     left = []  # job 3086: held jobs offload_held passed over, and why
 
     def skipped(reason):
@@ -5691,6 +5698,9 @@ def offload_tick(project, repo, root, jobs, now=None):
     if now < OFFLOAD_RETRY_AT.get(project, 0):
         return skipped("holding after a failed start")
     cloud_db = board.cloud_database(root)  # job 3535: a docker project the API route alone may take, else None
+    proof = board.cloud_proof_pending(root)  # job 3535: until its proof passes, one `Lane: fast` job and nothing more
+    if proof and (hold := board.cloud_proof_hold(root)):
+        return skipped(hold)
     held_job = None if cloud_db else offload_held(project, root, jobs, left)  # held work needs no backlog line: claimable gates only new work
     if not held_job and not claimable(root):
         return skipped("nothing claimable")
@@ -5747,7 +5757,9 @@ def offload_tick(project, repo, root, jobs, now=None):
         if cloud_db and (why := board.cloud_needs_home(item["text"] + "\n" + text)):
             screened.append(f"{board.short_title(item['text'])}: {why}")
             return True
-        home = simple_home(item, text)
+        if proof and board.header_in(text, "Lane", board.LANES) != "fast":
+            return True
+        home = not proof and simple_home(item, text)  # the proof job goes even when Simple scrum would keep it here
         if home:
             small.add(item["text"])
         return bool(board.DIGEST_PROPOSALS_RE.search(item["text"])
@@ -5773,8 +5785,11 @@ def offload_tick(project, repo, root, jobs, now=None):
     else:
         claimed = board.cmd_cloud_claim(root, 1, skip=skip, plain=True)["claimed"]  # job 2131: plain items too
     if not claimed:
-        return skipped("nothing claimable" + (f"; items left home: {', '.join(screened)}" if screened else ""))
+        return skipped("nothing claimable" + ("; the cloud proof job needs a pre-written spec with `Lane: fast`" if proof else "")
+                       + (f"; items left home: {', '.join(screened)}" if screened else ""))
     job_id, feature = claimed[0]["id"], claimed[0]["feature"]
+    if proof:
+        board.cloud_proof_record(root, job_id)
     if route == "api" and missing:
         path = cloud_runner.env_path()
         setup = "python3 skills/trevskills-scrum/cloud_runner.py setup" + ("" if account == "owa" else f" {account}")

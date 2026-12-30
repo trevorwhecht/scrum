@@ -921,6 +921,53 @@ class CloudDatabaseOffloadTest(OffloadBase):
             self.tick("plain")
             asked.assert_called_once()
 
+    def proof_project(self, items=("Fix the widget", "Fix the gadget", "Fix the gizmo"), fast=("Fix the gadget", "Fix the gizmo")):
+        root = self.project(items=items, profile=CLOUD_DB.replace("- Cloud proof: passed\n", ""))
+        for text in fast:
+            spec = self.board.spec_path(root, text)
+            spec.write_text("Lane: fast\n\n" + spec.read_text())
+        return root
+
+    def test_cloud_proof_takes_one_fast_lane_job(self):
+        root = self.proof_project()
+        self.tick()
+        job = self.assert_offloaded()
+        self.assertEqual(job["title"], "Fix the gadget", "the first item whose spec says Lane: fast")
+        self.assertEqual(json.loads((root / "cloud-proof.json").read_text())["job"], job["id"])
+        self.tick()
+        self.assertEqual([j["title"] for j in self.board.read_board(root)["jobs"]], ["Fix the gadget"])
+        self.assertEqual(self.reasons(), [
+            f"cloud proof: job {job['id']} is the one proof job until project.md says `- Cloud proof: passed`"])
+        data = self.board.read_board(root)
+        data["jobs"][0].update(stage="done", apiCost=1.25, apiCap=8.0)
+        (root / "board.json").write_text(json.dumps(data))
+        self.tick()
+        self.assertIn(f"Cloud proof job {job['id']} merged; API cost $1.25 (cap $8).", (root / "manual-checks.md").read_text())
+        (root / "project.md").write_text(CLOUD_DB)
+        self.tick()
+        self.assertEqual([j["title"] for j in self.board.read_board(root)["jobs"]], ["Fix the gadget", "Fix the widget"])
+
+    def test_cloud_proof_takes_a_job_simple_scrum_would_keep(self):
+        root = self.proof_project(items=("[1] Fix the gadget",), fast=())
+        self.board.spec_path(root, "Fix the gadget").write_text("Lane: fast\n\n## Likely files\n- `src/a.py`\n")
+        self.tick()
+        self.assertEqual(len(self.board.read_board(root)["jobs"]), 1)
+
+    def test_cloud_proof_without_a_fast_lane_spec_claims_nothing(self):
+        self.proof_project(fast=())
+        self.tick()
+        self.assert_nothing()
+        self.assertEqual(self.reasons(), ["nothing claimable; the cloud proof job needs a pre-written spec with `Lane: fast`"])
+
+    def test_cloud_proof_failed_start_allows_another(self):
+        root = self.proof_project(items=("Fix the gadget",), fast=("Fix the gadget",))
+        with mock.patch.object(self.cr, "start_api", side_effect=RuntimeError("no session")):
+            self.tick()
+        self.assertEqual([j["stage"] for j in self.board.read_board(root)["jobs"]], ["aborted"])
+        self.serve.OFFLOAD_RETRY_AT.clear()
+        self.tick()
+        self.assertEqual([j["stage"] for j in self.board.read_board(root)["jobs"]], ["aborted", "cloud"])
+
 
 class OffloadThreadTest(OffloadBase):
     def join(self):

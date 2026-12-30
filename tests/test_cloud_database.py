@@ -315,5 +315,84 @@ class HomeTestTest(HomeGateBase):
         return self.merging()
 
 
+class CloudProofTest(CloudDatabaseBase):
+    def setUp(self):
+        super().setUp()
+        self.profile(DOCKER + LINES)
+
+    def manual(self):
+        return [i["text"] for i in board.read_manual(self.root)[1]]
+
+    def proof(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return board.cmd_cloud_proof(self.root), out.getvalue()
+
+    def test_cloud_proof_hold_one_job(self):
+        self.write_board()
+        self.assertIsNone(board.cloud_proof_hold(self.root), "no proof job yet")
+        board.cloud_proof_record(self.root, "001-a")
+        held = "cloud proof: job 001-a is the one proof job until project.md says `- Cloud proof: passed`"
+        self.assertEqual(board.cloud_proof_hold(self.root), held, "a job missing from the board is not aborted")
+        for stage in ("cloud", "needs-human", "done"):
+            with self.subTest(stage=stage):
+                self.write_board({"id": "000-old", "stage": "aborted"}, {"id": "001-a", "stage": stage})
+                self.assertEqual(board.cloud_proof_hold(self.root), held)
+        (self.root / "cloud-proof.json").write_text("[]")
+        self.assertEqual(board.cloud_proof_hold(self.root), "cloud proof: cloud-proof.json is unreadable")
+        board.cloud_proof_record(self.root, "001-a")
+        self.profile(DOCKER + LINES + "- Cloud proof: failed\n")
+        self.assertEqual(board.cloud_proof_hold(self.root), held)
+        self.profile(DOCKER + LINES + "- Cloud proof: passed\n")
+        self.assertIsNone(board.cloud_proof_hold(self.root))
+        self.profile(DOCKER)
+        self.assertIsNone(board.cloud_proof_hold(self.root), "no Cloud database project")
+
+    def test_cloud_proof_requeued_job_allows_another(self):
+        board.cloud_proof_record(self.root, "001-a")
+        self.write_board({"id": "001-a", "stage": "aborted"})
+        self.assertIsNone(board.cloud_proof_hold(self.root))
+        board.cloud_proof_record(self.root, "002-a")
+        self.assertIn("job 002-a", board.cloud_proof_hold(self.root))
+
+    def test_cloud_proof_cost_reported_once(self):
+        text = ('Cloud proof job {} merged; API cost ${} (cap ${}). To open the rest of the backlog to the cloud, add '
+                f'"- Cloud proof: passed" to {self.root.resolve()}/project.md.')
+        board.cloud_proof_report(self.root)
+        board.cloud_proof_record(self.root, "001-a")
+        for job in ({"stage": "cloud", "apiCost": 1.5}, {"stage": "done"}, {"stage": "done", "apiCost": None}):
+            with self.subTest(job=job):
+                self.write_board({"id": "001-a", **job})
+                board.cloud_proof_report(self.root)
+                self.assertEqual(self.manual(), [])
+        self.write_board({"id": "001-a", "stage": "done", "apiCost": 1.5, "apiCap": 8.0})
+        board.cloud_proof_report(self.root)
+        self.assertEqual(self.manual(), [text.format("001-a", "1.50", "8")])
+        path = self.root / "manual-checks.md"
+        path.write_text(path.read_text().replace("- [ ]", "- [x]"))
+        board.cloud_proof_report(self.root)
+        self.assertEqual(len(self.manual()), 1, "a ticked item is not added again")
+        board.cloud_proof_record(self.root, "002-a")
+        self.write_board({"id": "002-a", "stage": "done", "apiCost": 0})
+        board.cloud_proof_report(self.root)
+        self.assertEqual(self.manual()[1:], [text.format("002-a", "0.00", "unknown")], "a new proof job reports its own cost")
+
+    def test_cloud_proof_command_exit_codes(self):
+        self.write_board()
+        self.assertEqual(self.proof(), (75, "cloud proof: no proof job yet\n"))
+        board.cloud_proof_record(self.root, "001-a")
+        self.assertEqual(self.proof(), (75, "cloud proof: job 001-a, not on the board, no API cost yet\n"))
+        for job, want in (({"stage": "cloud", "apiCost": 2}, (75, "cloud proof: job 001-a, cloud, API cost $2.00\n")),
+                          ({"stage": "done"}, (75, "cloud proof: job 001-a, done, no API cost yet\n")),
+                          ({"stage": "done", "apiCost": 2.345}, (0, "cloud proof: job 001-a, done, API cost $2.35\n"))):
+            with self.subTest(job=job):
+                self.write_board({"id": "001-a", **job})
+                self.assertEqual(self.proof(), want)
+        r = subprocess.run([sys.executable, board.__file__, "--dir", str(self.root), "cloud-proof"], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (0, "cloud proof: job 001-a, done, API cost $2.35\n"), r.stderr)
+        (self.root / "cloud-proof.json").write_text("{")
+        self.assertEqual(self.proof(), (75, "cloud proof: cloud-proof.json is unreadable\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
