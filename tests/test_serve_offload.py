@@ -882,6 +882,45 @@ class CloudDatabaseOffloadTest(OffloadBase):
             self.tick("other")
         self.assertEqual(started, ["001-fix-the-widget"], "any other project still takes the cloud route")
 
+    def test_offload_leaves_database_and_page_items(self):
+        items = ("Add a Prisma/ index", "Fix the gadget", "Restyle the card", "Reword the footer", "Fix the widget")
+        root = self.project(items=items, profile=CLOUD_DB)
+        specs = {"Fix the gadget": "# Spec\n\n## Likely files\n- `src/a.ts`\n\n## Notes\nNeeds a Migration.\n",
+                 "Restyle the card": "# Spec\nUI surface: yes\n\n## Likely files\n- `src/b.ts`\n",
+                 "Reword the footer": "# Spec\n\n## Likely files\n- `src/app/(shop)/page.tsx` (functions: Page)\n"}
+        for text, spec in specs.items():
+            self.board.spec_path(root, text).write_text(spec)
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["title"], "Fix the widget")
+        self.assertIn("\n- Test: npm test -- --ci\n- E2E: none\n", self.client.prompts[0], "the session gets its commands")
+        for text in items[:4]:
+            self.assertIn(f"- [ ] {text}\n", self.backlog())
+        self.assertEqual(self.reasons(), [])
+        (root / "board.json").write_text('{"jobs": []}')
+        self.tick()
+        self.assertEqual(self.reasons(), [
+            "nothing claimable; items left home: Add a Prisma/ index: names prisma/, Fix the gadget: names migration, "
+            "Restyle the card: UI surface: yes, Reword the footer: lists a .tsx file"])
+        (root / "backlog.md").write_text("# Backlog\n- [ ] Add a Prisma/ index\n")
+        self.tick()
+        self.assertEqual(len(self.reasons()), 1, "a changed list is no new reason within the hour")
+        self.project("plain", items=("Reword the prisma/ note",))
+        self.tick("plain")
+        self.assertIn("\n- [x] Reword the prisma/ note", self.backlog("plain"), "any other project is not screened")
+        self.assertNotIn("E2E: none", self.client.prompts[-1])
+
+    def test_offload_takes_no_held_launch_for_cloud_database(self):
+        held = {"id": "007-held", "title": "Held", "stage": "spec"}
+        with mock.patch.object(self.serve, "offload_held", return_value=held) as asked:
+            self.project(profile=CLOUD_DB)
+            self.tick()
+            self.assertEqual(self.assert_offloaded()["title"], "Fix the widget")
+            asked.assert_not_called()
+            asked.return_value = None
+            self.project("plain", items=())
+            self.tick("plain")
+            asked.assert_called_once()
+
 
 class OffloadThreadTest(OffloadBase):
     def join(self):

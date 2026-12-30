@@ -74,6 +74,18 @@ class CloudDatabaseProjectTest(CloudDatabaseBase):
         self.assertEqual(board.read_board(self.root)["jobs"], [])
         self.assertEqual(len(board.cmd_cloud_claim(self.root, 1, plain=True)["claimed"]), 1, "the offload still claims")
 
+    def test_cloud_needs_home_reasons(self):
+        for text, why in (("Fix prisma/seed.ts", "names prisma/"), ("Edit Schema.Prisma", "names schema.prisma"),
+                          ("One MIGRATION", "names migration"), ("Then migrate it", "names migrate"),
+                          ("Fix E2E/cart.spec.ts", "names e2e/"), ("x\n# Spec\nUI surface: Yes\n", "UI surface: yes"),
+                          ("x\n## Likely files\n- src/a.ts\n- src/b.CSS\n", "lists a .css file"),
+                          ("x\n## Likely files\n- `public/b.html`\n", "lists a .html file"),
+                          ("x\n## Likely files\n- `src/[id]/page.tsx`\n", "lists a .tsx file"),
+                          ("Reword page.tsx wording\nUI surface: no\n\n## Likely files\n- `src/a.ts`\n\n## Notes\nnot b.tsx\n", None),
+                          ("Fix the immigrant e2e note", None)):
+            with self.subTest(text=text):
+                self.assertEqual(board.cloud_needs_home(text), why)
+
 
 if __name__ == "__main__":
     unittest.main()

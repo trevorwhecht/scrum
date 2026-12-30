@@ -5479,8 +5479,8 @@ def offload_skip_log(project, repo, reason, now):
     """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason, and
     once a day for `project is not offloadable` and for every api credit spent, expired or unknown with the cloud
     credit unknown. pick_route's dollar amounts and dispatched count move as jobs start
-    and settle, and the `; held jobs left: ...` list (job 3086) changes as held jobs change, so none of them makes a new reason
-    (the logged reason keeps the list; only the dedupe key is cut at it). The last-logged times are kept in offload-skips.json beside
+    and settle, and the `; held jobs left: ...` (job 3086) and `; items left home: ...` (job 3535) lists change as jobs and items
+    change, so none of them makes a new reason (the logged reason keeps the list; only the dedupe key is cut at it). The last-logged times are kept in offload-skips.json beside
     processes.log (read while OFFLOAD_SKIP_LOGGED is empty, as after a restart; rewritten with each line, entries a
     day old or more dropped). A missing or bad file counts as empty; a failed write only prints. Under unittest the
     real default file is never read or written."""
@@ -5492,7 +5492,7 @@ def offload_skip_log(project, repo, reason, now):
             OFFLOAD_SKIP_LOGGED.update({(p, r): t for p, r, t in json.loads(path.read_text()) if board.is_num(t)})
         except (OSError, ValueError, TypeError):
             pass
-    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, "").split("; held jobs left: ")[0]))
+    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", re.split("; (?:held jobs left|items left home): ", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, ""))[0]))
     every = (OFFLOAD_SKIP_DAY if "project is not offloadable" in reason
              or OFFLOAD_CREDIT_OUT_RE.match(reason.replace(OFFLOAD_WORKER_PREFIX, "")) else OFFLOAD_SKIP_EVERY)
     if now - OFFLOAD_SKIP_LOGGED.get(key, -every) < every:
@@ -5690,7 +5690,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     if now < OFFLOAD_RETRY_AT.get(project, 0):
         return skipped("holding after a failed start")
     cloud_db = board.cloud_database(root)  # job 3535: a docker project the API route alone may take, else None
-    held_job = offload_held(project, root, jobs, left)  # held work needs no backlog line: claimable gates only new work
+    held_job = None if cloud_db else offload_held(project, root, jobs, left)  # held work needs no backlog line: claimable gates only new work
     if not held_job and not claimable(root):
         return skipped("nothing claimable")
     why = board.machine_ok(root, claim=True, cool=False)
@@ -5738,10 +5738,14 @@ def offload_tick(project, repo, root, jobs, now=None):
     owa_behind = cloud_runner.behind_pace(credits["api"].get("owa"), datetime.now(timezone.utc))  # Trevor 2026-12-07: spend owa's credit before it expires
 
     small = set()  # texts of the simple sized items skip saw: their session cap is the simple cap
+    screened = []  # job 3535: a cloud database project's items that need the database or a rendered page, and why
 
     def skip(item):  # what the cloud lane would not take from here
         spec = board.spec_path(root, item["text"])
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
+        if cloud_db and (why := board.cloud_needs_home(item["text"] + "\n" + text)):
+            screened.append(f"{board.short_title(item['text'])}: {why}")
+            return True
         home = simple_home(item, text)
         if home:
             small.add(item["text"])
@@ -5768,7 +5772,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     else:
         claimed = board.cmd_cloud_claim(root, 1, skip=skip, plain=True)["claimed"]  # job 2131: plain items too
     if not claimed:
-        return skipped("nothing claimable")
+        return skipped("nothing claimable" + (f"; items left home: {', '.join(screened)}" if screened else ""))
     job_id, feature = claimed[0]["id"], claimed[0]["feature"]
     if route == "api" and missing:
         path = cloud_runner.env_path()
@@ -5797,7 +5801,7 @@ def offload_tick(project, repo, root, jobs, now=None):
                                            credits["api"][account]["left"], held[account], feature in small)
             acct_env = cloud_runner.account_env(env, account)
             cloud_runner.start_api(cloud_runner.HttpClient(acct_env), root, job_id, feature, slug, token=env["GH_TOKEN"],
-                                   cap_usd=cap, account=account,
+                                   cap_usd=cap, account=account, commands=cloud_db,
                                    vault_ids=[acct_env["MANAGED_VAULT_ID"]] if acct_env.get("MANAGED_VAULT_ID") else ())
         elif cloud_runner.start_cloud(repo, root, job_id, feature, credit_path=credit_dir() / "cloud-credit.json",
                                       lock=CREDIT_LOCK) is None:

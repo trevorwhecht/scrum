@@ -9382,6 +9382,21 @@ def cloud_database(root) -> dict | None:
     return {"test": test, "home_test": home_test, "build": build or None}
 
 
+CLOUD_HOME_RE = re.compile(r"prisma/|schema\.prisma|migration|migrate|e2e/", re.I)  # work that needs the database or a rendered page
+CLOUD_PAGE_RE = re.compile(r"\.(tsx|css|html)\b", re.I)
+
+
+def cloud_needs_home(text: str) -> str | None:
+    """Why a cloud_database item (its text, then its pre-written spec) must run on a Mac, or None (job 3535): it names
+    a CLOUD_HOME_RE word, says `UI surface: yes`, or lists a page file under `## Likely files`."""
+    if m := CLOUD_HOME_RE.search(text):
+        return f"names {m[0].lower()}"
+    if re.search(r"\bUI surface:\s*yes\b", text, re.I):
+        return "UI surface: yes"
+    m = CLOUD_PAGE_RE.search(md_section(text, "Likely files") or "")
+    return f"lists a .{m[1].lower()} file" if m else None
+
+
 def shop_project_excluded(root, shop=False, tunnel=False, offload=False) -> bool:
     """A project the shop never runs: names docker (any case), marks a
     no-git project (no_git: `- Git: none`) or has `- Runs on: main` (runs_on_main). With shop=True (shop_room and
