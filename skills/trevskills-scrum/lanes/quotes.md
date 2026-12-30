@@ -15,7 +15,8 @@ Read this before any One With Arts quote or mockup is built or changed.
 - **A returning customer gets their own past pricing** (Trevor 2026-12-29, order 616: "we alreadyt have all his screens made and kept also i give him a bundle deal so i bring the back prints into a cheaper catergory"). The create API charges full setup and the plain chart price, so before a total goes to anyone:
   - Read what the customer's last orders charged for setup and per print, and look in `trevskills-email/profiles/owa/customers.md` for a deal Trevor gave them. Only a deal found there or on those orders counts: never invent one.
   - Art that matches a print on an earlier order of theirs (same art, size and colors) uses the screen on file: no film or screen charge. A new or changed print keeps its setup.
-  - The agent API takes no setup or category change, so take the difference off the unsent quote with `POST /api/orders/agent/discount` (preview, then confirm with its totals). The customer can read the reason, so write it plainly, such as "Screens already on file". After any later change to the quote, work the amount out again.
+  - Never use a discount for this (Trevor 2026-12-29: "i dont dig the discount i feel like if we have the screen alreeady we leave that out"). Screens on file means no setup line at all, and a bundle deal is each print's own price category.
+  - Until the agent API can set those two, leave the quote unsent, and give Trevor the exact changes to make in the quote builder: the setup to take off and how many categories each print goes down. No total goes in a draft to the customer until the quote shows it.
 
 ## Customer art
 
