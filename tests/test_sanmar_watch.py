@@ -51,6 +51,7 @@ class Watch(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("SCRUM_PULSE", None)
         os.environ.pop("SCRUM_MCP_ACTIONS_LOG", None)
+        os.environ.pop("LIVE_CHECK_SINCE", None)
         (self.tmp / "state").mkdir()
         self.drafts = self.tmp / "drafts"
         self.drafts.mkdir()
@@ -582,16 +583,62 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.check(NOW), 0)
         self.started_job()
         self.assertEqual(self.check(NOW + 700), 75)
-        self.assertEqual(self.check(NOW + 900), 1)
-        self.tick(now=NOW + 900)
-        self.assertEqual(self.check(NOW + 960), 0)
+        self.assertEqual(self.check(NOW + 900), 75)
+        self.assertEqual(self.check(NOW + 1200), 1)
+        self.tick(now=NOW + 1200)
+        self.assertEqual(self.check(NOW + 1260), 0)
         self.boom = OSError("x")
-        self.assertEqual(self.check(NOW + 960), 75)
+        self.assertEqual(self.check(NOW + 1260), 75)
         self.boom = None
         self.threads["a1"].append(msg("a13", at=NOW + 2000))
         self.assertEqual(self.check(NOW + 5000), 1)
         self.threads["a1"].append(mine("a14", at=NOW + 2100))
         self.assertEqual(self.check(NOW + 5000), 0)
+
+    def old_reply(self):
+        self.register()
+        self.threads = {"a1": [mine("a10", at=NOW - 8 * 86400), msg("a11", at=NOW - 7 * 86400)]}
+
+    def test_check_fails_once_the_watch_is_out_of_time(self):
+        self.old_reply()
+        self.tick()  # the watch takes the week-old reply at NOW
+        self.assertEqual(self.state()["a11"]["made"], NOW)
+        self.assertEqual(self.said(NOW + 1199), (75, "a11: unanswered and he has not been told yet\n"))
+        self.assertEqual(self.said(NOW + 1200), (1, "a11: unanswered and he has not been told\n"))
+        self.tick(now=NOW + 1300)  # no alert handle, so nothing is delivered
+        self.assertEqual(self.texts, [])
+        self.assertEqual(self.said(NOW + 1300)[0], 1)
+        self.assertEqual(self.state()["a11"]["made"], NOW)
+        state = json.loads((self.tmp / "state" / "sanmar-watch.json").read_text())
+        for delivered, want in ((None, 1), ("texting", 1), ("chat", 0), ("text", 0)):
+            self.seed(state["messages"], [self.note("a11", kind="nothing", delivered=delivered)])
+            self.assertEqual(self.said(NOW + 1300)[0], want, delivered)
+
+    def test_check_counts_from_mark_done_for_an_unrecorded_reply(self):
+        self.old_reply()
+        with mock.patch.dict(os.environ, {"LIVE_CHECK_SINCE": str(int(NOW))}):
+            self.assertEqual(self.said(NOW), (75, "a11: unanswered and he has not been told yet\n"))
+            self.assertEqual(self.said(NOW + 1199)[0], 75)
+            self.assertEqual(self.said(NOW + 1200), (1, "a11: unanswered and he has not been told\n"))
+            self.threads["b1"] = [mine("b10", at=NOW + 50), msg("b11", at=NOW + 100)]  # arrived after Mark done
+            self.assertEqual(self.said(NOW + 1299), (1, "a11: unanswered and he has not been told\n"
+                                                        "b11: unanswered and he has not been told yet\n"))
+            del self.threads["a1"]
+            self.assertEqual(self.said(NOW + 1300)[0], 1)
+        self.assertFalse((self.tmp / "state" / "sanmar-watch.json").exists())
+
+    def test_check_without_live_check_since(self):
+        self.old_reply()
+        for since in (None, "", "abc"):
+            env = {} if since is None else {"LIVE_CHECK_SINCE": since}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(self.said(NOW), (1, "a11: unanswered and he has not been told\n"), since)
+        self.threads = {"a1": [mine("a10", at=NOW - 200), msg("a11", at=NOW - 100)]}
+        self.seed({"a11": {"thread": "a1", "subject": "Re: API access", "at": int((NOW - 100) * 1000), "job": "1",
+                           "replaced": False}})  # written before entries had `made`
+        with mock.patch.dict(os.environ, {"LIVE_CHECK_SINCE": str(int(NOW + 1000))}):
+            self.assertEqual(self.said(NOW + 1099)[0], 75)
+            self.assertEqual(self.said(NOW + 1100), (1, "a11: unanswered and he has not been told\n"))
 
 
     # one case per guard: each fails when its guard alone is taken out
