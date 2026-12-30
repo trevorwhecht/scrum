@@ -159,6 +159,7 @@ class HomeTestTest(HomeGateBase):
         with mock.patch.object(board, "cmd_install", side_effect=lambda *a: installs.append(a) or 0):
             code, out = self.run_home()
         self.assertEqual(code, 0, out)
+        self.assertEqual(out, f"home test passed at {self.git('rev-parse', 'HEAD')[:8]}\n")
         self.assertEqual(installs, [(self.root, self.wt)])
         self.assertEqual((self.record()["head"], self.record()["exit"]), (self.git("rev-parse", "HEAD"), 0))
         self.assertEqual((self.wt / "seen.txt").read_text(), "DATABASE_URL=postgres://u:longsecret@h/db\n")
@@ -189,6 +190,7 @@ class HomeTestTest(HomeGateBase):
         self.home("for i in $(seq 1 150); do echo line $i.; done; cat .env.local; exit 3")
         code, out = self.run_home()
         self.assertEqual(code, 3)
+        self.assertIn("home test failed (exit 3); the job is parked, stop here\n", out)
         job = self.job()
         self.assertEqual((job["stage"], job["stopTitle"]), ("needs-human", "CHECKS_FAILING"))
         self.assertEqual(job["question"], "The home test for i in $(seq 1 150); do echo line $i.; done; cat .env.local; "
@@ -275,6 +277,13 @@ class HomeTestTest(HomeGateBase):
                 path.unlink(missing_ok=True)
                 self.api_job(lane=lane)
                 self.assertEqual(self.merging(), refusal)
+        path.unlink(missing_ok=True)
+        self.api_job()
+        board.cmd_set(self.root, "001-a", ["stage=build"])
+        self.assertEqual(self.job()["stage"], "build", "only merging needs the home test")
+        self.api_job(stage="merging")
+        board.cmd_set(self.root, "001-a", ["stage=merging"])
+        self.assertEqual(self.job()["stage"], "merging", "a job already merging is not refused again")
         path.write_text(json.dumps({"head": head, "exit": 0}))
         for worktree in (None, str(self.base / "gone")):
             self.api_job(worktree=worktree)

@@ -959,6 +959,13 @@ class CloudDatabaseOffloadTest(OffloadBase):
         self.assert_nothing()
         self.assertEqual(self.reasons(), ["nothing claimable; the cloud proof job needs a pre-written spec with `Lane: fast`"])
 
+    def test_cloud_proof_failed_report_still_offloads(self):
+        self.proof_project()
+        with mock.patch.object(self.board, "cloud_proof_report", side_effect=OSError("disk full")):
+            err = self.tick()
+        self.assertIn("offload: mm: cloud proof: disk full\n", err)
+        self.assert_offloaded()
+
     def test_cloud_proof_failed_start_allows_another(self):
         root = self.proof_project(items=("Fix the gadget",), fast=("Fix the gadget",))
         with mock.patch.object(self.cr, "start_api", side_effect=RuntimeError("no session")):
