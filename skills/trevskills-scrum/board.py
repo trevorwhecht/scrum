@@ -13625,7 +13625,7 @@ def cmd_home_test(root, job_id) -> int:
             code, output = _run_home_test(command, worktree)
         (folder / "home-test.json").write_text(json.dumps({"head": head, "exit": code, "command": command, "at": now()}) + "\n")
     if code == 0:
-        print(f"home test passed at {(head or '')[:8]}")
+        print(f"home test passed at {str(head)[:8]}")
         return 0
     try:
         private = env_values((worktree / ".env.local").read_text(encoding="utf-8", errors="replace")).values()
