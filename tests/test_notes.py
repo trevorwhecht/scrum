@@ -1260,6 +1260,65 @@ class NotesIndexTest(unittest.TestCase):
             with self.subTest(real.name):
                 self.assertEqual(self.index.shop_docs()[-1][:2], ("~/.claude/skills/trevskills-screenprint/SKILL.md", "egret skill"))
 
+    def test_notes_search_cuts_long_lines_around_the_word(self):
+        """Job 3537: a shown line is at most notes.LINE_MAX (500) characters, cut around its first query word, on both
+        the index and the direct walk; a short line and a 500-character one come back whole."""
+        left, right = "alpha " * 8300, " beta" * 9997  # 49,800 + 7 + 49,985 characters
+        line = left + "kestrel" + right
+        self.assertEqual(len(line), 99792)
+        put(self.dev / "big" / "dump.md", line)
+        at = line.index("kestrel")
+        want = ["\u2026" + line[at - 250:at + 248] + "\u2026"]
+        self.index.refresh()
+        hits = self.indexed("kestrel")
+        self.assertEqual(notes.search("kestrel"), hits)  # notes.INDEX is None here: the direct walk
+        self.assertEqual([h["path"] for h in hits], ["~/Developer/big/dump.md"])
+        for shown in hits[0]["lines"]:
+            self.assertLessEqual(len(shown), 500)
+            self.assertIn("kestrel", shown)
+            self.assertTrue(shown.startswith("\u2026") and shown.endswith("\u2026"))
+        self.assertEqual(hits[0]["lines"], want)
+        self.assertEqual(len(want[0]), 500)
+        self.assertEqual(want[0][251:258], "kestrel")  # the word starts near the middle
+
+        # a matching line of exactly 500 characters comes back whole, on both paths
+        exact = "osprey " + "x" * 493
+        self.assertEqual(len(exact), 500)
+        put(self.dev / "big" / "exact.md", exact + "\nshort osprey line\n")
+        self.index.refresh()
+        self.assertEqual(self.indexed("osprey"), [{"path": "~/Developer/big/exact.md", "lines": [exact, "short osprey line"]}])
+        self.assertEqual(notes.search("osprey"), self.indexed("osprey"))
+
+        # the word in the first or the last 250 characters: \u2026 only on the cut end
+        head = "y" * 240 + " plover " + "z" * 99752
+        tail = "z" * 99752 + " plover " + "y" * 240
+        self.assertEqual(notes.clip(head, {"plover"}), "y" * 240 + " plover " + "z" * 251 + "\u2026")
+        self.assertEqual(notes.clip(tail, {"plover"}), "\u2026" + "z" * 251 + " plover " + "y" * 240)
+        put(self.dev / "big" / "tail.md", tail)
+        self.index.refresh()
+        self.assertEqual(self.indexed("plover"), [{"path": "~/Developer/big/tail.md", "lines": ["\u2026" + "z" * 251 + " plover " + "y" * 240]}])
+        self.assertEqual(notes.search("plover"), self.indexed("plover"))
+        self.assertEqual(notes.clip(exact, {"osprey"}), exact)
+
+        # the first query word in the line is the one kept, matched as mcp_bridge.words splits and lowers it
+        two = "q" * 1000 + " Kestrel_x " + "q" * 1000 + " wren " + "q" * 1000
+        got = notes.clip(two, mcp_bridge.words("wren kestrel"))
+        self.assertEqual(got, "\u2026" + "q" * 249 + " Kestrel_x " + "q" * 238 + "\u2026")
+
+        # a non-BMP emoji counts as one character and is never split
+        emoji = "\U0001F600" * 1000 + " kestrel " + "\U0001F600" * 1000
+        got = notes.clip(emoji, {"kestrel"})
+        self.assertEqual(got, "\u2026" + "\U0001F600" * 249 + " kestrel " + "\U0001F600" * 240 + "\u2026")
+
+        # a word too long to start at the middle moves the window left so it is still whole
+        wide = "q" * 1000 + " " + "k" * 300 + " " + "q" * 1000
+        self.assertEqual(notes.clip(wide, {"k" * 300}), "\u2026" + "q" * 197 + " " + "k" * 300 + "\u2026")
+
+        # a word over 500 characters, or no word of q: the first 499 characters and \u2026
+        long_word = "a" * 600 + " " + "b" * 600
+        self.assertEqual(notes.clip("c " * 300 + long_word, {"a" * 600}), ("c " * 300)[:499] + "\u2026")
+        self.assertEqual(notes.clip(long_word, {"zebra"}), "a" * 499 + "\u2026")
+        self.assertEqual(notes.clip("short line", {"zebra"}), "short line")
 
 class NotesTimingTest(unittest.TestCase):
     """Job 3242: notes_timing.py on a made-up log."""
