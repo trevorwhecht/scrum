@@ -3158,7 +3158,16 @@ class ServeTest(unittest.TestCase):
     # --- /answer: a needs-human job's closed question (board.py ask) ---
     def asked(self, *commands, **fields):
         """A needs-human job whose options a, b, c carry these commands. Returns its id."""
-        job_id = self.serve.board.cmd_new(self.root, "Asked")
+        b = self.serve.board
+        job_id = b.cmd_new(self.root, "Asked")
+        # a pick queued behind CPU load would hold every later start (cpu_first), and a mocked run left in RUNS breaks
+        # record_outcomes on a later board.json GET; some tests leave the pick aborted or done, so the abort may refuse
+        self.addCleanup(lambda: self.serve.RUNS.pop(f"repo/{job_id}", None))
+
+        def abort():
+            with contextlib.suppress(SystemExit):
+                b.cmd_abort(self.root, job_id, False)
+        self.addCleanup(abort)
         opts = [{"key": k, "label": f"Option {k}", "command": c} for k, c in zip("abc", commands)]
         self.edit_job(job_id, **{"stage": "needs-human", "reason": "blocked: pick one. Fix: click an option.",
                                  "question": "Which way?", "options": opts, **fields})
