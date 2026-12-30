@@ -13467,10 +13467,14 @@ def _head_sha(worktree) -> str | None:
         return None
 
 
+HOME_REVIEW_RE = re.compile(r"\.(tsx|css|html)$|(^|/)e2e/", re.I)
+
+
 def home_gate_refusal(root, job) -> str | None:
     """Why a returned API job of a cloud_database project may not enter merging yet, else None (job 3535): it needs
-    cmd_home_test's passing home-test.json at its worktree's HEAD. A missing worktree, an unreadable record or a git
-    failure refuses. A shop job, a job run here and every other project pass."""
+    cmd_home_test's passing home-test.json at its worktree's HEAD and, when its diff touches a page or an e2e spec
+    (HOME_REVIEW_RE, a deleted file too), that HEAD as the first line of home-review.md. A missing worktree, an
+    unreadable record or a git failure refuses. A shop job, a job run here and every other project pass."""
     if job.get("runner") != "api" or job.get("shop") or not cloud_database(root):
         return None
     folder, head = Path(root) / "jobs" / job["id"], _head_sha(job.get("worktree"))
@@ -13479,7 +13483,23 @@ def home_gate_refusal(root, job) -> str | None:
         passed = head is not None and ran["head"] == head and type(ran["exit"]) is int and ran["exit"] == 0
     except (OSError, ValueError, TypeError, KeyError):
         passed = False
-    return None if passed else f"not merging: run B home-test {job['id']} first"
+    if not passed:
+        return f"not merging: run B home-test {job['id']} first"
+    try:
+        diff = _git(job["worktree"], "diff", "--name-only", "--no-renames", "-z", f"{job['base']}...HEAD")
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        pages = ["(git could not list the changed files)"]
+    else:
+        pages = [p for p in diff.decode("utf-8", "replace").split("\0") if HOME_REVIEW_RE.search(p)]
+    try:
+        reviewed = (folder / "home-review.md").read_text(encoding="utf-8").partition("\n")[0].strip()
+    except (OSError, ValueError):
+        reviewed = None
+    if not pages or reviewed == head:
+        return None
+    return (f"not merging: the cloud could not render these pages or run these specs: {', '.join(pages)}. Run the Check "
+            f"gate, E2E included, and a review round in the worktree, then write {head} as the first line of "
+            f"jobs/{job['id']}/home-review.md")
 
 
 HOME_TEST_SECS = 540  # under a Bash call's 600 s ceiling

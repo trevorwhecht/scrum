@@ -275,6 +275,45 @@ class HomeTestTest(HomeGateBase):
         self.api_job()
         self.assertIsNone(self.merging(), "an API job of any other project has no home test")
 
+    def test_merging_refused_until_home_review_for_page_diff(self):
+        def tested():
+            head = self.git("rev-parse", "HEAD")
+            (self.folder / "home-test.json").write_text(json.dumps({"head": head, "exit": 0}))
+            self.api_job()
+            return head
+
+        def refusal(paths, head):
+            return (f"not merging: the cloud could not render these pages or run these specs: {paths}. Run the Check gate, "
+                    f"E2E included, and a review round in the worktree, then write {head} as the first line of "
+                    "jobs/001-a/home-review.md")
+
+        tested()
+        self.assertIsNone(self.merging(), "src/a.ts alone needs no home review")
+        old = self.commit("src/app/Page.TSX")
+        head = tested()
+        self.assertEqual(self.merging(), refusal("src/app/Page.TSX", head))
+        review = self.folder / "home-review.md"
+        review.write_text(f"reviewed\n{head}\n")
+        self.assertEqual(self.merging(), refusal("src/app/Page.TSX", head), "only the first line counts")
+        review.write_text(f"{head}\nall green\n")
+        self.assertIsNone(self.merging())
+        for name in ("web/e2e/caf\u00e9.ts", "public/x.html", "src/x.css", "e2e/cart.spec.ts"):
+            self.commit(name)
+        head = tested()
+        self.assertEqual(self.merging(), refusal("e2e/cart.spec.ts, public/x.html, src/app/Page.TSX, src/x.css, "
+                                                 "web/e2e/caf\u00e9.ts", head), "a review of an older HEAD does not count")
+        self.git("branch", "-f", "base", old)
+        self.git("rm", "-q", "src/app/Page.TSX", "web/e2e/caf\u00e9.ts", "public/x.html", "src/x.css", "e2e/cart.spec.ts")
+        self.git("commit", "-qm", "remove the pages")
+        self.assertEqual(self.merging_after(tested), refusal("src/app/Page.TSX", tested()), "a deleted page counts")
+        review.unlink()
+        self.api_job(base="no-such-ref")
+        self.assertIn("could not render these pages", self.merging(), "a diff git cannot read is refused")
+
+    def merging_after(self, step):
+        step()
+        return self.merging()
+
 
 if __name__ == "__main__":
     unittest.main()
