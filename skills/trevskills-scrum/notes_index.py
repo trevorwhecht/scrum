@@ -60,7 +60,7 @@ class Query:
         out = []
         for line in text.split("\n"):
             if self.words & mcp_bridge.words(line):
-                out.append(line.strip())
+                out.append(notes.clip(line.strip(), self.words))
                 if len(out) == notes.LINES_MAX:
                     break
         return out
