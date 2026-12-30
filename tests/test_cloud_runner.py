@@ -673,7 +673,8 @@ class RenewTest(Base):
 
     def test_next_expiry_rolls_calendar_months(self):
         at = lambda *a: datetime(*a, tzinfo=timezone.utc)
-        self.addCleanup(time.tzset)
+        tzset = getattr(time, "tzset", lambda: None)  # this Python build may lack tzset
+        self.addCleanup(tzset)
         for stored, now, want in (
                 ("2026-12-13T18:27:00Z", at(2026, 12, 30), ("2026-12-13T18:27:00Z", "2027-01-13T18:27:00Z")),
                 ("2026-12-13T18:27:00Z", at(2027, 3, 1), ("2027-02-13T18:27:00Z", "2027-03-13T18:27:00Z")),
@@ -684,7 +685,7 @@ class RenewTest(Base):
                 ("2027-03-13T09:30:00Z", at(2027, 3, 14), ("2027-03-13T09:30:00Z", "2027-04-13T09:30:00Z")),
                 ("2027-10-07T08:30:00Z", at(2027, 11, 8), ("2027-11-07T08:30:00Z", "2027-12-07T08:30:00Z"))):
             with mock.patch.dict(os.environ, TZ="America/Los_Angeles"):
-                time.tzset()
+                tzset()
                 self.assertEqual(cloud_runner.next_expiry(stored, now), want, (stored, now))
 
     def test_renew_rolls_expired_entry_after_ping(self):
