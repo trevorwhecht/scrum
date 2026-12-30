@@ -9401,7 +9401,7 @@ def _cloud_proof(root) -> dict | None:
 def _cloud_proof_job(root) -> dict:
     """The recorded proof job's row on the board, {} when nothing is recorded or the board does not list it."""
     job_id = (_cloud_proof(root) or {}).get("job")
-    return next((j for j in read_board(root)["jobs"] if job_id and j.get("id") == job_id), {})
+    return next((j for j in read_board(root)["jobs"] if j["id"] == job_id), {})
 
 
 def cloud_proof_pending(root) -> bool:

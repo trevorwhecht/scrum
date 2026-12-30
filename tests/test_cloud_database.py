@@ -185,7 +185,7 @@ class HomeTestTest(HomeGateBase):
         self.assertEqual(done, [0])
 
     def test_home_test_failure_asks_and_blocks(self):
-        (self.repo / ".env.local").write_text('DATABASE_URL="postgres://u:longsecret@h/db"\n')
+        (self.repo / ".env.local").write_text('DATABASE_URL="postgres://u:longsecret@h/db"\nCOUNT=150\n')
         self.home("for i in $(seq 1 150); do echo line $i.; done; cat .env.local; exit 3")
         code, out = self.run_home()
         self.assertEqual(code, 3)
@@ -198,22 +198,27 @@ class HomeTestTest(HomeGateBase):
             ("Send back with a note", 'rework 001-a "fix the failing home test in stop.md"'),
             ("Remove this job", "abort 001-a --cascade")])
         stop = (self.folder / "stop.md").read_text()
-        self.assertIn("line 150.\n", stop)
-        self.assertIn("line 52.\n", stop)
-        self.assertNotIn("line 51.\n", stop, "only the last 100 lines")
+        self.assertIn("line 150.\n", stop, "a short value stays, so the log is readable")
+        self.assertIn("line 53.\n", stop)
+        self.assertNotIn("line 52.\n", stop, "only the last 100 lines")
         self.assertNotIn("longsecret", stop + out)
         self.assertEqual(self.record()["exit"], 3)
         self.api_job()
         self.assertEqual(self.merging(), "not merging: run B home-test 001-a first")
 
     def test_home_test_timeout_and_failed_install_are_failures(self):
-        self.home("(sleep 60; touch late.txt) & sleep 60")
+        self.home("sleep 300 & echo $! > child.txt; sleep 300")
         started = time.monotonic()
         with mock.patch.object(board, "HOME_TEST_SECS", 1):
             code, _ = self.run_home()
         self.assertEqual((code, self.record()["exit"]), (124, 124))
         self.assertLess(time.monotonic() - started, 45)
         self.assertIn("ran past its 1 s limit", (self.folder / "stop.md").read_text())
+        child, deadline = int((self.wt / "child.txt").read_text()), time.monotonic() + 30
+        with self.assertRaises(ProcessLookupError, msg="a process the command left behind is killed too"):
+            while time.monotonic() < deadline:
+                os.kill(child, 0)
+                time.sleep(0.05)
         shutil.rmtree(self.wt / "node_modules")
         self.home("touch ran.txt")
         self.api_job()
@@ -231,6 +236,18 @@ class HomeTestTest(HomeGateBase):
         self.profile(DOCKER)
         with self.assertRaisesRegex(SystemExit, "home-test: project.md has no"):
             board.cmd_home_test(self.root, "001-a")
+        self.home("true")
+        self.api_job(worktree=str(self.base / "gone"))
+        with self.assertRaisesRegex(SystemExit, "home-test: job 001-a has no worktree"):
+            board.cmd_home_test(self.root, "001-a")
+        self.assertFalse((self.folder / "home-test.json").exists())
+
+    def test_home_test_cut_short_leaves_no_older_pass(self):
+        self.assertEqual(self.run_home()[0], 0)
+        self.assertEqual(self.record()["exit"], 0)
+        shutil.rmtree(self.wt / "node_modules")
+        with mock.patch.object(board, "cmd_install", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_home()
         self.assertFalse((self.folder / "home-test.json").exists())
 
     def test_home_test_cli_exit_code(self):
@@ -262,6 +279,9 @@ class HomeTestTest(HomeGateBase):
         for worktree in (None, str(self.base / "gone")):
             self.api_job(worktree=worktree)
             self.assertEqual(self.merging(), refusal)
+        path.write_text(json.dumps({"head": None, "exit": 0}))
+        self.assertEqual(self.merging(), refusal, "no HEAD never equals a record without one")
+        path.write_text(json.dumps({"head": head, "exit": 0}))
         self.api_job()
         self.assertIsNone(self.merging())
         self.api_job()
@@ -311,8 +331,10 @@ class HomeTestTest(HomeGateBase):
         self.git("commit", "-qm", "rename the page")
         self.assertEqual(self.merging_after(tested), refusal("src/app/Page.TSX", tested()), "a page renamed away counts")
         review.unlink()
-        self.api_job(base="no-such-ref")
-        self.assertIn("could not render these pages", self.merging(), "a diff git cannot read is refused")
+        for base in ("no-such-ref", None):
+            with self.subTest(base=base):
+                self.api_job(base=base)
+                self.assertIn("could not render these pages", self.merging(), "a diff git cannot read is refused")
 
     def merging_after(self, step):
         step()
@@ -342,8 +364,10 @@ class CloudProofTest(CloudDatabaseBase):
             with self.subTest(stage=stage):
                 self.write_board({"id": "000-old", "stage": "aborted"}, {"id": "001-a", "stage": stage})
                 self.assertEqual(board.cloud_proof_hold(self.root), held)
-        (self.root / "cloud-proof.json").write_text("[]")
-        self.assertEqual(board.cloud_proof_hold(self.root), "cloud proof: cloud-proof.json is unreadable")
+        for text in ("[]", "{", "{}", '{"job": ""}', '{"job": 5}'):
+            with self.subTest(text=text):
+                (self.root / "cloud-proof.json").write_text(text)
+                self.assertEqual(board.cloud_proof_hold(self.root), "cloud proof: cloud-proof.json is unreadable")
         board.cloud_proof_record(self.root, "001-a")
         self.profile(DOCKER + LINES + "- Cloud proof: failed\n")
         self.assertEqual(board.cloud_proof_hold(self.root), held)
