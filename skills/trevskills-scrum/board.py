@@ -3180,6 +3180,16 @@ def _phone_calls(since, until):
             if is_num(l.get("t")) and since <= l["t"] <= until]
 
 
+def _phone_mistakes(since, until):
+    """The phone-mistakes.log entries with since <= at <= until, in file order; a line without a readable `at` or with
+    `words` or `happened` not text is skipped. Under unittest with SCRUM_REGISTRY unset, nothing is read."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        return []
+    return [l for l in _json_lines(registry_path().with_name("phone-mistakes.log"))
+            if (at := _epoch(l.get("at"))) is not None and since <= at <= until
+            and isinstance(l.get("words"), str) and isinstance(l.get("happened"), str)]
+
+
 def _phone_jobs(since, until, calls):
     """Report lines for every chat-filed job, across the registered projects, updated in [since, until]."""
     filed = {(l.get("project"), l.get("job")) for l in calls if l.get("action") == "scrum_add" and l.get("outcome") == "ok"
@@ -3234,7 +3244,8 @@ def write_phone(root, digest_id) -> None:
     PHONE_RULES_REL, and only when the newest earlier phone.md (a digest folder with error.md does not count) ended
     PHONE_MIN_SECS or more ago. Since is that file's Until, never more than PHONE_MAX_BACK_SECS back. `## Calls` counts
     mcp-actions.log lines per action and outcome, the largest reply per action and the newest PHONE_LINES refused or
-    error lines; `## Jobs` lists the chat-filed jobs of every registered project updated in the window."""
+    error lines; `## Jobs` lists the chat-filed jobs of every registered project updated in the window; `## Mistakes`
+    lists every phone-mistakes.log entry in the window, one line each."""
     root = Path(root)
     if not (root.resolve().parent / PHONE_RULES_REL).is_file():
         return
@@ -3268,7 +3279,10 @@ def write_phone(root, digest_id) -> None:
                 f"chars {l.get('chars')}" for l in reversed(bad)]
     jobs = _phone_jobs(since, until, calls)
     out += ["", "## Jobs"] + (jobs or ["None"])
-    (root / "digests" / str(digest_id) / "phone.md").write_text("\n".join(out) + "\n")
+    mistakes = [" ".join(f"- {m['at']} | words: {m['words']} | happened: {m['happened']}".split())
+                for m in _phone_mistakes(since, until)]
+    out += ["", "## Mistakes"] + (mistakes or ["None"])
+    (root / "digests" / str(digest_id) / "phone.md").write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
 PLAN_DRIFT_MARK = "Plan drift audit:"  # write_drift's backlog item, deduped by unless_open

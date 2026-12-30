@@ -24242,7 +24242,7 @@ class PhoneAuditTest(unittest.TestCase):
                     {"t": n - 50, "action": "scrum_add", "outcome": "refused", "job": "14-plain", "project": "alpha"},
                     {"t": n - 50, "action": "scrum_add", "outcome": "ok", "job": "16-nofile", "project": "alpha"}])
         board.write_phone(self.root, "002")
-        jobs = self.phone().split("## Jobs\n")[1].splitlines()
+        jobs = self.phone().split("## Jobs\n")[1].split("\n\n## Mistakes\n")[0].splitlines()
         by = {l.split()[2]: l for l in jobs}
         self.assertEqual(sorted(by), ["10-tag", "11-save", "12-human", "13-logged", "16-nofile", "20-other"])
         self.assertEqual(by["10-tag"], "- alpha 10-tag [done] no flags; reason: None; feature: Fix the thing (via phone chat)")
@@ -24257,7 +24257,46 @@ class PhoneAuditTest(unittest.TestCase):
         (self.root / "board.json").write_text(json.dumps({"jobs": []}))
         (self.other / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
         board.write_phone(self.root, "002")
-        self.assertTrue(self.phone().endswith("## Jobs\nNone\n"))
+        self.assertTrue(self.phone().endswith("## Jobs\nNone\n\n## Mistakes\nNone\n"))
+
+    def mistakes(self, lines):
+        (self.log.parent / "phone-mistakes.log").write_text(
+            "".join((l if isinstance(l, str) else json.dumps(l, ensure_ascii=False)) + "\n" for l in lines), encoding="utf-8")
+
+    def section(self):
+        board.write_phone(self.root, "002")
+        path = self.root / "digests" / "002" / "phone.md"
+        text = path.read_text(encoding="utf-8")
+        path.unlink()
+        self.assertLess(text.index("\n## Jobs\n"), text.index("\n## Mistakes\n"))
+        return text.split("\n## Mistakes\n")[1].splitlines()
+
+    def test_mistakes_section(self):
+        self.rules()
+        self.assertEqual(self.section(), ["None"])  # no log
+        self.mistakes([])
+        self.assertEqual(self.section(), ["None"])
+        at = lambda t: datetime.fromtimestamp(t, timezone(timedelta(hours=-8))).isoformat(timespec="seconds")
+        before, one, two, after = (at(self.now + d) for d in (-8 * 86400, -7200, -3600, 3600))
+        self.assertTrue(one.endswith("-08:00"), one)
+        entry = lambda when, words, happened="h": {"at": when, "words": words, "happened": happened}
+        self.mistakes([entry(before, "old"), entry(after, "future")])
+        self.assertEqual(self.section(), ["None"])
+        self.mistakes([entry(before, "old"), entry(two, "a\n## Jobs\nb \U0001F600", " caf\u00e9 \t\r\n  twice\u2028x "),
+                       "{not json", "[1]", {"words": "no at", "happened": "h"}, entry("yesterday", "bad at"), entry(5, "number at"),
+                       entry(one, 5), entry(one, "w", None), entry(one, "second"), entry(after, "future")])
+        self.assertEqual(self.section(), [f"- {two} | words: a ## Jobs b \U0001F600 | happened: caf\u00e9 twice x",
+                                          f"- {one} | words: second | happened: h"])
+        self.mistakes([entry(one, f"m{i}") for i in range(60)])
+        self.assertEqual(len(self.section()), 60)
+        self.mistakes([entry(at(t), str(t)) for t in (999, 1000, 2000, 2001)])
+        self.assertEqual([l["words"] for l in board._phone_mistakes(1000, 2000)], ["1000", "2000"])
+
+    def test_mistakes_real_log_not_read(self):
+        os.environ.pop("SCRUM_REGISTRY")
+        with mock.patch.object(board, "_json_lines") as read:
+            self.assertEqual(board._phone_mistakes(0, self.now), [])
+        read.assert_not_called()
 
 
 class RefusedRunCheckTest(unittest.TestCase):
