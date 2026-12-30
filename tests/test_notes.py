@@ -496,6 +496,7 @@ class NotesTest(unittest.TestCase):
             b.join(60)
         self.assertEqual(errors, [])
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_memory_save_concurrent_and_failed_read_or_write(self):
         note, index = self.mem / "rounding-pref.md", self.mem / "MEMORY.md"
         self.race({"name": "alpha-fact", "fact": "Alpha.", "title": "Alpha", "description": "first", "type": "user"},
@@ -588,6 +589,7 @@ class NotesTest(unittest.TestCase):
                 notes.read(missing)  # no such file, or a folder: refused before it is opened
         self.assertIsNone(notes.head(os.devnull, 10))  # a device is never read, nor a FIFO that would never end
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_developer_folder_lists(self):
         dev = self.home / "Developer"
         put(dev / "mechanical" / "CLAUDE.md", "# Mechanical\n")

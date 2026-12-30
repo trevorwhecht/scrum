@@ -446,6 +446,7 @@ class ClaudeMapTest(unittest.TestCase):
             self.assertIn("git work tree", r.stderr)
             self.assertEqual(list((repo / "inner").iterdir()), [], out)
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_bad_sources_do_not_stop_build(self):
         hr, acme = self.dev / "home", self.dev / "repos" / "acme"
         put(hr / "claude" / "settings.json", "{not json")

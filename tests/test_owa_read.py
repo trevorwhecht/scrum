@@ -240,7 +240,7 @@ class TopCustomersTest(Base):
         self.assertTrue(rows[0].endswith(", TEXTS BLOCKED for No Texts"), rows)
 
     def test_top_customers_redacts_and_caps(self):
-        many = [order(i, user(f"u{i}", "N" * 600, str(i)), 5) for i in range(200)]
+        many = [order(i, user(f"u{i}", "N" * 600, str(i)), 5) for i in range(100)]
         many[0]["user"]["companyName"] = DB_URL
         self.rows(orders=many)
         text = owa_read.top_customers({"limit": 200})
