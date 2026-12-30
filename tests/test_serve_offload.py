@@ -855,6 +855,127 @@ class OffloadAutoSetupTest(OffloadBase):
         self.assertEqual(self.client.prompts, [])
 
 
+CLOUD_DB = (AUTO + "- Dev: docker compose up\n- Cloud database: none\n- Cloud test: npm test -- --ci\n"
+            "- Home test: npm run test:leak\n- Cloud proof: passed\n")
+
+
+class CloudDatabaseOffloadTest(OffloadBase):
+    """Job 3535: a Cloud database project (project.md `- Cloud database: none`) on the API route."""
+
+    def reasons(self):
+        return [e["reason"] for e in self.logs() if e["result"] == "offload skipped"]
+
+    def test_cloud_database_never_takes_cloud_route(self):
+        self.api_credit(0)
+        self.cloud_credit()
+        for name, ram in (("over", "5"), ("room", "100")):  # an overload claim, then a worker claim
+            with self.subTest(name=name), mock.patch.dict(os.environ, SCRUM_FREE_RAM=ram), \
+                    mock.patch.object(self.serve, "cpu_hot", return_value=False):
+                self.serve.OFFLOAD_SKIP_LOGGED.clear()
+                self.project(name, profile=CLOUD_DB)
+                self.tick(name)
+                self.assert_nothing(name)
+                self.assertEqual(self.reasons()[-1], "no route: a Cloud database project takes the API route only")
+        self.project("other")
+        started = []
+        with mock.patch.object(self.cr, "start_cloud", side_effect=lambda *a, **k: started.append(a[2]) or URL):
+            self.tick("other")
+        self.assertEqual(started, ["001-fix-the-widget"], "any other project still takes the cloud route")
+
+    def test_offload_leaves_database_and_page_items(self):
+        items = ("Add a Prisma/ index", "Fix the gadget", "Restyle the card", "Reword the footer", "Fix the widget")
+        root = self.project(items=items, profile=CLOUD_DB)
+        specs = {"Fix the gadget": "# Spec\n\n## Likely files\n- `src/a.ts`\n\n## Notes\nNeeds a Migration.\n",
+                 "Restyle the card": "# Spec\nUI surface: yes\n\n## Likely files\n- `src/b.ts`\n",
+                 "Reword the footer": "# Spec\n\n## Likely files\n- `src/app/(shop)/page.tsx` (functions: Page)\n"}
+        for text, spec in specs.items():
+            self.board.spec_path(root, text).write_text(spec)
+        self.tick()
+        self.assertEqual(self.assert_offloaded()["title"], "Fix the widget")
+        self.assertIn("\n- Test: npm test -- --ci\n- E2E: none\n", self.client.prompts[0], "the session gets its commands")
+        for text in items[:4]:
+            self.assertIn(f"- [ ] {text}\n", self.backlog())
+        self.assertEqual(self.reasons(), [])
+        (root / "board.json").write_text('{"jobs": []}')
+        self.tick()
+        self.assertEqual(self.reasons(), [
+            "nothing claimable; items left home: Add a Prisma/ index: names prisma/, Fix the gadget: names migration, "
+            "Restyle the card: UI surface: yes, Reword the footer: lists a .tsx file"])
+        (root / "backlog.md").write_text("# Backlog\n- [ ] Add a Prisma/ index\n")
+        self.tick()
+        self.assertEqual(len(self.reasons()), 1, "a changed list is no new reason within the hour")
+        self.project("plain", items=("Reword the prisma/ note",))
+        self.tick("plain")
+        self.assertIn("\n- [x] Reword the prisma/ note", self.backlog("plain"), "any other project is not screened")
+        self.assertNotIn("E2E: none", self.client.prompts[-1])
+
+    def test_offload_takes_no_held_launch_for_cloud_database(self):
+        held = {"id": "007-held", "title": "Held", "stage": "spec"}
+        with mock.patch.object(self.serve, "offload_held", return_value=held) as asked:
+            self.project(profile=CLOUD_DB)
+            self.tick()
+            self.assertEqual(self.assert_offloaded()["title"], "Fix the widget")
+            asked.assert_not_called()
+            asked.return_value = None
+            self.project("plain", items=())
+            self.tick("plain")
+            asked.assert_called_once()
+
+    def proof_project(self, items=("Fix the widget", "Fix the gadget", "Fix the gizmo"), fast=("Fix the gadget", "Fix the gizmo")):
+        root = self.project(items=items, profile=CLOUD_DB.replace("- Cloud proof: passed\n", ""))
+        for text in fast:
+            spec = self.board.spec_path(root, text)
+            spec.write_text("Lane: fast\n\n" + spec.read_text())
+        return root
+
+    def test_cloud_proof_takes_one_fast_lane_job(self):
+        root = self.proof_project()
+        self.tick()
+        job = self.assert_offloaded()
+        self.assertEqual(job["title"], "Fix the gadget", "the first item whose spec says Lane: fast")
+        self.assertEqual(json.loads((root / "cloud-proof.json").read_text())["job"], job["id"])
+        self.tick()
+        self.assertEqual([j["title"] for j in self.board.read_board(root)["jobs"]], ["Fix the gadget"])
+        self.assertEqual(self.reasons(), [
+            f"cloud proof: job {job['id']} is the one proof job until project.md says `- Cloud proof: passed`"])
+        data = self.board.read_board(root)
+        data["jobs"][0].update(stage="done", apiCost=1.25, apiCap=8.0)
+        (root / "board.json").write_text(json.dumps(data))
+        self.tick()
+        self.assertIn(f"Cloud proof job {job['id']} merged; API cost $1.25 (cap $8).", (root / "manual-checks.md").read_text())
+        (root / "project.md").write_text(CLOUD_DB)
+        self.tick()
+        self.assertEqual([j["title"] for j in self.board.read_board(root)["jobs"]], ["Fix the gadget", "Fix the widget"])
+
+    def test_cloud_proof_takes_a_job_simple_scrum_would_keep(self):
+        root = self.proof_project(items=("[1] Fix the gadget",), fast=())
+        self.board.spec_path(root, "Fix the gadget").write_text("Lane: fast\n\n## Likely files\n- `src/a.py`\n")
+        self.tick()
+        self.assertEqual(len(self.board.read_board(root)["jobs"]), 1)
+
+    def test_cloud_proof_without_a_fast_lane_spec_claims_nothing(self):
+        self.proof_project(fast=())
+        self.tick()
+        self.assert_nothing()
+        self.assertEqual(self.reasons(), ["nothing claimable; the cloud proof job needs a pre-written spec with `Lane: fast`"])
+
+    def test_cloud_proof_failed_report_still_offloads(self):
+        self.proof_project()
+        with mock.patch.object(self.board, "cloud_proof_report", side_effect=OSError("disk full")):
+            err = self.tick()
+        self.assertIn("offload: mm: cloud proof: disk full\n", err)
+        self.assert_offloaded()
+
+    def test_cloud_proof_failed_start_allows_another(self):
+        root = self.proof_project(items=("Fix the gadget",), fast=("Fix the gadget",))
+        with mock.patch.object(self.cr, "start_api", side_effect=RuntimeError("no session")):
+            self.tick()
+        self.assertEqual([j["stage"] for j in self.board.read_board(root)["jobs"]], ["aborted"])
+        self.serve.OFFLOAD_RETRY_AT.clear()
+        self.tick()
+        self.assertEqual([j["stage"] for j in self.board.read_board(root)["jobs"]], ["aborted", "cloud"])
+
+
 class OffloadThreadTest(OffloadBase):
     def join(self):
         for t in list(self.serve.OFFLOAD_TICK_THREADS):
@@ -880,6 +1001,65 @@ class OffloadThreadTest(OffloadBase):
             self.assertTrue(self.serve.offload_tick_bg([("mm", "r", "root", []), ("nn", "r", "root", [])]))
             self.join()
         self.assertEqual(runs, ["mm", "mm", "nn"])
+
+    def pass_over(self, *names):
+        """One offload_tick_bg pass over the named projects, waited for."""
+        offloads = [(n, str(self.projects[n]), self.projects[n] / "scrum",
+                     self.board.read_board(self.projects[n] / "scrum")["jobs"]) for n in names]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(self.serve.offload_tick_bg(offloads))
+            self.join()
+        return err.getvalue()
+
+    def titles(self, name):
+        return [j["title"] for j in sorted(self.board.read_board(self.projects[name] / "scrum")["jobs"], key=lambda j: j["id"])]
+
+    def test_offload_tick_bg_drains_rank_order(self):
+        self.addCleanup(self.join)
+        self.project("mm", items=("Fix the first", "Fix the second", "Fix the third"))
+        self.project("nn", items=("Mend the fourth", "Mend the fifth"))
+        self.pass_over("mm", "nn")
+        self.assertEqual(self.titles("mm"), ["Fix the first", "Fix the second", "Fix the third"])
+        self.assertEqual(self.titles("nn"), ["Mend the fourth"], "the in-flight cap of 4 spans every project")
+
+    def test_failed_start_ends_the_projects_turn(self):
+        self.addCleanup(self.join)
+        self.project("mm", items=("Fix the first", "Fix the second"))
+        self.project("nn", items=("Mend the third",))
+        real, calls = self.cr.start_api, []
+
+        def start(client, root, job_id, *a, **k):
+            calls.append(job_id)
+            if len(calls) == 1:
+                raise RuntimeError("no session")
+            return real(client, root, job_id, *a, **k)
+
+        tick, turns = self.serve.offload_tick, []
+
+        def counted(project, *a):
+            turns.append((project, tick(project, *a)))
+            return turns[-1][1]
+
+        with mock.patch.object(self.cr, "start_api", side_effect=start), \
+                mock.patch.object(self.serve, "offload_tick", side_effect=counted):
+            self.pass_over("mm", "nn")
+        self.assertEqual(calls, ["001-fix-the-first", "001-mend-the-third"])
+        self.assertEqual(turns, [("mm", None), ("nn", True), ("nn", None)])
+
+    def test_offload_tick_bg_reruns_on_a_fresh_board_up_to_the_cap(self):
+        self.addCleanup(self.join)
+        self.project("mm")
+        self.project("nn")
+        seen = []
+
+        def tick(project, repo, root, jobs):  # each start puts one more job on the board
+            seen.append((project, len(jobs)))
+            (root / "board.json").write_text(json.dumps({"jobs": [{"id": f"00{i}", "stage": "cloud"} for i in range(len(jobs) + 1)]}))
+            return True
+
+        with mock.patch.object(self.serve, "offload_tick", side_effect=tick):
+            self.pass_over("mm", "nn")
+        self.assertEqual(seen, [("mm", 0), ("mm", 1), ("mm", 2), ("mm", 3), ("nn", 0), ("nn", 1), ("nn", 2), ("nn", 3)])
 
     def test_no_thread_under_unittest_without_env(self):
         with mock.patch.dict(os.environ), mock.patch.object(self.serve, "offload_tick",

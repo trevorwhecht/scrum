@@ -5479,8 +5479,8 @@ def offload_skip_log(project, repo, reason, now):
     """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason, and
     once a day for `project is not offloadable` and for every api credit spent, expired or unknown with the cloud
     credit unknown. pick_route's dollar amounts and dispatched count move as jobs start
-    and settle, and the `; held jobs left: ...` list (job 3086) changes as held jobs change, so none of them makes a new reason
-    (the logged reason keeps the list; only the dedupe key is cut at it). The last-logged times are kept in offload-skips.json beside
+    and settle, and the `; held jobs left: ...` (job 3086) and `; items left home: ...` (job 3535) lists change as jobs and items
+    change, so none of them makes a new reason (the logged reason keeps the list; only the dedupe key is cut at it). The last-logged times are kept in offload-skips.json beside
     processes.log (read while OFFLOAD_SKIP_LOGGED is empty, as after a restart; rewritten with each line, entries a
     day old or more dropped). A missing or bad file counts as empty; a failed write only prints. Under unittest the
     real default file is never read or written."""
@@ -5492,7 +5492,7 @@ def offload_skip_log(project, repo, reason, now):
             OFFLOAD_SKIP_LOGGED.update({(p, r): t for p, r, t in json.loads(path.read_text()) if board.is_num(t)})
         except (OSError, ValueError, TypeError):
             pass
-    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, "").split("; held jobs left: ")[0]))
+    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", re.split("; (?:held jobs left|items left home): ", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, ""))[0]))
     every = (OFFLOAD_SKIP_DAY if "project is not offloadable" in reason
              or OFFLOAD_CREDIT_OUT_RE.match(reason.replace(OFFLOAD_WORKER_PREFIX, "")) else OFFLOAD_SKIP_EVERY)
     if now - OFFLOAD_SKIP_LOGGED.get(key, -every) < every:
@@ -5637,7 +5637,8 @@ def offload_tick(project, repo, root, jobs, now=None):
     at once. First, at most every cloud_runner.SETTLE_EVERY s while a job here has apiSession and no apiCost and
     cloud-runner.env holds that job's account's key, cloud_runner.settle writes ended sessions' costs to that
     account's spent_usd in api-credit.json (job 2132: each session is read with, and booked to, its apiAccount).
-    Then it claims and offloads at most one backlog item, only when all hold (cool-down never holds it: Trevor
+    Then it claims and offloads at most one backlog item, returning True only when its session started
+    (offload_tick_bg then runs it again; job 3535), and only when all hold (cool-down never holds it: Trevor
     2026-12-05, the cloud uses no CPU here): an `- Auto continue:` line, not board.shop_project_excluded (no git, a Base branch line, docker, Runs on main), no failed start in
     the last cloud_runner.RETRY_EVERY s, claimable(root), and machine_ok(claim=True) passing or holding new work only on
     RAM, disk or CPU (its held_gate in OFFLOAD_GATES): a session-cap refusal never offloads. A RAM, disk or
@@ -5652,7 +5653,10 @@ def offload_tick(project, repo, root, jobs, now=None):
     offload_setup_requeue requeues this board's CLOUD_SETUP stops whose account account_missing now passes, each tick.
     cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
     account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
-    logs its reason through offload_skip_log, with the held jobs offload_held left and why (job 3086). Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
+    logs its reason through offload_skip_log, with the held jobs offload_held left and why (job 3086). A
+    board.cloud_database project (job 3535) takes only the api route and no held launch, leaves the items
+    board.cloud_needs_home names, and until its cloud proof passes (board.cloud_proof_pending) claims one item whose
+    pre-written spec says `Lane: fast` and nothing more. Before that claim it sends the oldest held launch offload_held names (held on a RAM, CPU, shop_full, shop_heavy or usage_allowance gate, with
     Likely files; job 1928), claimed by offload_take, never a second job beside shop_tick. The claim is board.cmd_cloud_claim(root, 1, skip=..., plain=True) (job 2131: an item with no pre-written spec too, its spec written in the cloud), which leaves open a digest
     proposals.json item, a `Runs on: main` item, one naming a board.main_only_terms() term and, unless
     cloud_runner.behind_pace says owa's api credit is behind pace, one the local Simple scrum route takes. With the api route and
@@ -5681,6 +5685,10 @@ def offload_tick(project, repo, root, jobs, now=None):
             cloud_runner.settle(client_for, root, credit_dir() / "api-credit.json", CREDIT_LOCK)
         except (Exception, SystemExit) as e:
             print(f"offload: {project}: settle: {cloud_runner.redact(str(e), env)}", file=sys.stderr, flush=True)
+    try:
+        board.cloud_proof_report(root)  # job 3535: the finished proof job's cost, on the manual checklist once
+    except (Exception, SystemExit) as e:
+        print(f"offload: {project}: cloud proof: {e}", file=sys.stderr, flush=True)
     left = []  # job 3086: held jobs offload_held passed over, and why
 
     def skipped(reason):
@@ -5689,7 +5697,11 @@ def offload_tick(project, repo, root, jobs, now=None):
         return skipped("no route: project is not offloadable (no Auto continue line, or no git, Base branch, docker, Runs on main)")
     if now < OFFLOAD_RETRY_AT.get(project, 0):
         return skipped("holding after a failed start")
-    held_job = offload_held(project, root, jobs, left)  # held work needs no backlog line: claimable gates only new work
+    cloud_db = board.cloud_database(root)  # job 3535: a docker project the API route alone may take, else None
+    proof = board.cloud_proof_pending(root)  # job 3535: until its proof passes, one `Lane: fast` job and nothing more
+    if hold := board.cloud_proof_hold(root):
+        return skipped(hold)
+    held_job = None if cloud_db else offload_held(project, root, jobs, left)  # held work needs no backlog line: claimable gates only new work
     if not held_job and not claimable(root):
         return skipped("nothing claimable")
     why = board.machine_ok(root, claim=True, cool=False)
@@ -5705,6 +5717,8 @@ def offload_tick(project, repo, root, jobs, now=None):
     held = cloud_runner.held_by_account(boards)
     credits = credit_status()
     route, reason, account = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held, ready)
+    if route == "cloud" and cloud_db:
+        return skipped(board.CLOUD_API_ONLY)
     missing = unready[account] if route == "api" else []
     sfx = cloud_runner.ACCOUNT_SUFFIX.get(account, "")
     if missing and set(missing) <= {"MANAGED_AGENT_ID" + sfx, "MANAGED_ENVIRONMENT_ID" + sfx} \
@@ -5735,11 +5749,17 @@ def offload_tick(project, repo, root, jobs, now=None):
     owa_behind = cloud_runner.behind_pace(credits["api"].get("owa"), datetime.now(timezone.utc))  # Trevor 2026-12-07: spend owa's credit before it expires
 
     small = set()  # texts of the simple sized items skip saw: their session cap is the simple cap
+    screened = []  # job 3535: a cloud database project's items that need the database or a rendered page, and why
 
     def skip(item):  # what the cloud lane would not take from here
         spec = board.spec_path(root, item["text"])
         text = spec.read_text(encoding="utf-8", errors="replace") if spec.is_file() else ""
-        home = simple_home(item, text)
+        if cloud_db and (why := board.cloud_needs_home(item["text"] + "\n" + text)):
+            screened.append(f"{board.short_title(item['text'])}: {why}")
+            return True
+        if proof and board.header_in(text, "Lane", board.LANES) != "fast":
+            return True
+        home = not proof and simple_home(item, text)  # the proof job goes even when Simple scrum would keep it here
         if home:
             small.add(item["text"])
         return bool(board.DIGEST_PROPOSALS_RE.search(item["text"])
@@ -5765,8 +5785,11 @@ def offload_tick(project, repo, root, jobs, now=None):
     else:
         claimed = board.cmd_cloud_claim(root, 1, skip=skip, plain=True)["claimed"]  # job 2131: plain items too
     if not claimed:
-        return skipped("nothing claimable")
+        return skipped("nothing claimable" + ("; the cloud proof job needs a pre-written spec with `Lane: fast`" if proof else "")
+                       + (f"; items left home: {', '.join(screened)}" if screened else ""))
     job_id, feature = claimed[0]["id"], claimed[0]["feature"]
+    if proof:
+        board.cloud_proof_record(root, job_id)
     if route == "api" and missing:
         path = cloud_runner.env_path()
         setup = "python3 skills/trevskills-scrum/cloud_runner.py setup" + ("" if account == "owa" else f" {account}")
@@ -5794,7 +5817,7 @@ def offload_tick(project, repo, root, jobs, now=None):
                                            credits["api"][account]["left"], held[account], feature in small)
             acct_env = cloud_runner.account_env(env, account)
             cloud_runner.start_api(cloud_runner.HttpClient(acct_env), root, job_id, feature, slug, token=env["GH_TOKEN"],
-                                   cap_usd=cap, account=account,
+                                   cap_usd=cap, account=account, commands=cloud_db,
                                    vault_ids=[acct_env["MANAGED_VAULT_ID"]] if acct_env.get("MANAGED_VAULT_ID") else ())
         elif cloud_runner.start_cloud(repo, root, job_id, feature, credit_path=credit_dir() / "cloud-credit.json",
                                       lock=CREDIT_LOCK) is None:
@@ -5822,6 +5845,7 @@ def offload_tick(project, repo, root, jobs, now=None):
         return
     board.log_process("Cloud jobs", "offload", repo=str(repo), job=job_id, credit=route,
                       **({"account": account} if account else {}))
+    return True
 
 
 OFFLOAD_TICK_LOCK = threading.Lock()  # held while offload_tick_bg's thread runs its passes; one at a time, every project
@@ -5833,6 +5857,8 @@ def offload_tick_bg(offloads) -> bool:
     `claude --cloud` (CLOUD_START_TIMEOUT) or Managed Agents call never holds the watchdog thread, as shop_tick_bg does.
     One thread at a time across every project (OFFLOAD_TICK_LOCK, non-blocking): while the last one runs this returns
     False and starts nothing, so the in-flight cap and the credit floors are never read by two passes at once. A pass
+    that started a session (True) runs again for the same project on a freshly read board, so its slots fill in backlog
+    rank order, until one starts nothing or cloud_runner.MAX_IN_FLIGHT have started; then the next project (job 3535). A pass
     that fails prints `watchdog: <project>: offload: <e>` and the next project still gets its pass. Under unittest with
     SCRUM_CLOUD_RUNNER_ENV unset (offload_tick's own no-op) it starts no thread. True when it started the thread."""
     if not offloads or ("unittest" in sys.modules and not os.environ.get("SCRUM_CLOUD_RUNNER_ENV")) \
@@ -5844,7 +5870,9 @@ def offload_tick_bg(offloads) -> bool:
         try:
             for project, repo, root, jobs in offloads:
                 try:
-                    tick(project, repo, root, jobs)
+                    starts = 0
+                    while tick(project, repo, root, jobs) is True and (starts := starts + 1) < cloud_runner.MAX_IN_FLIGHT:
+                        jobs = board.read_board(root)["jobs"]
                 except (Exception, SystemExit) as e:
                     print(f"watchdog: {project}: offload: {e}", file=sys.stderr, flush=True)
         finally:

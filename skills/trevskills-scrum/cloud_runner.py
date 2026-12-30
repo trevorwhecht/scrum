@@ -341,10 +341,21 @@ WORKER_MARK = ("for f in ~/.bashrc ~/.profile ~/.zshenv; do "
                "export SCRUM_API_WORKER=1")
 
 
-def api_prompt(job_id: str, feature: str, tooling: str, project: str) -> str:
+def commands_text(project: str, commands: dict | None) -> str:
+    """api_prompt's part for a board.cloud_database project (job 3535): the project.md lines its session sets in the
+    project mount, since its container has neither the home project.md nor the database. '' for commands None."""
+    if not commands:
+        return ""
+    build = f"- Build: {commands['build']}\n" if commands["build"] else ""
+    return (f"This project's database cannot be reached from here: never start Docker, and the Mac runs "
+            f"`{commands['home_test']}` before it merges. Set these lines in {project}/scrum/project.md after "
+            f"first-run setup, replacing what setup wrote:\n- Test: {commands['test']}\n{build}- E2E: none\n")
+
+
+def api_prompt(job_id: str, feature: str, tooling: str, project: str, commands: dict | None = None) -> str:
     """A Managed Agents session's first message: link the mounted skill and agents into ~/.claude, read SKILL.md and
     lanes/cloud.md by path, and run that file's Cloud job step with its API job deltas for job_id in the project
-    mount, ending with the feature text. It carries WORKER_MARK, so board.py's on_worker() is true there. It names no token and no slash command: the session has neither."""
+    mount, ending with commands_text (board.cloud_database's commands) and the feature text. It carries WORKER_MARK, so board.py's on_worker() is true there. It names no token and no slash command: the session has neither."""
     skill = f"{tooling}/skills/trevskills-scrum"
     where = (f"The scrum repo, which is also this job's project, is mounted at {project}" if tooling == project else
              f"The scrum tooling repo is mounted at {tooling} and the project repo at {project}")
@@ -357,7 +368,7 @@ def api_prompt(job_id: str, feature: str, tooling: str, project: str) -> str:
             "the Read tool and follow those files, not any skill text loaded at session start. Run that file's Cloud "
             f"job step with its API job deltas for job {job_id}, from {project}. A session holds at most {MAX_THREADS} "
             "threads: reuse one thread per role across rounds, never start a new thread for a role that has one. "
-            "The job's feature text follows.\n\n"
+            f"{commands_text(project, commands)}The job's feature text follows.\n\n"
             + feature)
 
 
@@ -539,13 +550,13 @@ def mark_cloud(root, job_id: str, url: str, **extra) -> None:
 
 
 def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token: str, cap_usd: float,
-              vault_ids=(), account="owa") -> str:
+              vault_ids=(), account="owa", commands: dict | None = None) -> str:
     """Start the claimed job in one Managed Agents session (client.start(api_prompt, on_session=..., resources=mounts,
     budget_cents=cap_usd in cents) once) and mark it stage cloud with cloud=<session url>, runner "api",
     apiSession=<id>, apiCap=<the cap in dollars> and apiAccount=account (the credit client bills, which settle books
     its cost to). token (GH_TOKEN) goes only into the resources' authorization_token,
     never the prompt, feature.md or the board. vault_ids (MANAGED_VAULT_ID: the Jev key credential) is passed to
-    client.start only when non-empty. The mark is written as soon as the session exists, before the prompt is
+    client.start only when non-empty. commands (board.cloud_database, None for every other project) goes to api_prompt. The mark is written as soon as the session exists, before the prompt is
     sent (on_session), so a failed send leaves the job in stage cloud with its apiSession and never requeues it.
     A cloudSpec job's prompt (not its feature.md) ends with board.held_section (job 2131).
     Returns the url; raises RuntimeError (the job untouched but its feature.md) for a cap under one cent, or when the
@@ -569,7 +580,7 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
 
     extra = {"vault_ids": list(vault_ids)} if vault_ids else {}
     text = with_held(root, job_id, text)
-    return mark(client.start(api_prompt(job_id, text, tooling, project), on_session=mark, resources=resources,
+    return mark(client.start(api_prompt(job_id, text, tooling, project, commands), on_session=mark, resources=resources,
                              budget_cents=cents, **extra))
 
 
