@@ -5699,7 +5699,7 @@ def offload_tick(project, repo, root, jobs, now=None):
         return skipped("holding after a failed start")
     cloud_db = board.cloud_database(root)  # job 3535: a docker project the API route alone may take, else None
     proof = board.cloud_proof_pending(root)  # job 3535: until its proof passes, one `Lane: fast` job and nothing more
-    if proof and (hold := board.cloud_proof_hold(root)):
+    if hold := board.cloud_proof_hold(root):
         return skipped(hold)
     held_job = None if cloud_db else offload_held(project, root, jobs, left)  # held work needs no backlog line: claimable gates only new work
     if not held_job and not claimable(root):
