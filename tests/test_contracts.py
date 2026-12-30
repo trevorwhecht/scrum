@@ -2678,7 +2678,11 @@ class Cross:
         self.assertIn("`DIGEST_DIR/phone.md` when present", digester)
         rule = digester[digester.index("**Phone chat.**"):digester.index("**Backlog fallback.**")]
         for phrase in ("no `phone.md` means no proposal",
-                       "at most 2 kind `edit` proposals on the repo's `skills/trevskills-scrum/phone-chat-rules.md`",
+                       "(`## Calls`, `## Jobs`, `## Mistakes`)",
+                       "Write at most 2 proposals, each a code check (kind `check`) or a kind `edit` on the repo's "
+                       "`skills/trevskills-scrum/phone-chat-rules.md`",
+                       "The evidence is mistakes made 2 or more times (one made once is none), refusals, errors, long replies,",
+                       "Two entries are the same mistake by meaning, not by identical wording",
                        "`why` starting `Phone chat:`", "counted in the at-most-8 cap", "refusals, errors, long replies",
                        "a claimed send or filing with no matching call", "aborted, replaced, parked or wrong-lane jobs",
                        "still broken goes to the **Backlog fallback** instead of getting another line",
@@ -2687,6 +2691,9 @@ class Cross:
             self.assertIn(phrase, rule, phrase)
         step1 = next(l for l in self.lane("digest").splitlines() if l.startswith("1. Run `B digest-start`"))
         self.assertIn("`$D/phone.md`", step1)
+        self.assertIn("`phone-mistakes.log`", step1)
+        self.assertIn("the phone chat's calls, chat-filed jobs and mistakes since the last audit", digester)
+        self.assertLessEqual(len((ROOT / "agents" / "scrum-digester.md").read_bytes()), 25000)
         self.assertLess(step1.index("`$D/phone.md`"), step1.index("`B digest-start` also writes `$D/processes.md`"))
 
     def test_digest_reader_reads_pulse(self):
