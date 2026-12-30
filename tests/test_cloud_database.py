@@ -122,8 +122,8 @@ class HomeGateBase(CloudDatabaseBase):
         self.git("commit", "-qm", name)
         return self.git("rev-parse", "HEAD")
 
-    def home(self, command):
-        self.profile(DOCKER + LINES.replace("npm run test:leak", command))
+    def home(self, command, install="none"):
+        self.profile(DOCKER + LINES.replace("npm run test:leak", command) + f"- Install: {install}\n")
 
     def api_job(self, **fields):
         job = {"id": "001-a", "stage": "approve", "lane": "standard", "runner": "api", "worktree": str(self.wt),
@@ -154,13 +154,11 @@ class HomeTestTest(HomeGateBase):
     def test_home_test_records_head_and_copies_env(self):
         (self.repo / ".env.local").write_text("DATABASE_URL=postgres://u:longsecret@h/db\n")
         shutil.rmtree(self.wt / "node_modules")
-        installs = []
-        self.home("cp .env.local seen.txt; pwd > where.txt; cat .env.local")
-        with mock.patch.object(board, "cmd_install", side_effect=lambda *a: installs.append(a) or 0):
-            code, out = self.run_home()
+        self.home("cp .env.local seen.txt; pwd > where.txt; cat .env.local", install="mkdir node_modules; pwd >> installs.txt")
+        code, out = self.run_home()
         self.assertEqual(code, 0, out)
         self.assertEqual(out, f"home test passed at {self.git('rev-parse', 'HEAD')[:8]}\n")
-        self.assertEqual(installs, [(self.root, self.wt)])
+        self.assertEqual((self.wt / "installs.txt").read_text(), f"{self.wt}\n")
         self.assertEqual((self.record()["head"], self.record()["exit"]), (self.git("rev-parse", "HEAD"), 0))
         self.assertEqual((self.wt / "seen.txt").read_text(), "DATABASE_URL=postgres://u:longsecret@h/db\n")
         self.assertEqual((self.wt / ".env.local").stat().st_mode & 0o777, 0o600)
@@ -169,9 +167,8 @@ class HomeTestTest(HomeGateBase):
         self.assertFalse((self.folder / "stop.md").exists())
         self.assertEqual(self.job()["stage"], "approve")
         (self.wt / ".env.local").write_text("MINE=1\n")
-        (self.wt / "node_modules").mkdir()
-        with mock.patch.object(board, "cmd_install", side_effect=AssertionError("node_modules is there")):
-            self.assertEqual(self.run_home()[0], 0)
+        self.assertEqual(self.run_home()[0], 0)
+        self.assertEqual((self.wt / "installs.txt").read_text(), f"{self.wt}\n", "node_modules is there: no second install")
         self.assertEqual((self.wt / ".env.local").read_text(), "MINE=1\n", "the worktree's own file is never overwritten")
 
     def test_home_test_waits_for_the_lock(self):
@@ -209,6 +206,7 @@ class HomeTestTest(HomeGateBase):
         self.assertEqual(self.merging(), "not merging: run B home-test 001-a first")
 
     def test_home_test_timeout_and_failed_install_are_failures(self):
+        (self.repo / ".env.local").write_text("DATABASE_URL=postgres://u:longsecret@h/db\n")
         self.home("sleep 300 & echo $! > child.txt; sleep 300")
         started = time.monotonic()
         with mock.patch.object(board, "HOME_TEST_SECS", 1):
@@ -222,13 +220,22 @@ class HomeTestTest(HomeGateBase):
                 os.kill(child, 0)
                 time.sleep(0.05)
         shutil.rmtree(self.wt / "node_modules")
-        self.home("touch ran.txt")
+        self.home("touch ran.txt", install="mkdir node_modules; cat .env.local; echo prisma broke >&2; exit 7")
         self.api_job()
-        with mock.patch.object(board, "cmd_install", return_value=7):
-            self.assertEqual(self.run_home()[0], 7)
-        self.assertEqual((self.record()["exit"], (self.wt / "ran.txt").exists()), (7, False))
-        self.assertIn("The install failed", (self.folder / "stop.md").read_text())
+        code, out = self.run_home()
+        self.assertEqual((code, self.record()["exit"], (self.wt / "ran.txt").exists()), (7, 7, False))
+        stop = (self.folder / "stop.md").read_text()
+        self.assertIn("DATABASE_URL=[.env.local value]\nprisma broke\n", stop)
+        self.assertIn("\nThe install failed (exit 7), so the home test did not run.\n", stop)
+        self.assertNotIn("longsecret", stop + out)
         self.assertEqual(self.job()["stage"], "needs-human")
+        self.assertFalse((self.wt / "node_modules").exists(), "Try again installs again")
+        self.home("touch ran.txt", install="mkdir node_modules; sleep 300")
+        self.api_job()
+        with mock.patch.object(board, "HOME_TEST_SECS", 3):
+            self.assertEqual(self.run_home()[0], 124)
+        self.assertIn("The install ran past its 3 s limit and was stopped.", (self.folder / "stop.md").read_text())
+        self.assertFalse((self.wt / "ran.txt").exists())
 
     def test_home_test_needs_a_worktree_and_the_lines(self):
         self.api_job(worktree=None)
@@ -247,8 +254,7 @@ class HomeTestTest(HomeGateBase):
     def test_home_test_cut_short_leaves_no_older_pass(self):
         self.assertEqual(self.run_home()[0], 0)
         self.assertEqual(self.record()["exit"], 0)
-        shutil.rmtree(self.wt / "node_modules")
-        with mock.patch.object(board, "cmd_install", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(board, "_run_home_test", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.run_home()
         self.assertFalse((self.folder / "home-test.json").exists())
 

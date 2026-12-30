@@ -5214,6 +5214,19 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         step6 = self.section(text, "6. **Merge:**", "\n7. **Clean up:**")
         self.assertIn('`gh pr merge "scrum/$ID" --squash --match-head-commit "$(git -C "$WT" rev-parse HEAD)" ', step6)
 
+    def test_merge_redoes_home_checks_after_a_new_commit(self):
+        """Job 3535: a CI fix to a page during Merge is home tested and home reviewed again before gh pr merge."""
+        text = (SKILL_DIR / "lanes" / "merge.md").read_text()
+        step6 = self.section(text, "6. **Merge:**", "\n7. **Clean up:**")
+        rule = step6[step6.index("A Cloud database project's API job:"):step6.index("Then `gh pr merge")]
+        for phrase in ("run each `B home-test $ID` (step 2's too) in background with timeout 3600000", "again after any new commit",
+                       "Unless the new commits only merge main cleanly",
+                       "`home-review.md` exists or the diff has a `.tsx`, `.css`, `.html` or `e2e/` file",
+                       "**Check gate** (E2E included) and a review round", "write HEAD as `home-review.md`'s first line"):
+            self.assertIn(phrase, rule, phrase)
+        cloud = (SKILL_DIR / "lanes" / "cloud.md").read_text()
+        self.assertIn("follow the refusal, then retry (later commits: merge.md step 6)", cloud)
+
     def test_merge_resyncs_before_pr_merge(self):
         text = (SKILL_DIR / "lanes" / "merge.md").read_text()
         step6 = self.section(text, "6. **Merge:**", "\n7. **Clean up:**")

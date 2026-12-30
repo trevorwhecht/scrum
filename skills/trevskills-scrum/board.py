@@ -13541,7 +13541,8 @@ HOME_REVIEW_RE = re.compile(r"\.(tsx|css|html)$|(^|/)e2e/", re.I)
 def home_gate_refusal(root, job) -> str | None:
     """Why a returned API job of a cloud_database project may not enter merging yet, else None (job 3535): it needs
     cmd_home_test's passing home-test.json at its worktree's HEAD and, when its diff touches a page or an e2e spec
-    (HOME_REVIEW_RE, a deleted file too), that HEAD as the first line of home-review.md. A missing worktree, an
+    (HOME_REVIEW_RE, a deleted file too), that HEAD as the first line of home-review.md. Read only on entering merging:
+    lanes/merge.md step 6 repeats both for a commit made during Merge. A missing worktree, an
     unreadable record or a git failure refuses. A shop job, a job run here and every other project pass."""
     if job.get("runner") != "api" or job.get("shop") or not cloud_database(root):
         return None
@@ -13583,8 +13584,9 @@ def _copy_env_local(root, worktree):
         pass
 
 
-def _run_home_test(command, worktree) -> tuple:
-    """(exit code, output) of command in worktree, its whole process group killed after HOME_TEST_SECS (exit 124)."""
+def _run_home_test(command, worktree, what="home test") -> tuple:
+    """(exit code, output) of command in worktree, its whole process group killed after HOME_TEST_SECS (exit 124).
+    `what` names the command in the time limit's line."""
     with tempfile.TemporaryFile() as out:  # a file, not a pipe: a child that outlives the command never holds the read
         p = subprocess.Popen(command, shell=True, cwd=worktree, stdin=subprocess.DEVNULL, stdout=out,
                              stderr=subprocess.STDOUT, start_new_session=True)
@@ -13592,7 +13594,7 @@ def _run_home_test(command, worktree) -> tuple:
         try:
             code = p.wait(timeout=HOME_TEST_SECS)
         except subprocess.TimeoutExpired:
-            code, late = 124, f"\nThe home test ran past its {HOME_TEST_SECS} s limit and was stopped.\n"
+            code, late = 124, f"\nThe {what} ran past its {HOME_TEST_SECS} s limit and was stopped.\n"
         finally:
             if p.poll() is None:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -13603,9 +13605,10 @@ def _run_home_test(command, worktree) -> tuple:
 
 def cmd_home_test(root, job_id) -> int:
     """`home-test <id>` (job 3535): run a cloud_database project's `Home test` in the job's worktree, one run per board at a time
-    (home-test.lock), after installing a missing node_modules (cmd_install) and _copy_env_local. Writes
+    (home-test.lock), after _copy_env_local and installing a missing node_modules (`board.py install` under the same time
+    limit; a failed one is removed, so the next run installs again). Writes
     jobs/<id>/home-test.json {"head", "exit", "command", "at"}, which home_gate_refusal reads. A failure (exit 124 past
-    HOME_TEST_SECS, or the install's own code) also writes the last 100 output lines to stop.md, .env.local's values
+    HOME_TEST_SECS, or the install's own code) also writes that command's last 100 output lines to stop.md, .env.local's values
     left out, and parks the job with a CHECKS_FAILING ask. Returns the exit code."""
     job, commands = live(read_board(root), check_id(job_id)), cloud_database(root)
     if not commands:
@@ -13617,11 +13620,19 @@ def cmd_home_test(root, job_id) -> int:
         fcntl.flock(lk, fcntl.LOCK_EX)
         (folder / "home-test.json").unlink(missing_ok=True)  # a killed run never leaves an older pass behind
         head = _head_sha(worktree)
-        code = 0 if (worktree / "node_modules").exists() else cmd_install(root, worktree)
+        _copy_env_local(root, worktree)
+        code = 0
+        if not (worktree / "node_modules").exists():
+            code = 1  # stays 1 when this run is stopped mid-install
+            try:
+                code, output = _run_home_test(shlex.join([sys.executable, os.path.abspath(__file__), "--dir",
+                                                          str(Path(root).resolve()), "install", str(worktree)]), worktree, "install")
+            finally:
+                if code:
+                    _remove_node_modules(worktree / "node_modules")
         if code:
-            output = f"The install failed (exit {code}), so the home test did not run.\n"
+            output += f"\nThe install failed (exit {code}), so the home test did not run.\n"
         else:
-            _copy_env_local(root, worktree)
             code, output = _run_home_test(command, worktree)
         (folder / "home-test.json").write_text(json.dumps({"head": head, "exit": code, "command": command, "at": now()}) + "\n")
     if code == 0:
