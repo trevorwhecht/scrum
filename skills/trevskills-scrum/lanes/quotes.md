@@ -12,6 +12,10 @@ Read this before any One With Arts quote or mockup is built or changed.
   - Before the create call, save the request body to `$F/jobs/$ID/quote-request.json`. Send it with `Idempotency-Key: job-$ID`. A retry with no order number in `report.md` sends that saved body and key unchanged.
   - Append `Quote <number> <link>` to `report.md` as soon as the reply arrives.
   - A 409 that names an `orderId` (the open quote made today) means read that quote and change it if it is the same ask. `separateQuoteReason` is only for a different ask.
+- **A returning customer gets their own past pricing** (Trevor 2026-12-29, order 616: "we alreadyt have all his screens made and kept also i give him a bundle deal so i bring the back prints into a cheaper catergory"). The create API charges full setup and the plain chart price, so before a total goes to anyone:
+  - Read what the customer's last orders charged for setup and per print, and look in `trevskills-email/profiles/owa/customers.md` for a deal Trevor gave them. Only a deal found there or on those orders counts: never invent one.
+  - Art that matches a print on an earlier order of theirs (same art, size and colors) uses the screen on file: no film or screen charge. A new or changed print keeps its setup.
+  - The agent API takes no setup or category change, so take the difference off the unsent quote with `POST /api/orders/agent/discount` (preview, then confirm with its totals). The customer can read the reason, so write it plainly, such as "Screens already on file". After any later change to the quote, work the amount out again.
 
 ## Customer art
 
