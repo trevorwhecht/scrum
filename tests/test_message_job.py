@@ -23,8 +23,10 @@ class FakeProc:
 
 class MessageJobBase(unittest.TestCase):
     def setUp(self):
+        self.threads_done()  # an earlier test's message thread must not send into this test's patches
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.addCleanup(self.threads_done)  # runs before tmp.cleanup: this test's threads end first
         self.tmp = Path(tmp.name)
         self.main, self.owa = self.tmp / "claude-main", self.tmp / "claude-owa"
         self.main.mkdir()
@@ -57,6 +59,19 @@ class MessageJobBase(unittest.TestCase):
         self.addCleanup(serve.RUNS.clear)
         self.usage("main", 10)
         self.usage("owa", 10)
+
+    def wait_until(self, read, ok, secs=300):
+        """Call read() until ok(value) holds or secs pass; return the last value for the caller's assert."""
+        deadline = time.monotonic() + secs
+        value = read()
+        while not ok(value) and time.monotonic() < deadline:
+            time.sleep(0.05)
+            value = read()
+        return value
+
+    def threads_done(self):
+        alive = self.wait_until(lambda: [t for t in serve.MESSAGE_THREADS if t.is_alive()], lambda a: not a)
+        self.assertEqual(alive, [], "message threads still running")
 
     def patch(self, obj, name, value):
         p = mock.patch.object(obj, name, return_value=value)
@@ -353,9 +368,7 @@ class MessageJobTextTest(MessageJobBase):
         self.addCleanup(p.stop)
 
     def settle(self):
-        for thread in list(serve.MESSAGE_THREADS):
-            thread.join(30)
-            self.assertFalse(thread.is_alive())
+        self.threads_done()
 
     def full(self):
         self.usage("main", 100)
@@ -417,8 +430,9 @@ class MessageJobTextTest(MessageJobBase):
         with mock.patch.object(serve, "claude_missing_note"):  # job 3237: queued, never raised out of spawn
             self.assertIsNone(self.spawn(root, job_id, manual=True))
         self.settle()
+        self.wait_until(lambda: self.sent, bool)
         self.assertTrue(board.find(board.read_board(root), job_id).get("play_queued"))
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.sent), 1, self.sent)
         self.assertIn("the claude CLI is missing on this Mac", self.sent[0])
 
     def test_no_text_for_other_jobs(self):
@@ -439,6 +453,7 @@ class MessageJobTextTest(MessageJobBase):
         self.edit(root, job_id, stage="aborted")
         for send_now in later:
             send_now()
+        self.settle()
         self.assertEqual((len(later), self.sent), (1, []))
 
     def test_no_hold_text_when_the_job_left_the_queue_before_the_send(self):

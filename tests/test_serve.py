@@ -7352,7 +7352,7 @@ class ServeTest(unittest.TestCase):
                 self.assertTrue(s.routed_flag(self.root, job_id))
 
     def test_board_over_routed_budget_keeps_saved_answers(self):
-        """A build past the routed budget re-checks no saved answer; a job with none is still checked (job 3363)."""
+        """A build past the routed budget re-checks no saved answer; a job with none waits for a later build (jobs 3363, 3526)."""
         s = self.serve
         saved, new = (s.board.cmd_new(self.root, name) for name in ("routed saved", "routed unsaved"))
         for job_id in (saved, new):
@@ -7380,9 +7380,33 @@ class ServeTest(unittest.TestCase):
             with mock.patch.object(s, "ROUTED_BUDGET_SECS", -1):
                 over = routed()
             self.assertEqual((over[saved], saved in checked), (False, False))
-            self.assertTrue(over[new], "a job with no saved answer is checked past the budget")
+            self.assertEqual((over[new], new in checked), (False, False), "past the budget, a job with no saved answer waits")
             under = routed()
+            self.assertEqual((under[new], new in checked), (True, True), "a later build finds its flag")
             self.assertEqual((under[saved], saved in checked), (True, True), "under budget, the old answer is re-checked")
+
+    def test_board_over_routed_budget_with_empty_cache_checks_nothing_job_3526(self):
+        """After a reload empties the cache, a spent budget checks no routing.log; a later build finds the flag."""
+        s = self.serve
+        job_id = s.board.cmd_new(self.root, "routed after reload")
+        self.addCleanup(self.edit_job, job_id, stage="aborted")
+        self.edit_job(job_id, stage="build")
+        (self.root / "jobs" / job_id / "routing.log").write_text("{}\n")
+        s.ROUTED_CACHE.clear()
+        self.addCleanup(s.ROUTED_CACHE.clear)
+        checked, is_file = [], s.Path.is_file
+
+        def spy(path):
+            if path.name == "routing.log":
+                checked.append(path.parent.name)
+            return is_file(path)
+
+        def routed():
+            return {j["id"]: j["routed"] for j in s.board_with_activity(self.root, "repo")["jobs"]}[job_id]
+        with mock.patch.object(s.Path, "is_file", spy):
+            with mock.patch.object(s, "ROUTED_BUDGET_SECS", -1):
+                self.assertEqual((routed(), checked), (False, []))
+            self.assertTrue(routed())
 
     def test_terminal_sessions_silence_notifier(self):
         argvs = []
