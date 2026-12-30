@@ -14,7 +14,7 @@ When `$WT/prisma/schema.prisma` exists, run `B migration-order $ID --fix` before
 
 ## Behind a column drop (Check gate)
 
-In Check gate step 2, before the E2E run and whether or not the branch has a schema change (Dev migrate's condition does not apply), when `$WT/prisma/schema.prisma` exists and `project.md` has an `E2E:` line that isn't `none`, run `B behind-drops $ID`. When it prints a non-empty list, a merged migration drops or renames a column or table the branch still uses (jobs 3441 and 3505 got 401 on every sign-in after job 3417 dropped `User.markupTier` on the shared dev DB): merge `origin/$DEFAULT` into `$WT` as **Conflicts** sub-steps 1-4 do (never rebase), then run the E2E command on the merged branch. On `[]`, go on.
+In Check gate step 2, before the E2E run and whether or not the branch has a schema change (Dev migrate's condition does not apply), when `$WT/prisma/schema.prisma` exists and `project.md` has an `E2E:` line that isn't `none`, run `B behind-drops $ID`. When it prints a non-empty list, a merged migration drops or renames a column or table the branch still uses (jobs 3441 and 3505 got 401 on every sign-in after job 3417 dropped `User.markupTier` on the shared dev DB): merge `origin/$DEFAULT` into `$WT` as **Conflicts** sub-steps 1-4 do (never rebase), run `npx prisma generate` in `$WT` to completion (a non-zero exit is `CHECK: FAIL` and E2E is not run on the stale client), then run the E2E command on the merged branch. On `[]`, go on.
 
 ## Dev migrate (Check gate)
 
