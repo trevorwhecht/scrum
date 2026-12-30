@@ -5637,7 +5637,8 @@ def offload_tick(project, repo, root, jobs, now=None):
     at once. First, at most every cloud_runner.SETTLE_EVERY s while a job here has apiSession and no apiCost and
     cloud-runner.env holds that job's account's key, cloud_runner.settle writes ended sessions' costs to that
     account's spent_usd in api-credit.json (job 2132: each session is read with, and booked to, its apiAccount).
-    Then it claims and offloads at most one backlog item, only when all hold (cool-down never holds it: Trevor
+    Then it claims and offloads at most one backlog item, returning True only when its session started
+    (offload_tick_bg then runs it again; job 3535), and only when all hold (cool-down never holds it: Trevor
     2026-12-05, the cloud uses no CPU here): an `- Auto continue:` line, not board.shop_project_excluded (no git, a Base branch line, docker, Runs on main), no failed start in
     the last cloud_runner.RETRY_EVERY s, claimable(root), and machine_ok(claim=True) passing or holding new work only on
     RAM, disk or CPU (its held_gate in OFFLOAD_GATES): a session-cap refusal never offloads. A RAM, disk or
@@ -5829,6 +5830,7 @@ def offload_tick(project, repo, root, jobs, now=None):
         return
     board.log_process("Cloud jobs", "offload", repo=str(repo), job=job_id, credit=route,
                       **({"account": account} if account else {}))
+    return True
 
 
 OFFLOAD_TICK_LOCK = threading.Lock()  # held while offload_tick_bg's thread runs its passes; one at a time, every project
@@ -5840,6 +5842,8 @@ def offload_tick_bg(offloads) -> bool:
     `claude --cloud` (CLOUD_START_TIMEOUT) or Managed Agents call never holds the watchdog thread, as shop_tick_bg does.
     One thread at a time across every project (OFFLOAD_TICK_LOCK, non-blocking): while the last one runs this returns
     False and starts nothing, so the in-flight cap and the credit floors are never read by two passes at once. A pass
+    that started a session (True) runs again for the same project on a freshly read board, so its slots fill in backlog
+    rank order, until one starts nothing or cloud_runner.MAX_IN_FLIGHT have started; then the next project (job 3535). A pass
     that fails prints `watchdog: <project>: offload: <e>` and the next project still gets its pass. Under unittest with
     SCRUM_CLOUD_RUNNER_ENV unset (offload_tick's own no-op) it starts no thread. True when it started the thread."""
     if not offloads or ("unittest" in sys.modules and not os.environ.get("SCRUM_CLOUD_RUNNER_ENV")) \
@@ -5851,7 +5855,9 @@ def offload_tick_bg(offloads) -> bool:
         try:
             for project, repo, root, jobs in offloads:
                 try:
-                    tick(project, repo, root, jobs)
+                    starts = 0
+                    while tick(project, repo, root, jobs) is True and (starts := starts + 1) < cloud_runner.MAX_IN_FLIGHT:
+                        jobs = board.read_board(root)["jobs"]
                 except (Exception, SystemExit) as e:
                     print(f"watchdog: {project}: offload: {e}", file=sys.stderr, flush=True)
         finally:

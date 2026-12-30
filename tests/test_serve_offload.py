@@ -948,6 +948,65 @@ class OffloadThreadTest(OffloadBase):
             self.join()
         self.assertEqual(runs, ["mm", "mm", "nn"])
 
+    def pass_over(self, *names):
+        """One offload_tick_bg pass over the named projects, waited for."""
+        offloads = [(n, str(self.projects[n]), self.projects[n] / "scrum",
+                     self.board.read_board(self.projects[n] / "scrum")["jobs"]) for n in names]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(self.serve.offload_tick_bg(offloads))
+            self.join()
+        return err.getvalue()
+
+    def titles(self, name):
+        return [j["title"] for j in sorted(self.board.read_board(self.projects[name] / "scrum")["jobs"], key=lambda j: j["id"])]
+
+    def test_offload_tick_bg_drains_rank_order(self):
+        self.addCleanup(self.join)
+        self.project("mm", items=("Fix the first", "Fix the second", "Fix the third"))
+        self.project("nn", items=("Mend the fourth", "Mend the fifth"))
+        self.pass_over("mm", "nn")
+        self.assertEqual(self.titles("mm"), ["Fix the first", "Fix the second", "Fix the third"])
+        self.assertEqual(self.titles("nn"), ["Mend the fourth"], "the in-flight cap of 4 spans every project")
+
+    def test_failed_start_ends_the_projects_turn(self):
+        self.addCleanup(self.join)
+        self.project("mm", items=("Fix the first", "Fix the second"))
+        self.project("nn", items=("Mend the third",))
+        real, calls = self.cr.start_api, []
+
+        def start(client, root, job_id, *a, **k):
+            calls.append(job_id)
+            if len(calls) == 1:
+                raise RuntimeError("no session")
+            return real(client, root, job_id, *a, **k)
+
+        tick, turns = self.serve.offload_tick, []
+
+        def counted(project, *a):
+            turns.append((project, tick(project, *a)))
+            return turns[-1][1]
+
+        with mock.patch.object(self.cr, "start_api", side_effect=start), \
+                mock.patch.object(self.serve, "offload_tick", side_effect=counted):
+            self.pass_over("mm", "nn")
+        self.assertEqual(calls, ["001-fix-the-first", "001-mend-the-third"])
+        self.assertEqual(turns, [("mm", None), ("nn", True), ("nn", None)])
+
+    def test_offload_tick_bg_reruns_on_a_fresh_board_up_to_the_cap(self):
+        self.addCleanup(self.join)
+        self.project("mm")
+        self.project("nn")
+        seen = []
+
+        def tick(project, repo, root, jobs):  # each start puts one more job on the board
+            seen.append((project, len(jobs)))
+            (root / "board.json").write_text(json.dumps({"jobs": [{"id": f"00{i}", "stage": "cloud"} for i in range(len(jobs) + 1)]}))
+            return True
+
+        with mock.patch.object(self.serve, "offload_tick", side_effect=tick):
+            self.pass_over("mm", "nn")
+        self.assertEqual(seen, [("mm", 0), ("mm", 1), ("mm", 2), ("mm", 3), ("nn", 0), ("nn", 1), ("nn", 2), ("nn", 3)])
+
     def test_no_thread_under_unittest_without_env(self):
         with mock.patch.dict(os.environ), mock.patch.object(self.serve, "offload_tick",
                                                             side_effect=AssertionError("no pass")):
