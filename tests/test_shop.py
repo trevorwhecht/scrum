@@ -1088,9 +1088,17 @@ class SetupTest(SetupCase):
             got, lines = self.setup_out()
             return got["agent links"], next(x for x in lines if x.startswith("agent links:"))
         self.assertEqual(line(), ("changed", "agent links: ok (changed)"))
-        self.assertEqual(os.readlink(dest), f"{h}/code/scrum/agents/shared")
+        self.assertFalse(dest.is_symlink())  # job 3544: a real copy, which shop sessions may Read
+        self.assertEqual(tree(dest), {"review-checks.md": b"checks\n"})
         self.assertEqual(line(), ("ok", "agent links: ok"))  # the second run changes nothing
-        dest.unlink()  # a real folder without the file is refused and left alone
+        shutil.rmtree(dest)
+        dest.symlink_to(src)  # job 3544: a link into ~/code fails the check and is replaced by a copy
+        check = REAL_RUN(["/bin/sh", "-c", shop.AGENT_LINKS_CHECK], env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+        self.assertEqual(check.returncode, 1)
+        self.assertEqual(line(), ("changed", "agent links: ok (changed)"))
+        self.assertEqual((dest.is_symlink(), tree(dest), tree(src)), (False, {"review-checks.md": b"checks\n"},
+                                                                       {"review-checks.md": b"checks\n"}))
+        shutil.rmtree(dest)  # a real folder without the file is refused and left alone
         dest.mkdir()
         (dest / "mine.md").write_text("mine\n")
         self.assertEqual(line(), ("failed", "agent links: failed (exit 1)"))
@@ -2310,6 +2318,54 @@ class MdSyncTest(SetupCase):
             self.assertEqual(tree(shop_clone), {"SKILL.md": b"shop clone\n"})  # the link went, not its target
             self.assertEqual(sorted(os.listdir(self.sh / ".claude")), ["CLAUDE.md", "projects", "skills"])
             self.synced()
+
+    def linked_rules(self):
+        """This Mac's ~/.claude/agents/shared and skills/trevskills-nextjs-ui as links into its clones, as install.sh
+        makes them, and the shop's the same links into its own; returns the shop's two clone folders."""
+        here = self.mac / ".claude"
+        self.write(self.mac / "code" / "scrum" / "agents" / "shared",
+                   {"builder-rules.md": b"rules 3544\n", "review-checks.md": b"checks 3544\n"})
+        self.write(self.mac / "code" / "skills" / "trevskills-nextjs-ui" / "references", {"tables.md": b"tables 3544\n"})
+        self.write(self.mac / "code" / "skills" / "trevskills-nextjs-ui", {"SKILL.md": b"ui 3544\n"})
+        (here / "agents").mkdir()
+        (here / "agents" / "shared").symlink_to(self.mac / "code" / "scrum" / "agents" / "shared")
+        (here / "skills").mkdir()
+        (here / "skills" / "trevskills-nextjs-ui").symlink_to(self.mac / "code" / "skills" / "trevskills-nextjs-ui")
+        there = self.sh / ".claude"
+        clones = (self.sh / "code" / "scrum" / "agents" / "shared", self.sh / "code" / "skills" / "trevskills-nextjs-ui")
+        for clone, link in zip(clones, (there / "agents" / "shared", there / "skills" / "trevskills-nextjs-ui")):
+            self.write(clone, {"SKILL.md": b"shop clone\n"})
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(clone)
+        return clones
+
+    def test_shared_rules_copied_inside_claude(self):  # job 3544: shop agents could not Read these links into ~/code
+        clones = self.linked_rules()
+        claude = self.sh / ".claude"
+        self.shop(*SYNC)
+        self.synced()
+        for p in (claude / "agents" / "shared", claude / "skills" / "trevskills-nextjs-ui"):
+            self.assertFalse(p.is_symlink(), p)
+            self.assertTrue(os.path.realpath(p).startswith(f"{claude}/"), os.path.realpath(p))
+        self.assertEqual(tree(claude / "agents" / "shared"),
+                         {"builder-rules.md": b"rules 3544\n", "review-checks.md": b"checks 3544\n"})
+        self.assertEqual(tree(claude / "skills" / "trevskills-nextjs-ui"),
+                         {"SKILL.md": b"ui 3544\n", "references/tables.md": b"tables 3544\n"})
+        self.assertEqual([tree(c) for c in clones], [{"SKILL.md": b"shop clone\n"}] * 2)  # the link went, not its target
+
+    def test_second_sync_refreshes_shared_rules(self):
+        self.linked_rules()
+        claude = self.sh / ".claude"
+        self.shop(*SYNC)
+        self.synced()
+        (self.mac / "code" / "scrum" / "agents" / "shared" / "builder-rules.md").write_bytes(b"rules 3544 v2\n")
+        (self.mac / "code" / "skills" / "trevskills-nextjs-ui" / "references" / "tables.md").write_bytes(b"v2\n")
+        (claude / "agents" / "shared" / "stale.md").write_bytes(b"a shop session wrote this\n")
+        self.synced()
+        self.assertEqual(tree(claude / "agents" / "shared"),
+                         {"builder-rules.md": b"rules 3544 v2\n", "review-checks.md": b"checks 3544\n"})
+        self.assertEqual(tree(claude / "skills" / "trevskills-nextjs-ui"),
+                         {"SKILL.md": b"ui 3544\n", "references/tables.md": b"v2\n"})
 
     def test_skill_files_the_repo_ignores_are_not_copied(self):
         here = self.mac / ".claude" / "skills"
