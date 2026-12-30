@@ -1,8 +1,9 @@
 """Job 3535: a project.md with `- Cloud database: none`, `- Cloud test:` and `- Home test:` lets the API cloud runner
 take a docker project, and its returned jobs merge only past a home test on this Mac. Every command here is a harmless
 shell line in a temp folder: no test reaches the network, docker, `gh` or a real board."""
-import json, os, shutil, sys, tempfile, unittest
+import contextlib, fcntl, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
@@ -85,6 +86,194 @@ class CloudDatabaseProjectTest(CloudDatabaseBase):
                           ("Fix the immigrant e2e note", None)):
             with self.subTest(text=text):
                 self.assertEqual(board.cloud_needs_home(text), why)
+
+
+class HomeGateBase(CloudDatabaseBase):
+    """A returned API job `001-a` whose worktree is a real git repo two commits past its base."""
+    HOME = "true"
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                              GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
+                              SCRUM_HEAVY_STEPS_LOG=str(self.base / "heavy-steps.log"))
+        env.start()
+        self.addCleanup(env.stop)
+        self.wt = self.base / "wt"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.wt)], check=True)
+        self.commit("README.md")
+        self.git("branch", "base")
+        self.commit("src/a.ts")
+        (self.wt / "node_modules").mkdir()
+        self.home(self.HOME)
+        self.folder = self.root / "jobs" / "001-a"
+        self.folder.mkdir()
+        (self.folder / "decision.md").write_text("DECISION: APPROVE\n")
+        self.api_job()
+
+    def git(self, *a):
+        return subprocess.run(["git", "-C", str(self.wt), *a], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, name):
+        path = self.wt / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{time.time()}\n")
+        self.git("add", name)
+        self.git("commit", "-qm", name)
+        return self.git("rev-parse", "HEAD")
+
+    def home(self, command):
+        self.profile(DOCKER + LINES.replace("npm run test:leak", command))
+
+    def api_job(self, **fields):
+        job = {"id": "001-a", "stage": "approve", "lane": "standard", "runner": "api", "worktree": str(self.wt),
+               "base": "base", **fields}
+        self.write_board({k: v for k, v in job.items() if v is not None})
+
+    def run_home(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = board.cmd_home_test(self.root, "001-a")
+        return code, out.getvalue()
+
+    def record(self):
+        return json.loads((self.folder / "home-test.json").read_text())
+
+    def merging(self):
+        """None when `B set 001-a stage=merging` went through, else its refusal."""
+        try:
+            board.cmd_set(self.root, "001-a", ["stage=merging"])
+        except SystemExit as e:
+            self.assertEqual(self.job()["stage"], "approve")
+            return str(e)
+        self.assertEqual(self.job()["stage"], "merging")
+        return None
+
+
+class HomeTestTest(HomeGateBase):
+    def test_home_test_records_head_and_copies_env(self):
+        (self.repo / ".env.local").write_text("DATABASE_URL=postgres://u:longsecret@h/db\n")
+        shutil.rmtree(self.wt / "node_modules")
+        installs = []
+        self.home("cp .env.local seen.txt; pwd > where.txt; cat .env.local")
+        with mock.patch.object(board, "cmd_install", side_effect=lambda *a: installs.append(a) or 0):
+            code, out = self.run_home()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(installs, [(self.root, self.wt)])
+        self.assertEqual((self.record()["head"], self.record()["exit"]), (self.git("rev-parse", "HEAD"), 0))
+        self.assertEqual((self.wt / "seen.txt").read_text(), "DATABASE_URL=postgres://u:longsecret@h/db\n")
+        self.assertEqual((self.wt / ".env.local").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.wt / "where.txt").read_text().strip(), str(self.wt))
+        self.assertNotIn("longsecret", out)
+        self.assertFalse((self.folder / "stop.md").exists())
+        self.assertEqual(self.job()["stage"], "approve")
+        (self.wt / ".env.local").write_text("MINE=1\n")
+        (self.wt / "node_modules").mkdir()
+        with mock.patch.object(board, "cmd_install", side_effect=AssertionError("node_modules is there")):
+            self.assertEqual(self.run_home()[0], 0)
+        self.assertEqual((self.wt / ".env.local").read_text(), "MINE=1\n", "the worktree's own file is never overwritten")
+
+    def test_home_test_waits_for_the_lock(self):
+        done = []
+        with open(self.root / "home-test.lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            t = threading.Thread(target=lambda: done.append(board.cmd_home_test(self.root, "001-a")), daemon=True)
+            t.start()
+            t.join(1)
+            self.assertEqual((done, (self.folder / "home-test.json").exists()), ([], False))
+        t.join(60)
+        self.assertEqual(done, [0])
+
+    def test_home_test_failure_asks_and_blocks(self):
+        (self.repo / ".env.local").write_text('DATABASE_URL="postgres://u:longsecret@h/db"\n')
+        self.home("for i in $(seq 1 150); do echo line $i.; done; cat .env.local; exit 3")
+        code, out = self.run_home()
+        self.assertEqual(code, 3)
+        job = self.job()
+        self.assertEqual((job["stage"], job["stopTitle"]), ("needs-human", "CHECKS_FAILING"))
+        self.assertEqual(job["question"], "The home test for i in $(seq 1 150); do echo line $i.; done; cat .env.local; "
+                         "exit 3 failed (exit 3), so this cloud job was not merged. The output is in the stop.md tab of this job.")
+        self.assertEqual([(o["label"], o["command"]) for o in job["options"]], [
+            ("Try again", "approve 001-a"),
+            ("Send back with a note", 'rework 001-a "fix the failing home test in stop.md"'),
+            ("Remove this job", "abort 001-a --cascade")])
+        stop = (self.folder / "stop.md").read_text()
+        self.assertIn("line 150.\n", stop)
+        self.assertIn("line 52.\n", stop)
+        self.assertNotIn("line 51.\n", stop, "only the last 100 lines")
+        self.assertNotIn("longsecret", stop + out)
+        self.assertEqual(self.record()["exit"], 3)
+        self.api_job()
+        self.assertEqual(self.merging(), "not merging: run B home-test 001-a first")
+
+    def test_home_test_timeout_and_failed_install_are_failures(self):
+        self.home("(sleep 60; touch late.txt) & sleep 60")
+        started = time.monotonic()
+        with mock.patch.object(board, "HOME_TEST_SECS", 1):
+            code, _ = self.run_home()
+        self.assertEqual((code, self.record()["exit"]), (124, 124))
+        self.assertLess(time.monotonic() - started, 45)
+        self.assertIn("ran past its 1 s limit", (self.folder / "stop.md").read_text())
+        shutil.rmtree(self.wt / "node_modules")
+        self.home("touch ran.txt")
+        self.api_job()
+        with mock.patch.object(board, "cmd_install", return_value=7):
+            self.assertEqual(self.run_home()[0], 7)
+        self.assertEqual((self.record()["exit"], (self.wt / "ran.txt").exists()), (7, False))
+        self.assertIn("The install failed", (self.folder / "stop.md").read_text())
+        self.assertEqual(self.job()["stage"], "needs-human")
+
+    def test_home_test_needs_a_worktree_and_the_lines(self):
+        self.api_job(worktree=None)
+        with self.assertRaisesRegex(SystemExit, "home-test: job 001-a has no worktree"):
+            board.cmd_home_test(self.root, "001-a")
+        self.api_job()
+        self.profile(DOCKER)
+        with self.assertRaisesRegex(SystemExit, "home-test: project.md has no"):
+            board.cmd_home_test(self.root, "001-a")
+        self.assertFalse((self.folder / "home-test.json").exists())
+
+    def test_home_test_cli_exit_code(self):
+        for command, code in (("true", 0), ("exit 5", 5)):
+            with self.subTest(command=command):
+                self.home(command)
+                self.api_job()
+                r = subprocess.run([sys.executable, board.__file__, "--dir", str(self.root), "home-test", "001-a"],
+                                   capture_output=True, text=True, env={**os.environ, "HOME": str(self.base)})
+                self.assertEqual(r.returncode, code, r.stderr)
+
+    def test_merging_refused_without_home_test_at_head(self):
+        refusal = "not merging: run B home-test 001-a first"
+        path = self.folder / "home-test.json"
+        head = self.git("rev-parse", "HEAD")
+        for text in (None, "{", "[]", json.dumps({"head": head, "exit": 1}), json.dumps({"head": "0" * 40, "exit": 0}),
+                     json.dumps({"head": head}), json.dumps({"head": head, "exit": False})):
+            with self.subTest(text=text):
+                path.unlink(missing_ok=True)
+                if text is not None:
+                    path.write_text(text)
+                self.assertEqual(self.merging(), refusal)
+        for lane in ("simple", "fast", "debug", "bigboy"):  # every lane
+            with self.subTest(lane=lane):
+                path.unlink(missing_ok=True)
+                self.api_job(lane=lane)
+                self.assertEqual(self.merging(), refusal)
+        path.write_text(json.dumps({"head": head, "exit": 0}))
+        for worktree in (None, str(self.base / "gone")):
+            self.api_job(worktree=worktree)
+            self.assertEqual(self.merging(), refusal)
+        self.api_job()
+        self.assertIsNone(self.merging())
+        self.api_job()
+        self.commit("src/b.ts")
+        self.assertEqual(self.merging(), refusal, "a new commit needs a new run")
+        for fields in ({"runner": None}, {"shop": "4242"}):
+            with self.subTest(fields=fields):
+                self.api_job(**fields)
+                self.assertIsNone(self.merging())
+        self.profile(DOCKER)
+        self.api_job()
+        self.assertIsNone(self.merging(), "an API job of any other project has no home test")
 
 
 if __name__ == "__main__":

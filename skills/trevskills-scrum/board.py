@@ -98,6 +98,9 @@
                                    skips it: prerequisite, after, loop guard or Human setup), pins Lane: bigboy in its text or
                                    pre-written spec (left for the local planner), has no pre-written spec with Likely files, or shares a
                                    Likely file with an earlier pick or a cloud/build job; print {"claimed": [{"id","feature"}, ...]}
+  board.py home-test <id>          run project.md's `Home test` in the job worktree (540 s limit, one at a time) and record its
+                                   HEAD and exit in jobs/<id>/home-test.json, which `set <id> stage=merging` needs for a
+                                   Cloud database project's API job; a failure parks the job with stop.md; exit = the test's
   board.py backlog-add [--setup "<step>; <step>"] [--priority N | --top] [--trevor | --back] [--critical] "<item>"...
                                    append "- [ ] <item>" lines to backlog.md
                                    (--setup adds a " {setup: step; step}" marker: next and runall-start skip the item until
@@ -13456,6 +13459,103 @@ def prompt_growth_refusal(job_dir, job) -> str | None:
     return None
 
 
+def _head_sha(worktree) -> str | None:
+    """The worktree's HEAD sha; None for no worktree or any git failure."""
+    try:
+        return _git(worktree, "rev-parse", "HEAD").decode().strip() if worktree else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def home_gate_refusal(root, job) -> str | None:
+    """Why a returned API job of a cloud_database project may not enter merging yet, else None (job 3535): it needs
+    cmd_home_test's passing home-test.json at its worktree's HEAD. A missing worktree, an unreadable record or a git
+    failure refuses. A shop job, a job run here and every other project pass."""
+    if job.get("runner") != "api" or job.get("shop") or not cloud_database(root):
+        return None
+    folder, head = Path(root) / "jobs" / job["id"], _head_sha(job.get("worktree"))
+    try:
+        ran = json.loads((folder / "home-test.json").read_text(encoding="utf-8"))
+        passed = head is not None and ran["head"] == head and type(ran["exit"]) is int and ran["exit"] == 0
+    except (OSError, ValueError, TypeError, KeyError):
+        passed = False
+    return None if passed else f"not merging: run B home-test {job['id']} first"
+
+
+HOME_TEST_SECS = 540  # under a Bash call's 600 s ceiling
+
+
+def _copy_env_local(root, worktree):
+    """Copy the main checkout's .env.local into the worktree when it has none (mode 600). Never overwrites or prints it."""
+    try:
+        text = (Path(root).resolve().parent / ".env.local").read_bytes()
+        with open(os.open(worktree / ".env.local", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+            f.write(text)
+    except (FileNotFoundError, FileExistsError):
+        pass
+
+
+def _run_home_test(command, worktree) -> tuple:
+    """(exit code, output) of command in worktree, its whole process group killed after HOME_TEST_SECS (exit 124)."""
+    with tempfile.TemporaryFile() as out:  # a file, not a pipe: a child that outlives the command never holds the read
+        p = subprocess.Popen(command, shell=True, cwd=worktree, stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+        late = ""
+        try:
+            code = p.wait(timeout=HOME_TEST_SECS)
+        except subprocess.TimeoutExpired:
+            code, late = 124, f"\nThe home test ran past its {HOME_TEST_SECS} s limit and was stopped.\n"
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+        out.seek(0)
+        return code, out.read().decode("utf-8", "replace") + late
+
+
+def cmd_home_test(root, job_id) -> int:
+    """`home-test <id>` (job 3535): run a cloud_database project's `Home test` in the job's worktree, one run per board at a time
+    (home-test.lock), after installing a missing node_modules (cmd_install) and _copy_env_local. Writes
+    jobs/<id>/home-test.json {"head", "exit", "command", "at"}, which home_gate_refusal reads. A failure (exit 124 past
+    HOME_TEST_SECS, or the install's own code) also writes the last 100 output lines to stop.md, .env.local's values
+    left out, and parks the job with a CHECKS_FAILING ask. Returns the exit code."""
+    job, commands = live(read_board(root), check_id(job_id)), cloud_database(root)
+    if not commands:
+        raise SystemExit("home-test: project.md has no `- Cloud database: none`, `- Cloud test:` and `- Home test:` lines")
+    if not job.get("worktree") or not Path(job["worktree"]).is_dir():
+        raise SystemExit(f"home-test: job {job_id} has no worktree")
+    folder, worktree, command = Path(root) / "jobs" / job_id, Path(job["worktree"]), commands["home_test"]
+    with open(Path(root) / "home-test.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        (folder / "home-test.json").unlink(missing_ok=True)  # a killed run never leaves an older pass behind
+        head = _head_sha(worktree)
+        code = 0 if (worktree / "node_modules").exists() else cmd_install(root, worktree)
+        if code:
+            output = f"The install failed (exit {code}), so the home test did not run.\n"
+        else:
+            _copy_env_local(root, worktree)
+            code, output = _run_home_test(command, worktree)
+        (folder / "home-test.json").write_text(json.dumps({"head": head, "exit": code, "command": command, "at": now()}) + "\n")
+    if code == 0:
+        print(f"home test passed at {(head or '')[:8]}")
+        return 0
+    try:
+        private = env_values((worktree / ".env.local").read_text(encoding="utf-8", errors="replace")).values()
+    except OSError:
+        private = ()
+    for value in sorted((v for v in private if len(v) >= 8), key=len, reverse=True):
+        output = output.replace(value, "[.env.local value]")
+    tail = "\n".join(output.splitlines()[-100:])
+    (folder / "stop.md").write_text(f"# Home test failed\n\n`{command}` in the job worktree, exit {code}. "
+                                    f"Its last lines:\n\n~~~~\n{tail}\n~~~~\n", encoding="utf-8")
+    cmd_ask(root, job_id, f"The home test {command} failed (exit {code}), so this cloud job was not merged. The output is "
+            "in the stop.md tab of this job.",
+            [f"Try again=approve {job_id}", f'Send back with a note=rework {job_id} "fix the failing home test in stop.md"',
+             f"Remove this job=abort {job_id} --cascade"], title="CHECKS_FAILING")
+    print(f"home test failed (exit {code}); the job is parked, stop here")
+    return code
+
+
 def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False,
             expect_parked: bool = False):
     """unpause writes to a paused job. Only the caller grants it: serve.py's Play and spawn bookkeeping, and
@@ -13463,7 +13563,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     while the job is still in that stage (checked under the lock), else raise SystemExit and write nothing.
     stage=needs-human is refused (a stop is a closed question: `ask`) unless internal, which only cmd_cloud_sync passes.
     Entering stage=merging is refused for a fast or standard job with no round-N/review-code.md, decision.md or
-    human-approval.md. park (only the CLI `set` passes it, job 1994): while cooling down, a stage= move the job's own
+    human-approval.md, and in every lane while home_gate_refusal names a reason (job 3535). park (only the CLI `set` passes it, job 1994): while cooling down, a stage= move the job's own
     headless session makes (park_caller) also writes `stalled` and reason STALL + COOLDOWN_PARK in the same locked
     write, keeping the new stage, then SIGTERMs that session; serve.py auto_resume restarts it once cool down ends.
     Not cooling down, a job leaving `spec` while the heavy cap is full for it (heavy_park, job 3172) is parked the same
@@ -13535,7 +13635,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                 and not any(d.glob("round-*/review-code.md")):
             raise SystemExit(f"not merging: {lane} job {job_id} has no round-N/review-code.md, decision.md or "
                              "human-approval.md; run the code review (Fast lane step 2 / Review) first")
-        if given.get("stage") == "merging" and was != "merging" and (why := prompt_growth_refusal(d, job)):
+        if given.get("stage") == "merging" and was != "merging" and (why := prompt_growth_refusal(d, job)
+                                                                     or home_gate_refusal(root, job)):
             raise SystemExit(why)
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not fit_file(d).exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
@@ -18275,6 +18376,7 @@ def main(argv=None):
     fu.add_argument("fix")
     sub.add_parser("next").add_argument("--index", type=int)
     sub.add_parser("cloud-claim").add_argument("n", type=int)
+    sub.add_parser("home-test").add_argument("id")
     sub.add_parser("held-clash").add_argument("id")
     sub.add_parser("late-clash").add_argument("id")
     ba = sub.add_parser("backlog-add")
@@ -18549,6 +18651,8 @@ def main(argv=None):
         print(json.dumps(cmd_next(a.dir, a.index)))
     elif a.cmd == "cloud-claim":
         print(json.dumps(cmd_cloud_claim(a.dir, a.n)))
+    elif a.cmd == "home-test":
+        return cmd_home_test(a.dir, a.id)
     elif a.cmd in ("held-clash", "late-clash"):
         reason = (held_clash if a.cmd == "held-clash" else late_clash)(a.dir, a.id)
         print(reason or "clear")
