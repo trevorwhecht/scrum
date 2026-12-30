@@ -9361,19 +9361,36 @@ def base_branch(root) -> str | None:
     return m.group(1) if m and re.fullmatch(r"[A-Za-z0-9._/-]+", m.group(1)) else None
 
 
+def cloud_database(root) -> dict | None:
+    """A Cloud database project's commands (job 3535), {"test", "home_test", "build"}: project.md has
+    `- Cloud database: none` (the cloud has no database) with non-empty `- Cloud test:` and `- Home test:` lines; build
+    is its `- Cloud build:` or None. None for every other project. Such a project goes to the API route only."""
+    try:
+        profile = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    database, test, home_test, build = (project_value(profile, label).strip("`").strip()
+                                        for label in ("Cloud database", "Cloud test", "Home test", "Cloud build"))
+    if database.lower() != "none" or not test or not home_test:
+        return None
+    return {"test": test, "home_test": home_test, "build": build or None}
+
+
 def shop_project_excluded(root, shop=False, tunnel=False, offload=False) -> bool:
     """A project the shop never runs: names docker (any case), marks a
     no-git project (no_git: `- Git: none`) or has `- Runs on: main` (runs_on_main). With shop=True (shop_room and
     shop_tick only, never the cloud offload) a `- Shop database: ready` line skips the docker test, and so does a
     `- Shop database: tunnel <port>` line while shop_tunnel_fresh(port), any worker's (jobs 2275, 2278), or always with tunnel=True
     (serve.py shop_tunnel_tick asking whether to open that tunnel). offload=True (serve.py offload_tick) also refuses a
-    `- Base branch:` line: only the shop clone checks out the base branch (job 2949)."""
+    `- Base branch:` line: only the shop clone checks out the base branch (job 2949), and skips the docker test for a
+    cloud_database project (job 3535)."""
     try:
         profile = (Path(root) / "project.md").read_text(errors="replace")
     except OSError:
         profile = ""
     db = SHOP_DATABASE_RE.search(profile) if shop else None
-    db_ready = bool(db) and (db.group(1) is None or tunnel or shop_tunnel_fresh(int(db.group(1))))
+    db_ready = bool(db) and (db.group(1) is None or tunnel or shop_tunnel_fresh(int(db.group(1)))) \
+        or offload and not shop and cloud_database(root) is not None
     return bool((offload and re.search(r"^- Base branch:", profile, re.M))  # the cloud offload still opens its PR against the default branch; the shop clone checks out the base branch
                 or ("docker" in profile.lower() and not db_ready)  # docker: as docker_projects reads it
                 or NO_GIT_RE.search(profile) or RUNS_ON_MAIN_RE.search(profile))
