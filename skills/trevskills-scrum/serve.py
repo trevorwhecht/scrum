@@ -506,7 +506,7 @@ HELD_BY_CACHE: dict[str, dict] = {}  # str(root) -> {job id: (read at, job state
 HELD_BY_LOCK = threading.Lock()  # board requests run on threads
 ROUTED_CACHE: dict[tuple[str, str], tuple[float, bool]] = {}  # (str(root), job id) -> (time.monotonic() of the check, routing.log existed)
 ROUTED_RECHECK_SECS = 60  # a false routed flag is re-checked at most this often; a true one is kept
-ROUTED_BUDGET_SECS = 1  # one board.json build's time in routed_flag; past it, a saved answer is reused at any age, so only a job with none is checked (job 3363)
+ROUTED_BUDGET_SECS = 1  # one board.json build's time in routed_flag; past it, a saved answer is reused at any age and a job with none reads False until a later build (jobs 3363, 3526)
 
 
 def held_by_cached(root, job, stage, memo=None, stale_ok=False):
@@ -16484,12 +16484,14 @@ def machine_alerts(timed) -> tuple:
 def routed_flag(root, job_id, stale_ok=False) -> bool:
     """Whether jobs/<id>/routing.log exists, for an unfinished job (job 3270). True is kept once seen; False is re-checked
     after ROUTED_RECHECK_SECS, so a poll stats no file in between. `stale_ok` (board_with_activity's build has spent
-    ROUTED_BUDGET_SECS) reuses a saved answer of any age; a job with none is still checked."""
+    ROUTED_BUDGET_SECS) reuses a saved answer of any age; a job with none reads False, not saved, so a later build checks it."""
     key, now = (str(root), str(job_id)), time.monotonic()
     with HELD_BY_LOCK:
         hit = ROUTED_CACHE.get(key)
     if hit and (stale_ok or hit[1] or now - hit[0] < ROUTED_RECHECK_SECS):
         return hit[1]
+    if stale_ok:
+        return False
     found = (Path(root) / "jobs" / str(job_id) / "routing.log").is_file()
     with HELD_BY_LOCK:
         ROUTED_CACHE[key] = (now, found)
