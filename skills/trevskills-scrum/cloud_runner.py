@@ -629,7 +629,8 @@ def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
     """Under lock: read path's JSON object, and when ok(obj[key]) write obj[key] = add(obj[key], obj) through board._write_json,
     other keys kept. With account, the object is api_entries(file)[account] and the whole per-account
     file is written (an old flat file becomes {"owa": ...}). False (nothing written) for a missing, unreadable or
-    malformed file or entry, or a write that failed (an OSError: the temp file is removed)."""
+    malformed file or entry, an add that returns None, or a write that failed (an OSError: the temp file is
+    removed)."""
     path = Path(path)
     with lock:
         try:
@@ -641,7 +642,10 @@ def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
             obj = top.get(account) if top else None
         if not isinstance(obj, dict) or not ok(obj.get(key)):
             return False
-        obj[key] = add(obj[key], obj)
+        value = add(obj[key], obj)
+        if value is None:
+            return False
+        obj[key] = value
         obj = top
         try:
             board._write_json(path, obj, indent=None)
@@ -666,10 +670,12 @@ def add_spend(path: Path, usd: float, lock, account="owa", born=None) -> bool:
 def spend_out(path: Path, lock, account, born=None) -> bool:
     """Raise account's spent_usd to its grant_usd in api-credit.json under lock, so pick_route stops picking it: a
     session that stopped on a billing_error proves the Console balance is gone, whatever the file says. A session
-    born before the entry's starts_at proves nothing about this grant and leaves it."""
-    return _bump(path, lock, "spent_usd", _num,
-                 lambda v, e: max(v, e["grant_usd"]) if _num(e.get("grant_usd")) and not _earlier_grant(e, born) else v,
-                 account)
+    born before the entry's starts_at proves nothing about this grant: False, nothing written."""
+    def out(v, entry):
+        if _earlier_grant(entry, born):
+            return None
+        return max(v, entry["grant_usd"]) if _num(entry.get("grant_usd")) else v
+    return _bump(path, lock, "spent_usd", _num, out, account)
 
 
 def add_dispatched(path: Path, lock) -> bool:
@@ -799,9 +805,7 @@ def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]
                 continue
             live["apiCost"] = cost
         board.log_process("Cloud jobs", "spent", job=job["id"], credit="api", account=account, cost=cost)
-        entry = (api_entries(board._health_file(Path(credit_path), dict)) or {}).get(account)
-        if info.get("billing_error") is True and not _earlier_grant(entry, born) \
-                and spend_out(credit_path, lock, account, born):
+        if info.get("billing_error") is True and spend_out(credit_path, lock, account, born):
             board.log_process("Cloud jobs", "credit out", job=job["id"], credit="api", account=account)
         out.append((job["id"], cost))
     return out

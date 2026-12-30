@@ -771,7 +771,8 @@ class RenewTest(Base):
     def test_spend_out_leaves_a_grant_the_session_did_not_run_on(self):
         entry = {"grant_usd": 200, "spent_usd": 10, "starts_at": "2026-12-13T18:27:00Z"}
         self.write(owa=entry)
-        cloud_runner.spend_out(self.path, self.lock, "owa", born=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.assertFalse(
+            cloud_runner.spend_out(self.path, self.lock, "owa", born=datetime(2026, 12, 1, tzinfo=timezone.utc)))
         self.assertEqual(self.saved(), {"owa": entry})
         self.write(owa={**entry, "grant_usd": "200"})
         cloud_runner.spend_out(self.path, self.lock, "owa")
@@ -799,6 +800,27 @@ class RenewTest(Base):
         self.assertEqual((saved["owa"]["spent_usd"], saved["main"]["spent_usd"]), (17, 5))
         self.assertEqual(self.job("1")["apiCost"], 1.0)
         self.assertNotIn("credit out", [l["result"] for l in self.log_lines()])
+
+    def test_settle_leaves_a_grant_renewed_just_before_spend_out(self):
+        self.path.write_text(json.dumps({"owa": {"grant_usd": 200, "spent_usd": 190,
+                                                 "expires_at": "2026-12-13T18:27:00Z"}}))
+        (self.root / "jobs").mkdir(parents=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [
+            {"id": "1", "stage": "cloud", "apiSession": "sesn_1", "apiCap": 8}]}))
+        client = FakeClient({"sesn_1": [{"ended": True, "cost_usd": 1.0, "created_at": "2026-12-13T18:00:00Z",
+                                         "billing_error": True}]})
+        renewed = {"grant_usd": 200, "spent_usd": 0, "expires_at": "2027-01-13T18:27:00Z",
+                   "starts_at": "2026-12-13T18:27:00Z"}
+        real = cloud_runner.spend_out
+
+        def renewed_first(*args, **kw):  # the api-renew thread writes just before spend_out takes the lock
+            self.path.write_text(json.dumps({"owa": renewed}))
+            return real(*args, **kw)
+
+        with mock.patch.object(cloud_runner, "spend_out", renewed_first):
+            self.assertEqual(cloud_runner.settle(lambda a: client, self.root, self.path, HeldLock()), [("1", 1.0)])
+        self.assertEqual(self.saved(), {"owa": renewed})
+        self.assertEqual([l["result"] for l in self.log_lines()], ["spent"])
 
 
 class SettledSessionTest(Base):
