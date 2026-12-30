@@ -280,6 +280,7 @@ class QuoteTest(unittest.TestCase):
         self.assertIn(f"swap the front art on line 1 to {here}/logo.png. Nothing was saved.", out)
         self.assertNotIn("unexpected", out)
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_the_refusal_names_an_unlistable_art_folder(self):
         a, b, c, d = self.art_folders("a", "b", "c", "d")
         self.lock(b)
@@ -290,6 +291,7 @@ class QuoteTest(unittest.TestCase):
                          f"No art file named logo is in {a}, {c}. Could not list {b}, {d}, so they were not searched. Nothing was saved.")
         self.assertEqual(self.stub.log, [])
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_every_art_folder_unlistable(self):
         a, b = self.art_folders("a", "b")
         self.lock(a), self.lock(b)
@@ -297,6 +299,7 @@ class QuoteTest(unittest.TestCase):
                          f"Could not list {a}, {b}, so no art folder was searched for logo. Give the full path. Nothing was saved.")
         self.assertEqual(self.stub.log, [])
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_several_matches_and_an_unlistable_art_folder(self):
         a, b, c, d = self.art_folders("a", "b", "c", "d")
         (a / "logo.png").write_bytes(b"\x89PNG a")
@@ -310,6 +313,7 @@ class QuoteTest(unittest.TestCase):
                          f"{found} Could not list {c}, {d}, so they were not searched. Give the full path. Nothing was saved.")
         self.assertEqual(self.stub.log, [])
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_what_counts_as_an_unlistable_art_folder(self):
         ok, closed, unsearchable, outer, missing = (self.tmp / n for n in ("ok", "closed", "unsearchable", "outer", "missing"))
         for folder in (ok, closed, unsearchable, outer / "inner"):
@@ -391,6 +395,7 @@ class QuoteTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SCRUM_OWA_ART_DIRS": "", "HOME": str(self.tmp)}):
             self.assertTrue(owa_quote.art_source("mark").startswith("data:image/svg+xml;base64,"))
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_an_unreadable_art_file_is_refused(self):
         said = lambda path: f"The art file {path} cannot be read. Nothing was saved."  # noqa: E731
         ask = lambda kind, art: self.run_ask(kind, "--order=598", "--color=Red", f"--art={art}", "--yes=yes")  # noqa: E731
@@ -452,6 +457,7 @@ class QuoteTest(unittest.TestCase):
         self.assertEqual(snap["mockups"][0]["mockupUrl"], "https://cdn.example/mockup-1.png")
         self.assertEqual(oct(self.snapshots()[0].stat().st_mode & 0o777), "0o600")
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_no_snapshot_no_write(self):
         self.run_ask("sizes", "--order=598", "--sizes=S 20")  # a preview makes the folder and the lock
         (self.tmp / "edits").chmod(0o500)

@@ -765,6 +765,7 @@ class CheckedClickBusyReadTest(unittest.TestCase):
         self.assertLess(order[0][1], 0.2, "taken near BUSY_WITHIN, not after the 0.5 s read-on")
 
 
+@unittest.skipUnless(render.find_chrome(), "no Chrome found")
 class RenderChromeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

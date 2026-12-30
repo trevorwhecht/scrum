@@ -324,6 +324,7 @@ class SourceTest(PhotosCase):
         with unittest.mock.patch.dict(sys.modules, modules):
             self.assertIs(asyncio.run(PHONE_READY()), False)
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_neither_source_is_one_sentence(self):
         def cli(command="search"):
             run = subprocess.run([sys.executable, str(SKILL / "phone_photos.py"), command, "{}"], capture_output=True,
