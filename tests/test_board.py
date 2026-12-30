@@ -24298,6 +24298,13 @@ class PhoneAuditTest(unittest.TestCase):
             self.assertEqual(board._phone_mistakes(0, self.now), [])
         read.assert_not_called()
 
+    def test_mistakes_read_outside_unittest(self):
+        os.environ.pop("SCRUM_REGISTRY")
+        self.mistakes([{"at": self.iso(self.now), "words": "w", "happened": "h"}])
+        with mock.patch.object(board, "registry_path", return_value=self.log.parent / "projects.json"), \
+                mock.patch.object(board, "sys", mock.Mock(modules={})):
+            self.assertEqual([m["words"] for m in board._phone_mistakes(0, self.now + 60)], ["w"])
+
 
 class RefusedRunCheckTest(unittest.TestCase):
     """Job 3298: a plugin-refused test or mutation run in build.md or a review files one manual check at done."""
