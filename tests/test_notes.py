@@ -1310,6 +1310,10 @@ class NotesIndexTest(unittest.TestCase):
         got = notes.clip(emoji, {"kestrel"})
         self.assertEqual(got, "\u2026" + "\U0001F600" * 249 + " kestrel " + "\U0001F600" * 240 + "\u2026")
 
+        # a word too long to start at the middle moves the window left so it is still whole
+        wide = "q" * 1000 + " " + "k" * 300 + " " + "q" * 1000
+        self.assertEqual(notes.clip(wide, {"k" * 300}), "\u2026" + "q" * 197 + " " + "k" * 300 + "\u2026")
+
         # a word over 500 characters, or no word of q: the first 499 characters and \u2026
         long_word = "a" * 600 + " " + "b" * 600
         self.assertEqual(notes.clip("c " * 300 + long_word, {"a" * 600}), ("c " * 300)[:499] + "\u2026")
