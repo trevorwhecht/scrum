@@ -6216,7 +6216,8 @@ class ServeTest(unittest.TestCase):
                                 for i in (paused, stalled))
                         and all(i in jobs and "resumeRefusal" not in jobs[i] and "waitingOn" not in jobs[i] for i in (plain, busy)))
             jobs = {}
-            self.assertTrue(self.wait_for(attempt, timeout=60), f"board.json never showed the refusals: {jobs}")
+            # a dropped connection (OSError) or a raced read is retried until the deadline; a timeout shows the last jobs read
+            self.assertTrue(self.wait_until(attempt, bool, secs=60), f"board.json never showed the refusals: {jobs}")
         self.assertEqual(sorted(i for i in seen if i in (paused, stalled, plain, busy)), sorted([paused, stalled]))
         for i in (paused, stalled):
             self.assertEqual(jobs[i]["resumeRefusal"], "nope")
