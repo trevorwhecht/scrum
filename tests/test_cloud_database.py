@@ -303,6 +303,9 @@ class HomeTestTest(HomeGateBase):
         self.profile(DOCKER)
         self.api_job()
         self.assertIsNone(self.merging(), "an API job of any other project has no home test")
+        self.api_job()
+        with mock.patch.object(board, "prompt_growth_refusal", return_value="not merging: a prompt file grew"):
+            self.assertEqual(self.merging(), "not merging: a prompt file grew", "the older refusal still holds")
 
     def test_merging_refused_until_home_review_for_page_diff(self):
         def tested():
