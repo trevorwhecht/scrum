@@ -5689,6 +5689,7 @@ def offload_tick(project, repo, root, jobs, now=None):
         return skipped("no route: project is not offloadable (no Auto continue line, or no git, Base branch, docker, Runs on main)")
     if now < OFFLOAD_RETRY_AT.get(project, 0):
         return skipped("holding after a failed start")
+    cloud_db = board.cloud_database(root)  # job 3535: a docker project the API route alone may take, else None
     held_job = offload_held(project, root, jobs, left)  # held work needs no backlog line: claimable gates only new work
     if not held_job and not claimable(root):
         return skipped("nothing claimable")
@@ -5705,6 +5706,8 @@ def offload_tick(project, repo, root, jobs, now=None):
     held = cloud_runner.held_by_account(boards)
     credits = credit_status()
     route, reason, account = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held, ready)
+    if route == "cloud" and cloud_db:
+        return skipped(board.CLOUD_API_ONLY)
     missing = unready[account] if route == "api" else []
     sfx = cloud_runner.ACCOUNT_SUFFIX.get(account, "")
     if missing and set(missing) <= {"MANAGED_AGENT_ID" + sfx, "MANAGED_ENVIRONMENT_ID" + sfx} \

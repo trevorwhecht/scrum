@@ -62,6 +62,18 @@ class CloudDatabaseProjectTest(CloudDatabaseBase):
         (self.root / "project.md").unlink()
         self.assertIsNone(board.cloud_database(self.root))
 
+    def test_cloud_claim_dispatch_refuses_cloud_database(self):
+        backlog = "# Backlog\n- [ ] Fix the widget\n"
+        (self.root / "backlog.md").write_text(backlog)
+        (self.root / "backlog-specs").mkdir()
+        board.spec_path(self.root, "Fix the widget").write_text("# Spec\n\n## Likely files\n- `src/a.py`\n")
+        with self.assertRaises(SystemExit) as e:
+            board.cmd_cloud_claim(self.root, 1)
+        self.assertEqual(str(e.exception), "no route: a Cloud database project takes the API route only")
+        self.assertEqual((self.root / "backlog.md").read_text(), backlog)
+        self.assertEqual(board.read_board(self.root)["jobs"], [])
+        self.assertEqual(len(board.cmd_cloud_claim(self.root, 1, plain=True)["claimed"]), 1, "the offload still claims")
+
 
 if __name__ == "__main__":
     unittest.main()

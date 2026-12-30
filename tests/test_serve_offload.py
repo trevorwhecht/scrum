@@ -855,6 +855,34 @@ class OffloadAutoSetupTest(OffloadBase):
         self.assertEqual(self.client.prompts, [])
 
 
+CLOUD_DB = (AUTO + "- Dev: docker compose up\n- Cloud database: none\n- Cloud test: npm test -- --ci\n"
+            "- Home test: npm run test:leak\n- Cloud proof: passed\n")
+
+
+class CloudDatabaseOffloadTest(OffloadBase):
+    """Job 3535: a Cloud database project (project.md `- Cloud database: none`) on the API route."""
+
+    def reasons(self):
+        return [e["reason"] for e in self.logs() if e["result"] == "offload skipped"]
+
+    def test_cloud_database_never_takes_cloud_route(self):
+        self.api_credit(0)
+        self.cloud_credit()
+        for name, ram in (("over", "5"), ("room", "100")):  # an overload claim, then a worker claim
+            with self.subTest(name=name), mock.patch.dict(os.environ, SCRUM_FREE_RAM=ram), \
+                    mock.patch.object(self.serve, "cpu_hot", return_value=False):
+                self.serve.OFFLOAD_SKIP_LOGGED.clear()
+                self.project(name, profile=CLOUD_DB)
+                self.tick(name)
+                self.assert_nothing(name)
+                self.assertEqual(self.reasons()[-1], "no route: a Cloud database project takes the API route only")
+        self.project("other")
+        started = []
+        with mock.patch.object(self.cr, "start_cloud", side_effect=lambda *a, **k: started.append(a[2]) or URL):
+            self.tick("other")
+        self.assertEqual(started, ["001-fix-the-widget"], "any other project still takes the cloud route")
+
+
 class OffloadThreadTest(OffloadBase):
     def join(self):
         for t in list(self.serve.OFFLOAD_TICK_THREADS):

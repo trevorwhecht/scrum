@@ -1563,6 +1563,9 @@ def cmd_next(root, index=None, shop=None):
         return {"id": job_id, "feature": item_feature(item), "points": item["points"]}
 
 
+CLOUD_API_ONLY = "no route: a Cloud database project takes the API route only"  # job 3535: a `claude --cloud` session merges there, past no home test
+
+
 def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     """Claim up to n open backlog items for cloud sessions, in priority order (priority_key), under one lock and one backlog write.
     An item is skipped (left open) when it waits (waiting_on: a needs or after marker, or the requeue loop guard) or on Human
@@ -1577,9 +1580,12 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     and a shop job (its spec.md stays on the shop Mac): each blocks only its own item.
     With plain (serve.py offload_tick, job 2131), an item with no pre-written spec file is claimed too, marked
     cloudSpec, when no cloudSpec job without Likely files is in flight and none was claimed in this call, and no path
-    its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash."""
+    its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash.
+    Without plain (the Cloud lane's Dispatch) a cloud_database project is refused (job 3535)."""
     if n < 1:
         raise SystemExit("N must be at least 1")
+    if not plain and cloud_database(root):
+        raise SystemExit(CLOUD_API_ONLY)
     tracked = git_tracked(Path(root).parent) if plain else []  # read once, before the lock (job 2224)
     with locked_board(root) as board:
         lines, items = read_backlog(root)
