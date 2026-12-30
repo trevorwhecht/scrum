@@ -37,7 +37,7 @@ Only for a target route (or a new element on it) that no saved spec covers:
 3. Save one spec file for the route in the E2E/test directory. It uses only `getByRole`, `getByLabel` or `data-testid` (`getByTestId`) locators, never CSS or XPath selectors, and asserts real page content (text, a value, a count, an HTTP status), never only that it loaded. It types into a free-text field with `pressSequentially`, never only `fill`, and asserts the whole text landed. It polls what moves or loads under a long `test.setTimeout`, and awaits the fetch (`waitForResponse`) an action starts. Missing data never skips: setup adds it by API, not page loads, if notes allow dev writes, else fails naming it.
 4. Run that spec alone. When it fails because the spec itself is wrong (a locator or expected value that does not match what step 2 observed), fix the spec and run it again. When the spec is correct and still fails, keep it saved and send it through section 5 (retry once, then classify); with no pass on the retry it is a `real bug`, and the never-weaken rule in section 5 applies to it. Record it under `Specs added:`.
 
-Never install Playwright or run `init-agents` for the user; when Playwright is missing, report `Specs added: none (Playwright not installed)` and go on.
+Never install Playwright or run `init-agents`; if missing, report `Specs added: none (Playwright not installed)`; no WebKit: list skipped specs; go on.
 
 ## 5. On failure
 
