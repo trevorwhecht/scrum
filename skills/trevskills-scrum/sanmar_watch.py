@@ -22,7 +22,8 @@ NOTHING_AFTER = 600  # seconds after its job was made before he is told that not
 CHAT_OPEN = 600  # a connector call this recent means a voice chat is open
 CHAT_WAIT = 300  # seconds an open chat has to carry a notice before it is texted
 REMIND_AFTER = 3600  # seconds after he was told nothing went out before the one reminder
-CHECK_GRACE = 900  # `check` gives the job and the text this long before it fails
+CHECK_GRACE = 1200  # `check` gives the watch this long from when it could first act on a reply (its entry's `made`,
+# else the later of the email's arrival and LIVE_CHECK_SINCE) before it fails: NOTHING_AFTER + CHAT_WAIT + the ticks
 TEXT_STALE = 300  # a "texting" mark older than this was left by a process that died
 
 
@@ -518,7 +519,9 @@ def why_not_sendable(job_id: str, fetch) -> str | None:
 
 def check(fetch, now: float) -> int:
     """The live check: 0 when no SanMar reply waits, or he was told about each one that does; 75 while too early or
-    Gmail cannot be read; 1 otherwise."""
+    Gmail cannot be read; 1 otherwise. Too early is CHECK_GRACE from the reply's entry's `made`; for a reply with no
+    entry, from the later of its arrival and LIVE_CHECK_SINCE (Mark done, set by serve.py); for an entry with no
+    `made`, from its arrival."""
     repo = watched_repo()
     if repo is None:
         print(f"no {PROJECT} project is registered")
@@ -532,14 +535,26 @@ def check(fetch, now: float) -> int:
     except Exception as e:
         print(f"Gmail could not be checked ({_reply_why(e)})")
         return 75
-    told = {n["msg"] for n in read_state()["notices"] if n["delivered"] in ("text", "chat")}
+    state = read_state()
+    told = {n["msg"] for n in state["notices"] if n["delivered"] in ("text", "chat")}
+    entries = state["messages"]
+    try:
+        since = float(os.environ.get("LIVE_CHECK_SINCE", ""))
+    except ValueError:
+        since = None
     code = 0
     for msgs in threads.values():
         waiting_msgs = counting(msgs)
         if not waiting_msgs or waiting_msgs[-1]["id"] in told:
             continue
         newest = waiting_msgs[-1]
-        early = now - int(newest["internalDate"]) / 1000 < CHECK_GRACE
+        arrived = int(newest["internalDate"]) / 1000
+        entry = entries.get(newest["id"])
+        if entry is not None:
+            start = entry.get("made", arrived)
+        else:
+            start = arrived if since is None else max(arrived, since)
+        early = now - start < CHECK_GRACE
         print(f"{newest['id']}: unanswered and he has not been told{' yet' if early else ''}")
         code = 1 if not early or code == 1 else 75
     return code
