@@ -12166,8 +12166,11 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         ldsent = num("ldsent")  # disk_alert_tick's last low disk text: a free disk hold waits STUCK_ALERT_REPEAT_S after it
         if why and why.startswith("free disk") and ldsent is not None and now - ldsent < STUCK_ALERT_REPEAT_S:
             fire = False
-        if fire and now - WATCH_OWED.get(held_gate(why).split("(")[0], -1e18) < WATCH_GRACE_S:
-            fire = False  # job 3601: watch_tick just applied its fix: a hold that stays texts on a later pulse
+        if fire:
+            watch = board._health_file(path.with_name("watch.json"), dict)
+            if watch.get("gate") == held_gate(why).split("(")[0] and board.is_num(watch.get("owed")) \
+                    and now - watch["owed"] < WATCH_GRACE_S:
+                fire = False  # job 3601: watch_tick just applied its fix: a hold that stays texts on a later pulse
         # job 1498: the idle trigger: 0 sessions, no `why` and nothing holding or running work, STUCK_IDLE_S in a row
         quiet = not why and sessions == 0 and stuck_idle_ok(now)
         idle = (num("idle") if num("idle") is not None else now) if quiet else None
@@ -12276,7 +12279,6 @@ WATCH_STALL_S = 3 * 3600  # a stall held this long that stall_first_tick could n
 WATCH_HOLD_S = 10 * 60  # claimable work with WATCH_FEW_SESSIONS or fewer sessions this long runs auto continue
 WATCH_FEW_SESSIONS = 1
 WATCH_GRACE_S = 10 * 60  # stuck_alert waits at most this long for the fix watch_tick just applied to a gate
-WATCH_OWED: dict[str, float] = {}  # gate token -> when watch_tick applied its fix, until its next tick
 WATCH_LIMITS = ("cool_down", "usage_pace", "finish_first", "session_cap", "sessions")  # gates that are limits doing their job
 
 
@@ -12352,7 +12354,7 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
     processes.log as Watcher with its cause; no limit is raised or skipped, and cool down or a usage hold
     (stuck_usage_hold) turns all three off.
     One gate on every project (watch_gate) with work waiting: watch_fix once an episode; stuck_alert waits for this
-    pass's next tick (WATCH_OWED) and then texts a hold that stayed, so this pass sends no gate text of its own.
+    pass's next tick (watch.json's owed) and then texts a hold that stayed, so this pass sends no gate text of its own.
     Claimable work with WATCH_FEW_SESSIONS or fewer sessions for WATCH_HOLD_S, in a tick that neither claimed (claimed)
     nor launched: auto_continue_tick, skipping the waited projects, once an episode; its texts stay starved_alert's and
     stuck_alert's.
@@ -12382,11 +12384,13 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
     if gate and state.get("gate") != gate:
         fix = watch_fix(gate, projects, busy)
         if fix:
-            WATCH_OWED[gate] = now
+            state["owed"] = now
+        else:
+            state.pop("owed", None)
         board.log_process("Watcher", "fixed" if fix else "no safe fix", cause=gate_why, **({"fix": fix} if fix else {}))
         state["gate"] = gate
     else:
-        WATCH_OWED.pop(gate, None)
+        state.pop("owed", None)
         if not gate:
             state.pop("gate", None)
 
@@ -12420,7 +12424,9 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
         due.append((project, job_id, int(held // 3600), cause, f"sent:{key}"))
     for name in [k for k in state if k.startswith(("sent:", "noted:")) and k.split(":", 1)[1] not in live]:
         del state[name]
-    with STUCK_LOCK:
+    with STUCK_LOCK:  # keep a text's mark written since the read (the last tick's send finishing)
+        state.update({k: v for k, v in board._health_file(path, dict).items()
+                      if k.startswith("sent:") and k.split(":", 1)[1] in live})
         stuck_write_to(path, state, old)
     if not due:
         return

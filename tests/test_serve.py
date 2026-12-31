@@ -34603,8 +34603,7 @@ class WatcherTest(unittest.TestCase):
                   mock.patch.object(serve, "stop_leftovers", side_effect=lambda: self.calls.append(("leftovers",))),
                   mock.patch.object(serve, "idle_cleanup_bg", side_effect=lambda busy: self.calls.append(("idle_cleanup",))),
                   mock.patch.object(serve, "alert_missing", return_value=None),
-                  mock.patch.object(serve, "alert_argv", side_effect=lambda text: ["send", text]),
-                  mock.patch.dict(serve.WATCH_OWED, {}, clear=True)):
+                  mock.patch.object(serve, "alert_argv", side_effect=lambda text: ["send", text])):
             p.start()
             self.addCleanup(p.stop)
         for r in self.roots.values():
@@ -34627,6 +34626,10 @@ class WatcherTest(unittest.TestCase):
         log = self.base / "processes.log"
         rows = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
         return [(r["result"], r.get("cause"), r.get("fix")) for r in rows if r["process"] == "Watcher"]
+
+    def owed(self):
+        state = json.loads((self.base / "watch.json").read_text())
+        return state.get("gate"), state.get("owed")
 
     def work(self, items=2):
         (self.roots["billmeez"] / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n")
@@ -34675,15 +34678,31 @@ class WatcherTest(unittest.TestCase):
         self.work()
         self.refusal = "free RAM 3% (< 10%)"
         self.watch()
-        self.assertEqual(serve.WATCH_OWED, {"ram": self.NOW})
+        self.assertEqual(self.owed(), ("ram", self.NOW))
         self.watch(11)
-        self.assertEqual((serve.WATCH_OWED, [c[0] for c in self.calls]), ({}, ["leftovers", "idle_cleanup"]))
+        self.assertEqual((self.owed(), [c[0] for c in self.calls]), (("ram", None), ["leftovers", "idle_cleanup"]))
 
     def test_a_gate_with_no_fix_owes_the_alert_nothing(self):
         self.work()
         self.refusal = "the network is down"
         self.watch()
-        self.assertEqual(serve.WATCH_OWED, {})
+        self.assertEqual(self.owed(), ("other", None))
+
+    def test_a_mark_written_while_the_tick_runs_is_kept(self):
+        self.stall("billmeez", "010-a", 4)
+        path = self.base / "watch.json"
+        key = "sent:stall:billmeez/010-a:" + json.loads((self.roots["billmeez"] / "board.json").read_text())["jobs"][0]["updatedAt"]
+        real = self.serve.board.log_process
+
+        def late_send(*a, **k):  # the last tick's send finishing now marks its stall
+            self.serve.stuck_mark(path, self.NOW, key)
+            real(*a, **k)
+
+        path.write_text("{}")
+        self.send = lambda argv: subprocess.CompletedProcess(argv, 1, "", "no")  # this tick's own text marks nothing
+        with mock.patch.object(self.serve.board, "log_process", side_effect=late_send):
+            self.watch()
+        self.assertEqual(json.loads(path.read_text()).get(key), self.NOW)
 
     def test_a_tick_that_launched_is_not_claimed_again(self):
         self.work()
@@ -34945,8 +34964,7 @@ class WatcherAlertTest(unittest.TestCase):
                   mock.patch.object(serve, "memory_clause", return_value=""),
                   mock.patch.object(serve, "stuck_idle_facts", return_value=(1, [], [], 0)),
                   mock.patch.object(serve, "alert_missing", return_value=None),
-                  mock.patch.object(serve, "alert_argv", side_effect=lambda text: ["send", text]),
-                  mock.patch.dict(serve.WATCH_OWED, {}, clear=True)):
+                  mock.patch.object(serve, "alert_argv", side_effect=lambda text: ["send", text])):
             p.start()
             self.addCleanup(p.stop)
 
@@ -34964,8 +34982,7 @@ class WatcherAlertTest(unittest.TestCase):
 
     def test_stuck_alert_waits_for_the_watchers_fix_and_then_texts_the_spend(self):
         self.spend()
-        self.serve.WATCH_OWED["free RAM"] = self.NOW
-        self.serve.WATCH_OWED["ram"] = self.NOW
+        (self.base / "watch.json").write_text(json.dumps({"gate": "ram", "owed": self.NOW}))
         self.alert(0); self.alert(60)
         self.assertEqual(self.texts, [])
         self.alert(11 * 60)
@@ -35040,7 +35057,8 @@ class StallFirstTest(unittest.TestCase):
                   mock.patch.object(serve, "resume_budget", return_value=1),
                   mock.patch.object(serve, "watch_tick"),  # its own tests are WatcherTest's
                   mock.patch.object(serve, "AUTO_RESUME", {}),
-                  mock.patch.object(serve, "STALL_RESUMED", set())):
+                  mock.patch.object(serve, "STALL_RESUMED", set()),
+                  mock.patch.object(serve, "STALL_TRIED", set())):
             p.start()
             self.addCleanup(p.stop)
         for r in self.roots.values():
