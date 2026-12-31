@@ -33,6 +33,7 @@ API_HOLD_USD = 5  # ... after holding each uncosted API job's apiCap (this for a
 API_MIN_CAP_USD = 2.5  # ... and starts a session only when at least this is left for its cap (half of 102 past
 # sessions cost under $3.11, so the last dollars of an expiring grant still run a job; one that hits its cap goes back home)
 API_LAST_USD = 1  # an account with nothing held runs one last session while at least this is left, even under the minimum
+API_START_S = 600  # an idle API session that has not run this long after created_at failed to start (job 3594)
 API_MAX_HOURS = 2  # settle interrupts an API session not ended this long after it started (the longest of 100 ran 0.98 h)
 LANE_CAP_USD = {"fast": 8, "standard": 20, "simple": 4}  # a session's spend cap by its pre-written spec's Lane: line; 20 otherwise
 PROVE_CAP_CENTS = 100  # prove's session budget
@@ -537,15 +538,19 @@ class HttpClient:
         of credits or spend limit; this key won't work again), False too when the events can't be read."""
         info = settled_session(lambda: self._session(session_id), sleep=lambda gap: time.sleep(gap))
         if isinstance(info, dict) and info.get("ended") is True:
-            try:
-                page = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events"
-                                         "?types%5B%5D=session.error&limit=100")
-            except RuntimeError:
-                page = {}
-            events = page.get("data") if isinstance(page, dict) and isinstance(page.get("data"), list) else []
+            events = self._events(session_id, "session.error", "&limit=100")
             info["billing_error"] = any(isinstance(e, dict) and isinstance(e.get("error"), dict)
                                         and e["error"].get("type") == "billing_error" for e in events)
         return info
+
+    def _events(self, session_id, kind, query) -> list:
+        """The session's events of one type; [] when they can't be read."""
+        try:
+            page = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events"
+                                     f"?types%5B%5D={kind}{query}")
+        except RuntimeError:
+            return []
+        return page["data"] if isinstance(page, dict) and isinstance(page.get("data"), list) else []
 
     def interrupt(self, session_id) -> None:
         """POST a user.interrupt event: the running turn stops and the session goes idle, so settle costs it."""
@@ -554,17 +559,29 @@ class HttpClient:
 
     def _session(self, session_id):
         """{"ended", "model", "usage", "runtime_s", "cost_usd", "created_at"}: cost_usd is the session's
-        usage.list_cost (cents as an integer string, USD) in dollars, else None."""
+        usage.list_cost (cents as an integer string, USD) in dollars, else None. A new session reads idle until its first
+        turn runs, so idle is ended only once it has run (cost or active_seconds above 0) and its newest
+        session.status_idle event has a stop_reason, or, never run, API_START_S after created_at."""
         s = self._call("GET", f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}")
         s = s if isinstance(s, dict) else {}
         stats = s.get("stats") if isinstance(s.get("stats"), dict) else {}
         usage = s.get("usage") if isinstance(s.get("usage"), dict) else {}
         cost = usage.get("list_cost") if isinstance(usage.get("list_cost"), dict) else {}
         amount = cost.get("amount")
-        return {"ended": s.get("status") in ("idle", "terminated", "ended"), "model": s.get("model"), "usage": usage,
+        cost_usd = int(amount) / 100 if cost.get("currency") == "USD" and isinstance(amount, str) \
+            and re.fullmatch(r"[0-9]+", amount) else None
+        active = stats.get("active_seconds")
+        ended = s.get("status") in ("terminated", "ended")
+        if s.get("status") == "idle":
+            if (cost_usd or 0) > 0 or (_num(active) and active > 0):
+                newest = self._events(session_id, "session.status_idle", "&order=desc&limit=1")[:1]
+                ended = any(isinstance(e, dict) and e.get("stop_reason") for e in newest)
+            else:
+                born = _when(s.get("created_at"))
+                ended = bool(born) and (datetime.now(timezone.utc) - born).total_seconds() > API_START_S
+        return {"ended": ended, "model": s.get("model"), "usage": usage,
                 "runtime_s": stats.get("active_seconds") or s.get("runtime_s") or 0, "created_at": s.get("created_at"),
-                "cost_usd": int(amount) / 100 if cost.get("currency") == "USD" and isinstance(amount, str)
-                and re.fullmatch(r"[0-9]+", amount) else None}
+                "cost_usd": cost_usd}
 
 
 def live_evidence(root, text: str) -> str:

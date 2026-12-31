@@ -562,19 +562,21 @@ class SpendTest(Base):
         self.assertEqual(cloud_runner.session_cost(info), 1.23)
         self.assertEqual(cloud_runner.session_cost({**info, "cost_usd": 0}), 0)
         client = object.__new__(cloud_runner.HttpClient)
-        client._call = lambda method, path, body=None: {
+        idle = {
             "status": "idle", "model": "claude-opus-5-5", "stats": {"active_seconds": 60},
             "usage": {"input_tokens": 5, "list_cost": {"amount": "1234", "currency": "USD"}}}
+        stopped = {"data": [{"type": "session.status_idle", "stop_reason": {"type": "end_turn"}}]}
+        client._call = lambda method, path, body=None: stopped if "/events" in path else idle
         with mock.patch.object(cloud_runner.time, "sleep"):
             got = client.session("sesn_1")
         self.assertEqual((got["ended"], got["cost_usd"], got["billing_error"]), (True, 12.34, False))
         self.assertEqual(cloud_runner.session_cost(got), 12.34)
-        idle = client._call("GET", "/v1/sessions/sesn_1")
         for events, billing in (([{"type": "session.error", "error": {"type": "billing_error"}}], True),
                                 ([{"type": "session.error", "error": {"type": "overloaded_error"}}], False),
                                 ("bad", False)):
             with self.subTest(events=events):
-                client._call = lambda method, path, body=None, ev=events: {"data": ev} if "/events" in path else idle
+                client._call = lambda method, path, body=None, ev=events: idle if "/events" not in path else \
+                    stopped if "status_idle" in path else {"data": ev}
                 with mock.patch.object(cloud_runner.time, "sleep"):
                     self.assertEqual(client.session("sesn_1")["billing_error"], billing)
         calls = []
@@ -986,6 +988,78 @@ class SettledSessionTest(Base):
         self.assertEqual(cloud_runner.settle(lambda a: Client(), self.root, path, HeldLock()), [(job_id, 0.06)])
         self.assertEqual(self.job(job_id)["apiCost"], 0.06)
         self.assertEqual(json.loads(path.read_text())["owa"]["spent_usd"], 1.06)
+
+
+class IdleSessionTest(Base):
+    """Job 3594: a new Managed Agents session reads idle until its first turn runs."""
+
+    def client(self, age_s, cents="0", active=0, stop_reason=None, status="idle"):
+        born = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+        info = {"status": status, "model": "claude-opus-5-5", "stats": {"active_seconds": active},
+                "created_at": born.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "usage": {"list_cost": {"amount": cents, "currency": "USD"}}}
+        events = [{"type": "session.status_idle", "stop_reason": stop_reason}] if stop_reason else []
+        client = object.__new__(cloud_runner.HttpClient)
+        self.paths = []
+
+        def call(method, path, body=None):
+            self.paths.append(path)
+            if "/events" not in path:
+                return info
+            return {"data": events if "session.status_idle" in path else []}
+        client._call = call
+        return client
+
+    def settle(self, client):
+        job_id = self.claimed()
+        path = self.base / "api-credit.json"
+        path.write_text(json.dumps({"grant_usd": 200, "expires_at": "2099-01-01T00:00:00Z", "spent_usd": 1.0}))
+        cloud_runner.start_api(FakeClient(), self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8)
+        with mock.patch.object(cloud_runner.time, "sleep"):
+            got = cloud_runner.settle(lambda a: client, self.root, path, HeldLock())
+        return got, self.job(job_id)
+
+    def test_new_idle_session_is_still_starting(self):
+        got, job = self.settle(self.client(6))
+        self.assertEqual((got, job["stage"], "apiCost" in job), ([], "cloud", False))
+
+    def test_idle_after_work_is_ended_with_its_cost(self):
+        for cents, active, cost in (("523", 0, 5.23), ("0", 40, 0.0)):
+            with self.subTest(cents=cents, active=active), mock.patch.object(cloud_runner.time, "sleep"):
+                got = self.client(60, cents, active, {"type": "end_turn"}).session("sesn_1")
+                self.assertEqual((got["ended"], got["cost_usd"]), (True, cost))
+                self.assertIn("/v1/sessions/sesn_1/events?types%5B%5D=session.status_idle&order=desc&limit=1", self.paths)
+
+    def test_idle_after_work_without_a_stop_reason_is_not_ended(self):
+        self.assertFalse(self.client(3600, "523", 40).session("sesn_1")["ended"])
+
+    def test_running_session_is_never_ended(self):
+        for name, args in (("idled before", (3600, "523", 40, {"type": "end_turn"})),
+                           ("no cost after ten minutes", (cloud_runner.API_START_S + 1,))):
+            with self.subTest(name), mock.patch.object(cloud_runner.time, "sleep"):
+                self.assertFalse(self.client(*args, status="running").session("sesn_1")["ended"])
+
+    def test_unreadable_reads_leave_an_idle_session_not_ended(self):
+        def down(path):
+            raise RuntimeError("503")
+        events = {"events read fails": down, "page is a list": lambda path: [], "data is null": lambda path: {"data": None},
+                  "event is text": lambda path: {"data": ["x"]},
+                  "no stop_reason": lambda path: {"data": [{"type": "session.status_idle"}]}}
+        for name, page in events.items():
+            with self.subTest(name), mock.patch.object(cloud_runner.time, "sleep"):
+                client = self.client(3600, "523", 40)
+                info = client._call("GET", "/v1/sessions/sesn_1")
+                client._call = lambda method, path, body=None, page=page: page(path) if "/events" in path else info
+                self.assertFalse(client.session("sesn_1")["ended"])
+        for name, key, value in (("no active_seconds", "stats", {}), ("no created_at", "created_at", None)):
+            with self.subTest(name):
+                client = self.client(6)
+                client._call("GET", "/v1/sessions/sesn_1")[key] = value
+                self.assertFalse(client.session("sesn_1")["ended"])
+
+    def test_never_run_after_ten_minutes_is_ended(self):
+        got, job = self.settle(self.client(cloud_runner.API_START_S + 1))
+        self.assertEqual(([c for _, c in got], job["apiCost"]), ([0.0], 0.0))
 
 
 class CloudRouteTest(Base):

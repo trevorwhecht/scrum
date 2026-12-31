@@ -713,5 +713,23 @@ class LockTest(Base):
         self.assertEqual(replay.candidate_text("a b b\n", props), "A b b\n")
 
 
+class WriteTextTest(unittest.TestCase):
+    def test_write_text_utf8_atomic(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(d)]))
+        text = "Caf\u00e9 \U0001F916\n"
+        replay.write_text(d / "a.txt", text)
+        self.assertEqual((d / "a.txt").read_text(encoding="utf-8"), text)
+        # an ASCII locale must not change the stored bytes
+        here = str(Path(replay.__file__).resolve().parent)
+        code = (f"import sys; sys.path.insert(0, {here!r}); import replay; from pathlib import Path; "
+                f"replay.write_text(Path({str(d / 'b.txt')!r}), {ascii(text)})")
+        env = {**os.environ, "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((d / "b.txt").read_bytes(), b"Caf\xc3\xa9 \xf0\x9f\xa4\x96\n")
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["a.txt", "b.txt"])
+
+
 if __name__ == "__main__":
     unittest.main()

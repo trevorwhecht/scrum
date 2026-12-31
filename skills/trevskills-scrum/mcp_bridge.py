@@ -252,11 +252,11 @@ def is_running(job):
 
 def pacific(iso):
     """An ISO time as Pacific local time ('2026-12-21 2:08 pm PST'), or None when it is not a parseable time."""
+    import board  # beside this file
     try:
-        t = datetime.fromisoformat(iso).astimezone(ZoneInfo("America/Los_Angeles"))
+        return board.pacific_time(datetime.fromisoformat(iso).timestamp())
     except (TypeError, ValueError, OSError, OverflowError):
         return None
-    return f"{t:%Y-%m-%d} {t.hour % 12 or 12}:{t:%M} {'am' if t.hour < 12 else 'pm'} {t:%Z}"
 
 
 def brief(job, full=False):
