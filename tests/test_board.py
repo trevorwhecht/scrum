@@ -24701,6 +24701,84 @@ class BacklogAddDupeTest(unittest.TestCase):
         self.assertEqual(board.origin_open(item, board_data), "123-origin")
 
 
+class DbPortItemTest(unittest.TestCase):
+    """Job 3558: a lost local database test item (`<test file>: ... 127.0.0.1:<port> ..., not the diff; make it
+    independent of that cause`) joins the open item on the same port instead of filing one line per test file."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "backlog.md").write_text("# Backlog\n")
+
+    def item(self, path, port, origin, form="at 127.0.0.1:{}"):
+        where = form.format(port)
+        return (f"{path}: GET lists rows fails from Postgres not reachable {where}, not the diff; "
+                f"make it independent of that cause (from {origin})")
+
+    def open_texts(self):
+        return [i["text"] for i in board.read_backlog(self.root)[1] if not i["done"]]
+
+    def test_two_test_files_on_one_port_leave_one_open_item_naming_both(self):
+        board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1458-lost-db")])
+        merged = ("src/a.test.ts, src/b.test.ts: GET lists rows fails from Postgres not reachable at 127.0.0.1:5433, "
+                  "not the diff; make it independent of that cause (from 1458-lost-db)")
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.item("src/b.test.ts", 5433, "1548-lost-db")]), [merged])
+        self.assertEqual(self.open_texts(), [merged])
+        board.cmd_backlog_add(self.root, [self.item("src/c.test.ts", 5433, "1571-lost-db", form="on port {}")])
+        self.assertEqual(self.open_texts(), [merged.replace("src/b.test.ts:", "src/b.test.ts, src/c.test.ts:")])
+
+    def test_a_test_file_the_open_item_names_adds_nothing(self):
+        board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1458-lost-db")])
+        before = (self.root / "backlog.md").read_text()
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1548-lost-db")]), [])
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+
+    def test_a_different_port_adds_a_second_item(self):
+        board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1458-lost-db")])
+        board.cmd_backlog_add(self.root, [self.item("src/b.test.ts", 5432, "1548-lost-db")])
+        self.assertEqual(len(self.open_texts()), 2)
+        self.assertTrue(self.open_texts()[1].startswith("src/b.test.ts: GET lists rows"))
+
+    def claimed(self, stage):
+        (self.root / "backlog.md").write_text("# Backlog\n- [x] " + self.item("src/a.test.ts", 5433, "1458-lost-db")
+                                              + " {#ab12} → 1600-make-db-tests-independent\n")
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "1600-make-db-tests-independent", "stage": stage}]}))
+
+    def test_a_test_file_an_in_flight_line_names_adds_nothing(self):
+        self.claimed("build")
+        before = (self.root / "backlog.md").read_text()
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1571-lost-db")]), [])
+        self.assertEqual((self.root / "backlog.md").read_text(), before)
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.item("src/b.test.ts", 5433, "1571-lost-db")]),
+                         [self.item("src/b.test.ts", 5433, "1571-lost-db")])
+
+    def test_a_finished_jobs_line_does_not_block_the_add(self):
+        for stage in ("done", "aborted"):
+            self.claimed(stage)
+            self.assertEqual(board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1571-lost-db")]),
+                             [self.item("src/a.test.ts", 5433, "1571-lost-db")])
+
+    def test_other_items_are_added_as_today(self):
+        board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1458-lost-db")])
+        other = "src/b.test.ts: fails at 127.0.0.1:5433; pool the connections (from 1548-lost-db)"
+        self.assertEqual(board.cmd_backlog_add(self.root, [other]), [other])
+        self.assertEqual(len(self.open_texts()), 2)
+
+    def test_a_merge_past_the_item_cap_adds_a_new_item(self):
+        base = self.item("src/a.test.ts", 5433, "1458-lost-db")
+        first = base.replace("GET lists rows", "x" * (board.ITEM_MAX - 5 - len(base) + len("GET lists rows")))
+        self.assertEqual(len(first), board.ITEM_MAX - 5)  # ", src/b.test.ts" (15 chars) would pass the cap
+        board.cmd_backlog_add(self.root, [first])
+        board.cmd_backlog_add(self.root, [self.item("src/b.test.ts", 5433, "1548-lost-db")])
+        self.assertEqual(self.open_texts(), [first, self.item("src/b.test.ts", 5433, "1548-lost-db")])
+
+    def test_merge_runs_before_dupe_mark(self):
+        board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1458-lost-db")])
+        with mock.patch.object(board, "jev_gate", side_effect=AssertionError("dupe_mark ran")):
+            board.cmd_backlog_add(self.root, [self.item("src/b.test.ts", 5433, "1548-lost-db")], dupe=True)
+        self.assertEqual(len(self.open_texts()), 1)
+
+
 class BacklogUnlessOpenTest(unittest.TestCase):
     """Job 769: cmd_backlog_add's unless_open skips an item while an open item holds that text, checked under the lock."""
 

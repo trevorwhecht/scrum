@@ -2133,6 +2133,52 @@ def dupe_mark(root, text):
     return marked if len(marked) <= ITEM_MAX else text
 
 
+DB_CAUSE_RE = re.compile(r"not the diff; make it independent of that cause\.?(?: \(from \d+-[\w-]+\))?\Z")
+DB_PORT_RE = re.compile(r"(?:\b127\.0\.0\.1:|\bport )(\d{2,5})\b")
+DB_HEAD_RE = re.compile(r"\A([^\s:,]+(?:, [^\s:,]+)*): ")  # `<test file>[, <test file>...]: ` leading the item
+
+
+def db_port_shape(text):
+    """(test files, ports) of a lost local database test item: it ends `not the diff; make it independent of that
+    cause` (before any ` (from <id>)`), leads with its test file names and names `127.0.0.1:<port>` or `port <port>`;
+    None for any other text."""
+    t = unmarked(clean(text or "", ITEM_MAX))
+    head, ports = DB_HEAD_RE.match(t), set(DB_PORT_RE.findall(t))
+    if not DB_CAUSE_RE.search(t) or not head or not ports:
+        return None
+    return head[1].split(", "), ports
+
+
+def db_port_merge(root, text):
+    """Job 3558: one backlog item per lost test database port, not per test file. For a db_port_shape text: when an
+    open item of that shape names the same port, its first test file joins that item's leading list (returns [new
+    text]; [] when the item names it already); else when a `→ <id>` line of that shape on the port, whose job is on
+    the board and not done or aborted, names the test file, returns [] (nothing to add). None: add the text as today."""
+    if not (shape := db_port_shape(text)):
+        return None
+    name, ports = shape[0][0], shape[1]
+    named = re.compile(r"(?<![\w./-])" + re.escape(name) + r"(?![\w.-])")
+    with locked_board(root) as board:
+        lines, items = read_backlog(root)
+        same = [i for i in items if (s := db_port_shape(i["text"])) and s[1] & ports]
+        if host := next((i for i in same if not i["done"]), None):
+            if named.search(host["text"]):
+                return []
+            old = host["text"]
+            new = DB_HEAD_RE.sub(lambda m: f"{m[1]}, {name}: ", old, count=1)
+            if len(new) > ITEM_MAX:
+                return None
+            host["text"] = new
+            lines[host["line"]] = format_item(host)
+            write_backlog(root, lines)
+            drop_spec(root, old, items)
+            return [new]
+        stage = {j.get("id"): j.get("stage") for j in board.get("jobs") or []}
+        if any(i["job"] in stage and stage[i["job"]] not in ("done", "aborted") and named.search(i["text"]) for i in same):
+            return []
+    return None
+
+
 def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, critical=False, unless_open=None,
                     later_of=None, dupe=False):
     """Append each non-empty item, each with the Human setup checklist `setup` ("step; step") when given; returns the
@@ -2142,7 +2188,8 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
     the whole call before any write. later_of (a job id) also adds each new id to the {needs} of the open items that
     need that job's own item (see backlog_op). dupe (the backlog-add command sets it, job 2667, and backlog-spec for its
     "Backlog: add" files, job 2812) marks an item that Jev finds the same task as an open one with ` (possible dupe of <item>)` through dupe_mark; it is always added.
-    An item starting `Manual check:` (any case) goes to manual-checks.md through cmd_manual_add, never backlog.md."""
+    An item starting `Manual check:` (any case) goes to manual-checks.md through cmd_manual_add, never backlog.md.
+    A lost local database test item joins the open item on its port first (db_port_merge, before dupe_mark)."""
     check_source(by, priority, top, critical)
     if setup is not None:
         setup_steps(setup)
@@ -2158,6 +2205,9 @@ def cmd_backlog_add(root, items, setup=None, priority=None, top=False, by=None, 
         if clean(item):
             if MANUAL_CHECK_RE.match(clean(item)):  # a human's check, never a job a claim could start (castatsea jobs 090, 133)
                 added += cmd_manual_add(root, [item])
+                continue
+            if (merged := db_port_merge(root, item)) is not None:
+                added += merged
                 continue
             if dupe:
                 item = dupe_mark(root, item)
