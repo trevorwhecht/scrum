@@ -15990,6 +15990,20 @@ class GuardMutantsTest(unittest.TestCase):
             self.assertTrue(marker.exists())
             self.assertNotIn("already fail", err.getvalue())
             self.assertNotIn("left out", err.getvalue())
+        with self.subTest("the rejoined rerun of the passing modules"):
+            count = Path(self.tmp.name) / "runs"
+            (self.repo / "tests/test_slow.py").write_text(
+                f"import os, time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_c(self):\n"
+                f"        n = len(open({str(count)!r}).read()) if os.path.exists({str(count)!r}) else 0\n"
+                f"        open({str(count)!r}, 'a').write('x')\n        if n >= 2:\n            time.sleep(120)\n"
+                f"        self.assertEqual(n, 1)\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "slow when rejoined")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(board.guard_mutants(self.repo, "main", limit=8), not_run)
+            self.assertEqual(count.read_text(), "xxx")
+            self.assertNotIn("already fail", err.getvalue())
 
     def test_a_spent_limit_starts_no_run(self):
         self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
