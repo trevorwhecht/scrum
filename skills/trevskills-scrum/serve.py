@@ -51,6 +51,7 @@ import note_queue  # noqa: E402
 import render  # noqa: E402
 import replay  # noqa: E402
 import route  # noqa: E402
+import send_timer  # noqa: E402
 import shop  # noqa: E402
 import shoplimit  # noqa: E402
 import task_size  # noqa: E402
@@ -496,8 +497,8 @@ def held_by(root, job, stage, memo=None):
     head and joined with `; `), NO_HOLD_TEXT when it has no fresh gate (and is not paused, play-queued, overlap-held, setup-pending or shop-tagged), or None for any other job.
     A depends_on:<id> gate whose job is done is dropped: that blocker merged, so it is no longer the cause (job 1406).
     `stage` is {job id: stage}."""
-    if job.get("stage") != "waiting" or not all(stage.get(d) == "done" for d in job.get("depends_on") or []):
-        return None
+    if job.get("stage") != "waiting" or job.get("sendAt") or not all(stage.get(d) == "done" for d in job.get("depends_on") or []):
+        return None  # sendAt: a timed send's own reason names its time (job 3476)
     ents = {g: t for g, t in gate_entries(root, job, memo).items() if not (g.startswith("depends_on:") and stage.get(g[11:]) == "done")}
     if not ents and (job.get("paused") or job.get("play_queued") or job.get("overlap_hold")
                      or job.get("setup") == "pending" or board.stored_runs_on(root, job) == "shop"):
@@ -2139,7 +2140,7 @@ def play_queue_tick(project, root, jobs) -> bool:
 def held_work(project, jobs, parked: bool = False) -> list[dict]:
     """The project's held work: a queued launch (queued_launch, not running, still in its stage) or a waiting child of
     a running, unpaused Run-all/BigBoy parent that is not writing its child specs (board.child_specs_pending; setup not
-    pending, no wake, every depends_on done). idle_claim starts one here; shop_tick sends one to the shop Mac.
+    pending, no wake or sendAt, every depends_on done). idle_claim starts one here; shop_tick sends one to the shop Mac.
     `parked` (only shop_held_pool passes it, job 3368) adds each job parked for a heavy slot that parked_takeable lets
     the shop take; idle_claim, the CPU-holder pick, the UI sweep and offload never see one."""
     by_id = {j["id"]: j for j in jobs}
@@ -2148,7 +2149,7 @@ def held_work(project, jobs, parked: bool = False) -> list[dict]:
         p = by_id.get(k.get("parent")) or {}
         return k.get("stage") == "waiting" and p.get("stage") == "running" and not p.get("paused") \
             and not board.child_specs_pending(p) \
-            and p.get("lane") in ("runall", "bigboy") and k.get("setup") != "pending" and not k.get("wake") \
+            and p.get("lane") in ("runall", "bigboy") and k.get("setup") != "pending" and not k.get("wake") and not k.get("sendAt") \
             and all(board.dep_met(by_id.get(d)) for d in k.get("depends_on") or [])
 
     return [j for j in jobs if (launch := j.get("queued_launch")) and j.get("stage") == launch.get("stage")
@@ -2998,7 +2999,27 @@ PICK_FIRST = "Pick one first"
 PICK_STALE = "the files changed, pick again"
 
 
-def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False, by=None, pick=None):
+def arm_pick(root, job_id, sends, label, approve):
+    """Trevor's yes to timed sends with no session (job 3476): approve() writes approval.json, then board.arm_sends puts
+    `sends` on the send timer and logs the pick `label`. The 200 reply, or None when they cannot be armed: approval.json is
+    then as it was and no pick is logged, so the caller goes on as for any other pick."""
+    path = Path(root) / "jobs" / job_id / board.APPROVAL_FILE
+    before = path.read_text(encoding="utf-8", errors="replace") if path.exists() else None
+    try:
+        if (said := approve()) and not said["recorded"]:  # cmd_approve_sends found no yes of Trevor's to record
+            raise ValueError(said["reason"])
+        out = board.arm_sends(root, job_id, sends, pick=label)
+    except (OSError, ValueError, SystemExit) as e:
+        print(f"timed send: {job_id}: not armed from the pick: {e}", file=sys.stderr, flush=True)
+        if before is None:
+            path.unlink(missing_ok=True)
+        else:
+            board._write_text(path, before)
+        return None
+    return 200, {"id": job_id, "action": "answer", "command": "send-at", "stage": "waiting", "message": out["reason"]}
+
+
+def answer_job(project, root, job, jobs, key, note=None, raise_window=False, auto=False, cooldown_bypass=False, by=None, pick=None, arm=True):
     """Trevor picked option `key` of a needs-human job's closed question. Every check runs before board.cmd_answer
     records the pick; the command it returns runs through the same helpers as the matching button, on this job.
     A non-blank note replaces a rework option's preset text and goes into a resume or shell: option's command (kept as the job's
@@ -3011,6 +3032,8 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     pick: {"n", "rev"} of the preview file Trevor picked. With 2 or more preview files an approve with no pick is a 400
     PICK_FIRST and a malformed or stale pick a 409 PICK_STALE, both before any pick is recorded; a valid pick goes to
     approve_job, and starts a rework's feedback with `About <file name>: `. With 0 or 1 preview a pick is ignored.
+    "Send these words" with no note on an ask whose every send has a send_at and a draft_id goes on the send timer
+    (arm_pick) before any launch gate or cool-down is read, and starts no session (arm=False: send_draft already tried).
     A CONFIRM card (job 3087) starts no session: board.cmd_confirm_answer writes his typed note, else the picked
     option's text, into every tagged place and closes the card; the typed-answer option with no note is a 400."""
     opts = job.get("options") if job else None
@@ -3029,6 +3052,10 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if not option_command(opt.get("command")):
         return 409, {"error": f"unknown option command: {opt.get('command')}"}
     job_id = job["id"]
+    if arm and not auto and not by and opt.get("label") == "Send these words" and option_command(opt["command"])[0] == "resume" \
+            and not board.clean(note or "") and (sends := board.asked_timed_sends(root, job_id)) \
+            and (armed := arm_pick(root, job_id, sends, opt["label"], lambda: board.cmd_approve_sends(root, job_id))):
+        return armed
     if option_command(opt.get("command"))[0] not in ("abort", "followup", "apply") and not cooldown_bypass \
             and board.cooling_down():
         return 409, {"error": board.COOLDOWN_CHAT}
@@ -3163,7 +3190,8 @@ def send_draft(project, root, job, jobs, draft_id, text, cooldown_bypass=False):
     draft (board.edit_draft) and stop.md is rewritten with it. Refuses (409, or 400 for bad words) before writing
     anything when the job is not a card, is running or replaced, draft_id is not the card's current draft, the words
     are blank or over the channel's limit, or this Mac cools down without cooldown_bypass. One Send of a card at a
-    time runs under an flock on the job folder, so of two at once exactly one approves."""
+    time runs under an flock on the job folder, so of two at once exactly one approves. A draft its ask gave a send time
+    goes on the send timer instead (arm_pick, job 3476): no session, launch gate or cool-down; when it cannot, as above."""
     if not job:
         return 409, {"error": "job isn't waiting on that answer, or is already running"}
     job_id = job["id"]
@@ -3187,12 +3215,24 @@ def send_draft(project, root, job, jobs, draft_id, text, cooldown_bypass=False):
             return 400, {"error": "the words are blank"}
         if len(text) > (limit := DRAFT_MAX_CHARS.get(card["channel"], 10 ** 9)):
             return 400, {"error": f"a {card['channel']} message holds at most {limit} characters; these are {len(text)}"}
-        if not cooldown_bypass and board.cooling_down():
-            return 409, {"error": board.COOLDOWN_CHAT}
         opt = next(o for o in job["options"] if isinstance(o, dict) and (option_command(o.get("command")) or (None,))[0] == "resume")
-        if (refusal := resume_refusal(project, root, job, manual=True)) and not refusal.startswith(board.MACHINE_WAIT) \
-                and not getattr(refusal, "blocker", None):
-            return refused(root, job_id, refusal)
+        approval = folder / board.APPROVAL_FILE
+
+        def launch_refusal():
+            if not cooldown_bypass and board.cooling_down():
+                return 409, {"error": board.COOLDOWN_CHAT}
+            if (refusal := resume_refusal(project, root, job, manual=True)) and not refusal.startswith(board.MACHINE_WAIT) \
+                    and not getattr(refusal, "blocker", None):
+                return refused(root, job_id, refusal)
+            return None
+
+        def approve(r):
+            board._write_json(approval, {"draft_id": r["id"], "person": r["person"], "channel": r["channel"],
+                                         "message": r["text"], "approved_by": "trevor", "via": "card", "at": board.now()})
+        sends = board.asked_timed_sends(root, job_id)
+        timed = sends[0] if len(sends) == 1 and sends[0]["draft_id"] == draft_id else None  # this Send approves one draft, never the ask's others
+        if not timed and (no := launch_refusal()):
+            return no
         record = {"id": draft_id, "person": card["person"], "channel": card["channel"], "text": card["text"],
                   "subject": card["subject"]}
         if text != card["text"]:
@@ -3200,10 +3240,13 @@ def send_draft(project, root, job, jobs, draft_id, text, cooldown_bypass=False):
             if record is None:
                 return 409, {"error": why}
             board._write_text(folder / "stop.md", stop_md_for_draft(record))
-        approval = folder / board.APPROVAL_FILE
-        board._write_json(approval, {"draft_id": record["id"], "person": record["person"], "channel": record["channel"],
-                                     "message": record["text"], "approved_by": "trevor", "via": "card", "at": board.now()})
-        status, out = answer_job(project, root, job, jobs, opt["key"], raise_window=False, cooldown_bypass=True)
+        if timed:
+            if armed := arm_pick(root, job_id, [{**timed, "draft_id": record["id"]}], opt["label"], lambda: approve(record)):
+                return armed
+            if no := launch_refusal():
+                return no
+        approve(record)
+        status, out = answer_job(project, root, job, jobs, opt["key"], raise_window=False, cooldown_bypass=True, arm=False)
         if status >= 400:
             approval.unlink(missing_ok=True)  # a refused start leaves no yes behind
         return status, out
@@ -11904,6 +11947,30 @@ def message_send(text: str) -> bool:
         return False
 
 
+TIMED_SEND_EVERY_S = 20
+
+
+def timed_send_tick(run=subprocess.run, alert=None) -> None:
+    """Job 3476: one send_timer.tick over every registered project, its texts through message_send. A project that raises
+    never stops the next one's sends."""
+    for project, repo in board.projects().items():
+        try:
+            send_timer.tick(repo / "scrum", run=run, alert=alert or message_send)
+        except (Exception, SystemExit) as e:
+            _err(f"timed sends: {project}: {e}")
+
+
+def timed_send_loop():
+    """Run timed_send_tick every TIMED_SEND_EVERY_S on its own thread (start_loop), so a slow watchdog tick never holds a
+    message past its time."""
+    while True:
+        try:
+            timed_send_tick()
+        except (Exception, SystemExit) as e:
+            _err(f"timed sends: {e}")
+        time.sleep(TIMED_SEND_EVERY_S)
+
+
 def tell_message_held(root, job_id: str, why: str, send=None, mark: str = MESSAGE_MARKS[0], still=None) -> bool:
     """Text Trevor once that message job `job_id` `why` (a sentence). True when told now or before (jobs/<id>/<mark>);
     False when nothing was sent: a send is in flight, `still()` no longer holds right before it, or it failed, which
@@ -14483,7 +14550,7 @@ SELF_FILES = (HERE / "serve.py", HERE / "board.py", Path(route.__file__).resolve
               *(HERE / f"{n}.py" for n in ("buildlock", "cloud_runner", "drafts", "jev", "limit_reset", "note_queue", "render", "replay",
                                            "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sanmar_watch", "sessions", "jetsam",
                                            "botwork_needs", "claude_map", "defect_photo", "ink_label", "note_contradiction", "notes_index",
-                                           "open_order", "owa_read", "session_send", "sonos", "spotify")))  # job 3486: every repo module serve.py imports, directly or through another module
+                                           "open_order", "owa_read", "send_timer", "session_send", "sonos", "spotify")))  # job 3486: every repo module serve.py imports, directly or through another module
 
 
 def code_stamp() -> tuple:
@@ -20007,7 +20074,7 @@ class Handler(BaseHTTPRequestHandler):
         return 202, {"id": job_id, "action": action, **queued(started)}
 
 
-LOOP_LOOPS = {"watchdog": watchdog_loop, "pulse": pulse_loop}
+LOOP_LOOPS = {"watchdog": watchdog_loop, "pulse": pulse_loop, "timed sends": timed_send_loop}
 LOOP_THREADS: dict[str, threading.Thread] = {}  # loop name -> its thread, set by start_loop
 LOOP_STALE_S = 300  # loop_guard: pulse.log unchanged this long (time.monotonic, so a sleeping Mac never counts) is a dead pulse
 LOOP_TEXT_REPEAT_S = 3600  # loop_guard: a thread that keeps dying texts at most this often
@@ -20017,7 +20084,7 @@ LOOP_TEXT_JOIN_S = 5  # loop_guard: a re-exec waits at most this long for its te
 
 
 def start_loop(name: str) -> threading.Thread:
-    """Start watchdog_loop or pulse_loop on a daemon thread and record it in LOOP_THREADS for loop_guard."""
+    """Start one of LOOP_LOOPS on a daemon thread and record it in LOOP_THREADS for loop_guard."""
     t = threading.Thread(target=LOOP_LOOPS[name], daemon=True)
     LOOP_THREADS[name] = t
     t.start()
@@ -20230,6 +20297,7 @@ def main():
     global LOGIN_PID
     LOGIN_PID = loginwindow_pid()  # job 2692: gone later means this session is dead
     start_loop("pulse")  # stuck_alert on its own timer (job 1429)
+    start_loop("timed sends")  # approved messages go out at their time, whatever the watchdog is doing (job 3476)
     names = ", ".join(board.projects()) or "none yet (run /trevskills-scrum in a repo)"
     print(f"Trevskills Scrum: http://localhost:{a.port}  projects: {names}  claude: {CLAUDE}" + (f"  tailnet: {tn}" if tn else ""), flush=True)
     if fd_limit:

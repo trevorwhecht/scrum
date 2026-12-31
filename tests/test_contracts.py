@@ -2071,6 +2071,17 @@ class Cross:
         self.assertLess(task.index("**Do the task.**"), task.index("**For later.**"))
         self.assertLess(task.index("**For later.**"), task.index("**Finish.**"))
 
+    def test_for_later_timed_send_rule(self):
+        """Job 3476: a For later send with a time goes on the send timer, never wait-until (messageManager job 583)."""
+        rule = next(l for l in self.lane("task").splitlines() if "**For later.**" in l)
+        timed = rule[rule.index("A send with a time"):]
+        for phrase in ("also carries `draft_id`, `send_at` (ISO with offset)", "`stale_after`", "`check`",
+                       "`B send-at $ID --draft <draft_id> --at <send_at> [--stale-after <ISO>] [--check <file>]`",
+                       "never uses `wait-until` or sleeps for a send", "run it once before arming",
+                       "exit 0 sends, exit 1 never sends", "`send-at` refuses, it asks again", "new time only changes `--at`"):
+            self.assertIn(phrase, timed, phrase)
+        self.assertLess(timed.index("`B approve-sends $ID`"), timed.index("`B send-at $ID"))
+
     def test_skill_documents_simple_lane(self):
         text = skill_text()
         self.assertIn("simple", frontmatter(ROOT / "skills" / "trevskills-scrum" / "SKILL.md")["description"])

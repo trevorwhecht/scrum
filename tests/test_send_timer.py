@@ -710,3 +710,181 @@ class SendTimerTest(TimerBase):
         self.setUp()
         self.path(self.armed()).write_text("{nope")
         self.assertEqual(check(DUE), 1)
+
+
+class PickArmsTest(TimerBase):
+    """Trevor's own yes to a timed send puts it on the timer with no session (criterion 3)."""
+
+    def setUp(self):
+        super().setUp()
+        import serve
+        self.serve = serve
+        self.started = []
+        for name, value in (("running", False), ("resume_refusal", "simple job: no pipeline")):  # a refusal every launch would hit
+            patch = mock.patch.object(serve, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(serve, "resume_job", side_effect=lambda *a, **kw: self.started.append(kw.get("note")) or True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def asked(self, *sends):
+        self.draft()
+        jid = self.job()
+        self.path(jid, "pending-send.json").write_text(json.dumps(list(sends) or [self.entry()]))
+        self.path(jid, "stop.md").write_text(f"# Send approval\n\n- Draft id: {DYLAN}\n- Person: Dylan\n")
+        board.cmd_ask(self.root, jid, "Send to Dylan?", [f"Send these words=resume {jid}", f"Approve=approve {jid}",
+                                                         f"Remove this job=abort {jid} --cascade"], title="BUILDER_BLOCKED")
+        return jid
+
+    def cool(self):
+        flag = self.tmp / "cooldown"
+        flag.write_text("")
+        return mock.patch.dict(os.environ, {"SCRUM_COOLDOWN": str(flag)})
+
+    def pick(self, jid, key="a", note=None, **kw):
+        return self.serve.answer_job("p", self.root, self.row(jid), [], key, note, **kw)
+
+    def picks(self, jid):
+        return [q["pick"] for q in board._json_lines(self.root / "questions.log") if q.get("job") == jid and "pick" in q]
+
+    def test_send_these_words_arms_without_a_session(self):
+        self.draft(CALLIE, person="Callie", text="Hi Callie.")
+        jid = self.asked(self.entry(), self.entry(CALLIE, recipient="Callie", message="Hi Callie.", send_at="2027-01-15T08:00:00-08:00",
+                                                  stale_after="2027-01-15T08:30:00-08:00"))
+        with self.cool():
+            status, out = self.pick(jid)
+        self.assertEqual((status, out["command"], out["stage"], out["message"]), (200, "send-at", "waiting", "sends at 7:00 AM Pacific"))
+        self.assertEqual(self.started, [])
+        self.assertEqual([(e["draft_id"], e["status"], e["stale_after"]) for e in self.entries(jid)],
+                         [(DYLAN, "armed", "2027-01-15T17:00:00+00:00"), (CALLIE, "armed", "2027-01-15T16:30:00+00:00")])
+        self.assertEqual((self.row(jid)["stage"], self.picks(jid)), ("waiting", ["Send these words"]))
+        self.assertNotIn("options", self.row(jid))
+        self.tick(DUE)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_late_yes_sends_at_the_next_tick(self):
+        jid = self.asked()
+        self.clock = DUE + 90 * MIN
+        self.assertEqual(self.pick(jid)[0], 200)
+        self.tick(DUE + 91 * MIN)
+        self.assertEqual((len(self.sent), self.row(jid)["stage"]), (1, "done"))
+
+    def test_card_send_arms_a_timed_draft(self):
+        jid = self.asked()
+        with self.cool():
+            status, out = self.serve.send_draft("p", self.root, self.row(jid), [], DYLAN, WORDS)
+        self.assertEqual((status, out["command"], self.started), (200, "send-at", []))
+        approval = json.loads(self.path(jid, "approval.json").read_text())
+        self.assertEqual((approval["via"], approval["draft_id"]), ("card", DYLAN))
+        self.assertEqual((self.row(jid)["stage"], self.entries(jid)[0]["draft_id"], self.picks(jid)), ("waiting", DYLAN, ["Send these words"]))
+        self.setUp()  # edited words: the new draft is armed, never the old one
+        jid = self.asked()
+        status, out = self.serve.send_draft("p", self.root, self.row(jid), [], DYLAN, "Hi Dylan, 10am instead.")
+        self.assertEqual(status, 200)
+        (entry,) = self.entries(jid)
+        self.assertNotEqual(entry["draft_id"], DYLAN)
+        self.tick(DUE)
+        self.assertIn("--text=Hi Dylan, 10am instead.", self.sent[0][0])
+        self.assertEqual(self.row(jid)["stage"], "done")
+
+    def test_card_send_that_cannot_arm_behaves_as_before(self):
+        for why, sends in (("no send time", [self.entry(send_at=None)]), ("too late", [self.entry(stale_after="2027-01-15T06:00:00-08:00")]),
+                           ("another draft's time", [self.entry(CALLIE)])):
+            with self.subTest(why):
+                self.setUp()
+                jid = self.asked(*sends)
+                status, _ = self.serve.send_draft("p", self.root, self.row(jid), [], DYLAN, WORDS)
+                self.assertEqual((status, self.path(jid, "approval.json").exists(), self.path(jid).exists()), (409, False, False))
+                with self.cool():
+                    self.assertEqual(self.serve.send_draft("p", self.root, self.row(jid), [], DYLAN, WORDS), (409, {"error": board.COOLDOWN_CHAT}))
+                with mock.patch.object(self.serve, "resume_refusal", return_value=None):
+                    status, out = self.serve.send_draft("p", self.root, self.row(jid), [], DYLAN, WORDS)
+                self.assertEqual((status, out["command"], self.started), (202, "resume", [None]))
+                self.assertEqual(json.loads(self.path(jid, "approval.json").read_text())["via"], "card")
+
+    def test_noted_pick_still_resumes(self):
+        def resumes(why, jid, **kw):
+            with self.subTest(why), mock.patch.object(self.serve, "resume_refusal", return_value=None):
+                self.started.clear()
+                status, out = self.pick(jid, **kw)
+                self.assertEqual((status, out["command"], len(self.started)), (202, "resume", 1))
+                self.assertEqual((self.path(jid).exists(), self.path(jid, "approval.json").exists()), (False, False))
+                self.assertEqual(self.picks(jid), ["Send these words"])  # logged once
+        resumes("a note", self.asked(), note="send it at 8 instead")
+        resumes("picked by the watchdog", self.asked(), auto=True, by="auto-answer")
+        resumes("no send_at", self.asked(self.entry(send_at=None)))
+        resumes("no draft_id", self.asked(self.entry(None)))
+        resumes("one entry without", self.asked(self.entry(), self.entry(CALLIE, send_at=None)))
+        resumes("a bad time", self.asked(self.entry(send_at="7am")))
+        jid = self.asked()  # the watchdog picked first: approve-sends records no yes, and an older approval does not stand in
+        with board.locked_board(self.root):
+            board.questions_log(self.root, {"job": jid, "pick": "Try again", "auto": True})
+        self.approve(jid)
+        kept = self.path(jid, "approval.json").read_text()
+        with mock.patch.object(self.serve, "resume_refusal", return_value=None):
+            self.assertEqual(self.pick(jid)[1]["command"], "resume")
+        self.assertEqual((self.path(jid).exists(), self.path(jid, "approval.json").read_text()), (False, kept))
+        late = self.asked()
+        self.clock = DUE + 121 * MIN
+        resumes("past its latest time", late)
+        self.clock = DUE - 3600
+        jid = self.asked()
+        with mock.patch.object(self.serve, "approve_job", return_value=True) as approve:
+            status, out = self.pick(jid, "b")
+        self.assertEqual((status, out["command"], approve.call_count, self.path(jid).exists()), (202, "approve", 1, False))
+        jid = self.asked(self.entry(send_at="7am"))
+        self.assertEqual(self.pick(jid)[0], 409)  # refused as before, and no yes is left behind
+        self.assertEqual((self.path(jid, "approval.json").exists(), self.picks(jid)), (False, []))
+
+    def test_dashboard_never_reads_a_timed_job_as_held(self):
+        jid = self.asked()
+        self.pick(jid)
+        row = self.row(jid)
+        self.assertIsNone(self.serve.held_by(self.root, row, {jid: "waiting"}))
+        self.assertEqual(self.serve.held_by(self.root, {**row, "sendAt": None}, {jid: "waiting"}), self.serve.NO_HOLD_TEXT)
+        parent = {"id": "900-all", "stage": "running", "lane": "runall"}
+        child = {**row, "parent": "900-all"}
+        self.assertEqual(self.serve.held_work("p", [parent, child]), [])
+        self.assertEqual(self.serve.held_work("p", [parent, {**child, "sendAt": None}]), [{**child, "sendAt": None}])
+
+
+class ServeTimerTest(TimerBase):
+    def setUp(self):
+        super().setUp()
+        import serve
+        self.serve = serve
+
+    def test_tick_runs_every_project_and_one_raising_does_not_stop_the_rest(self):
+        other = self.tmp / "other"
+        (other / "scrum" / "jobs").mkdir(parents=True)
+        (other / "scrum" / "board.json").write_text("{nope")
+        (self.tmp / "projects.json").write_text(json.dumps([str(other), str(self.repo)]))
+        jid = self.armed()
+        self.clock = DUE
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.serve.timed_send_tick(run=self.run_fake, alert=self.alert)
+        self.assertEqual((len(self.sent), self.row(jid)["stage"]), (1, "done"))
+        self.assertIn("other", err.getvalue())
+
+    def test_texts_go_through_message_send(self):
+        self.armed()
+        self.clock = DUE + 180 * MIN
+        with mock.patch.object(self.serve, "message_send", side_effect=self.alert):
+            self.serve.timed_send_tick(run=self.run_fake)
+        self.assertEqual(len(self.texts), 1)
+
+    def test_loop_survives_a_bad_tick_and_is_guarded(self):
+        class Stop(BaseException):
+            pass
+        ticks = mock.Mock(side_effect=[RuntimeError("boom"), SystemExit("x"), None])
+        naps = mock.Mock(side_effect=[None, None, Stop])
+        with mock.patch.object(self.serve, "timed_send_tick", ticks), mock.patch.object(self.serve.time, "sleep", naps), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(Stop):
+            self.serve.timed_send_loop()
+        self.assertEqual((ticks.call_count, naps.call_args[0]), (3, (20,)))
+        self.assertIs(self.serve.LOOP_LOOPS["timed sends"], self.serve.timed_send_loop)  # loop_guard restarts it
+        self.assertIn('start_loop("timed sends")', (ROOT / "skills" / "trevskills-scrum" / "serve.py").read_text())
+
+    def test_serve_reloads_when_the_timer_changes(self):
+        self.assertIn("send_timer.py", [f.name for f in self.serve.SELF_FILES])
