@@ -5527,7 +5527,7 @@ class BoardTest(unittest.TestCase):
         return re.sub(r" \{(?:#[a-z0-9]{4}|on:\d{4}-\d{2}-\d{2})\}", "", path.read_text()) if path.exists() else ""
 
     def test_a_dev_db_walkthrough_from_a_cloud_job_is_a_runs_on_main_item(self):
-        self.cloud_job("3636-quote", runner="api", cloud="https://platform.claude.com/sessions/s")
+        self.cloud_job("3636-quote", runner="api")
         check = ("With a real dev DB, open a real reorder, change a quantity, then tap Get Quote on a phone "
                  "(from 3636-quote)")
         added = board.cmd_manual_add(self.root, [check])
@@ -5553,6 +5553,8 @@ class BoardTest(unittest.TestCase):
         checks = [f"{c} (from 3639-prod-login-error)" for c in (
             "With a real dev DB, log in to sanmar.com and open the order page",
             "On dev, open the login flow",
+            "Open the order page and check the total",
+            "Dev DB has a test jar; delete it",
             "On dev, open the shop account and enter its password",
             "On dev, open the order, then compare it on prod",
             "After the deploy, open the dev server logs",
@@ -5586,7 +5588,9 @@ class BoardTest(unittest.TestCase):
     def test_a_dev_db_check_too_long_for_the_backlog_stays_manual(self):
         self.cloud_job("007-x", runner="api")
         check = "On dev, open the order " + "x" * 1960 + " (from 007-x)"
-        self.assertEqual(len(board.cmd_manual_add(self.root, [check])), 1)
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(len(board.cmd_manual_add(self.root, [check])), 1)
+        self.assertIn("; kept as a manual check", err.getvalue())
         self.assertEqual(self.filed_items(), "")
         self.assertIn("- [ ] On dev, open the order", (self.root / "manual-checks.md").read_text())
 
@@ -15857,6 +15861,43 @@ sys.exit(0 if ran else 5)
                              ["mod.py:2 dropped operand 1 of `and`"])
         self.assertEqual({r.split("|")[2] for r in log.read_text().splitlines()},
                          {"tests/test_mod.py::TestMore::test_in_class tests/test_mod.py::test_ok"})
+
+    def test_guard_cases_picks_only_runnable_test_cases_that_name_or_add(self):
+        (self.repo / "tests/test_mod.py").write_text(
+            "import unittest\nimport pytest\n\n\n"
+            "def helper():\n    ok()\n\n\n"
+            "def test_fn():\n    ok()\n\n\n"
+            "def test_added():\n    pass\n\n\n"
+            "class Mixin:\n    def test_mixin(self):\n        ok()\n\n\n"
+            "class TestPlain:\n    def test_plain(self):\n        ok()\n\n\n"
+            "@pytest.fixture\ndef one(two):\n    pass\n\n\n"
+            "@pytest.fixture\ndef two(one):\n    pass\n\n\n"
+            "def test_cycle(one):\n    pass\n\n\n"
+            "class T(unittest.TestCase):\n    def test_t(self):\n        ok()\n")
+        f = "tests/test_mod.py"
+        added = {f: [14]}  # the body of test_added
+        self.assertEqual(board.guard_cases(self.repo, [f], "ok", added), ["tests.test_mod.T.test_t"])
+        self.assertEqual(board.guard_cases(self.repo, [f], "ok", added, True),
+                         [f + "::T::test_t", f + "::TestPlain::test_plain", f + "::test_added", f + "::test_fn"])
+        self.assertEqual(board.guard_cases(self.repo, [f], None, added, True), [f + "::test_added"])
+
+    def test_guard_cases_skips_an_unparsable_pytest_module(self):
+        (self.repo / "tests/test_mod.py").write_text("def test_x(:\n")
+        self.assertEqual(board.guard_cases(self.repo, ["tests/test_mod.py"], "ok", {}, True), [])
+
+    def test_a_pytest_project_with_no_python_work_needs_no_venv(self):
+        (self.repo / "a.ts").write_text("export const a = 1\n")
+        (self.repo / "node_modules" / ".bin").mkdir(parents=True)
+        jest = self.repo / "node_modules" / ".bin" / "jest"
+        jest.write_text("#!/bin/sh\nexit 0\n")
+        jest.chmod(0o755)
+        self.git("add", "a.ts")
+        self.git("commit", "-q", "-m", "ts")
+        mutant = ("a.ts", 1, "dropped operand of `&&`", "export const a = 2\n")
+        with mock.patch.object(board, "ts_mutations", return_value=[mutant]), \
+                mock.patch.object(board, "_jest_tests", return_value=["a.test.ts"]):
+            self.assertEqual(board.guard_mutants_report(self.repo, "main", test_line="pytest")[0],
+                             ["a.ts:1 dropped operand of `&&`"])
 
     def test_a_long_pytest_module_picks_a_case_through_its_fixtures(self):
         self.pytest_change("import pytest\nimport mod\n\n\n@pytest.fixture\ndef raw():\n    return mod.ok(1, 0)\n\n\n"

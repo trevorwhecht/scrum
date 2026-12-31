@@ -7572,7 +7572,7 @@ def guard_cases(wt, tests: list, name, added: dict, pytest: bool = False) -> lis
     out = []
     for f in tests:
         scope = load(f)
-        if scope is None or not (scope or pytest):
+        if scope is None:
             continue
         mod = f if pytest else ".".join(Path(f).with_suffix("").parts)
         sep = "::" if pytest else "."
