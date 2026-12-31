@@ -73,8 +73,9 @@ draft sent with scheduled: <id>; only a text can be scheduled. message_scheduled
 and message_cancel change one still pending, and message_cancel with draft_id drops an unsent draft. A connector draft
 unsent over a day (stale_drafts) is listed by scrum_drafts and named in one line of the whole left off read and the
 opening text.
-Job 3475: message_send, scrum_answer and scrum_job_action each write a receipt to call-receipts.json beside
-projects.json before they do anything (with_receipt: ids and state only, newest RECEIPTS_KEPT) and close it as done, not
+Job 3475: message_send, send_me_text, sessions_send, scrum_answer and scrum_job_action (RECEIPT_CALLS) each write a
+receipt to call-receipts.json beside projects.json before they do anything (with_receipt: ids, hashes and state only,
+newest RECEIPTS_KEPT) and close it as done, not
 done or unknown (MaybeDone: lost after it was handed on). With no receipt written nothing runs. The same call while the
 first still runs, and a draft already sent, are refused; call_status reads the receipts, so a lost reply (a Bad Gateway)
 is never followed by a second send. main() also installs connector_watch.py's LaunchAgent (install_watch), which
@@ -228,6 +229,15 @@ class MaybeDone(ToolError):
 
 
 MAY_BE_DONE = "it may have been done"
+
+
+class Told(str):
+    """A reply carrying the state its receipt closes as, where a returned reply does not mean done (job 3621)."""
+
+    def __new__(cls, text, state):
+        out = super().__new__(cls, text)
+        out.state = state
+        return out
 
 
 def ok_or_raise(status, obj):
@@ -1762,8 +1772,10 @@ def t_text(a):
     argv = ["osascript"] + [x for line in SEND_SCRIPT for x in ("-e", line)] + ["--", msg, to]  # --: a message starting with -e would run as script
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError) as e:
+    except OSError as e:
         raise ToolError(f"could not run osascript ({e.__class__.__name__}); this tool only works on the Mac")
+    except subprocess.SubprocessError as e:  # it was running: the text may have gone out
+        raise MaybeDone(f"could not run osascript ({e.__class__.__name__}); {MAY_BE_DONE}: run call_status before trying again")
     if r.returncode != 0:
         raise ToolError("Messages refused the send: " + ((r.stderr or "").strip()[:300] or f"osascript exited {r.returncode}"))
     return "Sent."
@@ -2651,9 +2663,11 @@ RECEIPTS_KEPT = 100
 REPEAT_ANSWER_SECS = 600
 STILL_RUNNING = "still running: run call_status"
 NO_RECORD = "No record of that call on the Mac, so it was not done."
-RECEIPT_WHAT = ("draft", "project", "job", "key", "action")
+RECEIPT_WHAT = ("draft", "project", "job", "key", "action", "session", "text")
 RECEIPT_STATES = ("running", "done", "not done", "unknown")
 SAFE_ID = re.compile(r"[\w.-]{1,80}")
+SESSION_ID = re.compile(r"[0-9a-f-]{8,36}")  # any other session is a chat's name, which is his words
+NEVER_ID = re.compile(r"(?!)")  # a message is always kept as its hash
 _ACTIVE = set()  # receipt ids of the calls this process is running; any other row left running lost its process
 
 
@@ -2701,6 +2715,9 @@ def _safe_id(value, shape=SAFE_ID):
 def _receipt_of(name, a):
     if name == "message_send":
         return {"call": name, "draft": _safe_id(a.get("draft_id")), **({"later": True} if a.get("send_at") else {})}
+    if name in ("send_me_text", "sessions_send"):
+        return {"call": name, **({"session": _safe_id(a.get("session"), SESSION_ID)} if name == "sessions_send" else {}),
+                "text": _safe_id(a.get("message"), NEVER_ID)}
     what = "key" if name == "scrum_answer" else "action"
     return {"call": name, "project": _safe_id(a.get("project"), LOG_PROJECT), "job": _safe_id(a.get("job_id")),
             what: _safe_id(a.get(what))}
@@ -2745,7 +2762,8 @@ def with_receipt(name, args):
                             "so nothing was sent or answered; that file on the Mac needs fixing first")
         try:
             result = TOOLS[name][0](args)
-            state = "not done" if isinstance(result, dict) and result.get("parked") else "done"
+            parked = isinstance(result, dict) and result.get("parked")
+            state = "not done" if parked else getattr(result, "state", "done")
             return result
         except MaybeDone:
             raise
@@ -2787,6 +2805,7 @@ def _receipt_state(row):
 
 def t_call_status(a):
     want = str(a.get("id") or "").strip()
+    session = _safe_id(want, SESSION_ID)  # as sessions_send's receipt keeps it: a name or a short id is there as its hash
     try:
         rows = _receipts()
     except (OSError, ValueError) as e:
@@ -2795,7 +2814,8 @@ def t_call_status(a):
     out = []
     for r in reversed(rows):
         job = str(r.get("job") or "")
-        if want and want not in (r.get("draft"), job) and not (want.isdigit() and job.startswith(f"{want}-")):
+        if want and want not in (r.get("draft"), r.get("session"), job) and session != r.get("session") \
+                and not (want.isdigit() and job.startswith(f"{want}-")):
             continue
         state = _receipt_state(r)
         out.append({"call": r.get("call"), **{k: r[k] for k in RECEIPT_WHAT if r.get(k)}, "state": state,
@@ -3120,10 +3140,12 @@ TOOLS = {
                       "send_at": {"type": "string", "description": "Schedule a text for this Pacific time instead of now: "
                                                                    "YYYY-MM-DD HH:MM, 24 h"}},
                      ["draft_id", "person", "channel", "message", "his_yes"], RW),
-    "call_status": (t_call_status, "Whether a message_send, scrum_answer or scrum_job_action was done, newest first with "
+    "call_status": (t_call_status, "Whether a message_send, send_me_text, sessions_send, scrum_answer or scrum_job_action "
+                    "was done, newest first with "
                     "its Pacific time: done, not done, still running or unknown. Read it when one of them came back "
                     "Bad Gateway or with no reply, before trying again.",
-                    {"id": {"type": "string", "description": "The draft id or the job id; omit for the last 100 calls"}}, [], RO),
+                    {"id": {"type": "string", "description": "The draft id, the job id, or the session exactly as sessions_send "
+                                                               "got it; omit for the last 100 calls, as for a text to him"}}, [], RO),
     "message_scheduled": (t_message_scheduled, "Every text waiting in Message Helper's send queue, soonest first, scheduled "
                           "here, by a self-text or a script: its id, who, the Pacific send time and the exact words. One "
                           "past its time says due, not sent yet.", {}, [], RO),
@@ -3483,7 +3505,7 @@ def act_say(action, reply):
     return {"say": f"{ACT_VERBS.get(action, 'Done')}.{at}", "result": reply}
 
 
-RECEIPT_CALLS = ("message_send", "scrum_answer", "scrum_job_action")
+RECEIPT_CALLS = ("message_send", "scrum_answer", "scrum_job_action", "send_me_text", "sessions_send")
 
 
 def _call_tool(name, args):

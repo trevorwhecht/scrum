@@ -107,6 +107,7 @@ class SendCase(unittest.TestCase):
         (self.root / "secret").write_text("s3cr3t-" * 6)
         self.texts, self.text_error, self.shop_calls, self.boxes = [], None, [], {}
         for p in (unittest.mock.patch.dict(os.environ, {"HOME": str(self.home), "SCRUM_MCP_SECRET_FILE": str(self.root / "secret"),
+                                                          "SCRUM_REGISTRY": str(self.root / "projects.json"),
                                                          "SCRUM_MCP_PUBLIC_URL_FILE": str(self.root / "none")}),
                   unittest.mock.patch.object(mcp_bridge, "tailnet_name", return_value=None),
                   unittest.mock.patch.object(mcp_bridge, "t_text", side_effect=self.text),
@@ -438,6 +439,18 @@ class SendTest(SendCase):
         box.mode = "absorbed"
         self.assertTrue(self.send("yellow", "absorbed")[1].startswith("Delivered"))
 
+    def test_sessions_send_reply_carries_its_receipt_state(self):
+        box = self.chat(YELLOW, "Yellow")
+        for sid, name in (("aaaa1122-0000-4000", "Sourpuss print"), (INK, "Sourpuss invoice")):
+            self.chat(sid, name)
+        self.assertEqual(session_send.send("sourpuss", "one").state, "not done")
+        self.assertEqual(session_send.send("yellow", "two").state, "done")
+        box.mode = "busy"
+        self.assertEqual(session_send.send("yellow", "three").state, "done")
+        for mode in ("silent", "held", "dropped"):
+            box.mode = mode
+            self.assertEqual((mode, session_send.send("yellow", mode).state), (mode, "unknown"))
+
     def test_sessions_send_busy_chat_is_queued(self):
         box = self.chat(YELLOW, "Yellow", mode="busy", status="busy")
         self.assertIn("delivered, queued as its next message", self.send("yellow", "one")[1])
@@ -489,7 +502,7 @@ class SendTest(SendCase):
             gate.wait(30)
             return got
         with unittest.mock.patch.object(session_send, "resolve", side_effect=together):
-            threads = [threading.Thread(target=lambda: out.append(self.send("yellow")[1])) for _ in range(6)]
+            threads = [threading.Thread(target=lambda: out.append(session_send.send("yellow", "make it brighter"))) for _ in range(6)]
             for t in threads:
                 t.start()
             for t in threads:
