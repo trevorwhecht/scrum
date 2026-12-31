@@ -2729,9 +2729,22 @@ def cooldown_refusal(body, text=None):
     only). The dashboard's clicks send it, so Trevor's clicks still start work; a chat's curl does not, so cool down holds
     it like an automatic claim. Not authentication: it only stops an accidental chat start. board.py
     cooldown_spawn_refusal holds `B spawn` the same way."""
-    if board.cooling_down() and body.get("cooldown_bypass") is not True and not (text and board.print_add(text)):  # job 3247: a print add passes
+    if board.cooling_down() and body.get("cooldown_bypass") is not True \
+            and not (text and (board.print_add(text) or direct_print(body, text))):  # job 3247: a print add passes
         return board.COOLDOWN_CHAT
     return None
+
+
+def direct_print(body, text):
+    """True when `text` is a print ask (board.print_text) that now_size would run as a direct script (job 3591), so cool
+    down lets it through as it does a print add. Never asks Jev. A script that fails leaves a `Lane: task` print job."""
+    ask = board.PHONE_MARK_RE.sub("", text).strip().removesuffix(board.PHONE_TAG_END).strip()
+    if "approved_by_trevor" in body or "{for-later}" in ask or not board.print_text(ask):
+        return False
+    try:
+        return task_size.sort_ask(None, ask, ask_jev=False)[0] == "direct"
+    except (Exception, SystemExit):
+        return False
 
 
 def now_size(root, raw, approved):

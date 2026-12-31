@@ -12601,12 +12601,12 @@ def now_task(root, job: dict, manual: bool = False) -> bool:
 PRINT_MIN_FREE_DISK_GB = 1  # job 3247: a print task holds only under this much free disk on the repo volume
 PRINT_VERB_RE = re.compile(r"\b(?:print|prints|printed|printing|reprint)\b")
 PRINT_NOT_RE = re.compile(r"\bprint (?:notes?|ready|timers?|time)\b")  # a noun phrase that is not a print request
-PRINT_THING_RE = re.compile(r"\bfilms?\b|\b(?:box|ink|order) labels?\b|\blabels? on the (?:polono|knaon)\b")
+PRINT_THING_RE = re.compile(r"\bfilms?\b|\b(?:box|ink|order) labels?\b|\blabels? (?:for )?tub\b|\blabels? on the (?:polono|knaon)\b")
 
 
 def print_text(text: str) -> bool:
     """True when one sentence of `text` (split on `.`, `!`, `?` or a newline) holds a print verb (PRINT_VERB_RE: print,
-    prints, printed, printing, reprint) and a film, a box, ink or order label, or `label(s) on the POLONO / Knaon`
+    prints, printed, printing, reprint) and a film, a box, ink, order or tub label, or `label(s) on the POLONO / Knaon`
     (PRINT_THING_RE), in either order, any case. The phrases print notes, print ready, print time and print timer
     never count as the verb (job 3247)."""
     for sentence in re.split(r"[.!?\n]", text or ""):
