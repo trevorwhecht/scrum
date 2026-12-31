@@ -222,6 +222,76 @@ class CloudClaimPlainTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout),
                          (1, "overlap: jobs 030-build started after the claim: Likely files overlap src/x.py\n"))
 
+    # --- proven cloud database project (job 3578) ---
+    def proven(self, profile="- Cloud database: none\n- Cloud test: npm test\n- Home test: npm run test:leak\n"
+                              "- Cloud proof: passed\n", tracked=("src/a.py", "src/b.py", "src/c.py", "tests/test_a.py")):
+        """project.md for the project, and a git repo above scrum/ whose index tracks `tracked`."""
+        (self.root / "project.md").write_text(profile)
+        repo = self.root.parent
+        for p in tracked:
+            (repo / p).parent.mkdir(parents=True, exist_ok=True)
+            (repo / p).write_text("x\n")
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=60)
+        subprocess.run(["git", "-C", str(repo), "add", "--", *tracked], check=True, timeout=60)
+
+    def test_proven_cloud_database_claims_named_items_together(self):
+        self.proven()
+        self.items([("Fix the crash in `src/a.py`", None), ("Fix the crash in `src/b.py`", None)])
+        out = board.cmd_cloud_claim(self.root, 2, plain=True)
+        self.assertEqual([c["id"] for c in out["claimed"]], ["001-fix-the-crash-in-src-a-py", "002-fix-the-crash-in-src-b-py"])
+        self.assertEqual([j.get("cloudSpec") for j in self.jobs().values()], [True, True])
+        # the same two items over two calls of 1, the first job moved to stage cloud with its feature.md written
+        (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+        self.items([("Fix the crash in `src/a.py`", None), ("Fix the crash in `src/b.py`", None)])
+        first, = board.cmd_cloud_claim(self.root, 1, plain=True)["claimed"]
+        data = json.loads((self.root / "board.json").read_text())
+        data["jobs"][0]["stage"] = "cloud"
+        (self.root / "board.json").write_text(json.dumps(data))
+        (self.root / "jobs" / first["id"]).mkdir(parents=True, exist_ok=True)
+        (self.root / "jobs" / first["id"] / "feature.md").write_text("Fix the crash in `src/a.py`\n")
+        second, = board.cmd_cloud_claim(self.root, 1, plain=True)["claimed"]
+        self.assertEqual(second["feature"], "Fix the crash in `src/b.py`")
+        self.assertIs(self.jobs()[second["id"]].get("cloudSpec"), True)
+        self.assertEqual(self.backlog().count("- [x] "), 2)
+
+    def test_proven_cloud_database_leaves_shared_file_item_open(self):
+        self.proven()
+        self.job("010-build", "build", ["src/a.py"])
+        self.items([("Speed up `src/a.py`", None), ("Fix the crash in `src/c.py`", None),
+                    ("Tidy the loop in `src/c.py`", None)])
+        out = board.cmd_cloud_claim(self.root, 3, plain=True)
+        self.assertEqual([c["feature"] for c in out["claimed"]], ["Fix the crash in `src/c.py`"])
+        self.assertEqual(self.backlog(), "# Backlog\n- [ ] Speed up `src/a.py`\n"
+                                         "- [x] Fix the crash in `src/c.py` → 011-fix-the-crash-in-src-c-py\n"
+                                         "- [ ] Tidy the loop in `src/c.py`\n")
+
+    def test_proven_cloud_database_one_unnamed_item_at_a_time(self):
+        self.proven()
+        self.items([("Tidy the board", None), ("Bump the `owa/main` branch", None), ("Fix the flake in `tests/test_a.py`", None),
+                    ("Rename the lanes", None), ("Fix the crash in `src/a.py`", None)])
+        out = board.cmd_cloud_claim(self.root, 5, plain=True)
+        self.assertEqual([c["feature"] for c in out["claimed"]], ["Tidy the board", "Fix the crash in `src/a.py`"])
+        self.assertEqual([j.get("cloudSpec") for j in self.jobs().values()], [True, True])
+        self.assertEqual(board.cmd_cloud_claim(self.root, 5, plain=True), {"claimed": []})  # the unnamed one is in flight
+
+    def test_cloud_spec_job_without_feature_counts_as_unnamed(self):
+        self.proven()
+        self.job("010-writing", "cloud", None, cloudClaim=True, cloudSpec=True)
+        self.items([("Tidy the board", None), ("Fix the crash in `src/a.py`", None)])
+        out = board.cmd_cloud_claim(self.root, 3, plain=True)
+        self.assertEqual([c["feature"] for c in out["claimed"]], ["Fix the crash in `src/a.py`"])
+
+    def test_named_items_stay_one_at_a_time_without_proof(self):
+        for name, profile in (("not a cloud database project", "- Auto continue: on\n"),
+                              ("proof not passed", "- Cloud database: none\n- Cloud test: npm test\n- Home test: npm run test:leak\n")):
+            with self.subTest(name):
+                (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+                self.proven(profile)
+                self.items([("Fix the crash in `src/a.py`", None), ("Fix the crash in `src/b.py`", None)])
+                out = board.cmd_cloud_claim(self.root, 3, plain=True)
+                self.assertEqual([c["feature"] for c in out["claimed"]], ["Fix the crash in `src/a.py`"])
+                self.assertEqual(board.cmd_cloud_claim(self.root, 3, plain=True), {"claimed": []})
+
 
 if __name__ == "__main__":
     unittest.main()
