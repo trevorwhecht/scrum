@@ -8578,6 +8578,31 @@ def cmd_raise_red(root, job_id: str) -> None:
     _raise_red_test_items(root, d / f"round-{rounds[-1]}" / "check.md" if rounds else d / "check.md")
 
 
+# a check.md line that says the proof render timed out; a `Proof: none` line (Chrome cannot run, no UI) never asks again
+RENDER_TIMEOUT_RE = re.compile(r"^(?!Proof: none).*\b(?:render\w*|Proof:)(?:.*\W)?time(?:d[ -]?)?out\b", re.I | re.M)
+RENDER_RETRY_MARK = "render-retry.md"
+
+
+def _render_retry(d: Path, check_md: Path) -> bool:
+    """Job 3560: True once per simple job when its proof manifest has a page with status timeout, or when the manifest
+    is missing and check.md records a render timeout; writes RENDER_RETRY_MARK, so a second timeout asks for no third run."""
+    if (d / RENDER_RETRY_MARK).exists():
+        return False
+    try:
+        pages = json.loads((d / "proof" / "manifest.json").read_text(encoding="utf-8")).get("pages") or []
+        timed_out = any(isinstance(p, dict) and p.get("status") == "timeout" for p in pages)
+    except FileNotFoundError:
+        try:
+            timed_out = bool(RENDER_TIMEOUT_RE.search(check_md.read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            timed_out = False
+    except (OSError, ValueError, AttributeError):
+        timed_out = False
+    if timed_out:
+        (d / RENDER_RETRY_MARK).write_text(f"render.py re-run asked {now()}\n", encoding="utf-8")
+    return timed_out
+
+
 def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool = False) -> dict:
     """{"promote", "clean_round", "approver_sonnet"} for the job's latest round. Whatever can't be read counts against
     the shortcut: an unreadable diff promotes a passed fast job and gives neither a clean round nor a Sonnet approver."""
@@ -8637,6 +8662,8 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
     clean_round = green and not not_run and lane == "standard" and last_n == 1 and bool(hard) and hard.group(1).strip() == "none" \
         and not blocked and not any(ENV_RE.search(p) or SENSITIVE_RE.search(p) for p in names)
     out = {"promote": promote, "clean_round": bool(clean_round), "approver_sonnet": bool(green)}
+    if lane == "simple":
+        out["render_retry"] = _render_retry(d, last / "check.md" if rounds else d / "check.md")
     _raise_red_test_items(root, last / "check.md" if rounds else d / "check.md")
     if lane == "fast" and check == "PASS" and promote:
         # job 2408: a promoted fast job's `Test: related only` check must not stand for the standard lane's full Test
