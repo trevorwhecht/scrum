@@ -28070,6 +28070,7 @@ class ScorecardParallelFitTest(unittest.TestCase):
     E = {"window": "five_hour", "resets_at": R}
     URL = "https://github.com/acme/app/pull/%d"
     PASS = "VERDICT: PASS\n\n## Findings\nnone\n"
+    ADDS = {1: 10, 2: 20, 3: 300}  # PR 3 is over FAST_MAX_LINES: kept from its totals alone, no files read
 
     def setUp(self):
         WindowReportTest.setUp(self)
@@ -28090,8 +28091,8 @@ class ScorecardParallelFitTest(unittest.TestCase):
     def answers(self, merged=True):
         out = {}
         for n in (1, 2, 3):
-            out[f"repos/acme/app/pulls/{n}"] = {"additions": 10 * n, "deletions": 1, "changed_files": 1, "merged": merged}
-            out[f"repos/acme/app/pulls/{n}/files"] = [{"filename": f"src/f{n}.py", "additions": 10 * n, "deletions": 1}]
+            out[f"repos/acme/app/pulls/{n}"] = {"additions": self.ADDS[n], "deletions": 1, "changed_files": 1, "merged": merged}
+            out[f"repos/acme/app/pulls/{n}/files"] = [{"filename": f"src/f{n}.py", "additions": self.ADDS[n], "deletions": 1}]
         return out
 
     def card(self):
@@ -28131,7 +28132,8 @@ class ScorecardParallelFitTest(unittest.TestCase):
 
     def test_nothing_new_saves_nothing(self):
         table = self.answers()
-        cached = {self.URL % n: [10 * n, 1, 1, [[[10 * n, 1, f"src/f{n}.py"]], [f"src/f{n}.py"]]] for n in (1, 2, 3)}
+        cached = {self.URL % n: [10 * n, 1, 1, [[[10 * n, 1, f"src/f{n}.py"]], [f"src/f{n}.py"]]] for n in (1, 2)}
+        cached[self.URL % 3] = [300, 1, 1, None]
         cases = (("all cached", cached, mock.patch.object(board, "gh_api", side_effect=AssertionError("gh read"))),
                  ("open", None, mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: self.answers(False)[ep])),
                  ("unreadable", None, mock.patch.object(board, "gh_api", side_effect=board.GhError("down"))),
@@ -28164,5 +28166,5 @@ class ScorecardParallelFitTest(unittest.TestCase):
             _, saves = self.card()
         self.assertEqual(saves, 1)
         self.assertEqual(sorted((r["id"], r["added"], r["files"]) for r in rows),
-                         [("101-a", 10, 1), ("102-b", None, None), ("103-c", 30, 1)])
+                         [("101-a", 10, 1), ("102-b", None, None), ("103-c", 300, 1)])
         self.assertEqual(sorted(json.loads(self.cache.read_text())), [self.URL % 1, self.URL % 3])

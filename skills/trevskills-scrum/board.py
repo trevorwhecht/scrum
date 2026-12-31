@@ -4377,11 +4377,12 @@ def fit_cache_save() -> None:
         print(f"fit cache: {e}", file=sys.stderr)
 
 
-def _fit_diff(root, job):
+def _fit_diff(root, job, fresh: list | None = None):
     """(added, deleted, files, paths) from the worktree, else the PR's REST totals; paths is the (rows, names) pair
     _promote_trigger takes, None when unreadable. (None, None, None, None) when the diff is unreadable. A merged PR's
     full read is kept in FIT_PR_CACHE by url, so a later scorecard or tick makes no gh call for it; a failed or partial
-    read, or an open PR, is never kept."""
+    read, or an open PR, is never kept. A newly kept PR is saved with fit_cache_save() at once, or, when `fresh` is a
+    list (_scorecard, job 3571), its url is appended there for the caller's one save."""
     if job.get("worktree") and Path(job["worktree"]).is_dir():
         diff = _route_diff(job)
         if diff is None or any(a is None for a, _, _ in diff[0]):
@@ -4410,7 +4411,7 @@ def _fit_diff(root, job):
     if out[0] + out[1] > FAST_MAX_LINES or out[2] > FAST_MAX_FILES:
         if merged:
             FIT_PR_CACHE[url] = (*out, None)
-            fit_cache_save()
+            fresh.append(url) if fresh is not None else fit_cache_save()
         return *out, None  # too big to be over-routed: no files call
     try:  # one page is enough: at most FAST_MAX_FILES files
         listed = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}/files")
@@ -4422,11 +4423,12 @@ def _fit_diff(root, job):
         and all(type(n) is str for n in names)
     if ok and merged:
         FIT_PR_CACHE[url] = (*out, (list(rows), list(names)))
-        fit_cache_save()
+        fresh.append(url) if fresh is not None else fit_cache_save()
     return *out, ((rows, names) if ok else None)
 
 
 FIT_PATH_RE = re.compile(r"prod|migrat|payment", re.I)
+FIT_POOL_MAX = 8  # job 3571: threads _scorecard fits its done jobs on, so uncached PRs' GitHub reads overlap
 
 
 def _bumped_lane(folder) -> bool:
@@ -4472,11 +4474,11 @@ def _promoted_on_purpose(folder) -> bool:
                for l in text.splitlines())
 
 
-def _fit_job(root, job_id: str, job: dict, globs) -> dict:
+def _fit_job(root, job_id: str, job: dict, globs, fresh: list | None = None) -> dict:
     """One pipeline-fit row for job_id (its board entry `job`, {} when gone): lane, agents spawned, diff size,
     verdicts per round, fix rounds, over_routed and the cheapest lane that would have done; `excluded`
     (_fit_excluded) is never over_routed. A fast job fits simple on one clean round with a simple-sized, readable,
-    non-UI diff that _promote_trigger passes."""
+    non-UI diff that _promote_trigger passes. `fresh` goes to _fit_diff."""
     folder = Path(root) / "jobs" / job_id
     lane = job.get("lane") or "standard"
     rounds = sorted(int(p.name[6:]) for p in folder.glob("round-*")
@@ -4487,7 +4489,7 @@ def _fit_job(root, job_id: str, job: dict, globs) -> dict:
     agents += ["approver"] if (folder / "decision.md").is_file() else []
     verdicts = {str(n): {r: first_word(folder / f"round-{n}" / f"review-{r}.md", ("PASS", "CHANGES"))
                          for r in REVIEWERS} for n in rounds}
-    added, deleted, files, paths = _fit_diff(root, job)
+    added, deleted, files, paths = _fit_diff(root, job) if fresh is None else _fit_diff(root, job, fresh)
     size = None if added is None else added + deleted
     sensitive = _bumped_lane(folder) or bool(paths and any(FIT_PATH_RE.search(n) for n in paths[1]))
     excluded = _fit_excluded(folder, lane, paths)
@@ -6394,7 +6396,12 @@ def _scorecard(root, e, t, board, questions, acc=None):
     points_done = sum(d["points"] or 0 for d in done_jobs)
     mark("done_jobs")
     globs = ui_globs(root)
-    fits = [_fit_job(root, i, jobs[i], globs) for i in done if jobs[i].get("lane") not in ("bigboy", "runall")]
+    fit_ids = [i for i in done if jobs[i].get("lane") not in ("bigboy", "runall")]
+    fresh = []  # job 3571: PRs read on the pool, then one fit_cache_save
+    with ThreadPoolExecutor(max_workers=max(1, min(FIT_POOL_MAX, len(fit_ids)))) as pool:
+        fits = list(pool.map(lambda i: _fit_job(root, i, jobs[i], globs, fresh), fit_ids))
+    if fresh:
+        fit_cache_save()
     mark("fit_jobs")
     # tokens: only this project's rows
     me = root.resolve().parent
