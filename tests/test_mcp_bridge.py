@@ -3831,6 +3831,11 @@ class BridgeTest(unittest.TestCase):
             self.assertNotIn("updatedAtPacific", mcp_bridge.brief(job))
         self.assertIsNone(mcp_bridge.pacific("garbage"))
 
+    def test_pacific_none_and_out_of_range_give_none(self):
+        for bad in (None, 5, "garbage", "0001-01-01T00:00:00+14:00"):
+            self.assertIsNone(mcp_bridge.pacific(bad), bad)
+            self.assertNotIn("updatedAtPacific", mcp_bridge.brief({"id": "1", "updatedAt": bad}), bad)
+
     def test_time_tools_describe_pacific(self):
         tools = by_action(self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[1]["result"]["tools"])
         for name in ("scrum_waiting", "scrum_board", "scrum_job"):

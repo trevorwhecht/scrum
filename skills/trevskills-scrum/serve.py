@@ -10976,12 +10976,6 @@ def send_draft_text(message: str) -> None:
     mcp_bridge.t_text({"message": message})
 
 
-def write_told(path: Path, records: dict) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
-
-
 def draft_text_tick(root: Path, now: float, send=None) -> int:
     """Job 3104: text Trevor each waiting Message Helper draft of the messageManager scrum folder `root` (drafts.waiting)
     once per wording, part by part; returns how many texts went. jobs/<id>/draft-told.json keeps {file: {told}} or, part
@@ -11005,7 +10999,7 @@ def draft_text_tick(root: Path, now: float, send=None) -> int:
                 continue
             start = entry.get("sent", 0) if same else 0
             parts = drafts.message_parts(item)
-            write_told(path, records)  # an unwritable record would text him again every tick, so send nothing
+            replay.write_text(path, json.dumps(records, ensure_ascii=False))  # an unwritable record would text him again every tick, so send nothing
             for i in range(start, len(parts)):
                 if item not in drafts.waiting(root):  # answered or reworded since: not sent stale
                     break
@@ -11013,12 +11007,14 @@ def draft_text_tick(root: Path, now: float, send=None) -> int:
                 try:
                     send(parts[i])
                 except Exception as e:
-                    write_told(path, {**records, item["file"]: {**progress, "failedAt": now}})
+                    failed = {**records, item["file"]: {**progress, "failedAt": now}}
+                    replay.write_text(path, json.dumps(failed, ensure_ascii=False))
                     print(f"watchdog: draft text: {where}: {e}", file=sys.stderr, flush=True)
                     break
                 count += 1
                 done = i + 1 == len(parts)
-                write_told(path, {**records, item["file"]: {"told": item["text"]} if done else {**progress, "sent": i + 1}})
+                record = {"told": item["text"]} if done else {**progress, "sent": i + 1}
+                replay.write_text(path, json.dumps({**records, item["file"]: record}, ensure_ascii=False))
         except (Exception, SystemExit) as e:
             print(f"watchdog: draft text: {where}: {e}", file=sys.stderr, flush=True)
     return count
