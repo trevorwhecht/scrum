@@ -11371,6 +11371,14 @@ print("stub err", file=sys.stderr)
         proc.wait(timeout=self.WAIT_S)
         self.assertEqual(self.records()[0]["argv"][:2], ["-p", "/p"])
 
+    def test_spawn_prefix_is_the_mac_taskpolicy_outside_tests(self):
+        """Job 3475: serve.py sets no SCRUM_TASKPOLICY."""
+        with mock.patch.dict(os.environ), mock.patch.dict(sys.modules), mock.patch.object(board.os, "access", lambda *a: True):
+            os.environ.pop("SCRUM_TASKPOLICY", None)
+            del sys.modules["unittest"]
+            prefix = board.spawn_prefix()
+        self.assertEqual(prefix, ["/usr/sbin/taskpolicy", "-c", "utility"])
+
     def test_spawn_missing_claude_under_taskpolicy_still_raises(self):
         """Job 3475: taskpolicy itself would start and then fail, leaving a log that reads like a dead session."""
         with mock.patch.dict(os.environ, {"SCRUM_TASKPOLICY": str(self.fake_taskpolicy())}), \

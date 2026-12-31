@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -104,6 +105,35 @@ class WatchBase(unittest.TestCase):
 
 
 class RestartTest(WatchBase):
+    def test_unwritable_log_never_stops_a_restart(self):
+        w = FakeWatch()
+        (self.dir / "connector-watch.log").mkdir()
+        w.failing = {"bridge": "TimeoutError"}
+        w.passes(2)
+        self.assertEqual(w.did, ["bridge"])
+
+    def test_a_slow_restart_is_not_a_sleep(self):
+        """A restart or a priority replace that takes 50 s must not start the 3 minute count over."""
+        for low in (False, True):
+            w = FakeWatch()
+
+            def slow(w=w):
+                w.did.append("stop serve")
+                w.clock += 50
+            w.stop_serve = slow
+            if low:
+                w.pri = 20
+            else:
+                w.failing = {"serve": "TimeoutError"}
+            w.passes(4)
+            self.assertEqual((low, w.did[0], self.events("slept")), (low, "stop serve", []))
+
+    def test_restarts_are_logged(self):
+        w = FakeWatch()
+        w.failing = {"bridge": "TimeoutError"}
+        w.passes(2)
+        self.assertEqual([e["name"] for e in self.events("restarted")], ["bridge"])
+
     def test_two_failures_restart_only_the_down_one(self):
         w = FakeWatch()
         w.failing = {"bridge": "ConnectionRefusedError"}
@@ -156,6 +186,7 @@ class RestartTest(WatchBase):
         self.assertEqual(w.run(), 0)
         self.assertEqual(len(ran), 3)
         self.assertEqual([e["why"] for e in self.events("error")], ["ValueError"] * 3)
+        self.assertEqual([len(self.events(e)) for e in ("start", "exit")], [1, 1])
 
     @unittest.skipUnless(os.path.exists("/bin/ps"), "needs ps")
     def test_hung_listener_killed_after_term(self):
@@ -192,8 +223,20 @@ class RestartTest(WatchBase):
         with mock.patch.object(connector_watch, "HERE", self.dir), mock.patch.dict(os.environ, {"SCRUM_SERVE_LOG": str(log)}):
             pid = w.start_serve()
         self.assertEqual(w.child.pid, pid)
-        self.assertEqual(w.child.wait(timeout=WAIT_S), 0)
+        end = time.monotonic() + WAIT_S
+        while w.child.returncode is None and time.monotonic() < end:  # never w.child.wait here: the watch reaps it
+            time.sleep(0.05)
+        self.assertEqual(w.child.returncode, 0)
         self.assertEqual(log.read_text(), "old\nTrue\n")
+        folder = self.dir / ".claude" / "trevskills-scrum"  # HOME's own, with no SCRUM_SERVE_LOG or SCRUM_REGISTRY
+        folder.mkdir(parents=True)
+        with mock.patch.object(connector_watch, "HERE", self.dir), mock.patch.dict(os.environ):
+            os.environ.pop("SCRUM_SERVE_LOG", None)
+            os.environ.pop("SCRUM_REGISTRY")
+            w.start_serve()
+            self.assertEqual(connector_watch.log_path(), folder / "connector-watch.log")
+        w.child.wait(timeout=WAIT_S)
+        self.assertEqual((folder / "serve.log").read_text(), "True\n")
 
     def test_bridge_restart_command(self):
         ran = []
@@ -210,6 +253,7 @@ class RestartTest(WatchBase):
         w.pri, w.new_pri = 20, 20
         w.passes(60)
         self.assertEqual(w.did, ["stop serve", "start serve"])
+        self.assertEqual([(e["pid"], e["pri"]) for e in self.events("low")], [(50, 20)])
         self.assertEqual([(e["pid"], e["pri"]) for e in self.events("still low")], [(51, 20)])
         again = FakeWatch()  # the watch itself restarted: it still knows the one it started
         again.pid, again.pri = 51, 20
@@ -223,6 +267,39 @@ class RestartTest(WatchBase):
         w.pri = None  # ps gave nothing
         w.passes(10)
         self.assertEqual(w.did, [])
+
+    def test_priority_read_once_a_minute_while_serve_answers(self):
+        w = FakeWatch()
+        read = []
+        w.serve_pid = lambda: read.append(w.clock) or 50
+        w.passes(9)  # 0 .. 120 s
+        self.assertEqual(read, [1_000_000.0, 1_000_060.0, 1_000_120.0])
+        w.failing = {"serve": "TimeoutError"}
+        w.passes(9)
+        self.assertEqual(len(read), 3)
+
+    def test_priority_unread_never_stops_the_text(self):
+        w = FakeWatch()
+
+        def no_lsof():
+            raise OSError("lsof")
+        w.serve_pid = no_lsof
+        w.failing = {"public": "HTTP 502"}
+        w.passes(20)
+        self.assertEqual(len(w.texts), 1)
+        self.assertEqual([e["why"] for e in self.events("priority unread")], ["OSError"])
+
+    def test_no_priority_replace_within_120s_of_a_restart(self):
+        w = FakeWatch()
+        w.new_pri = 20
+        w.ident = lambda pid: f"someone else's {w.clock}"
+        w.failing = {"serve": "TimeoutError"}
+        w.passes(2)  # restarted at 15 s
+        w.failing = {}
+        w.passes(7)  # the priority reads at 60 and 120 s see it low
+        self.assertEqual(w.did, ["stop serve", "start serve"])
+        w.passes(4)  # 180 s
+        self.assertEqual(w.did, ["stop serve", "start serve"] * 2)
 
     def test_foreign_low_serve_replaced_at_most_hourly(self):
         """Another starter that wins the port each time never gets serve.py killed over and over."""
@@ -254,6 +331,43 @@ class TextTest(WatchBase):
         w.failing = {"serve": "TimeoutError"}
         w.passes(20)
         self.assertEqual(w.texts, [self.LEAD + "the dashboard is not answering. " + self.LOCAL])
+        self.assertEqual([e["down"] for e in self.events("texted")], [["serve"]])
+
+    def test_send_that_raises_is_retried(self):
+        w = FakeWatch()
+        w.failing = {"serve": "TimeoutError"}
+        tried = []
+
+        def send(text):
+            tried.append(text)
+            if len(tried) == 1:
+                raise subprocess.TimeoutExpired("send", 1)
+            return True
+        w.send = send
+        w.passes(20)
+        self.assertEqual(len(tried), 2)
+        self.assertEqual([e["why"] for e in self.events("text failed")], ["TimeoutExpired"])
+
+    def test_no_second_text_while_one_is_going(self):
+        w = FakeWatch()
+        w.failing = {"serve": "TimeoutError"}
+        jobs = []
+        w.background = jobs.append  # a send that takes many passes
+        w.passes(20)
+        self.assertEqual(len(jobs), 1)
+
+    def test_background_does_not_hold_the_pass(self):
+        go, ran = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        connector_watch.Watch().background(lambda: go.wait(WAIT_S) and ran.set())  # in line, ran would be set by now
+        self.assertFalse(ran.is_set())
+        go.set()
+        self.assertTrue(ran.wait(WAIT_S))
+
+    def test_sleep_waits(self):
+        began = time.monotonic()
+        connector_watch.Watch().sleep(0.2)
+        self.assertGreaterEqual(time.monotonic() - began, 0.19)
 
     def test_failed_text_retried(self):
         w = FakeWatch()
@@ -286,8 +400,9 @@ class TextTest(WatchBase):
         w.clock += 600  # asleep
         w.passes(13)
         self.assertEqual(w.texts, [])
-        w.passes(2)
+        w.passes(1)  # 195 s after the first failure since it woke
         self.assertEqual(len(w.texts), 1)
+        self.assertEqual([e["s"] for e in self.events("slept")], [615])
 
     def test_sleep_during_a_probe_resets_count(self):
         w = FakeWatch()
@@ -327,8 +442,9 @@ class TextTest(WatchBase):
                 mock.patch.object(connector_watch.subprocess, "run", run):
             self.assertEqual([connector_watch.Watch().send("a"), connector_watch.Watch().send("b")], [True, False])
         self.assertEqual(ran, [["send", "a"], ["send", "b"]])
-        with mock.patch.object(serve, "alert_argv", lambda text: None):
+        with mock.patch.object(serve, "alert_argv", lambda text: None), mock.patch.object(serve, "alert_missing", lambda: "alert-to.txt"):
             self.assertFalse(connector_watch.Watch().send("a"))
+        self.assertEqual([e["why"] for e in self.events("text failed")], ["exit 1", "no alert-to.txt"])
 
     def test_secret_never_logged(self):
         """The real probes against addresses that refuse, with a connector URL whose errors would name it."""
@@ -346,7 +462,7 @@ class TextTest(WatchBase):
 
 
 class ProbeTest(WatchBase):
-    def serve(self, status, body=b"{}", hang=None):
+    def serve(self, status, body=b"{}", hang=None, cut=False):
         seen = []
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -356,7 +472,7 @@ class ProbeTest(WatchBase):
                 if hang:
                     hang.wait(WAIT_S)
                 self.send_response(status)
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(body) + cut))
                 self.end_headers()
                 with contextlib.suppress(OSError):
                     self.wfile.write(body)
@@ -388,6 +504,9 @@ class ProbeTest(WatchBase):
             (self.dir / "public").write_text(f"http://127.0.0.1:{port}")
             with mock.patch.object(connector_watch, "SERVE_PORT", port):
                 self.assertEqual((w.probe("serve"), w.probe("public")), (local, f"HTTP {status}"))
+        port, _ = self.serve(200, cut=True)  # a reply that stops part way
+        with mock.patch.object(connector_watch, "SERVE_PORT", port):
+            self.assertEqual(w.probe("serve"), "IncompleteRead")
         port, _ = self.serve(200, b"<html>")  # a page that is not the connector
         (self.dir / "public").write_text(f"http://127.0.0.1:{port}")
         self.assertEqual(w.probe("public"), "JSONDecodeError")
@@ -474,10 +593,18 @@ class InstallTest(WatchBase):
         self.assertTrue(connector_watch.under_test())
 
     def test_failed_load_is_tried_again_next_start(self):
-        self.code = 5
-        with self.assertRaises(OSError):
+        for bad, err, says in (("load", "no such agent", "launchctl load: no such agent"),
+                               ("print", "", "launchctl load: not loaded")):  # a load that failed and still exited 0
+            def run(argv, **kw):
+                return subprocess.CompletedProcess(argv, int(argv[1] == bad), "", err)
+            with mock.patch.object(connector_watch.subprocess, "run", run), self.assertRaises(OSError) as e:
+                connector_watch.ensure_installed(8766)
+            self.assertEqual((str(e.exception), self.plist.exists()), (says, False))
+
+    def test_install_makes_the_log_folder(self):
+        with mock.patch.dict(os.environ, {"SCRUM_REGISTRY": str(self.dir / "new" / "projects.txt")}):
             connector_watch.ensure_installed(8766)
-        self.assertFalse(self.plist.exists())
+        self.assertTrue((self.dir / "new").is_dir())  # launchd opens the log there before the watch runs
 
     def test_install_failure_bridge_still_serves(self):
         tried, served = threading.Event(), []
@@ -542,7 +669,7 @@ class CheckTest(WatchBase):
     def test_check_exit_codes(self):
         self.assertEqual(self.check()[0], 0)
         self.w.sessions = lambda: []
-        self.assertEqual(self.check()[0], 75)
+        self.assertEqual(self.check(), (75, "no job session is running to compare against\n"))
         self.w.sessions = lambda: [20, 31]
         self.assertEqual(self.check(), (1, "serve.py priority 31 is not above a job session at 31\n"))
         self.w.sessions = lambda: [20]
@@ -565,6 +692,7 @@ class CheckTest(WatchBase):
         self.line("slept", 760)  # the Mac slept: not an outage it could answer
         with open(self.dir / "connector-watch.log", "a") as fh:
             fh.write("Traceback (most recent call last):\n[1]\n")
+        self.line("restarted", 700)  # a priority replace while it answered
         self.assertEqual(self.check()[0], 0)
         self.line("down", 600)
         self.line("up", 530)
@@ -574,6 +702,12 @@ class CheckTest(WatchBase):
         self.assertEqual(self.check(self.w.clock - 500)[0], 0)  # before LIVE_CHECK_SINCE
         self.line("down", 61, "bridge")  # still open
         self.assertEqual(self.check(self.w.clock - 500)[0], 1)
+
+    def test_a_first_answer_closes_an_outage_a_stopped_watch_left_open(self):
+        self.line("down", 50)
+        self.w.passes(1)
+        self.w.clock += 3000
+        self.assertEqual(self.check(), (0, "ok: serve.py priority 31, job sessions at 20 or lower\n"))
 
     def test_check_without_a_log_fails(self):
         (self.dir / "connector-watch.log").unlink()
@@ -596,10 +730,23 @@ class CheckTest(WatchBase):
                 code = connector_watch.main(["--check"])
             self.assertEqual((code, got), (75, [want]) if want else (1, []))
 
+    def test_check_exit_code_reaches_the_shell(self):
+        """A bad LIVE_CHECK_SINCE stops the real command before it reads anything."""
+        out = subprocess.run([sys.executable, str(SKILL / "connector_watch.py"), "--check"], capture_output=True, text=True,
+                             env={**os.environ, "LIVE_CHECK_SINCE": "nope"}, timeout=WAIT_S * 4)
+        self.assertEqual((out.returncode, out.stdout), (1, "LIVE_CHECK_SINCE is not epoch seconds\n"))
+
+    def test_check_reads_the_last_day_by_default(self):
+        got = []
+        with mock.patch.object(connector_watch.Watch, "check", lambda self, s: got.append(s) or 0), mock.patch.dict(os.environ):
+            os.environ.pop("LIVE_CHECK_SINCE", None)
+            connector_watch.main(["--check"])
+        self.assertAlmostEqual(time.time() - got[0], 86400, delta=WAIT_S)
+
     def test_sessions_are_the_headless_job_sessions(self):
         ps = ("   20 /opt/x/claude -p /trevskills-scrum start 12-a --model sonnet\n"
               "    4 claude -p Slim simple session for /trevskills-scrum resume 13-b\n"
-              "   31 claude\n   31 python3 serve.py\n")
+              "   31 claude\n   31 python3 serve.py\n   31\n")
         with mock.patch.object(connector_watch.subprocess, "run",
                                lambda argv, **kw: subprocess.CompletedProcess(argv, 0, ps, "")):
             self.assertEqual(connector_watch.Watch().sessions(), [20, 4])

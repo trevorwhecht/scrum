@@ -17,7 +17,6 @@ from pathlib import Path
 
 FILE = Path(__file__).resolve()
 HERE = FILE.parent
-sys.path.insert(0, str(HERE))
 LABEL = "com.trevskills.scrum-watch"
 BRIDGE_LABEL = "com.trevskills.scrum-mcp"
 BRIDGE_PORT, SERVE_PORT = 8766, 8765
@@ -238,7 +237,7 @@ class Watch:
         if slow and self.last.get("serve"):
             self.check_priority(now)
             self.slept()
-        if self.last and all(self.last.get(n) for n in WHAT):
+        if all(self.last.get(n) for n in WHAT):
             self.outage += 1
             self.texted = False
         self.text(now)
