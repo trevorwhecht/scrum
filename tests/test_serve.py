@@ -15823,6 +15823,106 @@ class SweepParentsHeldTest(unittest.TestCase):
         self.assertEqual(gates["usage_allowance"]["text"], reason)
         self.assertNotIn("other", gates)
 
+    OLD = "2020-01-01T00:00:00+00:00"
+
+    def wait_parents(self, ids):
+        """001-par plus a runall parent per id in `ids` (a waiting and a building child each), all at REASON, updatedAt OLD."""
+        for pid in ids:
+            n = pid.split("-")[0][0]
+            self.jobs += [{"id": pid, "title": "P", "stage": "running", "lane": "runall", "reason": self.REASON,
+                           "children": [f"{n}02-kid", f"{n}03-kid"]},
+                          {"id": f"{n}02-kid", "title": "K", "stage": "waiting", "parent": pid},
+                          {"id": f"{n}03-kid", "title": "K", "stage": "build", "parent": pid}]
+        for j in self.jobs:
+            j["updatedAt"] = self.OLD
+            (self.root / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": self.jobs}))
+
+    def saved(self):
+        return {j["id"]: j for j in json.loads((self.root / "board.json").read_text())["jobs"]}
+
+    def counted_sweep(self, jobs, respawn=None):
+        """One claiming sweep over `jobs` (the pass's snapshot), each board lock taking 40 s on the pass's clock: the
+        number of locked_board writes, the cmd_set mock and the slow step lines."""
+        now, real = [1000.0], self.board.locked_board
+
+        def slow_lock(root):
+            now[0] += 40.0
+            return real(root)
+        with mock.patch.object(self.serve, "start_ready") as ready, \
+                mock.patch.object(self.serve, "respawn_orphans", side_effect=respawn or (lambda *a, **kw: False)), \
+                mock.patch.object(self.board, "locked_board", side_effect=slow_lock) as lock, \
+                mock.patch.object(self.board, "cmd_set") as cmd_set, \
+                mock.patch.object(self.board, "log_process") as log, \
+                mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: now[0]):
+            try:
+                getattr(self.serve.sweep_parents, "__wrapped__", self.serve.sweep_parents)(
+                    "p", self.root, jobs, alive=lambda: (lambda j: True), claim=True)
+            finally:
+                ready.assert_not_called()
+                self.lock_calls, self.cmd_set = lock.call_count, cmd_set
+                self.slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+
+    def test_new_gate_text_saves_every_parent_in_one_write(self):
+        """Job 3575: three machine-waiting parents whose fresh gate text changed are saved in one board write, not one
+        cmd_set each, and a slow write names save_wait_reasons; a pass with nothing changed writes nothing."""
+        self.wait_parents(["101-par", "201-par"])
+        self.fresh = "free RAM 3% (< 10%)"
+        self.counted_sweep(self.jobs)
+        self.assertEqual(self.lock_calls, 1)
+        self.cmd_set.assert_not_called()
+        saved = self.saved()
+        for pid in ("001-par", "101-par", "201-par"):
+            self.assertEqual(saved[pid]["reason"], "waiting: free RAM 3% (< 10%)")
+            self.assertNotEqual(saved[pid]["updatedAt"], self.OLD)
+        self.assertEqual(saved["002-kid"]["updatedAt"], self.OLD)
+        self.assertEqual(self.slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="save_wait_reasons",
+                                               project="p", secs=40, n=1, total=40)])
+        self.counted_sweep(list(saved.values()))
+        self.assertEqual(self.lock_calls, 0, "no changed reason: no write")
+        self.cmd_set.assert_not_called()
+
+    def test_wait_reason_write_skips_parents_that_moved_on(self):
+        """Job 3575: under the write's lock a parent gone from the board, no longer running, paused or with another
+        reason than the pass read is left as it is; the others are still saved."""
+        self.wait_parents(["101-par", "201-par", "301-par", "401-par"])
+        snapshot = json.loads(json.dumps(self.jobs))
+        live = [j for j in self.jobs if j["id"] != "101-par"]
+        for j in live:
+            if j["id"] == "201-par":
+                j["stage"] = "needs-human"
+            elif j["id"] == "301-par":
+                j["paused"] = True
+            elif j["id"] == "401-par":
+                j["reason"] = "waiting: Trevor picked another reason"
+        (self.root / "board.json").write_text(json.dumps({"jobs": live}))
+        self.fresh = "free RAM 3% (< 10%)"
+        self.counted_sweep(snapshot)
+        saved = self.saved()
+        self.assertEqual(saved["001-par"]["reason"], "waiting: free RAM 3% (< 10%)")
+        self.assertNotIn("101-par", saved)
+        self.assertEqual([saved[p]["reason"] for p in ("201-par", "301-par", "401-par")],
+                         [self.REASON, self.REASON, "waiting: Trevor picked another reason"])
+        self.assertEqual([saved[p]["updatedAt"] for p in ("201-par", "301-par", "401-par")], [self.OLD] * 3)
+
+    def test_collected_wait_reasons_survive_a_later_failure(self):
+        """Job 3575: a step after a parent's reason was collected raises: that reason is still saved."""
+        self.wait_parents(["101-par"])
+        self.fresh = "free RAM 3% (< 10%)"
+        calls = []
+
+        def respawn(project, root, p, *a, **kw):
+            calls.append(p["id"])
+            if p["id"] == "101-par":
+                raise RuntimeError("boom")
+            return False
+        with self.assertRaises(RuntimeError):
+            self.counted_sweep(self.jobs, respawn=respawn)
+        self.assertEqual(calls, ["001-par", "101-par"])
+        saved = self.saved()
+        self.assertEqual(saved["001-par"]["reason"], "waiting: free RAM 3% (< 10%)")
+        self.assertEqual(saved["101-par"]["reason"], self.REASON)
+
     def test_claim_off_tick_notes_claim_off_when_not_machine_waiting(self):
         """Job 1604: a claim=False tick skips start_ready; the ready waiting child still reads a named gate."""
         self.set_reason(None)
