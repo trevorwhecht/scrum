@@ -5977,6 +5977,69 @@ class ReceiptTest(PhoneStateBase):
         for words in ("shirt", "go ahead"):
             self.assertNotIn(words, kept)
 
+    def text_him(self, message):
+        return mcp_bridge.call_tool("act", {"action": "send_me_text", "params": {"message": message}})
+
+    def to_chat(self, session, message):
+        return mcp_bridge.call_tool("act", {"action": "sessions_send", "params": {"session": session, "message": message}})
+
+    def test_one_word_sends_are_kept_as_hashes(self):
+        with unittest.mock.patch.object(mcp_bridge, "notify_to", lambda: "+15555550100"), \
+                unittest.mock.patch.object(mcp_bridge.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                unittest.mock.patch.object(mcp_bridge, "session_send_mod") as mod:
+            mod.return_value.send.return_value = mcp_bridge.Told("said", "done")
+            self.text_him("yes")
+            self.to_chat("Sourpuss", "go")
+        self.assertEqual([(r["call"], r["state"]) for r in self.rows()], [("send_me_text", "done"), ("sessions_send", "done")])
+        for word in ("yes", "Sourpuss", "go"):
+            self.assertNotIn(word, self.file.read_text())
+
+    def test_call_status_finds_a_chat_by_the_session_it_was_sent_to(self):
+        with unittest.mock.patch.object(mcp_bridge, "session_send_mod") as mod:
+            mod.return_value.send.return_value = mcp_bridge.Told("said", "done")
+            for session in ("aaaa11", "BBBB1122-0000-4000", "Sourpuss", "the shirt chat"):
+                self.to_chat(session, "go")
+                self.assertEqual((session, self.states(id=session)), (session, ["done"]))
+        self.assertEqual(self.states(id=self.rows()[-1]["session"]), ["done"])  # as call_status lists it
+        self.assertEqual(self.states(id="Yellow"), "No record of that call on the Mac, so it was not done.")
+
+    def test_only_the_same_words_to_the_same_place_are_still_running(self):
+        started, gate = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+        sent = []
+
+        def hold(*what):
+            sent.append(what)
+            if len(sent) == 1:
+                started.set()
+                gate.wait(HANG_SECONDS)
+
+        def run(argv, **_kw):
+            hold(argv[-2].removeprefix("🤖 "))
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        def send(session, message):
+            hold(session, message)
+            return mcp_bridge.Told("said", "done")
+        with unittest.mock.patch.object(mcp_bridge, "notify_to", lambda: "+15555550100"), \
+                unittest.mock.patch.object(mcp_bridge.subprocess, "run", side_effect=run), \
+                unittest.mock.patch.object(mcp_bridge, "session_send_mod") as mod:
+            mod.return_value.send.side_effect = send
+            for call, first, others in ((self.text_him, ("yes",), [("no",)]),
+                                        (self.to_chat, ("Yellow", "yes"), [("Yellow", "no"), ("Sourpuss", "yes")])):
+                sent.clear()
+                started.clear()
+                gate.clear()
+                held = threading.Thread(target=call, args=first)
+                held.start()
+                self.assertTrue(started.wait(30))
+                self.assertEqual(self.error(call(*first)), "still running: run call_status")
+                for other in others:
+                    self.assertFalse(call(*other).get("isError"), other)
+                gate.set()
+                held.join(30)
+                self.assertEqual(sent, [first, *others])
+
     def test_receipt_of_a_crash_is_unknown(self):
         with unittest.mock.patch.object(mcp_bridge, "call_dashboard", side_effect=KeyError("x")), \
                 unittest.mock.patch("sys.stderr", new_callable=io.StringIO):

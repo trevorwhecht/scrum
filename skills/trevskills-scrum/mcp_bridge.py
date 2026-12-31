@@ -2805,6 +2805,7 @@ def _receipt_state(row):
 
 def t_call_status(a):
     want = str(a.get("id") or "").strip()
+    session = _safe_id(want, SESSION_ID)  # as sessions_send's receipt keeps it: a name or a short id is there as its hash
     try:
         rows = _receipts()
     except (OSError, ValueError) as e:
@@ -2813,7 +2814,8 @@ def t_call_status(a):
     out = []
     for r in reversed(rows):
         job = str(r.get("job") or "")
-        if want and want not in (r.get("draft"), r.get("session"), job) and not (want.isdigit() and job.startswith(f"{want}-")):
+        if want and want not in (r.get("draft"), r.get("session"), job) and session != r.get("session") \
+                and not (want.isdigit() and job.startswith(f"{want}-")):
             continue
         state = _receipt_state(r)
         out.append({"call": r.get("call"), **{k: r[k] for k in RECEIPT_WHAT if r.get(k)}, "state": state,
@@ -3142,8 +3144,8 @@ TOOLS = {
                     "was done, newest first with "
                     "its Pacific time: done, not done, still running or unknown. Read it when one of them came back "
                     "Bad Gateway or with no reply, before trying again.",
-                    {"id": {"type": "string", "description": "The draft id, job id or session id; omit for the last 100 calls, "
-                                                               "as for a text to him or to a chat named by its title"}}, [], RO),
+                    {"id": {"type": "string", "description": "The draft id, the job id, or the session exactly as sessions_send "
+                                                               "got it; omit for the last 100 calls, as for a text to him"}}, [], RO),
     "message_scheduled": (t_message_scheduled, "Every text waiting in Message Helper's send queue, soonest first, scheduled "
                           "here, by a self-text or a script: its id, who, the Pacific send time and the exact words. One "
                           "past its time says due, not sent yet.", {}, [], RO),
