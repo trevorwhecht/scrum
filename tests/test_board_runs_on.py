@@ -229,6 +229,23 @@ class RunsOnTest(unittest.TestCase):
         self.assertTrue(board.names_main_only("watch https://www.instagram.com/reel/abc", terms))
         self.assertFalse(board.names_main_only("reinstagram.community", terms))
 
+    def test_main_mac_daemon_terms(self):
+        """messageManager job 611: launchd's own python, the live daemon and the test calendar live only on the main Mac."""
+        terms = board.main_only_terms()
+        for t in ("launchd's own python", "the live daemon", "the test calendar", "Calendar.sqlitedb"):
+            self.assertEqual(terms.count(t), 1, t)
+        self.assertEqual(len(terms), len(set(terms)))
+        self.assertIn("the test calendar", board.main_only_terms(task=True))
+        for text in ("Prove the change under launchd's own python, then run `--prove` on the test calendar.",
+                     "Run it under Launchd's own Python", "restart the live daemon", "then check the test calendar",
+                     "read ~/Library/Calendars/Calendar.sqlitedb"):
+            with self.subTest(text):
+                self.assertTrue(board.names_main_only(text, terms))
+        for text in ("Edit the LaunchAgent plist to add StartInterval 300", "launchd python",
+                     "the daemon restarts after a crash", "add a calendar test fixture"):
+            with self.subTest(text):
+                self.assertFalse(board.names_main_only(text, terms))
+
     def test_term_match_whole_word(self):
         terms = ["brew", ".env.prod", "VectorCraft", "computer use", "PR merge", "/trevskills-migrate"]
         for text, want in (("Install it with Homebrew", False), ("run brew install x", True), ("BREW it", True),
