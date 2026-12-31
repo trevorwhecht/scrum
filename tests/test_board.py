@@ -23126,7 +23126,7 @@ class DesignPickLinkTest(ScratchBoardCase):
     def test_ask_command_counts_artifact_link_as_one_word(self):
         def cli(question):
             self.setup_job()
-            with mock.patch.object(board, "play"):
+            with mock.patch.object(board, "play"), mock.patch.object(board, "own_design_pick", return_value=False):  # no Jev call
                 return run_board("--dir", str(self.root), "ask", "010-me", question, "--a", self.OPTS[0],
                                  "--b", self.OPTS[1], "--title", "PICK", "--recommend", "a", "why")
 
@@ -23161,6 +23161,127 @@ class DesignPickLinkTest(ScratchBoardCase):
                 with self.assertRaises(SystemExit) as cm, mock.patch.object(board, "play"):
                     board.cmd_ask(self.root, "010-me", "Approve this?", self.OPTS, title="EDIT_APPROVE")
                 self.assertIn("Artifact link", str(cm.exception))
+
+
+class OwnDesignPickTest(ScratchBoardCase):
+    """Job 3552: a small design pick takes its own recommend (Jev on the options plus the recommend); a new direction,
+    money, a business or pricing rule, public words, a client's pick, an unsure or failed Jev call still stop."""
+    LINK = "https://claude.ai/artifact/QJVibbkg7ry2YpQ7iLzQun"
+    OPTS = ["Answer=resume 010-me", "Remove this job=abort 010-me --cascade"]
+    PHONE = ("DESIGN PICK: Which look for the phone order modal? a) full-screen sheet b) bottom drawer c) centred card. "
+             f"Pictures: {LINK}")  # billmeez job 2185's three phone modal looks
+    PHONE_WHY = "b keeps the order list in view behind it"
+
+    def setUp(self):
+        super().setUp()
+        self.put({"id": "010-me", "stage": "build"})
+        self.sent = []
+
+    def ask(self, question, noul, why=None, lane=None):
+        if lane:
+            self.put({"id": "010-me", "stage": "build", "lane": lane})
+        gate = board.jev_gate()
+
+        def answer(state, questions, timeout=None, key=None):
+            self.sent.append(state)
+            if isinstance(noul, Exception):
+                raise noul
+            return {q: {"type": "noul", "noul": noul} for q in questions}
+        with mock.patch.object(board, "jev_gate", return_value=gate), mock.patch.object(gate.jev, "ask", side_effect=answer), \
+                mock.patch.object(board, "play"):
+            return board.cmd_ask(self.root, "010-me", question, self.OPTS, recommend=("a", why or self.PHONE_WHY), title="PICK")
+
+    def feature(self):
+        f = self.root / "jobs" / "010-me" / "feature.md"
+        return f.read_text() if f.exists() else ""
+
+    def test_small_design_pick_takes_its_own_recommend(self):
+        (self.root / "jobs" / "010-me" / "feature.md").write_text("# Phone order modal\n\nbody\n")
+        out = self.ask(self.PHONE, 0.1)
+        self.assertEqual(out["picked"], "a")
+        self.assertIn("Ruling:", out["ruling"])
+        self.assertIn(self.LINK, out["ruling"])
+        self.assertIn(self.PHONE_WHY, out["ruling"])
+        job = self.jobs()[0]
+        self.assertEqual(job["stage"], "build")
+        self.assertNotIn("question", job)
+        text = self.feature()
+        self.assertTrue(text.startswith("# Phone order modal\n\nbody\n"), text)
+        qa = text[text.index("## Q&A"):]
+        self.assertIn(f"- Q: {self.PHONE}", qa)
+        self.assertIn("  A: Ruling:", qa)
+        self.assertIn(self.PHONE_WHY, qa)
+        self.assertIn("bottom drawer", self.sent[0])
+        self.assertIn(self.PHONE_WHY, self.sent[0])
+        self.assertIn("\tdesign-pick\t", (self.root / "jobs" / "010-me" / "jev.log").read_text())
+        self.assertNotIn('"pick"', (self.root / "questions.log").read_text())  # pick-note never reads it as his answer
+
+    def test_second_own_pick_adds_only_the_pair(self):
+        (self.root / "jobs" / "010-me" / "feature.md").write_text("# T\n\n## Q&A\n- Q: old\n  A: older\n")
+        self.ask(self.PHONE, 0.1)
+        text = self.feature()
+        self.assertEqual(text.count("## Q&A"), 1)
+        self.assertIn("- Q: old\n  A: older\n- Q: DESIGN PICK", text)
+
+    def stops(self, question, noul, why=None, lane=None):
+        out = self.ask(question, noul, why, lane)
+        self.assertIsInstance(out, list)
+        job = self.jobs()[0]
+        self.assertEqual((job["stage"], job["stopTitle"], job["question"]), ("needs-human", "PICK", question))
+        self.assertNotIn("## Q&A", self.feature())
+
+    def test_brand_direction_pick_stops(self):
+        self.stops("DESIGN PICK: Which brand look for the new site? a) dark luxury b) bright playful c) plain craft. "
+                   f"Pictures: {self.LINK}", 0.9, "a fits the price point")
+
+    def test_price_pick_stops(self):
+        self.stops("DESIGN PICK: Which price card? a) $18 a shirt shown big b) $22 with free shipping. "
+                   f"Pictures: {self.LINK}", 0.8, "a shows the lower price first")
+
+    def test_client_pick_stops_even_when_jev_calls_it_small(self):
+        for q in ("DESIGN PICK: Which logo colour should the client get? a) navy b) teal. ",
+                  "DESIGN PICK: Which mockup goes to the customer? a) front b) back. "):
+            with self.subTest(q):
+                self.setUp()
+                self.stops(q + f"Pictures: {self.LINK}", 0.0, "a matches their old shirts")
+
+    def test_unsure_or_failed_jev_stops(self):
+        for noul in (0.5, RuntimeError("down")):
+            with self.subTest(noul=noul):
+                self.setUp()
+                self.stops(self.PHONE, noul)
+
+    def test_not_a_design_pick_or_an_edit_job_stops(self):
+        self.stops("PICK: keep the old note or the new one? a) old b) new", 0.0, "a is what the repo says")
+        self.setUp()
+        self.stops(self.PHONE, 0.0, lane="edit")
+
+    def test_recommending_remove_stops(self):
+        gate = board.jev_gate()
+        ask = lambda state, qs, timeout=None, key=None: {q: {"type": "noul", "noul": 0.0} for q in qs}
+        with mock.patch.object(board, "jev_gate", return_value=gate), mock.patch.object(gate.jev, "ask", side_effect=ask), \
+                mock.patch.object(board, "play"):
+            board.cmd_ask(self.root, "010-me", self.PHONE, self.OPTS, recommend=("b", "none of them fit"), title="PICK")
+        self.assertEqual(self.jobs()[0]["stage"], "needs-human")
+
+    def test_no_pictures_link_is_still_refused(self):
+        with self.assertRaises(SystemExit) as cm:
+            self.ask("DESIGN PICK: Which look for the phone order modal? a) sheet b) drawer", 0.0)
+        self.assertIn("Artifact link", str(cm.exception))
+        self.assertEqual(self.jobs()[0]["stage"], "build")
+        self.assertNotIn("## Q&A", self.feature())
+
+    def test_ask_command_prints_the_own_pick(self):
+        gate = board.jev_gate()
+        ask = lambda state, qs, timeout=None, key=None: {q: {"type": "noul", "noul": 0.1} for q in qs}
+        with mock.patch.object(board, "jev_gate", return_value=gate), mock.patch.object(gate.jev, "ask", side_effect=ask):
+            done = run_board("--dir", str(self.root), "ask", "010-me", self.PHONE, "--a", self.OPTS[0], "--b", self.OPTS[1],
+                             "--title", "PICK", "--recommend", "a", self.PHONE_WHY)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        printed = json.loads(done.stdout)
+        self.assertEqual(printed["picked"], "a")
+        self.assertIn(self.LINK, printed["ruling"])
+        self.assertEqual(self.jobs()[0]["stage"], "build")
 
 
 class OwnedDevDriftAskTest(ScratchBoardCase):
