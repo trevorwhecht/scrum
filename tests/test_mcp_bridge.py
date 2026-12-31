@@ -5640,7 +5640,8 @@ class ScheduledTextTest(PhoneStateBase):
             with self.subTest(reply=reply):
                 self.queue_reply = reply
                 r = mcp_bridge.call_tool("read", {"action": "message_scheduled"})
-                self.assertNotIn("Nothing is scheduled", self.error(r))
+                self.assertRegex(self.error(r), "^(the scheduled texts could not be read|could not run message_scheduled|"
+                                                "message_scheduled failed: |message_scheduled gave no result)")
 
     def test_message_move_and_cancel(self):
         draft = self.draft()
@@ -5764,12 +5765,12 @@ class ScheduledTextTest(PhoneStateBase):
             with self.subTest(bad=bad), self.assertRaisesRegex(mcp_bridge.ToolError, want):
                 mcp_bridge.t_message_move(bad)
         self.assertEqual(self.queue_calls, [])
-        for reply in ({"status": "refused", "id": 1, "send_at": "x"}, {"status": "ok", "id": 2, "send_at": "x"},
+        for reply in ({"status": "odd", "id": 1, "send_at": "x"}, {"status": "ok", "id": 2, "send_at": "x"},
                       {"status": "ok", "id": 1, "send_at": ""}):
             with self.subTest(reply=reply):
                 self.queue_reply = subprocess.CompletedProcess([], 0, json.dumps(reply), "")
                 self.assertNotIn("Moved", self.error(self.act("message_move", id=1, send_at=new, his_yes="yes")))
-        for reply in ({"status": "refused", "id": 1, "state": "cancelled"}, {"status": "ok", "id": 2, "state": "cancelled"},
+        for reply in ({"status": "odd", "id": 1, "state": "cancelled"}, {"status": "ok", "id": 2, "state": "cancelled"},
                       {"status": "ok", "id": 1, "state": "pending"}):
             with self.subTest(reply=reply):
                 self.queue_reply = subprocess.CompletedProcess([], 0, json.dumps(reply), "")
