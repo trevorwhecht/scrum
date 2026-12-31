@@ -17662,6 +17662,8 @@ class SimpleFitTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("CLAUDE_CODE_REMOTE", None)  # a cloud or API worker session's env makes board.on_worker() true
+        os.environ.pop("SCRUM_API_WORKER", None)
         self.job = board.cmd_new(self.root, "Tweak a label")
         self.jd = self.root / "jobs" / self.job
         (self.jd / "feature.md").write_text("Tweak the dashboard label text\n")
