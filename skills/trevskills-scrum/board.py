@@ -3522,6 +3522,7 @@ PROCESSES = (
     ("Backlog ranking", ("cmd_rank_backlog",), ("jev.log",)),
     ("Backlog phases", ("phase_tick", "assign_phases"), ()),
     ("Watchdog", ("timed_step", "watchdog_loop", "login_session_tick"), ()),
+    ("Watcher", ("stall_first_tick", "watch_tick"), ("watch.json",)),
     ("Held items", (), ("held.md",)),
     ("Vendor replies", ("reply_tick", "reply_tick_bg", "sanmar_tick"), ("reply-hits.json",)),
     ("Note taker", ("note_tick", "note_tick_bg"), ()),
