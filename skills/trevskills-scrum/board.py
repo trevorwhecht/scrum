@@ -1617,7 +1617,7 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     if not plain and cloud_database(root):
         raise SystemExit(CLOUD_API_ONLY)
     tracked = git_tracked(Path(root).parent) if plain else []  # read once, before the lock (job 2224)
-    proven = plain and cloud_database(root) is not None and not cloud_proof_pending(root)
+    proven = cloud_database(root) is not None and not cloud_proof_pending(root)  # tracked is [] without plain
     tracked_set = set(tracked)
     names_file = lambda paths: proven and any(p in tracked_set and not is_test_path(p) for p in paths)  # job 3578
     with locked_board(root) as board:

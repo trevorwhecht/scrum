@@ -116,6 +116,12 @@ class CloudClaimPlainTest(unittest.TestCase):
         with mock.patch.object(board, "git_tracked", return_value=["pkg/handlers/x.py", "README.md"]):
             self.assertEqual(board.cmd_cloud_claim(self.root, 1, plain=True), {"claimed": []})
 
+    def test_cloud_spec_job_whose_spec_came_home_frees_the_slot(self):
+        self.items([("Plain thing", None)])
+        self.job("010-specced", "cloud", ["src/s.py"], cloudClaim=True, cloudSpec=True)
+        out = board.cmd_cloud_claim(self.root, 1, plain=True)
+        self.assertEqual(out, {"claimed": [{"id": "011-plain-thing", "feature": "Plain thing"}]})
+
     # --- held files ---
     def test_held_section_lists_files_of_jobs_in_flight(self):
         self.items([("Plain thing", None)])
