@@ -214,7 +214,9 @@
                                    files one direct-script backlog item per listed type in --dir's backlog.md
   board.py review-plan <id> [--incremental|--behind-main]  SKILL.md Review step 2 minus the Jev gate: incremental re-review (only with
                                    --incremental) or full review, write round-N's carried-forward or UI/UX and security
-                                   skip files, print {"spawn","since"} (since null = full review)
+                                   skip files, print {"spawn","since"} (since null = full review), plus "ux_scope" (the
+                                   sorted since..HEAD files also in the job's base...HEAD diff) on an incremental round
+                                   that spawns ux only because the fix hits Output globs
   board.py dev-migrate-safe <id> [--sql <file>]  print {"ok": true}, or {"ok": false, "hits": [{"path","line"}]} when a
                                    migration.sql the diff adds (or, for a schema-only diff, the --sql file) renames or drops a
                                    column or table; {"ok": false, "needs_sql": true} for a schema-only diff with no --sql
@@ -8350,7 +8352,10 @@ def _output_hit(root, files) -> bool:
 
 
 def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_main: bool = False) -> dict:
-    """{"spawn": reviewers to spawn in REVIEWERS order, "since": SINCE sha or None}. Writes the round's carried-forward
+    """{"spawn": reviewers to spawn in REVIEWERS order, "since": SINCE sha or None}, plus "ux_scope" (the sorted files
+    changed in since..HEAD that are also in base...HEAD) on an incremental round that spawns ux only because the fix
+    hits Output globs (not for a ux CHANGES, a REWORK fix-now, an unrendered UI-glob diff or a behind-main UI merge).
+    Writes the round's carried-forward
     (incremental) or UI/UX (no UI file, or project.md `- Has UI: no`) and security skip files (full); never writes
     board.json. behind_main (the Merge step's `Auto-rework: behind main` round, also inferred from rework.md plus an APPROVE
     round-(N-1)/decision.md) implies incremental and also spawns
@@ -8405,7 +8410,7 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
                 (rd / f"review-{r}.md").write_text(CARRIED.format(n - 1), encoding="utf-8")
         spawn = _apply_visual_skip(root, job_id, rd, spawn, keep=rework | {r for r in REVIEWERS if verdicts[r] == "CHANGES"} | ({"ux"} if out_inc else set()))
         _drop_stale(rd, spawn)
-        if out_only and "ux" in spawn:  # ux re-looks only at the output the fix's own files affect
+        if out_only:  # ux re-looks only at the output the fix's own files affect
             return {"spawn": spawn, "since": since, "ux_scope": sorted(f for f in new & mine if f)}
         return {"spawn": spawn, "since": since}
     spawn = list(REVIEWERS)
