@@ -1066,6 +1066,12 @@ class LiveEvidenceTest(Base):
         prompt, feature = self.start_api(self.ITEM)
         self.assertTrue(prompt.endswith("The job's feature text follows.\n\n" + feature))
 
+    def test_blank_live_checks_section_adds_nothing(self):
+        d = self.origin(spec=False, decision=False, runs=False)
+        (d / "decision.md").write_text("VERDICT: MERGE\n\n## Live checks\n\n## Notes\nnone\n")
+        prompt, feature = self.start_api(self.ITEM)
+        self.assertTrue(prompt.endswith("The job's feature text follows.\n\n" + feature))
+
     def test_ordinary_job_leaves_prompt_unchanged(self):
         shutil.copytree(self.origin(), self.root / "3245-old-fix")  # what jobs/../3245-old-fix would reach
         for item in ("Fix it", "Fix it. Live check failed: 3245-old-fix last week",

@@ -595,7 +595,8 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
     never the prompt, feature.md or the board. vault_ids (MANAGED_VAULT_ID: the Jev key credential) is passed to
     client.start only when non-empty. commands (board.cloud_database, None for every other project) goes to api_prompt. The mark is written as soon as the session exists, before the prompt is
     sent (on_session), so a failed send leaves the job in stage cloud with its apiSession and never requeues it.
-    A cloudSpec job's prompt (not its feature.md) ends with board.held_section (job 2131).
+    The prompt (not feature.md) also carries with_held's parts: a cloudSpec job's board.held_section (job 2131) and a
+    failed live check's origin evidence (live_evidence, job 3554).
     Returns the url; raises RuntimeError (the job untouched but its feature.md) for a cap under one cent, or when the
     client fails before it made a session or replies with no session id or https URL. Never runs a subprocess:
     no token on this route may bill to Claude Code."""
@@ -624,7 +625,7 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
 def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path, lock) -> str | None:
     """The cloud lane's Dispatch for one claimed job, headless: write feature.md, run `script -q /dev/null claude
     --settings {"remote":{"defaultEnvironmentId":"<env>"}} --cloud <launch_prompt>` (stdin /dev/null, a timeout,
-    CLAUDE_CONFIG_DIR removed so it runs on main's account; a cloudSpec job's prompt ends with board.held_section), mark the job stage cloud with the first session URL, then
+    CLAUDE_CONFIG_DIR removed so it runs on main's account; the prompt also carries with_held's parts), mark the job stage cloud with the first session URL, then
     add 1 to `dispatched` in credit_path under lock (a missing or unwritable file prints one stderr line, never raises). None (nothing run) when the project has no valid `- Cloud
     environment:` line; RuntimeError when the session did not start (timeout, no URL: its last output line)."""
     env_id = cloud_environment(root)
