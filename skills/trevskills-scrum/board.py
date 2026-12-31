@@ -40,7 +40,8 @@
   board.py behind-drops <id>       fetch origin; print a JSON list of the base branch's prisma/migrations folders the branch
                                    lacks whose SQL drops or renames a column or table (lanes/migrate.md Check gate)
   board.py spec-check <id>         print each spec.md Likely files path marked (new) that exists on the base, each unmarked
-                                   one that does not, and each doc section it names that is no heading in that doc
+                                   one that does not, each doc section it names that is no heading in that doc, and
+                                   a test file a Lane: debug spec's criterion 1 verify names
   board.py migration-order <id> [--fix]
                                    fetch origin; print {"ok": true}, or {"ok": false, "why", "stale", "newest"} and exit 1
                                    when a prisma/migrations folder the branch adds does not sort after the newest one on
@@ -14827,7 +14828,8 @@ SPEC_DOC_RE = re.compile(r"`([^`\s]+\.md)`")
 def spec_check(spec_text, exists, read_doc) -> list:
     """Lines naming each false repo fact in a spec: a Likely files path marked `(new)` that exists on the base, an
     unmarked one that does not, and a doc section a line names (a backticked `## Heading`, or `section "X"`) that is not
-    a heading in the `.md` doc the same line names. exists(path) and read_doc(path) (text or None) read the base."""
+    a heading in the `.md` doc the same line names, and, in a spec whose header has `Lane: debug`, a test file path
+    criterion 1's `(verify: ...)` names. exists(path) and read_doc(path) (text or None) read the base."""
     out = []
     for line in (md_section(spec_text, "Likely files") or "").splitlines():
         new = set(SPEC_NEW_RE.findall(line))
@@ -14857,6 +14859,14 @@ def spec_check(spec_text, exists, read_doc) -> list:
                 n = n.strip().lstrip("#").strip()
                 if not any(h.startswith(n) for h in heads):
                     out.append(f"{doc} has no heading '{n}'")
+    if re.search(r"^Lane: debug\b", re.split(r"^## ", spec_text, maxsplit=1, flags=re.M)[0], re.M):
+        first = re.search(r"^\s*\d+\.\s.*$", md_section(spec_text, "Acceptance criteria") or "", re.M)
+        verify = first and first.group(0).partition("(verify:")[2]
+        for tok in re.split(r"[\s`'\",()]+|::", verify or ""):
+            if is_test_path(tok) and tok.rpartition(".")[2] in KNOWN_EXTS:
+                out.append(f"criterion 1 of a Lane: debug spec names the test file {tok} in its verify: "
+                           "name only the repro test, the debugger picks its file")
+                break
     return out
 
 
