@@ -16725,6 +16725,7 @@ class RouteCheckTest(unittest.TestCase):
         self.commit({"src/a.py": "x\n"})
         self.round(1)
         self.assertNotIn("render_retry", self.route())
+        self.assertIn('(+"render_retry" on a simple job: true once when a proof page timed out)', board.__doc__)
 
     def test_route_check_simple_30_lines_stays(self):
         self.assertIsNone(self.simple({"src/a.py": "x\n" * 20, "src/b.py": "y\n" * 5, "src/c.py": "z\n" * 5}))

@@ -287,8 +287,8 @@
                                    only job, stall the rest in spec), print [{"id","batch","only"}] (serve.py watchdog)
   board.py db-unrun <id>           print {"unrun","file","do"} when the newest check.md passed with `Test: environment` or
                                    `Can't reach database server` outside fenced blocks, else {"unrun": null} (Check gate step 5)
-  board.py route-check <id> [--check-fails N] [--clean-start]  print {"promote","clean_round","approver_sonnet"} (+"recheck": true): the
-                                   Fast or Simple scrum Worktree mode promotion trigger (or null), whether a PASS round is a clean round, and
+  board.py route-check <id> [--check-fails N] [--clean-start]  print {"promote","clean_round","approver_sonnet"} (+"recheck": true)
+                                   (+"render_retry" on a simple job: true once when a proof page timed out): the Fast or Simple scrum Worktree mode promotion trigger (or null), whether a PASS round is a clean round, and
                                    whether scrum-approver gets Sonnet (SKILL.md Fast lane 1, Review 5, Approve 1)
   board.py triage-start            claim triage/<NNN>/ for the scrum-triager, print {"id","open"} (id null = backlog empty)
   board.py triage-apply <NNN>      apply triage/<NNN>/plan.json (merge/retire/manual/estimate/depends) to backlog.md (manual
