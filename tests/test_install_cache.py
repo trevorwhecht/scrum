@@ -226,6 +226,7 @@ class InstallCacheTest(unittest.TestCase):
                     self.assertEqual(last[3:], ["fill", "3"])
                 else:  # a failed rebuild (optional native build) is redone by the plain Install in the fill folder
                     self.assertEqual(rc, 0)
+                    self.assertIn("install: npm rebuild exited 3; running the plain Install", out)
                     self.assertTrue((self.key() / "node_modules" / "dep" / "index.js").is_file())
                     fill = [c.split("|") for c in self.calls() if c.split("|")[-1] == "ci"]
                     self.assertEqual([Path(c[0]).parent for c in fill], [self.cache / "billmeez"])
