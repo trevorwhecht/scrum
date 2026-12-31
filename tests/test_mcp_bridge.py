@@ -1206,7 +1206,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("Read a job's question and options to him and confirm before scrum_answer, approve or run. "
                       "A design pick with an artifact link: say only to open it, then wait.", mcp_bridge.TOOL_HINTS)
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 17)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 18)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1230,6 +1230,7 @@ class BridgeTest(unittest.TestCase):
                 ("when he asks to empty the Trash", "`empty_trash`"),
                 ("When a reply carries a SanMar notice, say it first", "It adds no new yes"),
                 ("A text for later is `message_draft`",),
+                ("run `call_status`",),
                 (VENDOR_BULLET,),
                 ("Whenever you make an artifact, say only to open it, then wait: never read out or explain the options or the page.",
                  "This beats reading a job's question and options aloud.",
@@ -3864,7 +3865,7 @@ class BridgeTest(unittest.TestCase):
                        "scrum_messages", "scrum_message_find", "scrum_message_read", "actions", "sonos_rooms", "spotify_devices", "spotify_now_playing", "sessions_list",
                        "sessions_read", "sessions_search", "botwork_needs", "owa_orders", "photos_search", "photos_view",
                        "scrum_drafts", "owa_top_customers", "owa_schema", "owa_query",
-                       "owa_customer", "owa_order_detail", "owa_recent_quotes", "closed_chats", "message_scheduled"}
+                       "owa_customer", "owa_order_detail", "owa_recent_quotes", "closed_chats", "message_scheduled", "call_status"}
     WRITE_TOOLS = {"scrum_answer", "scrum_job_action", "scrum_add", "scrum_backlog_edit", "memory_save", "take_note", "send_me_text", "sonos_play",
                    "sonos_pause", "sonos_resume", "sonos_next", "sonos_volume", "spotify_play", "spotify_transfer",
                    "spotify_pause", "spotify_resume", "spotify_next", "spotify_previous", "spotify_volume",
@@ -5856,6 +5857,314 @@ class ScheduledTextTest(PhoneStateBase):
             self.assertIn(phrase, description)
         self.assertIn("send_at", mcp_bridge.TOOLS["message_send"][2])
         self.assertNotIn("send_at", mcp_bridge.TOOLS["message_send"][3])
+
+
+class ReceiptTest(PhoneStateBase):
+    """Job 3475: message_send, scrum_answer and scrum_job_action leave a receipt in call-receipts.json that call_status
+    reads, so a lost reply is never followed by a second send or answer."""
+    PACIFIC = r"\d{4}-\d\d-\d\d \d+:\d\d (am|pm) P[SD]T"
+
+    def setUp(self):
+        super().setUp()
+        self.mode, self.posts, self.hang = 202, [], threading.Event()
+        case = self
+
+        class Dash(FakeDashboard):
+            def do_POST(self):
+                case.posts.append(self.path)
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if case.mode == "hang":
+                    case.hang.wait(HANG_SECONDS)
+                if case.mode in ("drop", "hang"):
+                    self.close_connection = True
+                    return
+                self.send_json(case.mode, {"ok": True} if case.mode < 400 else {"error": f"said {case.mode}"})
+        dash = ThreadingHTTPServer(("127.0.0.1", 0), Dash)
+        dash.daemon_threads = True
+        threading.Thread(target=dash.serve_forever, daemon=True).start()
+        for undo in (dash.server_close, dash.shutdown, self.hang.set):
+            self.addCleanup(undo)
+        env = unittest.mock.patch.dict(os.environ, {"SCRUM_DASHBOARD_URL": f"http://127.0.0.1:{dash.server_address[1]}"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.file = self.tmp / "call-receipts.json"
+
+    def rows(self):
+        return json.loads(self.file.read_text())
+
+    def states(self, **params):
+        """call_status's states, newest first."""
+        out = self.reply(mcp_bridge.call_tool("read", {"action": "call_status", "params": params}))
+        return [r["state"] for r in out] if isinstance(out, list) else out
+
+    def error(self, r):
+        self.assertTrue(r["isError"], r)
+        return r["content"][0]["text"]
+
+    def answer(self, job="101-a", key="b"):
+        return mcp_bridge.call_tool("decide", {"action": "scrum_answer", "params": {"project": "vanguard", "job_id": job, "key": key}})
+
+    def approve(self, job="102-b", job_action="approve", **more):
+        return mcp_bridge.call_tool("decide", {"action": "scrum_job_action", "params": {
+            "project": "vanguard", "job_id": job, "job_action": job_action, **more}})
+
+    def draft(self):
+        return self.reply(self.act("message_draft", query="nick", channel="text", about="screens are ready"))
+
+    def send(self, d, **over):
+        return self.act("message_send", **{"draft_id": d["draft_id"], "person": d["person"], "channel": d["channel"],
+                                           "message": d["message"], "his_yes": "Yes, send it", **over})
+
+    def test_receipt_done_not_done_unknown(self):
+        self.answer()
+        self.assertEqual([(r["call"], r["project"], r["job"], r["key"], r["state"]) for r in self.rows()],
+                         [("scrum_answer", "vanguard", "101-a", "b", "done")])
+        for mode, want in ((400, "not done"), (409, "not done"), (500, "unknown"), ("drop", "unknown"), (202, "done")):
+            self.mode = mode
+            self.approve()
+            self.assertEqual((mode, self.rows()[-1]["state"]), (mode, want))
+        posts = len(self.posts)
+        self.approve(job_action="rework")  # its own check: no feedback
+        self.assertEqual((self.rows()[-1]["state"], len(self.posts)), ("not done", posts))
+        with unittest.mock.patch.dict(os.environ, {"SCRUM_DASHBOARD_URL": "http://127.0.0.1:1"}):
+            self.assertIn("serve.py running", self.error(self.answer(key="c")))
+        self.assertEqual(self.rows()[-1]["state"], "not done")
+        fake = self.helper()
+        for reply, want in ((subprocess.TimeoutExpired("uv", 600), "unknown"), (OSError("lost"), "unknown"),
+                            (FileNotFoundError("uv"), "not done"),
+                            (subprocess.CompletedProcess([], 1, "", "boom"), "unknown"),
+                            (subprocess.CompletedProcess([], 0, "not json", ""), "unknown"),
+                            ({"status": "refused", "reason": "an order is paid"}, "not done"),
+                            ({"status": "failed", "reason": "no page id: nothing went out"}, "not done"),
+                            ({"status": "failed", "reason": "timed out; it may have gone out"}, "unknown"),
+                            ({"status": "failed", "reason": "part 2 missing; the draft can be sent again"}, "unknown"),
+                            (None, "done")):
+            fake.reply = None
+            d = self.draft()
+            fake.reply = reply
+            self.send(d)
+            self.assertEqual((str(reply), self.rows()[-1]["state"]), (str(reply), want))
+        self.assertEqual(self.rows()[-1]["draft"], d["draft_id"])
+        self.assertNotIn("Yes, send it", self.file.read_text())
+        self.assertNotIn(d["message"], self.file.read_text())
+
+    def test_receipt_of_a_crash_is_unknown(self):
+        with unittest.mock.patch.object(mcp_bridge, "call_dashboard", side_effect=KeyError("x")), \
+                unittest.mock.patch("sys.stderr", new_callable=io.StringIO):
+            self.assertTrue(self.approve()["isError"])
+        self.assertEqual(self.rows()[-1]["state"], "unknown")
+
+    def test_receipt_of_a_parked_email_is_not_done(self):
+        self.helper()
+        with unittest.mock.patch.object(mcp_bridge, "to_self", lambda *a: True):
+            d = self.reply(self.act("message_draft", query="me", channel="gmail", about="ink"))
+            self.notes.printing_flag(True)
+            self.assertTrue(self.reply(self.send(d))["parked"])
+        self.assertEqual(self.rows()[-1]["state"], "not done")
+
+    def test_receipts_hold_ids_not_words(self):
+        self.answer(key="tell him the shirts are late")
+        self.assertNotIn("shirts", self.file.read_text())
+        self.assertEqual(self.states(id="101-a"), ["done"])
+
+    def test_receipts_keep_newest_100(self):
+        for n in range(102):
+            self.answer(job=f"{n}-x")
+        self.assertEqual([len(self.rows()), self.rows()[0]["job"], self.rows()[-1]["job"]], [100, "2-x", "101-x"])
+
+    def test_unwritable_receipt_sends_nothing(self):
+        fake = self.helper()
+        d = self.draft()
+        calls = len(fake.calls)
+        (self.tmp / "call-receipts.lock").mkdir()  # cannot be opened as the lock file
+        for r in (self.send(d), self.answer(), self.approve()):
+            said = self.error(r)
+            self.assertIn("nothing was sent or answered", said)
+            self.assertIn("could not be written", said)
+        (self.tmp / "call-receipts.lock").rmdir()
+        self.file.write_text("{broken")
+        self.assertIn("nothing was sent or answered", self.error(self.send(d)))
+        self.assertEqual(self.file.read_text(), "{broken")
+        self.assertEqual((len(fake.calls), self.posts), (calls, []))
+
+    def test_post_timeout_says_may_have_been_done(self):
+        for mode in ("drop", "hang"):
+            self.mode = mode
+            with unittest.mock.patch.object(mcp_bridge, "DASH_WAIT", 1):
+                for r in (self.answer(key=mode), self.approve(job=f"1-{mode}")):
+                    said = self.error(r)
+                    self.assertIn("it may have been done: run call_status before trying again", said)
+                    self.assertNotIn("is serve.py running", said)
+        self.mode = 500
+        self.assertIn("it may have been done: run call_status before trying again", self.error(self.answer(key="z")))
+        self.mode = "drop"  # an add has no receipt, so call_status must not be named: it would say it was not done
+        said = self.error(self.act("scrum_add", project="vanguard", text="Fix the kiln door hinge", urgency="later"))
+        self.assertIn("it may have been done: check the backlog or the board before trying again", said)
+        self.assertNotIn("call_status", said)
+
+    def test_concurrent_send_refused(self):
+        fake = self.helper()
+        d, going, go = self.draft(), threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def slow(argv, timeout=None, group=False):
+            going.set()
+            go.wait(HANG_SECONDS)
+            return fake(argv, timeout, group)
+        out = []
+        with unittest.mock.patch.object(mcp_bridge, "_run_helper", slow):
+            first = threading.Thread(target=lambda: out.append(self.send(d)), daemon=True)
+            first.start()
+            self.assertTrue(going.wait(HANG_SECONDS))
+            self.assertEqual(self.error(self.send(d)), "still running: run call_status")
+            self.assertEqual(self.states(id=d["draft_id"]), ["still running"])
+            go.set()
+            first.join(HANG_SECONDS)
+        self.assertFalse(out[0]["isError"], out)
+        self.assertEqual(len([c for c in fake.calls if c[0] == "send"]), 1)
+        self.assertEqual(self.states(id=d["draft_id"]), ["done"])
+
+    def test_concurrent_answer_and_action_refused(self):
+        self.mode = "hang"
+        first = [threading.Thread(target=f, daemon=True) for f in (self.answer, self.approve)]
+        for t in first:
+            t.start()
+        end = time.monotonic() + HANG_SECONDS
+        while len(self.posts) < 2 and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual([self.error(self.answer()), self.error(self.approve())], ["still running: run call_status"] * 2)
+        self.mode = 202
+        self.assertFalse(self.answer(key="c")["isError"])  # another key, job or action is another call
+        self.assertFalse(self.answer(job="9-z")["isError"])
+        self.assertFalse(self.approve(job_action="pause")["isError"])
+        self.hang.set()
+        for t in first:
+            t.join(HANG_SECONDS)
+        self.assertFalse(self.approve()["isError"])  # and once it ended it may run again
+
+    def test_resend_of_done_draft_says_already_sent(self):
+        fake = self.helper()
+        d = self.draft()
+        self.reply(self.send(d))
+        calls = len(fake.calls)
+        self.assertRegex(self.error(self.send(d)), rf"^that draft was already sent at {self.PACIFIC}; not sent again$")
+        self.assertEqual(len(fake.calls), calls)
+        self.assertEqual(self.states(), ["done"])  # the refused repeat never hides the send
+
+    def test_repeat_answer_says_already_recorded(self):
+        self.answer()
+        self.mode = 409
+        said = self.error(self.answer())
+        self.assertRegex(said, rf"^said 409; your answer was already recorded at {self.PACIFIC}$")
+        self.assertEqual(self.states(id="101-a"), ["done"])
+        for r in (self.answer(key="c"), self.answer(job="7-q"), self.approve(), self.approve()):
+            self.assertEqual(self.error(r), "said 409")  # another key, job or call was never recorded
+        self.mode = 400
+        self.assertEqual(self.error(self.answer()), "said 400")
+        self.mode = 409
+        rows = self.rows()
+        for r in rows:
+            r["end"] -= 601
+        self.file.write_text(json.dumps(rows))
+        self.assertEqual(self.error(self.answer()), "said 409")
+
+    def test_unknown_text_send_can_retry(self):
+        fake = self.helper()
+        d = self.draft()
+        fake.reply = subprocess.TimeoutExpired("uv", 600)
+        self.send(d)
+        self.assertEqual(self.states(id=d["draft_id"]), ["unknown"])
+        fake.reply = None
+        self.assertEqual(self.reply(self.send(d))["status"], "sent")
+        self.assertEqual(self.states(id=d["draft_id"])[0], "done")
+
+    def test_call_status_states(self):
+        self.answer()
+        self.mode = 409
+        self.approve()
+        self.mode = "drop"
+        self.approve(job="1024-c")
+        self.assertEqual(self.states(), ["unknown", "not done", "done"])
+        self.assertEqual(self.states(id="102-b"), ["not done"])
+        self.assertEqual(self.states(id="102"), ["not done"])  # a job number alone, never 1024
+        newest = self.reply(mcp_bridge.call_tool("read", {"action": "call_status"}))[0]
+        self.assertRegex(newest.pop("at"), f"^{self.PACIFIC}$")
+        self.assertEqual(newest, {"call": "scrum_job_action", "project": "vanguard", "job": "1024-c", "action": "approve", "state": "unknown"})
+        self.assertIs(mcp_bridge.TOOLS["call_status"][4], mcp_bridge.RO)
+
+    def test_call_status_after_restart(self):
+        now = time.time()
+
+        def left(**row):
+            self.file.write_text(json.dumps([{"id": "gone", "t": now, "state": "running", **row}]))
+        left(call="scrum_answer", project="vanguard", job="101-a", key="b")
+        self.assertEqual(self.states(), ["unknown"])
+        self.mode = 202
+        self.assertFalse(self.answer()["isError"])  # a call a dead bridge left never blocks a new one
+        for over, want in (({"sent": now}, "done"), ({"sent": None}, "unknown"),
+                           ({"sent": now, "superseded": "f" * 16}, "unknown"), ({"sent": now, "dropped": True}, "unknown"),
+                           ({"sent": now, "scheduled": 4}, "unknown")):
+            write_draft(self, **over)
+            left(call="message_send", draft=DRAFT_ID)
+            self.assertEqual((over, self.states(id=DRAFT_ID)), (over, [want]))
+        left(call="message_send", draft=DRAFT_ID, later=True)  # it was scheduling, and the draft is scheduled
+        self.assertEqual(self.states(id=DRAFT_ID), ["done"])
+        left(call="message_send", draft="f" * 16)  # no draft file
+        self.assertEqual(self.states(), ["unknown"])
+
+    def test_call_status_no_record_not_done(self):
+        none = "No record of that call on the Mac, so it was not done."
+        self.assertEqual(self.states(), none)
+        self.answer()
+        self.assertEqual(self.states(id="999-z"), none)
+
+    def test_call_status_unreadable_is_unknown(self):
+        for bad in ("{broken", "{}", "[3]"):
+            self.file.write_text(bad)
+            said = self.states(id="101-a")
+            self.assertTrue(said.startswith("unknown: "), said)
+            self.assertNotIn("not done", said)
+
+    def test_scheduled_send_is_never_called_sent(self):
+        self.helper()
+        d = self.draft()
+        reply = {"status": "scheduled", "text": d["message"], "row_status": "pending", "id": 4, "send_at": "2027-01-04 9:30 am PST"}
+        with unittest.mock.patch.object(mcp_bridge, "_send_queue", lambda *a, **k: reply):
+            self.reply(self.send(d, send_at="2027-01-04 09:30"))
+        out = self.reply(mcp_bridge.call_tool("read", {"action": "call_status"}))
+        self.assertEqual((out[0]["state"], out[0]["note"]), ("done", "scheduled for later, not sent by this call"))
+        write_draft(self, d["draft_id"], text=d["message"], sent=time.time(), scheduled=4)
+        self.assertIn("scheduled as #4", self.error(self.send(d)))
+
+    def test_failed_last_write_keeps_the_true_reply(self):
+        """The answer went in; a receipt that then cannot be closed reads unknown and blocks nothing."""
+        self.mode = "hang"
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.answer()), daemon=True)
+        t.start()
+        end = time.monotonic() + HANG_SECONDS
+        while not self.posts and time.monotonic() < end:
+            time.sleep(0.02)
+        self.mode = 202
+        lock = self.tmp / "call-receipts.lock"
+        lock.unlink()
+        lock.mkdir()
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.hang.set()
+            t.join(HANG_SECONDS)
+        self.assertFalse(out[0]["isError"], out)
+        self.assertIn("call-receipts.json", err.getvalue())
+        lock.rmdir()
+        self.assertEqual(self.states(), ["unknown"])
+        self.assertFalse(self.answer()["isError"])
+
+    def test_phone_rules_name_call_status(self):
+        newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
+        bullet = next((ln for ln in newer if "`call_status`" in ln), "")
+        for phrase in ("When a send or an answer comes back Bad Gateway or with no reply",
+                       "run `call_status` with its draft id or job id before trying again",
+                       "Try again only when it says not done"):
+            self.assertIn(phrase, bullet)
 
 
 if __name__ == "__main__":
