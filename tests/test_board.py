@@ -23252,7 +23252,7 @@ class OwnDesignPickTest(ScratchBoardCase):
                 self.stops(self.PHONE, noul)
 
     def test_not_a_design_pick_or_an_edit_job_stops(self):
-        self.stops("PICK: keep the old note or the new one? a) old b) new", 0.0, "a is what the repo says")
+        self.stops(f"PICK: keep the old note or the new one? a) old b) new Pictures: {self.LINK}", 0.0, "a is what the repo says")
         self.setUp()
         self.stops(self.PHONE, 0.0, lane="edit")
 

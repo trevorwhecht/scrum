@@ -4877,6 +4877,15 @@ class Cross:
         self.assertIn("publishes it the same way first (`lanes/stops.md` **Pick**, its failure ask included) "
                       "and ends the kind's question with `Pictures: <link>`", step6)
 
+    def test_small_design_pick_takes_own_recommend_lane_text(self):
+        """Job 3552: the Pick bullet says board.py ask takes a small design pick itself and where its Ruling goes."""
+        stops = (SKILL_DIR / "lanes" / "stops.md").read_text()
+        pick = next(ln for ln in stops.splitlines() if ln.startswith("- **Pick**"))
+        for phrase in ("A small design pick never reaches Trevor", "`{\"picked\": \"a\", \"ruling\": ...}`",
+                       "copies into build.md `## Rulings`", "Unsure, a Jev error, a non-design PICK, an edit job"):
+            self.assertIn(phrase, pick, phrase)
+        self.assertIn("a `PICK` that `B ask` does not take itself", stops)
+
     def test_dashboard_stop_box_and_card_use_stop_issue(self):
         text = DASHBOARD.read_text()
         self.assertNotIn("nextStep", text)
