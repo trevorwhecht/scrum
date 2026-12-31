@@ -3647,12 +3647,13 @@ class ServeTest(unittest.TestCase):
         click = self.clicked_launch("Clicked behind it")
         self.assertTrue(self.serve.cpu_held(self.root, self.stage_of(auto)), "the automatic one sorts first")
         self.assertEqual([c.args[2] for c in self.cpu_tick([auto, click], cpu_load_pct=600).call_args_list], [click])
-        stalled = self.held_job("Auto stalled", 2)
-        self.edit_job(stalled, paused=True, play_queued="2020-01-01T00:00:00+00:00")
-        click2 = self.clicked_launch("Clicked behind the stall")
-        self.edit_job(click2, play_queued="2026-01-01T00:00:00+00:00")
-        self.assertEqual([c.args[2] for c in self.cpu_tick([stalled, click2], cpu_load_pct=600).call_args_list], [click2])
-        self.assertTrue(self.stage_of(stalled).get("play_queued"), "the automatic resume stays queued")
+        for name, machine in (("machine guard", {"cpu_load_pct": 600}), ("zeroed budget", {})):
+            with self.subTest(name):
+                stalled = self.held_job(f"Auto stalled {name}", 2)
+                self.edit_job(stalled, paused=True, play_queued="2020-01-01T00:00:00+00:00")
+                pick = self.asked("resume 77", play_queued="2026-01-01T00:00:00+00:00", play_queued_manual=True)
+                self.assertEqual([c.args[2] for c in self.cpu_tick([stalled, pick], **machine).call_args_list], [pick])
+                self.assertTrue(self.stage_of(stalled).get("play_queued"), "the automatic resume stays queued")
 
     def test_click_without_a_customer_past_cpu_still_waits_on_other_gates(self):
         """Job 3506: RAM, swap, a solo run, a non-CPU refusal and the session ceiling still hold a clicked launch, and

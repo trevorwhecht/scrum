@@ -2117,6 +2117,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                 claim_cause(job["id"], project)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs, refused=not room)
                 stopped = waits = True
+                cpu_stop = not room and RESUME_ROOM == 0 and cpu_only(MACHINE_WHY)
                 continue
             timed("unqueue", unqueue, root, job)
             claim_cause(job["id"], project)

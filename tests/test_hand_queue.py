@@ -384,9 +384,9 @@ class HandQueueTickTest(Base):
         self.hot()
         auto = start("001-auto", "2026-11-24T22:40:00+00:00", started_by="hand")
         click = start("002-click", "2026-11-24T22:45:00+00:00", started_by="wake", play_queued_manual=True)
-        self.put(self.a, auto)
+        self.put(self.a, auto, start("003-later", "2026-11-24T22:50:00+00:00", started_by="hand"))
         self.put(self.b, click)
-        self.folders(self.a, "001-auto")
+        self.folders(self.a, "001-auto", "003-later")
         self.folders(self.b, "002-click")
         with mock.patch.object(serve, "spawn", return_value="log") as spawn:
             serve.RESUME_ROOM = 3
@@ -395,6 +395,9 @@ class HandQueueTickTest(Base):
         self.assertTrue(spawn.call_args.kwargs["manual"])
         self.assertTrue(self.jobs(self.a)["001-auto"].get("play_queued"), "the automatic start stays queued")
         self.assertIn("cpu_busy", self.gates(self.a, "001-auto"))
+        later = self.jobs(self.a)["003-later"]
+        self.assertEqual(("machine_hold" in later, self.gates(self.a, "003-later")), (False, "cpu_busy\n"),
+                         "a later unclicked start is left behind the refusal, never checked again")
         for why in ("CPU load 600% of 8 cores (> 300%)", "CPU busy 95% (> 90%)"):
             with self.subTest(why=why), mock.patch.object(serve, "spawn", return_value="log") as spawn:
                 serve.RESUME_ROOM, serve.MACHINE_WHY = 0, why  # watchdog_tick zeroed the budget on the CPU
