@@ -3565,6 +3565,15 @@ def install_launchagent(port):
     print(f"LaunchAgent {LABEL} loaded from {plist}")
 
 
+def install_watch(port):
+    """Job 3475: install connector_watch.py's LaunchAgent; a failure is logged and never stops the connector."""
+    try:
+        import connector_watch
+        connector_watch.ensure_installed(port)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - the connector serves without its watch
+        sys.stderr.write(f"the connector watch was not installed: {e.__class__.__name__}: {e}\n")
+
+
 def make_server(port, secret):
     Handler.SECRET = secret
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -3584,6 +3593,7 @@ def main(argv=None):
     srv = make_server(a.port, secret)
     print(f"trevskills-scrum MCP on 127.0.0.1:{a.port} → {dashboard()}  (--print-url for the connector URL)", flush=True)
     threading.Thread(target=session_send_mod().watch_loop, name="sessions-watch", daemon=True).start()
+    threading.Thread(target=install_watch, args=(a.port,), daemon=True).start()
     try:
         import notes_index  # beside this file; it imports notes.py, which imports this module
         notes_index.start()
