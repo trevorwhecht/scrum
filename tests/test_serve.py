@@ -34229,9 +34229,20 @@ class DraftTextTickTest(unittest.TestCase):
             (self.job / "draft-told.json").write_text(bad)
             self.assertEqual(self.tick(1000.0), 1, bad)
 
+    def test_told_record_keeps_non_ascii_text(self):
+        text = "To: a@b.co\n\nCaf\u00e9 at noon \U0001F916\n"
+        (self.job / "draft-1.md").write_text(text, encoding="utf-8")
+        self.assertEqual(self.tick(1000.0), 1)
+        raw = (self.job / "draft-told.json").read_bytes()
+        self.assertIn("Caf\u00e9".encode("utf-8"), raw)
+        self.assertIn("\U0001F916".encode("utf-8"), raw)
+        self.assertNotIn(b"\\u00e9", raw)
+        from drafts import read_told
+        self.assertEqual(read_told(self.job / "draft-told.json")["draft-1.md"], {"told": text})
+
     def test_unwritable_record_sends_nothing(self):
-        (self.job / "draft-told.json.tmp").mkdir()  # the record cannot be written
-        self.assertEqual(self.tick(1000.0), 0)
+        with mock.patch.object(self.serve.replay, "write_text", side_effect=PermissionError("read-only")):
+            self.assertEqual(self.tick(1000.0), 0)
         self.assertEqual(self.sent, [])
         self.assertIn("watchdog: draft text:", self.err.getvalue())
 
