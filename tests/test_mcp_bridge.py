@@ -4561,7 +4561,8 @@ class ActionLogTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
         self.log = self.dir / "mcp-actions.log"
-        patch = unittest.mock.patch.dict(os.environ, {"SCRUM_MCP_ACTIONS_LOG": str(self.log)})
+        patch = unittest.mock.patch.dict(os.environ, {"SCRUM_MCP_ACTIONS_LOG": str(self.log),
+                                                      "SCRUM_REGISTRY": str(self.dir / "projects.json")})
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -5966,6 +5967,15 @@ class ReceiptTest(PhoneStateBase):
         self.answer(key="tell him the shirts are late")
         self.assertNotIn("shirts", self.file.read_text())
         self.assertEqual(self.states(id="101-a"), ["done"])
+
+    def test_real_receipts_not_touched_under_test(self):
+        """HOME is a temp folder here, so the default path is reached without the real one."""
+        folder = self.tmp / "home" / ".claude" / "trevskills-scrum"
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("SCRUM_REGISTRY", None)
+            self.assertEqual(mcp_bridge.receipts_path(), folder / "call-receipts.json")
+            self.assertIn("nothing was sent or answered", self.error(self.answer()))
+        self.assertEqual((list(folder.glob("call-receipts*")), self.posts), ([], []))
 
     def test_receipts_keep_newest_100(self):
         for n in range(102):

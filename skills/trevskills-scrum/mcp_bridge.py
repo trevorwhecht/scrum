@@ -2663,8 +2663,11 @@ def receipts_path() -> Path:
 
 def _receipts(change=None):
     """call-receipts.json's rows, oldest first, change(rows) applied and the newest RECEIPTS_KEPT written back under one
-    file lock. Raises OSError or ValueError when it can't be read or written: an unreadable file is never overwritten."""
+    file lock. Raises OSError or ValueError when it can't be read or written: an unreadable file is never overwritten.
+    Under unittest the default path is never read or written, as in log_action."""
     path = receipts_path()
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        raise ValueError("a test must set SCRUM_REGISTRY")
 
     def read():
         try:
