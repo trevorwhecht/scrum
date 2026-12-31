@@ -4897,8 +4897,8 @@ def auto_resume_pass(project, root, jobs, timed):
             caused = True
             claim_cause(prev_id, project)
         prev_id = job.get("id")
-        if job.get("stage") in ("done", "aborted"):  # job 3456: nothing resumes a finished job: no lane read for it
-            continue
+        if job.get("stage") != "needs-human" and job.get("stage") not in board.WATCHED:  # jobs 3456, 3575: nothing below
+            continue  # resumes a finished, waiting or running job (stalled and queue_waiting need these stages): no lane read
         if job.get("paused") or no_pr_job(job):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
             continue
         if job.get("limitResetAt") and job["stage"] in board.WATCHED:
