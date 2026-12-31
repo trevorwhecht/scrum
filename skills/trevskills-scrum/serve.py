@@ -1934,7 +1934,7 @@ def held_stalls(now, over):
         for job in jobs:
             since = board._epoch(job.get("updatedAt"))
             held = now - since if since else 0
-            if held > over and board.stalled(job) and not job.get("paused") and not running(project, job["id"]):
+            if held > over and board.stalled(job) and not running(project, job["id"]):  # stalled is never paused
                 found.append((held, project, job["id"], root))
     return sorted(found, key=lambda f: (-f[0], f[1], f[2]))
 
@@ -11816,7 +11816,7 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
         clear = "dclear" if key == "dsent" else "clear"  # job 1497: the low-disk episode has its own clear count
         own = (path.name in ("signin-alert.json", "free-reset-alert.json", "account-alert.json", "shop-account-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
-        own = own or key.startswith("stvsent:") or path.name == "watch.json" and isinstance(cur, dict)  # their own episodes
+        own = own or key.startswith("stvsent:") or path.name == "watch.json"  # their own episodes
         if key == "dsent" and isinstance(cur, dict):  # job 3256: the last disk text's time and reading outlive the episode and a late send
             extra = {"ldsent": now, **({"ldfree": cur["dfree"]} if board.is_num(cur.get("dfree")) else {})}
             live = board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR
@@ -12166,7 +12166,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         ldsent = num("ldsent")  # disk_alert_tick's last low disk text: a free disk hold waits STUCK_ALERT_REPEAT_S after it
         if why and why.startswith("free disk") and ldsent is not None and now - ldsent < STUCK_ALERT_REPEAT_S:
             fire = False
-        if fire and 0 <= now - WATCH_OWED.get(held_gate(why).split("(")[0], -1e18) < WATCH_GRACE_S:
+        if fire and now - WATCH_OWED.get(held_gate(why).split("(")[0], -1e18) < WATCH_GRACE_S:
             fire = False  # job 3601: watch_tick just applied its fix: a hold that stays texts on a later pulse
         # job 1498: the idle trigger: 0 sessions, no `why` and nothing holding or running work, STUCK_IDLE_S in a row
         quiet = not why and sessions == 0 and stuck_idle_ok(now)
