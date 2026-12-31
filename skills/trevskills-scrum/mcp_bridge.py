@@ -73,6 +73,12 @@ draft sent with scheduled: <id>; only a text can be scheduled. message_scheduled
 and message_cancel change one still pending, and message_cancel with draft_id drops an unsent draft. A connector draft
 unsent over a day (stale_drafts) is listed by scrum_drafts and named in one line of the whole left off read and the
 opening text.
+Job 3475: message_send, scrum_answer and scrum_job_action each write a receipt to call-receipts.json beside
+projects.json before they do anything (with_receipt: ids and state only, newest RECEIPTS_KEPT) and close it as done, not
+done or unknown (MaybeDone: lost after it was handed on). With no receipt written nothing runs. The same call while the
+first still runs, and a draft already sent, are refused; call_status reads the receipts, so a lost reply (a Bad Gateway)
+is never followed by a second send. main() also installs connector_watch.py's LaunchAgent (install_watch), which
+restarts this bridge or serve.py when one stops answering and texts Trevor once when an outage passes 3 minutes.
 Job 3158: every act reply carries `say` (act_say), the one true sentence a voice chat may say, ending with the Pacific
 time. Printing mode (a running Timers line in the left off note, or handoff's printing flag in phone-printing.json
 beside projects.json) parks a send_me_text to do and a gmail draft or send to Trevor himself in the note's "Parked
@@ -138,7 +144,7 @@ any text) to mcp-actions.log beside projects.json ($SCRUM_MCP_ACTIONS_LOG moves 
 file moves to mcp-actions.log.1. board.write_phone reads it for the digest's phone.md.
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
-import argparse, concurrent.futures, contextlib, fcntl, hashlib, hmac, http.client, json, os, plistlib, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request  # noqa: E401
+import argparse, concurrent.futures, contextlib, fcntl, hashlib, hmac, http.client, json, os, plistlib, re, secrets, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -185,17 +191,26 @@ def dashboard() -> str:
 DIRECT_ADD_WAIT = 120  # s: a Now add waits this long for a slow direct run (task_size.SLOW_TIMEOUT_MAX is 90)
 
 
-def call_dashboard(method, path, body=None, timeout=30):
-    """(status, parsed JSON or text) from serve.py. Host is localhost and there is no Origin, as serve.py requires."""
+DASH_WAIT = 30  # s for one serve.py call that names no timeout of its own
+
+
+def call_dashboard(method, path, body=None, timeout=None, check="check the backlog or the board"):
+    """(status, parsed JSON or text) from serve.py. Host is localhost and there is no Origin, as serve.py requires.
+    A POST lost after it connected is a MaybeDone naming check, what to do before trying again (job 3475)."""
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(dashboard() + path, data=data, method=method,
                                  headers={"Host": "localhost:8765", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            status, raw = r.status, r.read()
-    except urllib.error.HTTPError as e:
-        status, raw = e.code, e.read()
-    except (urllib.error.URLError, OSError) as e:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or DASH_WAIT) as r:
+                status, raw = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            status, raw = e.code, e.read()
+    except (OSError, http.client.HTTPException) as e:  # URLError is an OSError; a reply cut off mid-body is not
+        never_arrived = isinstance(getattr(e, "reason", e), (ConnectionRefusedError, socket.gaierror))
+        if method == "POST" and not never_arrived:
+            raise MaybeDone(f"the scrum dashboard didn't finish answering ({e.__class__.__name__}); "
+                            f"{MAY_BE_DONE}: {check} before trying again")
         raise ToolError(f"the scrum dashboard isn't answering on {dashboard()} ({e.__class__.__name__}); "
                         "is serve.py running on the Mac?")
     try:
@@ -205,13 +220,33 @@ def call_dashboard(method, path, body=None, timeout=30):
 
 
 class ToolError(Exception):
-    pass
+    status = None  # serve.py's HTTP code, set by post()
+
+
+class MaybeDone(ToolError):
+    """A call that failed after it was handed on, so it may have been done: its receipt reads unknown (job 3475)."""
+
+
+MAY_BE_DONE = "it may have been done"
 
 
 def ok_or_raise(status, obj):
     if status >= 400:
         raise ToolError(obj.get("error") if isinstance(obj, dict) and obj.get("error") else f"dashboard returned {status}")
     return obj
+
+
+def post(path, body):
+    """A POST whose call has a receipt: a 4xx is serve.py's refusal, its code on the error; a 5xx may have been done."""
+    check = "run call_status"
+    status, obj = call_dashboard("POST", path, body, check=check)
+    try:
+        return ok_or_raise(status, obj)
+    except ToolError as e:
+        if status >= 500:
+            raise MaybeDone(f"{e}; {MAY_BE_DONE}: {check} before trying again")
+        e.status = status
+        raise
 
 
 def p(project) -> str:
@@ -396,7 +431,7 @@ def t_answer(a):
     body = {"key": a.get("key"), "manual": True}
     if a.get("note"):
         body["note"] = a["note"]
-    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/jobs/{quote(str(a.get('job_id')), safe='')}/answer", body))
+    return post(f"/api/p/{p(a.get('project'))}/jobs/{quote(str(a.get('job_id')), safe='')}/answer", body)
 
 
 def t_action(a):
@@ -412,7 +447,7 @@ def t_action(a):
         job = next((j for j in jobs_of(a.get("project")) if str(j.get("id")) == str(a.get("job_id"))), None)
         if not job or not (job.get("stage") == "needs-human" or job.get("paused")):
             raise ToolError("abort only works on a needs-human or paused job")
-    return ok_or_raise(*call_dashboard("POST", f"/api/p/{p(a.get('project'))}/jobs/{quote(str(a.get('job_id')), safe='')}/{action}", body))
+    return post(f"/api/p/{p(a.get('project'))}/jobs/{quote(str(a.get('job_id')), safe='')}/{action}", body)
 
 
 def t_backlog(a):
@@ -2240,21 +2275,22 @@ def _tail(text):
 
 def _message_helper(name, args, after="", seconds=HELPER_SECONDS, timed_out=None, group=False, script=None):
     """message_helper's JSON as a string (or, with script, that file's, run the same way in messageManager). after ends
-    the error of a run that may have done its work before failing; timed_out, when given, ends the error of a run that
-    ran out of seconds instead."""
+    the error of a run that may have done its work before failing, a MaybeDone; timed_out, when given, ends the error of a
+    run that ran out of seconds instead."""
+    failed = MaybeDone if after else ToolError
     argv = [_find_uv(), "run", "python", *([str(script)] if script else ["-m", "message_manager.core.message_helper"]), *args]
     try:
         r = _run_helper(argv, seconds, group)
     except FileNotFoundError:
         raise ToolError(f"could not run {name}: uv or {CONTACTS_DIR} was not found")
     except subprocess.TimeoutExpired as e:
-        raise ToolError(f"could not run {name} ({e.__class__.__name__}); {timed_out or after or 'this tool only works on the Mac'}")
+        raise failed(f"could not run {name} ({e.__class__.__name__}); {timed_out or after or 'this tool only works on the Mac'}")
     except (OSError, subprocess.SubprocessError) as e:
-        raise ToolError(f"could not run {name} ({e.__class__.__name__}); {after or 'this tool only works on the Mac'}")
+        raise failed(f"could not run {name} ({e.__class__.__name__}); {after or 'this tool only works on the Mac'}")
     out = (r.stdout or "").strip()
     if r.returncode != 0:
         said = _tail(r.stderr) or _tail(out) or f"exit {r.returncode}"
-        raise ToolError(f"{name} failed: {said}" + (f"; {after}" if after else ""))
+        raise failed(f"{name} failed: {said}" + (f"; {after}" if after else ""))
     return out or "{}"
 
 
@@ -2300,7 +2336,7 @@ def _helper_json(name, args, after="", **kw):
     except ValueError:
         out = None
     if not isinstance(out, dict):
-        raise ToolError(f"{name} gave no result" + (f"; {after}" if after else ""))
+        raise (MaybeDone if after else ToolError)(f"{name} gave no result" + (f"; {after}" if after else ""))
     return out
 
 
@@ -2457,8 +2493,9 @@ def t_message_send(a):
                                         f"--channel={record['channel']}", f"--text={record['text']}",
                                         *([f"--subject={record['subject']}"] if record.get("subject") else []), "--yes"],
                        MAYBE_SENT, seconds=SEND_SECONDS, group=True, timed_out=SEND_TIMED_OUT.get(record["channel"], MAYBE_SENT))
-    if out.get("status") != "sent":
-        raise ToolError(f"not sent: {out.get('reason') or out.get('status')}")
+    if out.get("status") != "sent":  # a failed send says "nothing went out" only when it knows that
+        surely_not = out.get("status") == "refused" or "nothing went out" in str(out.get("reason"))
+        raise (ToolError if surely_not else MaybeDone)(f"not sent: {out.get('reason') or out.get('status')}")
     return json.dumps({"status": "sent", "draft_id": draft_id, "person": record["person"], "channel": record["channel"],
                        "message": record["text"], **({"subject": record["subject"]} if record.get("subject") else {}),
                        "note": out.get("reason") or ""}, ensure_ascii=False)
@@ -2485,7 +2522,7 @@ def _schedule(draft_id, record, send_at):
     _refused(out, "not scheduled")
     if out.get("status") != "scheduled" or out.get("text") != record["text"] or out.get("row_status") != "pending" \
             or not isinstance(out.get("id"), int) or not out.get("send_at"):
-        raise ToolError(f"the scheduled text did not read back as written; {MAYBE_SCHEDULED}")
+        raise MaybeDone(f"the scheduled text did not read back as written; {MAYBE_SCHEDULED}")
     return json.dumps({"status": "scheduled", "id": out["id"], "person": record["person"], "channel": record["channel"],
                        "message": record["text"], "send_at": out["send_at"],
                        "say": f"Scheduled #{out['id']} to {record['person']} for {out['send_at']}"}, ensure_ascii=False)
@@ -2607,6 +2644,164 @@ def stale_line():
         return ""
     newest = ", ".join(f"{r['who']} {r['drafted'][:10]}" for r in rows[:3])
     return f"Drafted, not sent: {len(rows)} (newest: {newest}); read scrum_drafts."
+
+
+# Job 3475: a send or answer whose reply was lost leaves a receipt that call_status reads.
+RECEIPTS_KEPT = 100
+REPEAT_ANSWER_SECS = 600
+STILL_RUNNING = "still running: run call_status"
+NO_RECORD = "No record of that call on the Mac, so it was not done."
+RECEIPT_WHAT = ("draft", "project", "job", "key", "action")
+RECEIPT_STATES = ("running", "done", "not done", "unknown")
+SAFE_ID = re.compile(r"[\w.-]{1,80}")
+_ACTIVE = set()  # receipt ids of the calls this process is running; any other row left running lost its process
+
+
+def receipts_path() -> Path:
+    return state_dir() / "call-receipts.json"
+
+
+def _receipts(change=None):
+    """call-receipts.json's rows, oldest first, change(rows) applied and the newest RECEIPTS_KEPT written back under one
+    file lock. Raises OSError or ValueError when it can't be read or written: an unreadable file is never overwritten.
+    Under unittest the default path is never read or written, as in log_action."""
+    path = receipts_path()
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_REGISTRY"):
+        raise ValueError("a test must set SCRUM_REGISTRY")
+
+    def read():
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        if not isinstance(rows, list) or not all(
+                isinstance(r, dict) and r.get("state") in RECEIPT_STATES and isinstance(r.get("t"), (int, float))
+                and isinstance(r.get("end", 0), (int, float)) for r in rows):
+            raise ValueError("not a list of receipts")
+        return rows
+    if change is None:
+        return read()  # os.replace swaps the whole file, so a read needs no lock
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rows = read()
+        change(rows)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(rows[-RECEIPTS_KEPT:]), encoding="utf-8")
+        os.replace(tmp, path)
+    return rows
+
+
+def _safe_id(value, shape=SAFE_ID):
+    """value as a receipt keeps it: an id as it is, anything else (it could be message text) as a short hash."""
+    text = str("" if value is None else value).strip()
+    return text if not text or shape.fullmatch(text) else "#" + hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _receipt_of(name, a):
+    if name == "message_send":
+        return {"call": name, "draft": _safe_id(a.get("draft_id")), **({"later": True} if a.get("send_at") else {})}
+    what = "key" if name == "scrum_answer" else "action"
+    return {"call": name, "project": _safe_id(a.get("project"), LOG_PROJECT), "job": _safe_id(a.get("job_id")),
+            what: _safe_id(a.get(what))}
+
+
+def _same_call(row, other):
+    return all(row.get(k) == other.get(k) for k in ("call", *RECEIPT_WHAT))
+
+
+def _pacific_at(t):
+    return pacific(datetime.fromtimestamp(t, ZoneInfo("UTC")).isoformat())
+
+
+def with_receipt(name, args):
+    """Runs one of RECEIPT_CALLS with its receipt written before it starts and closed after. A repeat of a call still
+    running, or of a draft already sent, is refused with no receipt of its own; with no receipt written nothing runs."""
+    row = {"id": secrets.token_hex(8), "t": _now(), **_receipt_of(name, args), "state": "running"}
+
+    def start(rows):
+        same = [r for r in rows if _same_call(r, row)]
+        if any(r["state"] == "running" and r.get("id") in _ACTIVE for r in same):
+            raise ToolError(STILL_RUNNING)
+        sent = next((r for r in reversed(same) if row.get("draft") and r["state"] == "done" and not r.get("later")), None)
+        if sent:
+            raise ToolError(f"that draft was already sent at {_pacific_at(sent.get('end', sent['t']))}; not sent again")
+        rows.append(row)
+        _ACTIVE.add(row["id"])  # under the file lock, so a second call sees the row and its owner together
+    state = "unknown"  # what an exception no handler expects leaves
+    earlier = []  # a repeat answer's first, recorded one
+
+    def end(rows):
+        if earlier:
+            rows[:] = [r for r in rows if r.get("id") != row["id"]]
+        for r in rows:
+            if r.get("id") == row["id"]:
+                r.update(state=state, end=_now())
+    try:
+        try:
+            _receipts(start)
+        except (OSError, ValueError) as e:
+            raise ToolError(f"the receipt for this call could not be written ({receipts_path().name}: {e.__class__.__name__}), "
+                            "so nothing was sent or answered; that file on the Mac needs fixing first")
+        try:
+            result = TOOLS[name][0](args)
+            state = "not done" if isinstance(result, dict) and result.get("parked") else "done"
+            return result
+        except MaybeDone:
+            raise
+        except ToolError as e:
+            state = "not done"
+            if name == "scrum_answer" and e.status == 409:
+                with contextlib.suppress(OSError, ValueError):
+                    earlier = [r for r in _receipts() if _same_call(r, row) and r["state"] == "done"
+                               and _now() - r.get("end", r["t"]) <= REPEAT_ANSWER_SECS]
+            if earlier:
+                at = _pacific_at(earlier[-1].get("end", earlier[-1]["t"]))
+                raise ToolError(f"{e}; your answer was already recorded at {at}")
+            raise
+        finally:
+            try:
+                _receipts(end)
+            except (OSError, ValueError) as e:  # the call's own reply stands; its row reads unknown from now on
+                print(f"{receipts_path().name} could not be updated ({e.__class__.__name__}); that call reads unknown",
+                      file=sys.stderr, flush=True)
+    finally:
+        _ACTIVE.discard(row["id"])
+
+
+def _receipt_state(row):
+    """A row's state now. One left running by a bridge that has since restarted is unknown, unless its draft's record
+    shows the send (or, for a send_at call, the scheduling) went through."""
+    if row["state"] != "running":
+        return row["state"]
+    if row.get("id") in _ACTIVE:
+        return "still running"
+    if row.get("call") == "message_send":
+        import board  # beside this file
+        draft, _why = board.read_draft(row.get("draft"))
+        if draft and draft.get("sent") is not None and not any(draft.get(k) for k in ("superseded", "dropped", "retired")) \
+                and (draft.get("scheduled") is not None) == bool(row.get("later")):
+            return "done"
+    return "unknown"
+
+
+def t_call_status(a):
+    want = str(a.get("id") or "").strip()
+    try:
+        rows = _receipts()
+    except (OSError, ValueError) as e:
+        return (f"unknown: the Mac's record of calls could not be read ({receipts_path().name}: {e.__class__.__name__}), "
+                "so a send or answer may have been done. Check the thread or the job before trying again.")
+    out = []
+    for r in reversed(rows):
+        job = str(r.get("job") or "")
+        if want and want not in (r.get("draft"), job) and not (want.isdigit() and job.startswith(f"{want}-")):
+            continue
+        state = _receipt_state(r)
+        out.append({"call": r.get("call"), **{k: r[k] for k in RECEIPT_WHAT if r.get(k)}, "state": state,
+                    "at": _pacific_at(r.get("end", r["t"])),
+                    **({"note": "scheduled for later, not sent by this call"} if r.get("later") and state == "done" else {})})
+    return out or NO_RECORD
 
 
 RO = {"readOnlyHint": True, "openWorldHint": False}
@@ -2925,6 +3120,10 @@ TOOLS = {
                       "send_at": {"type": "string", "description": "Schedule a text for this Pacific time instead of now: "
                                                                    "YYYY-MM-DD HH:MM, 24 h"}},
                      ["draft_id", "person", "channel", "message", "his_yes"], RW),
+    "call_status": (t_call_status, "Whether a message_send, scrum_answer or scrum_job_action was done, newest first with "
+                    "its Pacific time: done, not done, still running or unknown. Read it when one of them came back "
+                    "Bad Gateway or with no reply, before trying again.",
+                    {"id": {"type": "string", "description": "The draft id or the job id; omit for the last 100 calls"}}, [], RO),
     "message_scheduled": (t_message_scheduled, "Every text waiting in Message Helper's send queue, soonest first, scheduled "
                           "here, by a self-text or a script: its id, who, the Pacific send time and the exact words. One "
                           "past its time says due, not sent yet.", {}, [], RO),
@@ -3256,7 +3455,7 @@ ACT_VERBS = {"scrum_add": "Queued", "scrum_run_next": "Queued", "take_note": "Qu
 
 def say_time():
     """The call's time as pacific() gives it."""
-    return pacific(datetime.fromtimestamp(_now(), ZoneInfo("UTC")).isoformat())
+    return _pacific_at(_now())
 
 
 def act_say(action, reply):
@@ -3282,6 +3481,9 @@ def act_say(action, reply):
         own = reply.get("say") if isinstance(reply.get("say"), str) and reply["say"].strip() else None
         return {**reply, "say": sentence(own or ACT_VERBS.get(action, "Done")) + at}
     return {"say": f"{ACT_VERBS.get(action, 'Done')}.{at}", "result": reply}
+
+
+RECEIPT_CALLS = ("message_send", "scrum_answer", "scrum_job_action")
 
 
 def _call_tool(name, args):
@@ -3317,7 +3519,7 @@ def _call_tool(name, args):
     try:
         args = dict(args) if isinstance(args, dict) else {}
         _typed(name, args)
-        result = TOOLS[name][0](args)
+        result = with_receipt(name, args) if name in RECEIPT_CALLS else TOOLS[name][0](args)
     except ToolError as e:
         return {"content": [{"type": "text", "text": str(e)}], "isError": True}
     finally:
@@ -3565,6 +3767,15 @@ def install_launchagent(port):
     print(f"LaunchAgent {LABEL} loaded from {plist}")
 
 
+def install_watch(port):
+    """Job 3475: install connector_watch.py's LaunchAgent; a failure is logged and never stops the connector."""
+    try:
+        import connector_watch
+        connector_watch.ensure_installed(port)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - the connector serves without its watch
+        sys.stderr.write(f"the connector watch was not installed: {e.__class__.__name__}: {e}\n")
+
+
 def make_server(port, secret):
     Handler.SECRET = secret
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -3584,6 +3795,7 @@ def main(argv=None):
     srv = make_server(a.port, secret)
     print(f"trevskills-scrum MCP on 127.0.0.1:{a.port} → {dashboard()}  (--print-url for the connector URL)", flush=True)
     threading.Thread(target=session_send_mod().watch_loop, name="sessions-watch", daemon=True).start()
+    threading.Thread(target=install_watch, args=(a.port,), daemon=True).start()
     try:
         import notes_index  # beside this file; it imports notes.py, which imports this module
         notes_index.start()

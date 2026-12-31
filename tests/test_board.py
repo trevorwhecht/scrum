@@ -11438,6 +11438,63 @@ print("stub err", file=sys.stderr)
         self.assertEqual([c.args for c in prio.call_args_list],
                          [(os.PRIO_PROCESS, default.pid, 10), (os.PRIO_PROCESS, low.pid, 19)])
 
+    def fake_taskpolicy(self):
+        """A stand-in taskpolicy that notes its arguments in taskpolicy.json, then execs the command as the real one does."""
+        path = Path(self.tmp.name) / "taskpolicy"
+        path.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                        f"open({str(Path(self.tmp.name) / 'taskpolicy.json')!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                        "os.execv(sys.argv[3], sys.argv[3:])\n")
+        path.chmod(0o755)
+        return path
+
+    def test_spawn_clamps_session_to_utility(self):
+        """Job 3475: a session starts through `taskpolicy -c utility`, its own argv unchanged and its nice level kept."""
+        with mock.patch.dict(os.environ, {"SCRUM_TASKPOLICY": str(self.fake_taskpolicy())}), \
+                mock.patch.object(board.os, "setpriority") as prio:
+            proc, _ = board.spawn(self.root, "999-not-a-job", "approve", "/p", model="sonnet")
+        proc.wait(timeout=self.WAIT_S)
+        ran = self.records()[0]["argv"]
+        self.assertEqual(ran[:4], ["-p", "/p", "--model", "sonnet"])
+        self.assertEqual(json.loads((Path(self.tmp.name) / "taskpolicy.json").read_text()), ["-c", "utility", str(self.stub), *ran])
+        self.assertEqual([c.args for c in prio.call_args_list], [(os.PRIO_PROCESS, proc.pid, 10)])
+
+    def test_spawn_without_taskpolicy_runs_claude_directly(self):
+        """Job 3475: no taskpolicy binary (Linux), or none named under unittest, means no wrapper."""
+        self.assertEqual(board.spawn_prefix(), [])
+        with mock.patch.dict(os.environ, {"SCRUM_TASKPOLICY": str(Path(self.tmp.name) / "none")}):
+            self.assertEqual(board.spawn_prefix(), [])
+            proc, _ = board.spawn(self.root, "999-not-a-job", "approve", "/p", model="sonnet")
+        self.assertEqual(proc.args[:3], [str(self.stub), "-p", "/p"])
+        proc.wait(timeout=self.WAIT_S)
+        self.assertEqual(self.records()[0]["argv"][:2], ["-p", "/p"])
+
+    def test_spawn_prefix_is_the_mac_taskpolicy_outside_tests(self):
+        """Job 3475: serve.py sets no SCRUM_TASKPOLICY."""
+        with mock.patch.dict(os.environ), mock.patch.dict(sys.modules), mock.patch.object(board.os, "access", lambda *a: True):
+            os.environ.pop("SCRUM_TASKPOLICY", None)
+            del sys.modules["unittest"]
+            prefix = board.spawn_prefix()
+        self.assertEqual(prefix, ["/usr/sbin/taskpolicy", "-c", "utility"])
+
+    def test_spawn_missing_claude_under_taskpolicy_still_raises(self):
+        """Job 3475: taskpolicy itself would start and then fail, leaving a log that reads like a dead session."""
+        with mock.patch.dict(os.environ, {"SCRUM_TASKPOLICY": str(self.fake_taskpolicy())}), \
+                mock.patch.object(board, "CLAUDE", str(Path(self.tmp.name) / "missing-claude")):
+            with self.assertRaises(FileNotFoundError):
+                board.spawn(self.root, "123-some-job", "resume", "/p", model="sonnet")
+        self.assertEqual(list((self.root / "runs").iterdir()), [])
+
+    def test_taskpolicy_keeps_pid(self):
+        """Job 3475: the pid Popen returns is the session's own, so liveness checks and kills reach it."""
+        out = Path(self.tmp.name) / "pid"
+        with mock.patch.dict(os.environ, {"SCRUM_TASKPOLICY": "/usr/sbin/taskpolicy"}):
+            prefix = board.spawn_prefix()
+        on_mac = os.access("/usr/sbin/taskpolicy", os.X_OK)  # Linux has none, and starts the session with no wrapper
+        self.assertEqual(prefix, ["/usr/sbin/taskpolicy", "-c", "utility"] if on_mac else [])
+        proc = subprocess.Popen([*prefix, sys.executable, "-c", f"import os; open({str(out)!r}, 'w').write(str(os.getpid()))"])
+        self.assertEqual(proc.wait(timeout=self.WAIT_S), 0)
+        self.assertEqual(int(out.read_text()), proc.pid)
+
     def hot_job(self, job_id="912-hand", **fields):
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec", **fields}]}))
         (self.root / "jobs" / job_id).mkdir(parents=True, exist_ok=True)

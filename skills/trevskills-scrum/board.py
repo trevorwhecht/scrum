@@ -11651,7 +11651,7 @@ def refresh_usage(acc, run=subprocess.run, _real=subprocess.run):
         return False
     try:
         with tempfile.TemporaryDirectory() as cwd:
-            r = run(["claude", "-p", ".", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", "haiku", *SLIM_FLAGS],
+            r = run(clamped(["claude", "-p", ".", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", "haiku", *SLIM_FLAGS]),
                     cwd=cwd, env=account_env(acc), capture_output=True, text=True, timeout=90)
         # job 2088: the stream holds the rate_limit_event even when the probe exits nonzero, so the exit code is not checked
         limits = usage_from_stream(r.stdout)
@@ -20058,6 +20058,20 @@ UNUSED_TOOLS = ("ReportFindings", "ScheduleWakeup", "Workflow", "ListAgents")
 MESSAGE_UNUSED_TOOLS = ("Agent", "Skill")
 
 
+def spawn_prefix() -> list:
+    """Job 3475: the argv spawn puts before claude, `taskpolicy -c utility`, so a session and its tools never run at
+    serve.py's or the phone connector's priority. [] where the binary is missing, and under unittest unless
+    SCRUM_TASKPOLICY names one."""
+    path = os.environ.get("SCRUM_TASKPOLICY") or ("" if "unittest" in sys.modules else "/usr/sbin/taskpolicy")
+    return [path, "-c", "utility"] if path and os.access(path, os.X_OK) else []
+
+
+def clamped(argv: list) -> list:
+    """argv under spawn_prefix, for a build, a test run or a claude that serve.py starts: a child takes serve.py's own
+    priority otherwise. argv alone when its program is missing: taskpolicy would start without it, and no error show."""
+    return [*(spawn_prefix() if shutil.which(argv[0]) else []), *argv]
+
+
 def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags=("--permission-mode", "acceptEdits"),
           model: str | None = None, account: str | None = None, nice: int = SESSION_NICE,
           caller: int | None = None, hot_hold: bool = True, now_task: bool = False,
@@ -20070,7 +20084,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     `account` None: pick_account, preferring the job's recorded account; with none free, the one whose limit ends soonest
     (the recorded account on a tie), else the first (Trevor's Play and Resume are never refused on usage). Any account but the first runs with
     CLAUDE_CONFIG_DIR=<its dir>; the first runs with CLAUDE_CONFIG_DIR removed. The session runs at `nice` (SESSION_NICE;
-    the UI sweep passes 19). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
+    the UI sweep passes 19) under spawn_prefix's utility clamp (taskpolicy execs claude, so proc.pid is the session's). `flags` without their own get --strict-mcp-config and --settings spawn_settings(...); a job
     whose job_lane is not simple or task, and every message job (message_job), runs with CLAUDE_CODE_DISABLE_CLAUDE_MDS=1
     and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, and `flags` without --disallowedTools get UNUSED_TOOLS (a message job also
     MESSAGE_UNUSED_TOOLS, any other task-lane job also Agent). A message job runs on message_account's account whatever `account` says, past every reserve
@@ -20170,7 +20184,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
                   MESSAGE_UNUSED_TOOLS if messages else ("Agent",) if job_lane(root, job) == "task" else ())))]  # job 3239
     try:
         with open(log, "w") as fh:
-            proc = subprocess.Popen(argv, cwd=root.parent,
+            proc = subprocess.Popen(clamped(argv), cwd=root.parent,
                                     stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
                                     env=env)
     except OSError:  # never started (e.g. the claude CLI missing mid-update): no empty log that reads like a dead session
@@ -20178,7 +20192,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
         raise
     if getattr(_READINGS, "cache", None) is not None:
         _READINGS.cache.clear()  # job 2309: the new session changes the machine readings (job 624)
-    try:  # job 958: below Trevor's apps (its tools inherit it); not taskpolicy -b, which pins to the efficiency cores
+    try:  # job 958: below Trevor's apps (its tools inherit it); spawn_prefix clamps to utility, never -b, which pins to the efficiency cores
         os.setpriority(os.PRIO_PROCESS, proc.pid, nice)
     except (OSError, TypeError):  # already exited, or a test's mock pid
         pass

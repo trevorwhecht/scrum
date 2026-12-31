@@ -2958,7 +2958,7 @@ def data_run(root, job_id, popen=subprocess.Popen, resume=None, gate=None, sleep
                 f.write(f"\n## {text}\n")
                 f.flush()
                 start = f.tell()
-                proc = popen(["npm", "run", script, *(["--", *args] if args else [])], cwd=root.parent, stdin=subprocess.DEVNULL,
+                proc = popen(board.clamped(["npm", "run", script, *(["--", *args] if args else [])]), cwd=root.parent, stdin=subprocess.DEVNULL,
                              stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
                 code = proc.wait()
                 if code < 0:  # killed by a signal (Pause, Abort): a failure whatever the output says, never exit 0
@@ -4380,7 +4380,7 @@ def e2e_full_exec(repo, cmd, env, log, loads) -> int:
     E2E_FULL_LOAD_SECS of the wait and once at exit. Past E2E_FULL_STALE its process group gets SIGTERM. The child's pid
     is E2E_FULL["pid"] while it runs (hot_stop_tick, job 1312). Returns the exit code (e2e_full_wait)."""
     with open(log, "w") as f:
-        proc = subprocess.Popen([sys.executable, str(Path(buildlock.__file__).resolve()), cmd], cwd=repo,
+        proc = subprocess.Popen(board.clamped([sys.executable, str(Path(buildlock.__file__).resolve()), cmd]), cwd=repo,
                                 env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
                                 start_new_session=True)
         return e2e_full_wait(proc, loads, time.time())
@@ -4459,16 +4459,16 @@ def e2e_full_worktree(repo, root, head) -> Path:
         except ValueError:
             shutil.copyfile(env, wt / env.name)
     names = None if old is None else board._git(wt, "diff", "--name-only", old, head, "--").decode().splitlines()
-    steps = []  # (label, command, shell)
+    steps = []  # (label, argv)
     install = e2e_command(root, "Install")
     if install and install.lower() != "none" and (names is None or any(Path(n).name in E2E_FULL_LOCKFILES
                                                                        for n in names)):
-        steps.append(("install", install, True))
+        steps.append(("install", ["/bin/sh", "-c", install]))
     if (wt / E2E_FULL_SCHEMA).is_file() and (names is None or steps or E2E_FULL_SCHEMA in names):
-        steps.append(("prisma generate", E2E_FULL_PRISMA, False))
-    for label, cmd, shell in steps:
+        steps.append(("prisma generate", E2E_FULL_PRISMA))
+    for label, argv in steps:
         try:
-            r = subprocess.run(cmd, shell=shell, cwd=wt, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800)
+            r = subprocess.run(board.clamped(argv), cwd=wt, stdin=subprocess.DEVNULL, capture_output=True, timeout=1800)
             err = f"exited {r.returncode}: " + (r.stdout + r.stderr).decode(errors="replace").strip()[-200:] \
                 if r.returncode else None
         except subprocess.TimeoutExpired:
@@ -11237,7 +11237,7 @@ def note_popen(argv, **kw) -> subprocess.Popen:
     """The one place a note taker session starts (tests replace it)."""
     if "unittest" in sys.modules:
         raise OSError("no note taker session starts under unittest")
-    return subprocess.Popen(argv, **kw)
+    return subprocess.Popen(board.clamped(argv), **kw)
 
 
 def note_session_alive(batch: dict, now: float) -> bool:
@@ -14675,7 +14675,7 @@ def ask_closed_claude(prompt, account):
     env = board.account_env(account)
     env["CLAUDE_NOTIFIER_DISABLE"] = "1"
     try:
-        res = subprocess.run(argv, cwd=tempfile.gettempdir(), capture_output=True, text=True, timeout=CLOSED_CLAUDE_TIMEOUT,
+        res = subprocess.run(board.clamped(argv), cwd=tempfile.gettempdir(), capture_output=True, text=True, timeout=CLOSED_CLAUDE_TIMEOUT,
                              stdin=subprocess.DEVNULL, env=env)
     except (subprocess.SubprocessError, OSError):
         return None
@@ -14821,7 +14821,7 @@ def set_volume(level, muted) -> tuple[int, dict]:
 SELF_FILES = (HERE / "serve.py", HERE / "board.py", Path(route.__file__).resolve(), HERE / "shop.py",
               *(HERE / f"{n}.py" for n in ("buildlock", "cloud_runner", "drafts", "jev", "limit_reset", "note_queue", "render", "replay",
                                            "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sanmar_watch", "sessions", "jetsam",
-                                           "botwork_needs", "claude_map", "defect_photo", "ink_label", "note_contradiction", "notes_index",
+                                           "botwork_needs", "claude_map", "connector_watch", "defect_photo", "ink_label", "note_contradiction", "notes_index",
                                            "open_order", "owa_read", "send_timer", "session_send", "sonos", "spotify")))  # job 3486: every repo module serve.py imports, directly or through another module
 
 
@@ -15035,7 +15035,7 @@ def run_estimate(argv, root, env):
     """One cloud estimate attempt (the prompt goes right after -p: --tools takes every value after it, so a
     prompt placed later is swallowed as a tool name): its points JSON, or None (no JSON, timeout, OSError)."""
     try:
-        return points_in(subprocess.run(argv, cwd=root.parent, capture_output=True, text=True, timeout=180,
+        return points_in(subprocess.run(board.clamped(argv), cwd=root.parent, capture_output=True, text=True, timeout=180,
                                         stdin=subprocess.DEVNULL, env=env).stdout)
     except (subprocess.SubprocessError, OSError):
         return None
@@ -18663,7 +18663,7 @@ def digest_apply_ready(repo: Path) -> str | None:
 
 def digest_contract_ok(repo):
     try:
-        return subprocess.run(DIGEST_CONTRACT_TESTS, cwd=repo, capture_output=True, timeout=600,
+        return subprocess.run(board.clamped(DIGEST_CONTRACT_TESTS), cwd=repo, capture_output=True, timeout=600,
                               stdin=subprocess.DEVNULL).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -18672,7 +18672,7 @@ def digest_contract_ok(repo):
 def digest_failing_test(repo):
     """The first test name on a FAIL:/ERROR: line of a contract-test run in repo, or None."""
     try:
-        r = subprocess.run(DIGEST_CONTRACT_TESTS, cwd=repo, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        r = subprocess.run(board.clamped(DIGEST_CONTRACT_TESTS), cwd=repo, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
     m = re.search(r"^(?:FAIL|ERROR): (\S+)", r.stderr + "\n" + r.stdout, re.M)
@@ -19349,7 +19349,7 @@ def digest_replay_step(root: Path, timed, folders: list[tuple[Path, list]] | Non
             try:
                 rdir.mkdir(parents=True, exist_ok=True)
                 with open(rdir / "gate-out.log", "a") as log:
-                    proc = subprocess.Popen([sys.executable, str(HERE / "replay.py"), "gate", "--digest-dir", str(d)],
+                    proc = subprocess.Popen(board.clamped([sys.executable, str(HERE / "replay.py"), "gate", "--digest-dir", str(d)]),
                                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 replay.write_lock(proc.pid)  # hand the lock to the child
             except OSError as e:
