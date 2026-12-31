@@ -129,7 +129,7 @@ class JevGateTest(unittest.TestCase):
                 self.assertEqual((out, f[1], f[2], f[4]), (want, "low-cpu", q, want))
         self.assertIn("Audit the pricing docs\n\nWrite findings to a report", self.sent[-1][0])
         out, f = self.gate("low-cpu", ask=RuntimeError("boom"))
-        self.assertEqual((out, f[3], f[4]), ("no", "RuntimeError", "no"))
+        self.assertEqual((out, f[3], f[4]), ("no", "RuntimeError: boom", "no"))
         (self.job / "feature.md").write_text("  \n")
         (self.job / "spec.md").unlink()
         out, f = self.gate("low-cpu")  # ask=None: a Jev call would raise
@@ -144,9 +144,9 @@ class JevGateTest(unittest.TestCase):
         fallback = {"model": "opus", "spec-model": "opus", "dupe": "add", "approver": "opus", "reviewer-security": "skip",
                     "reviewer-ui": "skip", "prod-error": "real"}
         for step, want in fallback.items():
-            kinds = {"nokey": (None, "JevError"), "timeout": (TimeoutError("timed out"), "TimeoutError"),
-                     "other": (RuntimeError("boom"), "RuntimeError"),
-                     "unparseable": (lambda *a, b=bad[step]: b, "JevError")}
+            kinds = {"nokey": (None, "JevError: no key"), "timeout": (TimeoutError("timed out"), "TimeoutError: timed out"),
+                     "other": (RuntimeError("boom"), "RuntimeError: boom"),
+                     "unparseable": (lambda *a, b=bad[step]: b, "JevError: ")}
             for kind, (ask, raw) in kinds.items():
                 with self.subTest(step=step, kind=kind):
                     if kind == "nokey":
@@ -157,16 +157,52 @@ class JevGateTest(unittest.TestCase):
                     else:
                         out, f = self.gate(step, "new item text", ask)
                     self.assertEqual(out, want)
-                    self.assertEqual((f[1], f[3], f[4]), (step, raw, want))
+                    self.assertEqual((f[1], f[4]), (step, want))
+                    if kind == "unparseable":
+                        self.assertTrue(f[3].startswith(raw) and len(f[3]) > len(raw), f[3])
+                    else:
+                        self.assertEqual(f[3], raw)
 
     def test_decide_fails_before_jev_call_logs_dash(self):
         (self.job / "feature.md").mkdir()  # exists but unreadable as text
         out, f = self.gate("model")
-        self.assertEqual((out, f[1:5]), ("opus", ["model", "-", "IsADirectoryError", "opus"]))
+        self.assertEqual((out, f[1], f[2], f[4]), ("opus", "model", "-", "opus"))
+        self.assertTrue(f[3].startswith("IsADirectoryError: ") and "feature.md" in f[3], f[3])
         with mock.patch.object(board, "read_backlog", side_effect=OSError("denied")):
             out, f = self.gate("dupe", "new item text")
-        self.assertEqual((out, f[1:5]), ("add", ["dupe", "-", "OSError", "add"]))
+        self.assertEqual((out, f[1:5]), ("add", ["dupe", "-", "OSError: denied", "add"]))
         self.assertEqual(self.sent, [])
+
+    def test_error_logs_type_and_message(self):
+        (self.job / "feature.md").write_text("# Feature\nDo a thing")
+        with self.subTest("missing key"):
+            with mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": ""}), \
+                    mock.patch.object(jev, "api_key", side_effect=jev.JevError("no key")), \
+                    mock.patch("jev.urllib.request.urlopen", side_effect=AssertionError("network")):
+                out, f = self.gate("model", ask=REAL_ASK)
+            self.assertEqual((out, f[3], f[4]), ("opus", "JevError: no key", "opus"))
+        with self.subTest("key masked"):
+            with mock.patch.dict(os.environ, {"TYPESAFE_API_KEY": "sk-secret-test"}):
+                code, out, err = self.run_gate(["model", str(self.job)], ask=jev.JevError("HTTP 401 bad key sk-secret-test"))
+            line = (self.job / "jev.log").read_text()
+            (self.job / "jev.log").unlink()
+            self.assertEqual(line.split("\t")[3], "JevError: HTTP 401 bad key ***")
+            self.assertNotIn("sk-secret-test", line)
+        with self.subTest("capped at 200"):
+            out, f = self.gate("model", ask=RuntimeError("x" * 500))
+            self.assertEqual(len(f[3]), 200)
+            self.assertTrue(f[3].startswith("RuntimeError: xxx"), f[3])
+            self.assertEqual(out, "opus")
+        with self.subTest("key across the cut is masked first"):
+            out, f = self.gate("model", ask=RuntimeError("x" * 180 + "sk-secret-test" + "y" * 50))
+            self.assertNotIn("sk-sec", f[3])
+            self.assertEqual(f[3], "RuntimeError: " + "x" * 180 + "***" + "y" * 3)
+        with self.subTest("tab and newline"):
+            out, f = self.gate("model", ask=RuntimeError("a\tb\r\nc"))
+            self.assertEqual(f[3], "RuntimeError: a b  c")
+        with self.subTest("empty message"):
+            out, f = self.gate("model", ask=TimeoutError())
+            self.assertEqual(f[3], "TimeoutError")
 
     def test_model_cutoffs(self):
         (self.job / "feature.md").write_text("# Feature\nAdd a button")

@@ -10536,6 +10536,171 @@ class StoredRunsOnCacheTest(unittest.TestCase):
                 self.assertEqual(board.stored_runs_on(root, job), "main")
                 self.assertEqual(len(reads), 2)
 
+    def test_size_change_with_same_mtime_is_read_again(self):
+        """Job 3571: a feature.md rewritten inside one timestamp tick (same mtime, new size) is read again."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = root / "jobs" / "001-a" / "feature.md"
+            f.parent.mkdir(parents=True)
+            f.write_text("Runs on: shop\n\n## Body\n")
+            os.utime(f, ns=(1, 7_000_000_000))
+            job = {"id": "001-a"}
+            real = Path.read_text
+            reads = []
+            def counting(p, *a, **k):
+                if p.name == "feature.md":
+                    reads.append(str(p))
+                return real(p, *a, **k)
+            with mock.patch.object(Path, "read_text", counting):
+                self.assertEqual(board.stored_runs_on(root, job), "shop")
+                self.assertEqual(board.stored_runs_on(root, job), "shop")
+                self.assertEqual(len(reads), 1)
+                f.write_text("Runs on: main\n\n## Body, longer\n")
+                os.utime(f, ns=(1, 7_000_000_000))
+                self.assertEqual(board.stored_runs_on(root, job), "main")
+                self.assertEqual(len(reads), 2)
+                self.assertEqual(board.stored_runs_on(root, job), "main")
+                self.assertEqual(len(reads), 2)
+
+
+class ReadBacklogCacheTest(unittest.TestCase):
+    """Job 3571: read_backlog keeps the parsed backlog per process, keyed by backlog.md's mtime, size and inode."""
+
+    A = "# Backlog\n- [ ] [3] fix a {#ab12}\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.file = self.root / "backlog.md"
+        self.opens = []
+        real = io.open
+
+        def counting(file, mode="r", *a, **k):  # reads only: the test's own writes are not counted
+            if str(file).endswith("backlog.md") and not set(mode) & set("wax+"):
+                self.opens.append(str(file))
+            return real(file, mode, *a, **k)
+        patch = mock.patch.object(io, "open", counting)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def texts(self):
+        return [i["text"] for i in board.read_backlog(self.root)[1]]
+
+    def test_unchanged_backlog_is_not_reopened(self):
+        self.assertEqual(board.read_backlog(self.root), (["# Backlog"], []))
+        self.file.write_text(self.A)
+        lines, items = board.read_backlog(self.root)
+        self.assertEqual(lines, ["# Backlog", "- [ ] [3] fix a {#ab12}"])
+        self.assertEqual([(i["text"], i["id"], i["points"]) for i in items], [("fix a", "ab12", 3)])
+        self.assertEqual(len(self.opens), 1)
+        self.assertEqual(board.read_backlog(self.root), (lines, items))
+        self.assertEqual(len(self.opens), 1)
+
+    def test_changed_backlog_is_read_again(self):
+        self.file.write_text(self.A)
+        os.utime(self.file, ns=(1, 5_000_000_000))
+        self.assertEqual(self.texts(), ["fix a"])
+        # a new size, the same mtime
+        self.file.write_text(self.A + "- [ ] fix bb\n")
+        os.utime(self.file, ns=(1, 5_000_000_000))
+        self.assertEqual(self.texts(), ["fix a", "fix bb"])
+        self.assertEqual(len(self.opens), 2)
+        # the same size and mtime, swapped in with os.replace (a new inode)
+        tmp = self.root / "backlog.md.tmp"
+        tmp.write_text(self.A + "- [ ] fix cc\n")
+        os.utime(tmp, ns=(1, 5_000_000_000))
+        self.assertEqual(tmp.stat().st_size, self.file.stat().st_size)
+        os.replace(tmp, self.file)
+        self.assertEqual(self.texts(), ["fix a", "fix cc"])
+        self.assertEqual(len(self.opens), 3)
+        # a deleted file is the empty backlog again
+        self.file.unlink()
+        self.assertEqual(board.read_backlog(self.root), (["# Backlog"], []))
+
+    def test_caller_changes_do_not_reach_the_cache(self):
+        self.file.write_text("# Backlog\n- [ ] fix a {#ab12} {needs #cd34} {setup: one; two} {after other:12} {confirm: which?}\n")
+        lines, items = board.read_backlog(self.root)
+        lines.append("- [ ] planted")
+        lines[0] = "# Changed"
+        items[0]["text"] = "planted"
+        for key in ("needs", "setup", "after", "confirm"):
+            items[0][key].append("planted")
+        items.append({"text": "extra"})
+        lines2, items2 = board.read_backlog(self.root)
+        self.assertEqual(len(self.opens), 1)
+        self.assertEqual(lines2, ["# Backlog", "- [ ] fix a {#ab12} {needs #cd34} {setup: one; two} {after other:12} {confirm: which?}"])
+        self.assertEqual(len(items2), 1)
+        self.assertEqual((items2[0]["text"], items2[0]["needs"], items2[0]["setup"], items2[0]["after"], items2[0]["confirm"]),
+                         ("fix a", ["cd34"], ["one", "two"], ["other:12"], ["which?"]))
+
+
+class FinishFirstReadsTest(unittest.TestCase):
+    """Job 3571: one finish_first call reads each registered board once, shared with solo_hold."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.scrums = [base / n / "scrum" for n in ("one", "two", "three")]
+        for s in self.scrums:
+            s.mkdir(parents=True)
+            self.jobs(s, {"id": "001-a", "stage": "build"})
+        reg = base / "projects.json"
+        reg.write_text(json.dumps([str(s.parent) for s in self.scrums]))
+        env = mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg))
+        env.start()
+        self.addCleanup(env.stop)
+
+    @staticmethod
+    def jobs(scrum, *jobs):
+        (scrum / "board.json").write_text(json.dumps({"jobs": list(jobs)}))
+
+    @contextlib.contextmanager
+    def reads(self, fail=None):
+        """Count board.json reads per board; `fail` = (board, exception) makes that board's read raise."""
+        real, seen = Path.read_text, []
+
+        def counting(p, *a, **k):
+            if p.name == "board.json":
+                seen.append(p.parent.name if p.parent.name != "scrum" else p.parent.parent.name)
+                if fail and p.parent == fail[0]:
+                    raise fail[1]
+            return real(p, *a, **k)
+        with mock.patch.object(Path, "read_text", counting):
+            yield seen
+
+    def test_each_board_is_read_once(self):
+        with self.reads() as seen:
+            self.assertIsNone(board.finish_first(self.scrums[0]))
+        self.assertEqual(sorted(seen), ["one", "three", "two"])
+        with self.reads() as seen:
+            self.assertIsNone(board.finish_first(self.scrums[0], jobs=[{"id": "001-a", "stage": "build"}]))
+        self.assertEqual(sorted(seen), ["three", "two"])
+        # another board's queue wait still holds when `jobs` is given: only root's board is the caller's copy
+        self.jobs(self.scrums[2], {"id": "050-q", "stage": "check", "reason": "waiting: E2E queue (lock busy)"})
+        with self.reads() as seen:
+            self.assertEqual(board.finish_first(self.scrums[0], jobs=[{"id": "001-a", "stage": "build"}]),
+                             f"{board.FINISH_FIRST}: three/050-q waits on the E2E queue")
+        self.assertEqual(sorted(seen), ["three", "two"])
+
+    def test_failed_board_is_read_once_and_skipped(self):
+        queue = {"id": "050-q", "stage": "check", "reason": "waiting: E2E queue (lock busy)"}
+        solo = {"id": "060-s", "stage": "build", "soloRun": "build", "soloAt": board.now()}
+        holds = ((queue, f"{board.FINISH_FIRST}: three/050-q waits on the E2E queue"),
+                 (solo, f"{board.FINISH_FIRST}: three/060-s runs alone"))
+        for exc in (SystemExit("board.json is not valid JSON"), OSError("gone"), ValueError("bad bytes")):
+            for job, want in holds:
+                with self.subTest(exc=type(exc).__name__, hold=job["id"]):
+                    self.jobs(self.scrums[2], job)
+                    with self.reads(fail=(self.scrums[1], exc)) as seen:
+                        self.assertEqual(board.finish_first(self.scrums[0]), want)
+                    self.assertEqual(seen.count("two"), 1)
+                    with self.reads(fail=(self.scrums[1], exc)) as seen:
+                        self.jobs(self.scrums[2])
+                        self.assertIsNone(board.finish_first(self.scrums[0]))
+                    self.assertEqual(sorted(seen), ["one", "three", "two"])
+
 
 class StoredRunsOnThreadTest(unittest.TestCase):
     def test_threads_with_changing_mtime_never_raise(self):
@@ -10558,7 +10723,7 @@ class StoredRunsOnThreadTest(unittest.TestCase):
             f.write_text("Runs on: any\n\n## B\n")
             os.utime(f, ns=(1, 999_000_000_000))
             self.assertEqual(board._header_runs_on(f), "any")
-            self.assertEqual(board._RUNS_ON_CACHE[str(f)], (999_000_000_000, "any"))
+            self.assertEqual(board._RUNS_ON_CACHE[str(f)], ((999_000_000_000, 19), "any"))
 
 
 class HoistHeadersTest(unittest.TestCase):
@@ -19525,6 +19690,12 @@ class PipelineFitTest(unittest.TestCase):
         board.fit_cache_save()
         self.assertEqual(board.fit_cache_load(), {url: (20, 5, 1, ([(20, 5, "src/a.py")], ["src/a.py"]))})
 
+    def test_fit_job_without_fresh_calls_fit_diff_with_root_and_job(self):
+        """Job 3571: outside _scorecard, _fit_job passes _fit_diff only (root, job), as callers' stubs expect."""
+        with mock.patch.object(board, "_fit_diff", side_effect=lambda root, job: (None,) * 4):
+            row = board._fit_job(self.root, "1-a", self.FIT_JOB, None)
+        self.assertEqual((row["id"], row["added"], row["files"]), ("1-a", None, None))
+
     def test_fit_cache_save_keeps_other_entries(self):
         file = self.fit_cache_env()
         file.write_text(json.dumps({"https://github.com/acme/app/pull/1": [1, 2, 3, None]}))
@@ -27901,6 +28072,114 @@ class DbUnrunTest(unittest.TestCase):
     def test_db_unrun_unknown_job_fails(self):
         r = run_board("--dir", str(self.root), "db-unrun", "999-nope")
         self.assertNotEqual(r.returncode, 0)
+
+
+class ScorecardParallelFitTest(unittest.TestCase):
+    """Job 3571: _scorecard fits its done jobs on a thread pool and saves the fit cache once."""
+
+    R = WindowReportTest.R
+    at, board = staticmethod(WindowReportTest.at), WindowReportTest.board
+    E = {"window": "five_hour", "resets_at": R}
+    URL = "https://github.com/acme/app/pull/%d"
+    PASS = "VERDICT: PASS\n\n## Findings\nnone\n"
+    ADDS = {1: 10, 2: 20, 3: 300}  # PR 3 is over FAST_MAX_LINES: kept from its totals alone, no files read
+
+    def setUp(self):
+        WindowReportTest.setUp(self)
+        patch = mock.patch.dict(board.FIT_PR_CACHE, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.cache = self.base / "fit-pr-cache.json"
+        self.jobs = [("101-a", "done", self.R - 100, {"pr": self.URL % 1}),
+                     ("102-b", "done", self.R - 200, {"pr": self.URL % 2}),
+                     ("103-c", "done", self.R - 300, {"pr": self.URL % 3})]
+        self.board(*self.jobs)
+        for r in board.REVIEWERS:  # 101-a: one clean round on a small diff, so over-routed
+            (self.root / "jobs" / "101-a" / "round-1").mkdir(parents=True, exist_ok=True)
+            (self.root / "jobs" / "101-a" / "round-1" / f"review-{r}.md").write_text(self.PASS)
+        for n in (1, 2):  # 102-b: one fix round
+            (self.root / "jobs" / "102-b" / f"round-{n}").mkdir(parents=True)
+
+    def answers(self, merged=True):
+        out = {}
+        for n in (1, 2, 3):
+            out[f"repos/acme/app/pulls/{n}"] = {"additions": self.ADDS[n], "deletions": 1, "changed_files": 1, "merged": merged}
+            out[f"repos/acme/app/pulls/{n}/files"] = [{"filename": f"src/f{n}.py", "additions": self.ADDS[n], "deletions": 1}]
+        return out
+
+    def card(self):
+        b = json.loads((self.root / "board.json").read_text())
+        with mock.patch.object(board, "fit_cache_save", wraps=board.fit_cache_save) as save:
+            c = board._scorecard(self.root, self.E, self.R + 60, b, [])
+        c.pop("written_at")
+        return c, save.call_count
+
+    def test_uncached_prs_are_read_together_and_saved_once(self):
+        table = self.answers()
+        with mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: table[ep]):  # one at a time
+            with mock.patch.object(board, "FIT_POOL_MAX", 1):
+                serial, _ = self.card()
+        self.assertEqual(serial["lane_fit"]["over_routed"], ["101-a"])
+        self.assertEqual(serial["first_pass_rate"], 0.667)
+        self.cache.unlink()
+        board.FIT_PR_CACHE.clear()
+        barrier = threading.Barrier(3, timeout=20)  # every PR's first read waits until all three are in flight
+
+        def gh(repo, ep):
+            if not ep.endswith("/files"):
+                barrier.wait()
+            return table[ep]
+        pools = []
+        real_pool = board.ThreadPoolExecutor
+
+        def pool(*a, **k):
+            pools.append(k.get("max_workers", a[0] if a else None))
+            return real_pool(*a, **k)
+        with mock.patch.object(board, "gh_api", side_effect=gh), mock.patch.object(board, "ThreadPoolExecutor", pool):
+            card, saves = self.card()
+        self.assertEqual(card, serial)
+        self.assertEqual(saves, 1)
+        self.assertTrue(pools and all(1 <= w <= 8 for w in pools), pools)
+        self.assertEqual(sorted(json.loads(self.cache.read_text())), [self.URL % 1, self.URL % 2, self.URL % 3])
+
+    def test_nothing_new_saves_nothing(self):
+        table = self.answers()
+        cached = {self.URL % n: [10 * n, 1, 1, [[[10 * n, 1, f"src/f{n}.py"]], [f"src/f{n}.py"]]] for n in (1, 2)}
+        cached[self.URL % 3] = [300, 1, 1, None]
+        cases = (("all cached", cached, mock.patch.object(board, "gh_api", side_effect=AssertionError("gh read"))),
+                 ("open", None, mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: self.answers(False)[ep])),
+                 ("unreadable", None, mock.patch.object(board, "gh_api", side_effect=board.GhError("down"))),
+                 ("no done jobs", None, mock.patch.object(board, "gh_api", side_effect=lambda repo, ep: table[ep])))
+        for label, disk, gh in cases:
+            with self.subTest(label):
+                board.FIT_PR_CACHE.clear()
+                self.cache.unlink(missing_ok=True)
+                if disk:
+                    self.cache.write_text(json.dumps(disk))
+                self.board(*([] if label == "no done jobs" else self.jobs))
+                with gh:
+                    _, saves = self.card()
+                self.assertEqual(saves, 0)
+                self.assertEqual(self.cache.is_file(), bool(disk))
+
+    def test_one_failed_pr_does_not_lose_the_others(self):
+        table = self.answers()
+
+        def gh(repo, ep):
+            if ep == "repos/acme/app/pulls/2":
+                raise board.GhError("HTTP 502")
+            return table[ep]
+        rows, real = [], board._fit_job
+
+        def fit(*a, **k):
+            rows.append(real(*a, **k))
+            return rows[-1]
+        with mock.patch.object(board, "gh_api", side_effect=gh), mock.patch.object(board, "_fit_job", fit):
+            _, saves = self.card()
+        self.assertEqual(saves, 1)
+        self.assertEqual(sorted((r["id"], r["added"], r["files"]) for r in rows),
+                         [("101-a", 10, 1), ("102-b", None, None), ("103-c", 300, 1)])
+        self.assertEqual(sorted(json.loads(self.cache.read_text())), [self.URL % 1, self.URL % 3])
 
 
 class WindowSoFarTest(unittest.TestCase):
