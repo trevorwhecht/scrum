@@ -5542,7 +5542,9 @@ class BoardTest(unittest.TestCase):
     def test_a_signed_in_dev_walkthrough_from_a_cloud_url_job_is_filed(self):
         self.cloud_job("3662-mockup", cloud="https://claude.ai/code/session_x")
         for check in ("On dev, signed in, open /admin/dashboard?mockup=1 at 430 px (from 3662-mockup)",
-                      "Sign in as the E2E admin, then on the dev server press Submit order (from 3662-mockup)"):
+                      "Sign in as the E2E admin, then on the dev server press Submit order (from 3662-mockup)",
+                      "On dev, open /order/598, check a staff session and a signed-out one both show a layer "
+                      "(from 3662-mockup)"):
             with self.subTest(check=check):
                 self.assertEqual(board.cmd_manual_add(self.root, [check]),
                                  [f"Run this dev DB check and fix what fails: {check} Runs on: main."])
@@ -5565,7 +5567,25 @@ class BoardTest(unittest.TestCase):
             "On dev, open order #565 and delete it if no longer wanted",
             "Dev DB has a test jar set to ink 446; revert if it matters.",
             "Open a film on the printer and check the label",
-            "Closed unwatched, check: on dev, open the page")]
+            "Closed unwatched, check: on dev, open the page",
+            "Send yourself a real quote (kind 2) and a final payment (kind 5) email from the local dev server; check in "
+            "Gmail and Apple Mail that the money box and CTA button render cleanly",
+            "On the next real SanMar or S&S PO in Order Now, check that the Upcoming orders block lists the small Needs "
+            "Review or Awaiting Payment orders you expect. Tick one, Mark ordered, reopen Order Now and check the PO holds "
+            "it. Reviewers could only render this with mocked data, because the dev database has no upcoming order.",
+            "On a stack with a platform staff session, open /platform, press Enter shop on a shop with support access on, "
+            "and check the new tab lands on that shop's /admin/dashboard with the \"billmeez support session\" bar "
+            "(criterion 7 live walk; reviewers rendered the real row and content in a harness because the dev DB and a "
+            "platform session were unavailable).",
+            "On dev, open the quote page on a real phone and scroll it",
+            "On dev, open the quote page on a real device and scroll it",
+            "On dev, open the order and check it looks right to you",
+            "On dev, submit a quote and send yourself the email",
+            "On dev, submit a quote and check it in Gmail",
+            "On dev, submit a quote and check it in Apple Mail",
+            "On dev, submit a quote and check your inbox",
+            "Firebase Storage returns 402 for the owaShop product photos on dev (billing). Check the Firebase project's "
+            "billing so the shop images load again.")]
         checks.append("On dev, open the reply thread (from 3639-prod-login-error) {reply: sanmar.com 2026-12-04}")
         self.assertEqual(len(board.cmd_manual_add(self.root, checks)), len(checks))
         self.assertEqual(self.filed_items(), "")

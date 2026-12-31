@@ -136,7 +136,8 @@
                                    file the Merge port item in <dir>'s backlog for every merged PR after since that no
                                    Port line or <dir> commit covers, print one line per item filed (--dry-run: writes nothing)
   board.py manual-add "<item>"...  append "- [ ] <item>" lines to manual-checks.md (human-only checks; open duplicates
-                                   and empty items are skipped), print the added texts as JSON
+                                   and empty items are skipped), print the added texts as JSON; a cloud job's dev DB render
+                                   or walkthrough is filed as a backlog item ending `Runs on: main` instead
   board.py item-status <#id>       print a backlog item's state (open or claimed), its → job with that job's stage, PR and
                                    merged (stage done) state; an open item also gets pulse.log's latest `guard` line (read-only)
   board.py backlog-spec <id>       ingest jobs/<id>/followups/*.md: add or match backlog items, store each spec in
@@ -2399,7 +2400,8 @@ HUMAN_CHECK_RE = re.compile(
     r"\blog[ -]?in\b|\bsign[ -]?in\b|\bpassword\b|\bcredentials?\b|\bprod(?:uction)?\b|\blive[ -]site\b"
     r"|\bafter (?:the )?(?:next )?deploy|https?://(?!localhost|127\.)|\btrevor\b|\bglance\b|\beye\b|\bsafari\b"
     r"|\biphone\b|\bipad\b|\bprinter\b|\bif (?:it matters|(?:it is )?(?:no longer )?wanted)\b|\bwhen convenient\b"
-    r"|^closed unwatched", re.I)
+    r"|\byourself\b|\bgmail\b|\bapple mail\b|\binbox\b|\bnext real\b|\breal (?:phone|device)\b|\blooks? right\b"
+    r"|\bplatform (?:staff )?session\b|\bfirebase project\b|^closed unwatched", re.I)
 
 
 def dev_db_check(text) -> bool:
@@ -18784,6 +18786,8 @@ def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> 
                     return rc
                 # optional native builds can fail; plain Install only warns
                 print(f"install: npm rebuild exited {rc}; running the plain Install in the shared folder")
+                # over the --ignore-scripts tree, `npm install` is up to date and runs no install scripts
+                _remove_node_modules(tmp / "node_modules")
                 if subprocess.run(install, shell=True, cwd=tmp, env=env).returncode != 0:
                     raise OSError(f"npm rebuild exited {rc}")
         (tmp / "node_modules").mkdir(exist_ok=True)  # `npm ci` with no dependencies writes none; empty is still a fill

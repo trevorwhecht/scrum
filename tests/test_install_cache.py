@@ -17,7 +17,12 @@ if [ "${FAKE_NPM_FAIL:-}" = "$1" ]; then exit 3; fi
 # FAKE_PLAIN_FILL_FAIL=1 makes the Install without --ignore-scripts exit 5 inside a fill folder.
 if [ -n "${FAKE_PLAIN_FILL_FAIL:-}" ] && [ "$*" = "ci" ]; then case "$PWD" in */.fill-*) exit 5 ;; esac; fi
 case "$1" in
-  ci|install) if [ -n "${FAKE_NPM_EMPTY:-}" ]; then exit 0; fi; mkdir -p node_modules/dep && echo built > node_modules/dep/index.js; /bin/cp package.json node_modules/seen-package.json ;;
+  ci|install) if [ -n "${FAKE_NPM_EMPTY:-}" ]; then exit 0; fi
+    # like npm: a plain install over a filled tree is up to date and runs no dependency install script
+    if [ "$*" = install ] && [ -d node_modules ]; then exit 0; fi
+    built=built; if [ "$2" = --ignore-scripts ]; then built=unbuilt; fi
+    mkdir -p node_modules/dep && echo $built > node_modules/dep/index.js; /bin/cp package.json node_modules/seen-package.json ;;
+  rebuild) if [ -d node_modules/dep ]; then echo built > node_modules/dep/index.js; fi ;;
   run) if [ "${FAKE_RUN_FAIL:-}" = "$2" ]; then exit 4; fi ;;
 esac
 exit 0
@@ -243,6 +248,16 @@ class InstallCacheTest(unittest.TestCase):
         self.assertEqual([c.split("|")[-1] for c in self.calls()[before:]],
                          ["run postinstall --if-present", "run prepare --if-present"])
         self.assertTrue((d / "node_modules" / "dep" / "index.js").is_file())
+
+    def test_failed_rebuild_with_npm_install_keeps_a_built_tree(self):
+        self.project("npm install")
+        os.environ["FAKE_NPM_FAIL"] = "rebuild"
+        d = self.target("a")
+        rc, out = self.run_install(d)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("install: fallback", out)
+        for tree in (self.key(), d):
+            self.assertEqual((tree / "node_modules" / "dep" / "index.js").read_text(), "built\n")
 
     def test_failed_rebuild_and_failed_plain_install_fall_back_with_no_cache(self):
         os.environ["FAKE_NPM_FAIL"] = "rebuild"
