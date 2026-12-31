@@ -75,7 +75,11 @@
                                    Anything else is false (stop for Trevor)
   board.py approve-sends <id>      the approve of a For later task job: write approval.json from the pending-send.json
                                    list its latest ask snapshotted, print {"recorded": N, "reason"}; records nothing
-                                   (0) when that ask is not one or the pick after it was automatic
+                                   (0) when that ask is not one, the pick after it was automatic, or card Send answered it
+  board.py send-at <id> --draft <draft_id> --at <ISO with offset> [--stale-after <ISO>] [--check <file>]
+                                   put an approved Message Helper draft on the send timer (send_timer.py) and set the job
+                                   waiting; print {"id","armed","reason"}. Refuses a draft approval.json does not cover, a
+                                   time with no offset and a check file that is not in the job folder
   board.py approval-audit --since <YYYY-MM-DD>
                                    read every registered project's jobs/*/approval.json dated on or after that day, write
                                    nothing; exit 1 naming a job with no draft_id or words unlike its draft file, 75 when
@@ -610,6 +614,8 @@ def locked_board(root):
                 job.pop("stopTitle", None)
                 job.pop("stuck", None)  # job 2761: only a parked job is marked Stuck
                 job.pop("stuckFiled", None)
+            if job.get("stage") != "waiting":
+                job.pop("sendAt", None)  # job 3476: only a waiting job is held for its send time
         tmp = path.with_name("board.json.tmp")
         tmp.write_text(json.dumps(board, indent=2) + "\n")
         os.replace(tmp, path)
@@ -3576,6 +3582,7 @@ PROCESSES = (
     ("Vendor replies", ("reply_tick", "reply_tick_bg", "sanmar_tick"), ("reply-hits.json",)),
     ("Note taker", ("note_tick", "note_tick_bg"), ()),
     ("Draft texts", ("draft_text_tick", "draft_text_bg"), ("jobs/*/draft-told.json",)),
+    ("Timed sends", ("timed_send_tick",), ("timed-send.log",)),
     ("Closed chats triage", ("closed_triage_tick",), ()),
     ("Manual checks", ("cmd_manual_add",), ("manual-checks.md",)),
 )
@@ -13152,7 +13159,7 @@ def parked_bigboy(k, by_id, live, root) -> bool:
     holds no Run-all slot, so it never blocks a sibling's overlap check."""
     kids = [by_id[c] for c in k.get("children") or [] if c in by_id]
     # A waiting child behind a not-done sibling (e.g. one with setup pending) can't be claimed, so it isn't starting.
-    starts = lambda c: c.get("stage") == "waiting" and c.get("setup") != "pending" \
+    starts = lambda c: c.get("stage") == "waiting" and c.get("setup") != "pending" and not c.get("sendAt") \
         and all(dep_met(by_id.get(d)) for d in c.get("depends_on") or [])
     return k.get("lane") == "bigboy" and k.get("stage") == "running" and not k.get("paused") and bool(kids) \
         and all(idle(c) and c["id"] not in live and not starts(c) for c in kids) and not chain_lock_live(root, k["id"])
@@ -13469,7 +13476,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         # Critical kids first, so they take the first ram_room slots (light_only: pace-light kids before them, job 3458);
         # sorted is stable, so the rest keep plan order
         for k in sorted(kids, key=lambda j: (light_only and not pace_ok.get(j["id"]), not critical(j))) if go and not machine else []:
-            if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or k.get("paused") \
+            if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or k.get("sendAt") or k.get("paused") \
                     or only and k["id"] != only or shop and k["id"] != shop:  # a held (replaced) child is never claimed
                 continue
             if light_hold and k["id"] not in lights:
@@ -13603,6 +13610,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 if d not in sibs and stage.get(d) not in (None, "done", "aborted")))
             waits = waits or [f"{k['id']} until {_iso(k['wake_at'])[:10]}" for k in kids  # cmd_wait_until: wake_waiting claims it
                               if k["stage"] == "waiting" and isinstance(k.get("wake_at"), (int, float)) and k["wake_at"] > time.time()]
+            waits = waits or [k["id"] for k in kids if k.get("sendAt")]  # job 3476: send_timer.py ends it
             aborted = [k["id"] for k in kids if k["stage"] == "aborted" and k["id"] not in met]
             if waits:  # every action is on a child, so the parent keeps running and names them
                 new = "running", WAITING_ON + ", ".join(waits)
@@ -15475,9 +15483,32 @@ def _same_words(text):
     return " ".join(text.split())
 
 
+def _latest_ask(root, job_id):
+    """(the job's latest questions.log ask with options or None, whether the pick after it was automatic)."""
+    ask, auto_picked = None, False
+    for q in _json_lines(Path(root) / "questions.log"):
+        if q.get("job") != job_id:
+            continue
+        if q.get("options"):
+            ask, auto_picked = q, False
+        elif "pick" in q and (q.get("by") == "auto-answer" or q.get("auto") is True):
+            auto_picked = True
+    return ask, auto_picked
+
+
+def _card_approved_since(root, job_id, asked_at) -> bool:
+    """Whether the job's approval.json is a card Send's, no older than the ask of `asked_at`."""
+    try:
+        stored = json.loads((Path(root) / "jobs" / job_id / APPROVAL_FILE).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(stored, dict) and stored.get("via") == "card" and (_epoch(stored.get("at")) or 0) >= (_epoch(asked_at) or 0)
+
+
 def cmd_approve_sends(root, job_id) -> dict:
     """Write approval.json from the sends on the job's latest ask with options (the pending_sends snapshot), for the
-    approve of a For later task job (job 3143). Records nothing when that ask is not Trevor's to approve."""
+    approve of a For later task job (job 3143). Records nothing when that ask is not Trevor's to approve, or when he
+    answered it with card Send: that approved one draft, in the card's words (job 3476)."""
     def nothing(why):
         return {"recorded": 0, "reason": why}
 
@@ -15485,14 +15516,7 @@ def cmd_approve_sends(root, job_id) -> dict:
         job = next((j for j in board["jobs"] if j["id"] == job_id), None)
         if job is None:
             return nothing(f"no job {job_id!r} on the board")
-        ask, auto_picked = None, False
-        for q in _json_lines(Path(root) / "questions.log"):
-            if q.get("job") != job_id:
-                continue
-            if q.get("options"):
-                ask, auto_picked = q, False
-            elif "pick" in q and (q.get("by") == "auto-answer" or q.get("auto") is True):
-                auto_picked = True
+        ask, auto_picked = _latest_ask(root, job_id)
         if ask is None or not awaits_send_approval(root, job, ask["options"]):
             return nothing("the job's latest question is not a For later task job's approval")
         sends = ask.get("sends")
@@ -15500,6 +15524,8 @@ def cmd_approve_sends(root, job_id) -> dict:
             return nothing("the job's latest question holds no sends")
         if auto_picked:
             return nothing("the approval was picked automatically, not by Trevor")
+        if _card_approved_since(root, job_id, ask.get("date")):
+            return nothing("Trevor answered with card Send, and approval.json holds the one draft it approved")
         _write_json(Path(root) / "jobs" / job_id / APPROVAL_FILE,
                     {"sends": sends, "approved_by": "trevor", "at": now()})
     return {"recorded": len(sends), "reason": "recorded the sends the job asked about"}
@@ -15537,6 +15563,169 @@ def cmd_approval_check(root, job_id, recipient, message):
         return {"approved": False, "reason": f"{why}; draft it again and ask Trevor"}
     return {"approved": True, "reason": "matches the approval", "draft_id": stored["draft_id"],
             "person": record["person"], "channel": record["channel"], "message": record["text"]}
+
+
+TIMED_SEND_FILE = "timed-send.json"  # jobs/<id>/: the approved sends send_timer.py makes at their time (job 3476)
+STALE_AFTER_S = 2 * 3600  # a timed send is not made this long after its time, unless send-at names another limit
+
+
+@contextmanager
+def timed_send_lock(root, job_id):
+    """The one flock over jobs/<id>/timed-send.json: send-at's write and send_timer.py's read, re-check, send and result."""
+    with open(Path(root) / "jobs" / check_id(job_id) / ".timed-send.lock", "w") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
+def offset_epoch(text):
+    """Epoch seconds of an ISO time that carries its offset, else None (a time with no zone could mean any moment)."""
+    try:
+        t = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return t.timestamp() if t.tzinfo else None
+
+
+def read_timed_sends(root, job_id) -> list:
+    """jobs/<id>/timed-send.json as its list of entries, [] when there is none, ValueError when it is malformed. Caller
+    holds timed_send_lock."""
+    try:
+        entries = json.loads((Path(root) / "jobs" / job_id / TIMED_SEND_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(entries, list) or not all(
+            isinstance(e, dict) and isinstance(e.get("recipient"), str) and isinstance(e.get("status"), str)
+            and offset_epoch(e.get("send_at")) is not None
+            and (e["status"] == "unarmed" or isinstance(e.get("draft_id"), str) and offset_epoch(e.get("stale_after")) is not None
+                 and offset_epoch(e.get("armed_at")) is not None)
+            for e in entries):
+        raise ValueError(f"{TIMED_SEND_FILE} is not a list of timed sends")
+    return entries
+
+
+def write_timed_sends(root, job_id, entries) -> None:
+    _write_json(Path(root) / "jobs" / job_id / TIMED_SEND_FILE, entries)
+
+
+def timed_text(at, now_at=None) -> str:
+    """Epoch `at` as a Pacific clock time for a text or card: `7:00 AM`, `Fri 7:00 AM` when that is not today, with the
+    date a week or more away."""
+    from zoneinfo import ZoneInfo
+    zone = ZoneInfo("America/Los_Angeles")
+    d, today = datetime.fromtimestamp(at, zone), datetime.fromtimestamp(time.time() if now_at is None else now_at, zone).date()
+    clock = f"{d.hour % 12 or 12}:{d:%M} {'AM' if d.hour < 12 else 'PM'}"
+    days = abs((d.date() - today).days)
+    return clock if not days else f"{d:%a} {clock}" if days < 7 else f"{d:%a} {d:%b} {d.day}, {clock}"
+
+
+def timed_wait(entries) -> dict:
+    """The waiting job's `reason` and `sendAt` fields for its next armed send; {} when none is armed."""
+    due = [offset_epoch(e["send_at"]) for e in entries if e["status"] == "armed"]
+    return {"reason": f"sends at {timed_text(min(due))} Pacific", "sendAt": min(due)} if due else {}
+
+
+def approved_sends(root, job_id) -> list:
+    """The `sends` list of the job's approval.json, [] for a card's file, none or a malformed one."""
+    try:
+        stored = json.loads((Path(root) / "jobs" / job_id / APPROVAL_FILE).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    sends = stored.get("sends") if isinstance(stored, dict) else None
+    return sends if valid_sends(sends) else []
+
+
+def approved_draft(root, job_id, draft_id):
+    """(recipient, draft record, "") when approval.json covers Message Helper draft `draft_id` (job 3476), else (None,
+    None, why). Covered: an approve-sends entry, or a card Send's file, names this draft, cmd_approval_check approves its
+    recipient with the draft's words, and draft_check passes."""
+    record, why = read_draft(draft_id)
+    if record is None:
+        return None, None, why
+    sends = approved_sends(root, job_id)
+    if sends:
+        held = [(s["recipient"], s["message"]) for s in sends if s.get("draft_id") == draft_id]
+        why = "no approved send in approval.json names this draft; ask Trevor"
+    else:
+        out = cmd_approval_check(root, job_id, record["person"], record["text"])
+        held = [(out["person"], out["message"])] if out.get("draft_id") == draft_id else []  # only a yes carries it
+        why = "approval.json names another draft; ask Trevor" if out["approved"] else out["reason"]
+    for recipient, message in held:
+        out = cmd_approval_check(root, job_id, recipient, record["text"])
+        if not out["approved"]:
+            why = out["reason"]
+            continue
+        checked, why = draft_check(draft_id, recipient, record["channel"], message)
+        if checked is not None:
+            return recipient, checked, ""
+    return None, None, why
+
+
+def asked_timed_sends(root, job_id) -> list:
+    """The `sends` of the job's latest ask when every one carries a send_at and a draft_id (job 3476), else []."""
+    ask, _ = _latest_ask(root, job_id)
+    sends = (ask or {}).get("sends")
+    return sends if valid_sends(sends) and all(s.get("send_at") and s.get("draft_id") for s in sends) else []
+
+
+def arm_sends(root, job_id, sends, pick=None) -> dict:
+    """Put approved drafts on the send timer (job 3476) and set the job waiting for them, all or none: `sends` holds
+    {draft_id, send_at[, stale_after][, check]}. SystemExit, with nothing written, when any is refused. A new entry takes
+    the place of that recipient's unsent one, except one whose own draft the same approval still lists (an email and a
+    text to one person). pick: the label of the option Trevor picked, logged to questions.log in the same board write."""
+    folder = Path(root) / "jobs" / check_id(job_id)
+    if not folder.is_dir():
+        raise SystemExit(f"no job folder for {job_id!r}")
+    with timed_send_lock(root, job_id), locked_board(root) as board:
+        job = live(board, job_id)
+        if job["stage"] == "done":
+            raise SystemExit(f"job {job_id} is done; nothing can be put on the send timer")
+        if pick is not None and job["stage"] != "needs-human":
+            raise SystemExit(f"job {job_id} has no open question")  # another click answered it first
+        try:
+            entries = read_timed_sends(root, job_id)
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"{TIMED_SEND_FILE} is unreadable: {e}") from None
+        listed = {s.get("draft_id") for s in approved_sends(root, job_id)}
+        stamp = now()  # one time for the entries and the pick, so an entry never reads as older than its own yes
+        for s in sends:
+            draft_id, check = s.get("draft_id"), s.get("check")
+            at = offset_epoch(s.get("send_at"))
+            if at is None:
+                raise SystemExit(f"bad send time {s.get('send_at')!r}; expected an ISO time with its offset, like 2027-01-15T07:00:00-08:00")
+            stale = at + STALE_AFTER_S if s.get("stale_after") is None else offset_epoch(s["stale_after"])
+            if stale is None:
+                raise SystemExit(f"bad stale-after {s['stale_after']!r}; expected an ISO time with its offset")
+            if stale <= at:
+                raise SystemExit("stale-after must be later than the send time")
+            if stale <= time.time():
+                raise SystemExit(f"the latest time to send this, {timed_text(stale)} Pacific, has passed; ask Trevor for a new time")
+            if check is not None and not (isinstance(check, str) and Path(check).name == check
+                                          and (folder / check).is_file()):
+                raise SystemExit(f"bad check file {check!r}; expected the name of a file in the job folder")
+            recipient, record, why = approved_draft(root, job_id, draft_id)
+            if record is None:
+                raise SystemExit(f"draft {draft_id!r} is not approved to send: {why}")
+            if taken := next((e["status"] for e in entries if e.get("draft_id") == draft_id and e["status"] in ("sending", "sent")), None):
+                raise SystemExit(f"draft {draft_id} is already {taken}; it is never sent twice")
+            who = _same_words(recipient)
+            entries = [e for e in entries if e["status"] in ("sending", "sent") or _same_words(e["recipient"]) != who
+                       or e.get("draft_id") != draft_id and e.get("draft_id") in listed]
+            entries.append({"draft_id": draft_id, "recipient": recipient, "send_at": _iso(at), "stale_after": _iso(stale),
+                            "check": check, "status": "armed", "reason": None, "attempted_at": None, "late_told": False,
+                            "final_told": False, "armed_at": stamp})
+        write_timed_sends(root, job_id, entries)
+        if pick is not None:
+            questions_log(root, {"date": stamp, "job": job_id, "pick": pick})
+        for k in ("wake", "wake_at", "depends_on", "play_queued", "play_queued_manual", "queued_launch", "answer_note", "stalled"):
+            job.pop(k, None)  # nothing but the timer may move it on
+        job.update(stage="waiting", updatedAt=now(), **timed_wait(entries))
+        reason = job["reason"]
+    return {"id": job_id, "armed": sum(e["status"] == "armed" for e in entries), "reason": reason}
+
+
+def cmd_send_at(root, job_id, draft_id, at, stale_after=None, check=None) -> dict:
+    """arm_sends for one draft: the session's own way onto the send timer."""
+    return arm_sends(root, job_id, [{"draft_id": draft_id, "send_at": at, "stale_after": stale_after, "check": check}])
 
 
 def cmd_approval_audit(since):
@@ -18859,6 +19048,12 @@ def main(argv=None):
     ac.add_argument("--to", required=True)
     ac.add_argument("--message", required=True)
     sub.add_parser("approve-sends").add_argument("id")
+    sa = sub.add_parser("send-at")
+    sa.add_argument("id")
+    sa.add_argument("--draft", required=True)
+    sa.add_argument("--at", required=True)
+    sa.add_argument("--stale-after")
+    sa.add_argument("--check")
     sub.add_parser("approval-audit").add_argument("--since", required=True, type=datetime.fromisoformat)
     sub.add_parser("stuck-start").add_argument("id")
     sub.add_parser("stuck-escalate").add_argument("id")
@@ -19127,6 +19322,8 @@ def main(argv=None):
         print(json.dumps(cmd_approval_check(a.dir, a.id, a.to, a.message)))
     elif a.cmd == "approve-sends":
         print(json.dumps(cmd_approve_sends(a.dir, a.id)))
+    elif a.cmd == "send-at":
+        print(json.dumps(cmd_send_at(a.dir, a.id, a.draft, a.at, a.stale_after, a.check)))
     elif a.cmd == "approval-audit":
         code, lines = cmd_approval_audit(a.since.date().isoformat())
         print("\n".join(lines))
