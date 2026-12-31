@@ -453,8 +453,10 @@ class ApiRouteTest(Base):
             return Resp(b'{"full_name": "trevorwhecht/trevorhecht-skills"}')
         with mock.patch("urllib.request.urlopen", side_effect=ok):
             self.assertIs(client.can_read("trevorwhecht/trevorhecht-skills", GH), True)
-        self.assertEqual(seen, [("https://api.github.com/repos/trevorwhecht/trevorhecht-skills", f"Bearer {GH}", "GET")])
-        for err in (urllib.error.HTTPError("u", 404, "Not Found", {}, None), urllib.error.URLError("down"),
+        self.assertEqual(seen, [("https://api.github.com/repos/trevorwhecht/trevorhecht-skills/contents/nextjs/skills/"
+                                 "trevskills-nextjs-ui", f"Bearer {GH}", "GET")])
+        for err in (urllib.error.HTTPError("u", 404, "Not Found", {}, None),
+                    urllib.error.HTTPError("u", 403, "Forbidden", {}, None), urllib.error.URLError("down"),
                     TimeoutError("slow")):
             with self.subTest(err=type(err).__name__), mock.patch("urllib.request.urlopen", side_effect=err):
                 self.assertIs(client.can_read("trevorwhecht/trevorhecht-skills", GH), False)
