@@ -52,21 +52,6 @@ class ShopTickTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.week(self.owa, 3600)  # owa's week resets first: pick_account's order puts it first unless a test says otherwise
-        serve.SHOP_RETRY_AT.clear()
-        self.addCleanup(serve.SHOP_RETRY_AT.clear)
-        serve.SHOP_JOB_HOLD.clear()
-        self.board.SHOP_SESSION_OVER.clear()  # job 3254: cloud_tick's probe adds ended jobs; temp boards reuse repo names and ids
-        self.addCleanup(self.board.SHOP_SESSION_OVER.clear)
-        self.addCleanup(serve.SHOP_JOB_HOLD.clear)
-        serve.SHOP_NOTES.clear()
-        self.addCleanup(serve.SHOP_NOTES.clear)
-        serve.SHOP_LIMIT_VIEW = {}  # job 3098: a refresh's shop_limit_tick replaces it whole; no later test meets it
-        self.addCleanup(setattr, serve, "SHOP_LIMIT_VIEW", {})
-        serve.SHOP_SETUP_AT.clear()  # as after a restart: the first dispatch runs setup
-        self.addCleanup(serve.SHOP_SETUP_AT.clear)
-        for s in (serve.CLOUD_LAST, serve.SHOP_PROBE_LAST, serve.RUNS, serve.IDLE_SINCE):
-            s.clear()
-            self.addCleanup(s.clear)
         self.projects = {}
         self.sh = mock.Mock()
         self.sh.probe.return_value = {"up": False, "load": None, "tools": {}}
@@ -91,6 +76,23 @@ class ShopTickTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.join_shop_ticks()  # job 1794: no shop thread an earlier test started still holds SHOP_TICK_LOCK
+        # job 3542: the mocks start before that join, so a leftover pass meets mocks, never ssh; its calls and state go here
+        self.sh.reset_mock()
+        serve.SHOP_RETRY_AT.clear()
+        self.addCleanup(serve.SHOP_RETRY_AT.clear)
+        serve.SHOP_JOB_HOLD.clear()
+        self.board.SHOP_SESSION_OVER.clear()  # job 3254: cloud_tick's probe adds ended jobs; temp boards reuse repo names and ids
+        self.addCleanup(self.board.SHOP_SESSION_OVER.clear)
+        self.addCleanup(serve.SHOP_JOB_HOLD.clear)
+        serve.SHOP_NOTES.clear()
+        self.addCleanup(serve.SHOP_NOTES.clear)
+        serve.SHOP_LIMIT_VIEW = {}  # job 3098: a refresh's shop_limit_tick replaces it whole; no later test meets it
+        self.addCleanup(setattr, serve, "SHOP_LIMIT_VIEW", {})
+        serve.SHOP_SETUP_AT.clear()  # as after a restart: the first dispatch runs setup
+        self.addCleanup(serve.SHOP_SETUP_AT.clear)
+        for s in (serve.CLOUD_LAST, serve.SHOP_PROBE_LAST, serve.RUNS, serve.IDLE_SINCE):
+            s.clear()
+            self.addCleanup(s.clear)
         serve.SHOP_SENT.clear()  # job 1794: after that join, so no earlier pass's send skips this test's launches
         self.addCleanup(serve.SHOP_SENT.clear)  # runs after the join below, so no later test meets this one's sends
         self.addCleanup(serve.SHOP_SENDING.update, project=None, job=None)
@@ -2327,10 +2329,13 @@ class ShopTickTest(unittest.TestCase):
                          ["watchdog: mm: shop: ssh fell over", "watchdog: nn: shop: ssh fell over"])
 
     def join_shop_ticks(self):
-        """Wait for every shop_tick thread watchdog_tick started (job 1794), up to 30 s each."""
-        for t in list(self.serve.SHOP_TICK_THREADS):
-            t.join(30)
-            self.assertFalse(t.is_alive(), "shop_tick thread finished")
+        """Wait for every shop_tick thread watchdog_tick started (job 1794) until none is alive or 30 s pass (job 3542)."""
+        deadline = time.monotonic() + 30
+        alive = [t for t in list(self.serve.SHOP_TICK_THREADS) if t.is_alive()]
+        while alive and time.monotonic() < deadline:
+            alive[0].join(0.05)
+            alive = [t for t in alive if t.is_alive()]
+        self.assertEqual(alive, [], "shop_tick threads finished")
 
     def run_bg_with(self, ticks, names):
         """Job 3254: run shop_tick_bg over `names` with shop_tick replaced by `ticks[project]` (a callable), no other step."""

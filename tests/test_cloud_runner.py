@@ -308,6 +308,34 @@ class ApiRouteTest(Base):
         self.assertIn("reuse one thread per role across rounds", prompt)
         self.assertLess(prompt.index("reuse one thread"), prompt.index("\n\nFix it"))
 
+    COMMANDS = {"test": "DB=x npm test -- --ci", "home_test": "npm run test:leak", "build": "DB=x npm run build"}
+    COMMANDS_TEXT = ("This project's database cannot be reached from here: never start Docker, and the Mac runs "
+                     "`npm run test:leak` before it merges. Set these lines in /workspace/mm/scrum/project.md after "
+                     "first-run setup, replacing what setup wrote:\n- Test: DB=x npm test -- --ci\n"
+                     "- Build: DB=x npm run build\n- E2E: none\n")
+
+    def test_api_prompt_carries_cloud_commands(self):
+        """Job 3535: a Cloud database project's session is told its commands, never Docker, and the home test."""
+        prompt = cloud_runner.api_prompt("007-fix-it", "Fix it", "/workspace/scrum-tooling", "/workspace/mm",
+                                         commands=self.COMMANDS)
+        self.assertIn(self.COMMANDS_TEXT + "The job's feature text follows.\n\nFix it", prompt)
+        prompt = cloud_runner.api_prompt("007-fix-it", "Fix it", "/workspace/scrum-tooling", "/workspace/mm",
+                                         commands={**self.COMMANDS, "build": None})
+        self.assertIn("\n- Test: DB=x npm test -- --ci\n- E2E: none\n", prompt)
+        self.assertNotIn("Build:", prompt)
+        job_id, fake = self.claimed(), FakeClient()
+        cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8,
+                               commands=self.COMMANDS)
+        self.assertIn(self.COMMANDS_TEXT, fake.prompts[0])
+        self.assertNotIn("DB=x", (self.root / "jobs" / job_id / "feature.md").read_text())
+
+    def test_api_prompt_without_commands_unchanged(self):
+        args = ("007-fix-it", "Fix it", "/workspace/scrum-tooling", "/workspace/mm")
+        prompt = cloud_runner.api_prompt(*args)
+        self.assertTrue(prompt.endswith("never start a new thread for a role that has one. "
+                                        "The job's feature text follows.\n\nFix it"))
+        self.assertEqual(cloud_runner.api_prompt(*args, commands=self.COMMANDS).replace(self.COMMANDS_TEXT, ""), prompt)
+
     def test_api_prompt_exports_worker_marker(self):
         for tooling, project in (("/workspace/scrum-tooling", "/workspace/mm"), ("/workspace/scrum", "/workspace/scrum")):
             prompt = cloud_runner.api_prompt("007-fix-it", "Fix it", tooling, project)

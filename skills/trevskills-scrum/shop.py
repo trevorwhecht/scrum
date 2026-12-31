@@ -5,8 +5,8 @@ workers() line of workers.txt beside projects.json (no file: the one shop MacBoo
 usage: shop.py probe [alias]   (print the cached probe as one JSON line; exit 0 whether the worker is up or down)
        shop.py setup [alias]   (prepare the worker for a scrum job: one `<step>: <result>` line per step; exit 1 when
                                 it is down or a step failed)
-       shop.py md-sync [alias] (pull the worker's skill clones and copy this Mac's CLAUDE.md, memory notes and plain
-                                skill folders there: one line, `md-sync: ok` (exit 0), `md-sync: failed` or
+       shop.py md-sync [alias] (pull the worker's skill clones and copy this Mac's CLAUDE.md, memory notes, plain
+                                skill folders, agents/shared and trevskills-nextjs-ui there: one line, `md-sync: ok` (exit 0), `md-sync: failed` or
                                 `shop: down` (exit 1))
        alias defaults to the first workers() alias, else shopmac.
 
@@ -93,12 +93,15 @@ WEBKIT_INSTALL = "/bin/sh -c " + shlex.quote(
     'rc=0; ' + WEBKIT_EACH + '(cd "$p" && npx playwright install webkit) || rc=1; done; exit $rc')
 # A failed step here never holds a dispatch; setup() still prints and returns its real result.
 OPTIONAL_STEPS = {"ruff", "codex", "codex login", "playwright", "webkit"}
-# The scrum's shared agent checks (review-checks.md, builder-rules.md) must resolve at ~/.claude/agents/shared, as
-# install.sh links them; a real folder there is refused, as install.sh's refuse_real does (job 2796).
-AGENT_LINKS_CHECK = "[ -f ~/.claude/agents/shared/review-checks.md ]"
+# The scrum's shared agent checks (review-checks.md, builder-rules.md) must be at ~/.claude/agents/shared as a real
+# folder: shop sessions cannot Read a link into ~/code, outside their allowed folders (job 3544; md_sync copies it).
+# A link or nothing there gets a copy of the shop's scrum clone's; a real folder without the file is refused, as
+# install.sh's refuse_real does (job 2796).
+AGENT_LINKS_CHECK = '[ -f ~/.claude/agents/shared/review-checks.md ] && [ ! -L ~/.claude/agents/shared ]'
 AGENT_LINKS_INSTALL = ('p=~/.claude/agents/shared; if [ -e "$p" ] && [ ! -L "$p" ]; then '
                        'echo "refusing to replace real folder: $p" >&2; exit 1; fi; '
-                       'mkdir -p ~/.claude/agents && ln -sfn ~/code/scrum/agents/shared "$p"')
+                       'mkdir -p ~/.claude/agents && rm -rf "$p.tmp" && cp -R ~/code/scrum/agents/shared "$p.tmp"'
+                       ' && rm -f "$p" && mv "$p.tmp" "$p"')
 GIT_HELPER = "git config --global --get-all credential.https://github.com.helper"
 # The global commit email: unset, git falls back to <user>@<hostname>.local, which GitHub links to no account (job 2231).
 GIT_EMAIL_CHECK = "git config --global user.email"
@@ -311,6 +314,8 @@ RECLAIM = ('d="$HOME/scrum-work/{p}"; if [ ! -d "$d/.git" ]; then echo RECLAIMED
 CLONES = ("~/code/scrum", "~/code/trevorhecht-skills")  # the clones the shop's ~/.claude skills, agents and rules link to
 MD_PULL = " && ".join(f"git -C {c} pull --ff-only" for c in CLONES)
 NOTES_DIR = "skills/trevskills-scrum/shop"  # one machine-notes-<alias>.md per worker, beside the clone path below
+# ~/.claude skill links md_sync copies as folders anyway: shop sessions cannot Read a link into ~/code (job 3544).
+LINKED_SKILLS = ("trevskills-nextjs-ui",)
 
 
 def notes_import(alias: str) -> str:
@@ -337,7 +342,8 @@ done
 touch "{CLEANUP_MARKER}"''')
 # stdin is the tar from _md_tar(), unpacked in a temp dir under ~/.claude so each mv is a rename. Every memory dir goes,
 # then each project's moves in under the key of the shop's own $HOME/scrum-work/<name> (memory_key() in tr). Each
-# skills/<name> replaces the shop's ~/.claude/skills/<name> (a link or an older copy); other shop skills stay.
+# skills/<name> replaces the shop's ~/.claude/skills/<name> (a link or an older copy); other shop skills stay. Last,
+# agents/shared replaces the shop's ~/.claude/agents/shared the same way.
 # ponytail: no remote lock; two syncs at once can nest a memory dir. Add a mkdir lock if dispatch ever syncs in parallel.
 MD_COPY = "/bin/sh -c " + shlex.quote('mkdir -p "$HOME/.claude/projects" && export TMPDIR="$HOME/.claude" || exit 1; '
                                       + IN_TMP.format('''tar -xf - && mv -f CLAUDE.md "$HOME/.claude/CLAUDE.md" || exit 1
@@ -354,7 +360,10 @@ for s in skills/*; do
   [ -d "$s" ] || continue
   n=$(basename "$s")
   mkdir -p "$HOME/.claude/skills" && rm -rf "$HOME/.claude/skills/$n" && mv "$s" "$HOME/.claude/skills/$n" || exit 1
-done'''))
+done
+if [ -d agents/shared ]; then
+  mkdir -p "$HOME/.claude/agents" && rm -rf "$HOME/.claude/agents/shared" && mv agents/shared "$HOME/.claude/agents/shared" || exit 1
+fi'''))
 
 # ponytail: module globals with no lock; add one when a second thread calls probe(). Callers treat the dicts as read-only.
 TIMED_OUT: dict[str, float] = {}  # job 3137: alias -> time.monotonic() of its last timed-out run call (serve.py shop_tick reads it)
@@ -1056,11 +1065,37 @@ def _ignored(folder: Path, names: list[str]) -> set[str]:
     return {os.fsdecode(n) for n in r.stdout.split(b"\0")} if r.returncode == 0 else set()
 
 
+def _tar_folder(tar: tarfile.TarFile, d: Path, arc: str) -> None:
+    """Add folder d (a link to one is followed) to tar under arc, less what the git repo holding it ignores, its links
+    copied as files (a directory link is walked, once per real path) and a broken one skipped."""
+    found, direct = {}, []  # direct: not beyond a directory link, which check-ignore refuses
+    root = os.path.realpath(d)
+    seen = set()  # real paths of walked dirs: a directory link back up the tree is not walked twice
+    for top, dirs, files in os.walk(d, followlinks=True):
+        real = os.path.realpath(top)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        for f in sorted(files):
+            p = Path(top, f)
+            if p.is_file():  # follows a link; a broken one is skipped (tar.add would raise)
+                rel = p.relative_to(d).as_posix()
+                found[rel] = p
+                if real == os.path.normpath(os.path.join(root, os.path.relpath(top, d))):
+                    direct.append(rel)
+    ignored = _ignored(d, direct)
+    for rel, p in found.items():
+        if rel not in ignored:
+            tar.add(p, f"{arc}/{rel}")
+
+
 def _md_tar(alias: str = ALIAS) -> bytes:
     """The copy step's stdin: CLAUDE.md (this Mac's bytes, a newline when they lack one, then notes_import(alias), left
     out when this repo has no notes file for that worker), scrum-map.md when this Mac has ~/.claude/scrum-map.md, memory/<name>/ for each _projects() entry that has a memory
-    dir here, and skills/<name>/ for each plain folder in ~/.claude/skills (not a link, not `synced`, a PROJECT_RE name;
-    jobs read files there, e.g. trevskills-email's ai-tells.md), less what the git repo holding it ignores, its links copied as files (a directory link is walked, once per real path) and a broken one skipped.
+    dir here, skills/<name>/ for each plain folder in ~/.claude/skills (not a link unless in LINKED_SKILLS, not
+    `synced`, a PROJECT_RE name; jobs read files there, e.g. trevskills-email's ai-tells.md) and agents/shared/ when
+    ~/.claude/agents/shared is a folder or a link to one, each less what the git repo holding it ignores, its links copied as files (a directory link is walked, once per real path) and a broken one skipped.
     Raises OSError (no CLAUDE.md, a bad read)."""
     claude = Path.home() / ".claude"
     text = (claude / "CLAUDE.md").read_bytes()
@@ -1079,35 +1114,19 @@ def _md_tar(alias: str = ALIAS) -> bytes:
                 tar.add(mem, f"memory/{name}")
         skills = claude / "skills"
         for d in sorted(skills.iterdir()) if skills.is_dir() else ():
-            if d.is_symlink() or not d.is_dir() or d.name == "synced" or not PROJECT_RE.fullmatch(d.name):
+            if ((d.is_symlink() and d.name not in LINKED_SKILLS) or not d.is_dir() or d.name == "synced"
+                    or not PROJECT_RE.fullmatch(d.name)):
                 continue
-            found, direct = {}, []  # direct: not beyond a directory link, which check-ignore refuses
-            root = os.path.realpath(d)
-            seen = set()  # real paths of walked dirs: a directory link back up the tree is not walked twice
-            for top, dirs, files in os.walk(d, followlinks=True):
-                real = os.path.realpath(top)
-                if real in seen:
-                    dirs[:] = []
-                    continue
-                seen.add(real)
-                for f in sorted(files):
-                    p = Path(top, f)
-                    if p.is_file():  # follows a link; a broken one is skipped (tar.add would raise)
-                        rel = p.relative_to(d).as_posix()
-                        found[rel] = p
-                        if real == os.path.normpath(os.path.join(root, os.path.relpath(top, d))):
-                            direct.append(rel)
-            ignored = _ignored(d, direct)
-            for rel, p in found.items():
-                if rel not in ignored:
-                    tar.add(p, f"skills/{d.name}/{rel}")
+            _tar_folder(tar, d, f"skills/{d.name}")
+        if (claude / "agents" / "shared").is_dir():
+            _tar_folder(tar, claude / "agents" / "shared", "agents/shared")
     return buf.getvalue()
 
 
 def md_sync(alias: str = ALIAS) -> bool:
     """Make this Mac the single writer of what shop sessions read: pull the shop's skill clones (MD_PULL), run the
-    one-time cleanup (MD_CLEANUP) and replace its CLAUDE.md, memory dirs and the skill folders this Mac has as plain
-    folders (MD_COPY), each one run() of STEP_TIMEOUT.
+    one-time cleanup (MD_CLEANUP) and replace its CLAUDE.md, memory dirs, agents/shared and the skill folders this Mac has
+    as plain folders or LINKED_SKILLS links, as real folders (MD_COPY), each one run() of STEP_TIMEOUT.
     True when all three exit 0; False at the first failure, with no later call. This Mac's files are read before any
     ssh, so a missing CLAUDE.md costs no call, and a down shop Mac costs only the probe. Prints nothing."""
     try:

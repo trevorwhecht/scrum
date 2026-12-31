@@ -98,6 +98,11 @@
                                    skips it: prerequisite, after, loop guard or Human setup), pins Lane: bigboy in its text or
                                    pre-written spec (left for the local planner), has no pre-written spec with Likely files, or shares a
                                    Likely file with an earlier pick or a cloud/build job; print {"claimed": [{"id","feature"}, ...]}
+  board.py cloud-proof             print a Cloud database project's one proof job (scrum/cloud-proof.json) and its API cost;
+                                   exit 0 when it is done with a cost, else 75
+  board.py home-test <id>          run project.md's `Home test` in the job worktree (540 s limit, one at a time) and record its
+                                   HEAD and exit in jobs/<id>/home-test.json, which `set <id> stage=merging` needs for a
+                                   Cloud database project's API job; a failure parks the job with stop.md; exit = the test's
   board.py backlog-add [--setup "<step>; <step>"] [--priority N | --top] [--trevor | --back] [--critical] "<item>"...
                                    append "- [ ] <item>" lines to backlog.md
                                    (--setup adds a " {setup: step; step}" marker: next and runall-start skip the item until
@@ -1563,6 +1568,9 @@ def cmd_next(root, index=None, shop=None):
         return {"id": job_id, "feature": item_feature(item), "points": item["points"]}
 
 
+CLOUD_API_ONLY = "no route: a Cloud database project takes the API route only"  # job 3535: a `claude --cloud` session merges there, past no home test
+
+
 def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     """Claim up to n open backlog items for cloud sessions, in priority order (priority_key), under one lock and one backlog write.
     An item is skipped (left open) when it waits (waiting_on: a needs or after marker, or the requeue loop guard) or on Human
@@ -1577,9 +1585,12 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     and a shop job (its spec.md stays on the shop Mac): each blocks only its own item.
     With plain (serve.py offload_tick, job 2131), an item with no pre-written spec file is claimed too, marked
     cloudSpec, when no cloudSpec job without Likely files is in flight and none was claimed in this call, and no path
-    its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash."""
+    its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash.
+    Without plain (the Cloud lane's Dispatch) a cloud_database project is refused (job 3535)."""
     if n < 1:
         raise SystemExit("N must be at least 1")
+    if not plain and cloud_database(root):
+        raise SystemExit(CLOUD_API_ONLY)
     tracked = git_tracked(Path(root).parent) if plain else []  # read once, before the lock (job 2224)
     with locked_board(root) as board:
         lines, items = read_backlog(root)
@@ -3431,7 +3442,7 @@ PROCESSES = (
     ("Weekly digest", ("weekly_tick",), ("weekly/*/error.md",)),
     ("Cloud jobs", ("cloud_tick", "offload_tick", "offload_tick_bg", "cloud_tick_bg", "cmd_cloud_sync", "cmd_cloud_claim", "api_merge_tick", "shop_tick", "shop_tick_bg", "write_shop_room",
                     "shop_tunnel_tick", "project_notes_tick", "shop_limit_tick",
-                    "api_renew_tick", "api_renew_tick_bg"), ()),
+                    "api_renew_tick", "api_renew_tick_bg"), ("cloud-proof.json", "home-test.lock")),
     ("Usage windows", ("window_tick", "window_tick_bg", "usage_refresh_tick", "free_reset_scan_tick", "hard_stop_tick"), ("windows",)),
     ("Pulse", ("pulse_tick", "publish_busy", "record_cpu_sample", "mac_limit_tick", "cooldown_chime", "cooldown_boot_end", "cooldown_eta_tick",
                "restart_when_safe_tick",
@@ -9362,19 +9373,117 @@ def base_branch(root) -> str | None:
     return m.group(1) if m and re.fullmatch(r"[A-Za-z0-9._/-]+", m.group(1)) else None
 
 
+def cloud_database(root) -> dict | None:
+    """A Cloud database project's commands (job 3535), {"test", "home_test", "build"}: project.md has
+    `- Cloud database: none` (the cloud has no database) with non-empty `- Cloud test:` and `- Home test:` lines; build
+    is its `- Cloud build:` or None. None for every other project. Such a project goes to the API route only."""
+    try:
+        profile = (Path(root) / "project.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    database, test, home_test, build = (project_value(profile, label).strip("`").strip()
+                                        for label in ("Cloud database", "Cloud test", "Home test", "Cloud build"))
+    if database.lower() != "none" or not test or not home_test:
+        return None
+    return {"test": test, "home_test": home_test, "build": build or None}
+
+
+def _cloud_proof(root) -> dict | None:
+    """scrum/cloud-proof.json {"job", "reported"} (job 3535); None when missing, {} when unreadable or malformed."""
+    try:
+        proof = json.loads((Path(root) / "cloud-proof.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+    return proof if isinstance(proof, dict) and proof.get("job") and isinstance(proof["job"], str) else {}
+
+
+def _cloud_proof_job(root) -> dict:
+    """The recorded proof job's row on the board, {} when nothing is recorded or the board does not list it."""
+    job_id = (_cloud_proof(root) or {}).get("job")
+    return next((j for j in read_board(root)["jobs"] if j["id"] == job_id), {})
+
+
+def cloud_proof_pending(root) -> bool:
+    """A cloud_database project whose project.md does not say `- Cloud proof: passed` yet: one proof job only (job 3535)."""
+    if not cloud_database(root):
+        return False
+    value = project_value((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"), "Cloud proof")
+    return value.strip("`").strip().lower() != "passed"
+
+
+def cloud_proof_hold(root) -> str | None:
+    """Why the offload may not claim a proof job here, else None: one is recorded and not aborted (one missing from the
+    board counts as not aborted), or the record cannot be read. None too for a project with no proof pending."""
+    proof = _cloud_proof(root) if cloud_proof_pending(root) else None
+    if proof is None or _cloud_proof_job(root).get("stage") == "aborted":
+        return None
+    return (f"cloud proof: job {proof['job']} is the one proof job until project.md says `- Cloud proof: passed`" if proof
+            else "cloud proof: cloud-proof.json is unreadable")
+
+
+def cloud_proof_record(root, job_id) -> None:
+    """Make job_id the project's proof job, not reported yet."""
+    _write_json(Path(root) / "cloud-proof.json", {"job": job_id, "reported": False})
+
+
+def cloud_proof_report(root) -> None:
+    """Once the pending proof job is done with an apiCost, add one manual checklist item naming its cost, once."""
+    proof = _cloud_proof(root) if cloud_proof_pending(root) else None
+    if not proof or proof.get("reported"):
+        return
+    job = _cloud_proof_job(root)
+    if job.get("stage") != "done" or not is_num(job.get("apiCost")):
+        return
+    cap = f"{job['apiCap']:g}" if is_num(job.get("apiCap")) else "unknown"
+    cmd_manual_add(root, [f"Cloud proof job {job['id']} merged; API cost ${job['apiCost']:.2f} (cap ${cap}). To open the rest of "
+                          f"the backlog to the cloud, add \"- Cloud proof: passed\" to {Path(root).resolve() / 'project.md'}."])
+    _write_json(Path(root) / "cloud-proof.json", {**proof, "reported": True})
+
+
+def cmd_cloud_proof(root) -> int:
+    """`cloud-proof` (job 3535): print the recorded proof job and its API cost. 0 when it is done with a cost, else 75."""
+    proof, job = _cloud_proof(root), _cloud_proof_job(root)
+    if not proof:
+        print("cloud proof: " + ("no proof job yet" if proof is None else "cloud-proof.json is unreadable"))
+        return 75
+    cost = job.get("apiCost")
+    print(f"cloud proof: job {proof['job']}, {job.get('stage') or 'not on the board'}, "
+          + (f"API cost ${cost:.2f}" if is_num(cost) else "no API cost yet"))
+    return 0 if job.get("stage") == "done" and is_num(cost) else 75
+
+
+CLOUD_HOME_RE = re.compile(r"prisma/|schema\.prisma|migration|migrate|e2e/", re.I)  # work that needs the database or a rendered page
+CLOUD_PAGE_RE = re.compile(r"\.(tsx|css|html)\b", re.I)
+
+
+def cloud_needs_home(text: str) -> str | None:
+    """Why a cloud_database item (its text, then its pre-written spec) must run on a Mac, or None (job 3535): it names
+    a CLOUD_HOME_RE word, says `UI surface: yes`, or lists a page file under `## Likely files`."""
+    if m := CLOUD_HOME_RE.search(text):
+        return f"names {m[0].lower()}"
+    if re.search(r"\bUI surface:\s*yes\b", text, re.I):
+        return "UI surface: yes"
+    m = CLOUD_PAGE_RE.search(md_section(text, "Likely files") or "")
+    return f"lists a .{m[1].lower()} file" if m else None
+
+
 def shop_project_excluded(root, shop=False, tunnel=False, offload=False) -> bool:
     """A project the shop never runs: names docker (any case), marks a
     no-git project (no_git: `- Git: none`) or has `- Runs on: main` (runs_on_main). With shop=True (shop_room and
     shop_tick only, never the cloud offload) a `- Shop database: ready` line skips the docker test, and so does a
     `- Shop database: tunnel <port>` line while shop_tunnel_fresh(port), any worker's (jobs 2275, 2278), or always with tunnel=True
     (serve.py shop_tunnel_tick asking whether to open that tunnel). offload=True (serve.py offload_tick) also refuses a
-    `- Base branch:` line: only the shop clone checks out the base branch (job 2949)."""
+    `- Base branch:` line: only the shop clone checks out the base branch (job 2949), and skips the docker test for a
+    cloud_database project (job 3535)."""
     try:
         profile = (Path(root) / "project.md").read_text(errors="replace")
     except OSError:
         profile = ""
     db = SHOP_DATABASE_RE.search(profile) if shop else None
-    db_ready = bool(db) and (db.group(1) is None or tunnel or shop_tunnel_fresh(int(db.group(1))))
+    db_ready = bool(db) and (db.group(1) is None or tunnel or shop_tunnel_fresh(int(db.group(1)))) \
+        or offload and not shop and cloud_database(root) is not None
     return bool((offload and re.search(r"^- Base branch:", profile, re.M))  # the cloud offload still opens its PR against the default branch; the shop clone checks out the base branch
                 or ("docker" in profile.lower() and not db_ready)  # docker: as docker_projects reads it
                 or NO_GIT_RE.search(profile) or RUNS_ON_MAIN_RE.search(profile))
@@ -13419,6 +13528,134 @@ def prompt_growth_refusal(job_dir, job) -> str | None:
     return None
 
 
+def _head_sha(worktree) -> str | None:
+    """The worktree's HEAD sha; None for no worktree or any git failure."""
+    try:
+        return _git(worktree, "rev-parse", "HEAD").decode().strip() if worktree else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+HOME_REVIEW_RE = re.compile(r"\.(tsx|css|html)$|(^|/)e2e/", re.I)
+
+
+def home_gate_refusal(root, job) -> str | None:
+    """Why a returned API job of a cloud_database project may not enter merging yet, else None (job 3535): it needs
+    cmd_home_test's passing home-test.json at its worktree's HEAD and, when its diff touches a page or an e2e spec
+    (HOME_REVIEW_RE, a deleted file too), that HEAD as the first line of home-review.md. Read only on entering merging:
+    lanes/merge.md step 6 repeats both for a commit made during Merge. A missing worktree, an
+    unreadable record or a git failure refuses. A shop job, a job run here and every other project pass."""
+    if job.get("runner") != "api" or job.get("shop") or not cloud_database(root):
+        return None
+    folder, head = Path(root) / "jobs" / job["id"], _head_sha(job.get("worktree"))
+    try:
+        ran = json.loads((folder / "home-test.json").read_text(encoding="utf-8"))
+        passed = head is not None and ran["head"] == head and type(ran["exit"]) is int and ran["exit"] == 0
+    except (OSError, ValueError, TypeError, KeyError):
+        passed = False
+    if not passed:
+        return f"not merging: run B home-test {job['id']} first"
+    try:
+        diff = _git(job["worktree"], "diff", "--name-only", "--no-renames", "-z", f"{job['base']}...HEAD")
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        pages = ["(git could not list the changed files)"]
+    else:
+        pages = [p for p in diff.decode("utf-8", "replace").split("\0") if HOME_REVIEW_RE.search(p)]
+    try:
+        reviewed = (folder / "home-review.md").read_text(encoding="utf-8").partition("\n")[0].strip()
+    except (OSError, ValueError):
+        reviewed = None
+    if not pages or reviewed == head:
+        return None
+    return (f"not merging: the cloud could not render these pages or run these specs: {', '.join(pages)}. Run the Check "
+            f"gate, E2E included, and a review round in the worktree, then write {head} as the first line of "
+            f"jobs/{job['id']}/home-review.md")
+
+
+HOME_TEST_SECS = 540  # under a Bash call's 600 s ceiling
+
+
+def _copy_env_local(root, worktree):
+    """Copy the main checkout's .env.local into the worktree when it has none (mode 600). Never overwrites or prints it."""
+    try:
+        text = (Path(root).resolve().parent / ".env.local").read_bytes()
+        with open(os.open(worktree / ".env.local", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+            f.write(text)
+    except (FileNotFoundError, FileExistsError):
+        pass
+
+
+def _run_home_test(command, worktree, what="home test") -> tuple:
+    """(exit code, output) of command in worktree, its whole process group killed after HOME_TEST_SECS (exit 124).
+    `what` names the command in the time limit's line."""
+    with tempfile.TemporaryFile() as out:  # a file, not a pipe: a child that outlives the command never holds the read
+        p = subprocess.Popen(command, shell=True, cwd=worktree, stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+        late = ""
+        try:
+            code = p.wait(timeout=HOME_TEST_SECS)
+        except subprocess.TimeoutExpired:
+            code, late = 124, f"\nThe {what} ran past its {HOME_TEST_SECS} s limit and was stopped.\n"
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+        out.seek(0)
+        return code, out.read().decode("utf-8", "replace") + late
+
+
+def cmd_home_test(root, job_id) -> int:
+    """`home-test <id>` (job 3535): run a cloud_database project's `Home test` in the job's worktree, one run per board at a time
+    (home-test.lock), after _copy_env_local and installing a missing node_modules (`board.py install` under the same time
+    limit; a failed one is removed, so the next run installs again). Writes
+    jobs/<id>/home-test.json {"head", "exit", "command", "at"}, which home_gate_refusal reads. A failure (exit 124 past
+    HOME_TEST_SECS, or the install's own code) also writes that command's last 100 output lines to stop.md, .env.local's values
+    left out, and parks the job with a CHECKS_FAILING ask. Returns the exit code."""
+    job, commands = live(read_board(root), check_id(job_id)), cloud_database(root)
+    if not commands:
+        raise SystemExit("home-test: project.md has no `- Cloud database: none`, `- Cloud test:` and `- Home test:` lines")
+    if not job.get("worktree") or not Path(job["worktree"]).is_dir():
+        raise SystemExit(f"home-test: job {job_id} has no worktree")
+    folder, worktree, command = Path(root) / "jobs" / job_id, Path(job["worktree"]), commands["home_test"]
+    with open(Path(root) / "home-test.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        (folder / "home-test.json").unlink(missing_ok=True)  # a killed run never leaves an older pass behind
+        head = _head_sha(worktree)
+        _copy_env_local(root, worktree)
+        code = 0
+        if not (worktree / "node_modules").exists():
+            code = 1  # stays 1 when this run is stopped mid-install
+            try:
+                code, output = _run_home_test(shlex.join([sys.executable, os.path.abspath(__file__), "--dir",
+                                                          str(Path(root).resolve()), "install", str(worktree)]), worktree, "install")
+            finally:
+                if code:
+                    _remove_node_modules(worktree / "node_modules")
+        if code:
+            output += f"\nThe install failed (exit {code}), so the home test did not run.\n"
+        else:
+            code, output = _run_home_test(command, worktree)
+        (folder / "home-test.json").write_text(json.dumps({"head": head, "exit": code, "command": command, "at": now()}) + "\n")
+    if code == 0:
+        print(f"home test passed at {str(head)[:8]}")
+        return 0
+    try:
+        private = env_values((worktree / ".env.local").read_text(encoding="utf-8", errors="replace")).values()
+    except OSError:
+        private = ()
+    for value in sorted((v for v in private if len(v) >= 8), key=len, reverse=True):
+        output = output.replace(value, "[.env.local value]")
+    tail = "\n".join(output.splitlines()[-100:])
+    (folder / "stop.md").write_text(f"# Home test failed\n\n`{command}` in the job worktree, exit {code}. "
+                                    f"Its last lines:\n\n~~~~\n{tail}\n~~~~\n", encoding="utf-8")
+    cmd_ask(root, job_id, f"The home test {command} failed (exit {code}), so this cloud job was not merged. The output is "
+            "in the stop.md tab of this job.",
+            [f"Try again=approve {job_id}", f'Send back with a note=rework {job_id} "fix the failing home test in stop.md"',
+             f"Remove this job=abort {job_id} --cascade"], title="CHECKS_FAILING")
+    print(f"home test failed (exit {code}); the job is parked, stop here")
+    return code
+
+
 def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spawn_pid=None, park=False,
             expect_parked: bool = False):
     """unpause writes to a paused job. Only the caller grants it: serve.py's Play and spawn bookkeeping, and
@@ -13426,7 +13663,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
     while the job is still in that stage (checked under the lock), else raise SystemExit and write nothing.
     stage=needs-human is refused (a stop is a closed question: `ask`) unless internal, which only cmd_cloud_sync passes.
     Entering stage=merging is refused for a fast or standard job with no round-N/review-code.md, decision.md or
-    human-approval.md. park (only the CLI `set` passes it, job 1994): while cooling down, a stage= move the job's own
+    human-approval.md, and in every lane while home_gate_refusal names a reason (job 3535). park (only the CLI `set` passes it, job 1994): while cooling down, a stage= move the job's own
     headless session makes (park_caller) also writes `stalled` and reason STALL + COOLDOWN_PARK in the same locked
     write, keeping the new stage, then SIGTERMs that session; serve.py auto_resume restarts it once cool down ends.
     Not cooling down, a job leaving `spec` while the heavy cap is full for it (heavy_park, job 3172) is parked the same
@@ -13498,7 +13735,8 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
                 and not any(d.glob("round-*/review-code.md")):
             raise SystemExit(f"not merging: {lane} job {job_id} has no round-N/review-code.md, decision.md or "
                              "human-approval.md; run the code review (Fast lane step 2 / Review) first")
-        if given.get("stage") == "merging" and was != "merging" and (why := prompt_growth_refusal(d, job)):
+        if given.get("stage") == "merging" and was != "merging" and (why := prompt_growth_refusal(d, job)
+                                                                     or home_gate_refusal(root, job)):
             raise SystemExit(why)
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not fit_file(d).exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
@@ -18238,6 +18476,8 @@ def main(argv=None):
     fu.add_argument("fix")
     sub.add_parser("next").add_argument("--index", type=int)
     sub.add_parser("cloud-claim").add_argument("n", type=int)
+    sub.add_parser("home-test").add_argument("id")
+    sub.add_parser("cloud-proof")
     sub.add_parser("held-clash").add_argument("id")
     sub.add_parser("late-clash").add_argument("id")
     ba = sub.add_parser("backlog-add")
@@ -18512,6 +18752,10 @@ def main(argv=None):
         print(json.dumps(cmd_next(a.dir, a.index)))
     elif a.cmd == "cloud-claim":
         print(json.dumps(cmd_cloud_claim(a.dir, a.n)))
+    elif a.cmd == "home-test":
+        return cmd_home_test(a.dir, a.id)
+    elif a.cmd == "cloud-proof":
+        return cmd_cloud_proof(a.dir)
     elif a.cmd in ("held-clash", "late-clash"):
         reason = (held_clash if a.cmd == "held-clash" else late_clash)(a.dir, a.id)
         print(reason or "clear")
