@@ -1731,6 +1731,15 @@ class Cross:
         runall = self.lane("runall")
         self.assertIn("B watchdog", runall)
 
+    def test_simple_check_skips_lint_for_docs_and_images(self):
+        """Job 3572: a docs and images only simple diff skips Lint as the Check gate does, with board.py's exact line."""
+        check = self.section(self.lane("simple"), "3. **Check.**", "4. **Route.**")
+        self.assertNotIn("(jobs 277, 282 and 284 narrowed `npm run lint`)", check)
+        self.assertIn("**Lint** is skipped, as the Check gate skips it, only when every changed file ends in `.md`, "
+                      "`.txt`, `.png`, `.jpg`, `.jpeg` or `.webp`, and check.md then says exactly "
+                      "`Lint: skipped, docs and images only`", check)
+        self.assertIn("Otherwise `npm run lint` and any other Lint run whole", check)
+
     def test_simple_build_parks_on_blocking_job(self):
         build = self.section(self.lane("simple"), "2. **Build.**", "3. **Check.**")
         self.assertIn('B wait-on $ID <that id> --then "approve $ID"', build)
