@@ -7735,11 +7735,14 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) ->
                # a test module may `import test_serve` by bare name, as CLAUDE.md says
                "PYTHONPATH": os.pathsep.join(filter(None, [str(copy / "tests"), os.environ.get("PYTHONPATH", "")]))}
 
-        def run(cmd: list) -> tuple:
-            """(exit code, None when it timed out or LIMIT when the whole-command limit cut or barred it, output)."""
+        def run(cmd: list, progress: str = "") -> tuple:
+            """(exit code, None when it timed out or LIMIT when the whole-command limit cut or barred it, output).
+            `progress` goes to stderr once the run is sure to start."""
             left = limit - (time.monotonic() - start)
             if left <= 0:
                 return LIMIT, ""
+            if progress:
+                print(progress, file=sys.stderr, flush=True)
             p = subprocess.Popen(cmd, cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  start_new_session=True)
             try:
@@ -7799,14 +7802,10 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) ->
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
         runs += [(w, ts_cmd, True) for w in ts_work]
         for k, ((f, line, what, mutated), cmd, is_ts) in enumerate(runs, 1):
-            if time.monotonic() - start >= limit:
-                missed += not_run([w for w, _, _ in runs[k - 1:]])
-                break
-            print(f"guard-mutants: {k}/{len(runs)} {f}:{line} {what}", file=sys.stderr, flush=True)
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
             try:
-                rc, out = run(cmd)
+                rc, out = run(cmd, f"guard-mutants: {k}/{len(runs)} {f}:{line} {what}")
                 if rc is LIMIT:
                     missed += not_run([w for w, _, _ in runs[k - 1:]])
                     break
