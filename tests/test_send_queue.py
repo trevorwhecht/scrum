@@ -304,6 +304,9 @@ class SendQueueTest(unittest.TestCase):
         write_draft(self.root, "00000000000000ab")  # no order_kind: never asked
         self.assertEqual(run_queue("add", "00000000000000ab", f"--at={later()}")[1]["status"], "scheduled")
         self.assertEqual(len(sys.modules["message_manager.core.message_helper"].ORDER_CHECKS), 1)
+        write_draft(self.root, "00000000000000ac", text="No phones kept", order_kind="pickup", order=42, phones=None)
+        self.assertEqual(run_queue("add", "00000000000000ac", f"--at={later()}")[1]["status"], "scheduled")
+        self.assertEqual(sys.modules["message_manager.core.message_helper"].ORDER_CHECKS[1], ["pickup", [], 42, None])
 
     def test_a_missing_queue_is_refused_and_never_made(self):
         write_draft(self.root)
