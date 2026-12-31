@@ -35021,8 +35021,8 @@ class WatcherTest(unittest.TestCase):
         self.cooling = True
         self.held(1, None)
         self.cooling = False
-        self.held(20, None)
-        self.assertEqual(self.results(), ["tried"])
+        self.held(2, self.RAM)
+        self.assertEqual(self.results(), ["tried", "tried"])
 
     def test_a_disk_hold_after_a_memory_hold_is_a_new_episode(self):
         self.work()
@@ -35031,6 +35031,31 @@ class WatcherTest(unittest.TestCase):
         self.held(1, "free disk 1 GB (< 5 GB)")
         self.assertEqual(self.results(), ["tried", "tried"])
         self.assertEqual(self.owed(), ("disk", self.NOW + 60))
+
+    def test_a_memory_hold_after_a_disk_hold_is_a_new_episode(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, "free disk 1 GB (< 5 GB)")
+        self.held(1, self.RAM)
+        self.assertEqual(self.results(), ["tried", "tried"])
+
+    def test_gates_that_differ_by_project_restart_the_clear(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        self.held(1, None)
+        self.held(5, {"billmeez": self.RAM, "onewitharts": self.SWAP})
+        self.held(12, None)
+        self.assertEqual(self.results(), ["tried"])
+
+    def test_a_new_gate_with_no_work_waiting_starts_no_episode(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        self.work(0)
+        self.held(1, "free disk 1 GB (< 5 GB)")
+        self.assertEqual(self.results(), ["tried"])
+        self.assertEqual([c[0] for c in self.calls], ["leftovers", "idle_cleanup"])
 
     def test_two_different_gates_are_not_one_gate(self):
         self.work()
