@@ -2999,10 +2999,28 @@ PICK_FIRST = "Pick one first"
 PICK_STALE = "the files changed, pick again"
 
 
+NOT_WAITING = "job isn't waiting on that answer, or is already running"
+
+
+@contextlib.contextmanager
+def yes_lock(root, job_id):
+    """One yes at a time on a job's drafts: card Send holds this throughout, and answer_job while it arms timed sends, so
+    neither undoes the other's approval.json or draft."""
+    folder = Path(root) / "jobs" / job_id
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / ".send-draft.lock", "w") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
 def arm_pick(root, job_id, sends, label, approve):
     """Trevor's yes to timed sends with no session (job 3476): approve() writes approval.json, then board.arm_sends puts
     `sends` on the send timer and logs the pick `label`. The 200 reply, or None when they cannot be armed: approval.json is
-    then as it was and no pick is logged, so the caller goes on as for any other pick."""
+    then as it was and no pick is logged, so the caller goes on as for any other pick. 409, with nothing written, when
+    another click answered the job first. The caller holds yes_lock."""
+    job = next((j for j in board.read_board(root)["jobs"] if j["id"] == job_id), None)
+    if not job or job["stage"] != "needs-human":
+        return 409, {"error": NOT_WAITING}
     path = Path(root) / "jobs" / job_id / board.APPROVAL_FILE
     before = path.read_text(encoding="utf-8", errors="replace") if path.exists() else None
     try:
@@ -3041,7 +3059,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
     if board.replaced_hold(job) and not (opt and (option_command(opt.get("command")) or ("",))[0] == "abort"):
         return 409, {"error": REPLACED_MSG}  # job 3134: only an abort option still works on a replaced job
     if not job or job["stage"] != "needs-human" or running(project, job["id"]) or not opt:
-        return 409, {"error": "job isn't waiting on that answer, or is already running"}
+        return 409, {"error": NOT_WAITING}
     if job.get("stopTitle") == "CONFIRM" and job.get("confirm"):
         try:
             typed = bool(board.clean(note or ""))  # his words are written as typed, never read as an option key
@@ -3053,9 +3071,11 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         return 409, {"error": f"unknown option command: {opt.get('command')}"}
     job_id = job["id"]
     if arm and not auto and not by and opt.get("label") == "Send these words" and option_command(opt["command"])[0] == "resume" \
-            and not board.clean(note or "") and (sends := board.asked_timed_sends(root, job_id)) \
-            and (armed := arm_pick(root, job_id, sends, opt["label"], lambda: board.cmd_approve_sends(root, job_id))):
-        return armed
+            and not board.clean(note or "") and (sends := board.asked_timed_sends(root, job_id)):
+        with yes_lock(root, job_id):
+            armed = arm_pick(root, job_id, sends, opt["label"], lambda: board.cmd_approve_sends(root, job_id))
+        if armed:
+            return armed
     if option_command(opt.get("command"))[0] not in ("abort", "followup", "apply") and not cooldown_bypass \
             and board.cooling_down():
         return 409, {"error": board.COOLDOWN_CHAT}
@@ -3193,15 +3213,13 @@ def send_draft(project, root, job, jobs, draft_id, text, cooldown_bypass=False):
     time runs under an flock on the job folder, so of two at once exactly one approves. A draft its ask gave a send time
     goes on the send timer instead (arm_pick, job 3476): no session, launch gate or cool-down; when it cannot, as above."""
     if not job:
-        return 409, {"error": "job isn't waiting on that answer, or is already running"}
+        return 409, {"error": NOT_WAITING}
     job_id = job["id"]
     folder = Path(root) / "jobs" / job_id
-    folder.mkdir(parents=True, exist_ok=True)
-    with open(folder / ".send-draft.lock", "w") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
+    with yes_lock(root, job_id):
         job = next((j for j in board.read_board(root)["jobs"] if j["id"] == job_id), None)  # the state after any Send ahead of this one
         if not job or job["stage"] != "needs-human" or running(project, job_id):
-            return 409, {"error": "job isn't waiting on that answer, or is already running"}
+            return 409, {"error": NOT_WAITING}
         if board.replaced_hold(job):
             return 409, {"error": REPLACED_MSG}
         if job.get("play_queued"):  # a Send ahead of this one already queued the resume

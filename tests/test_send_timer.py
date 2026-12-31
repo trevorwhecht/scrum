@@ -1,5 +1,5 @@
 """Job 3476: an approved message with a send time goes out from send_timer.py, with no session and no launch gate."""
-import contextlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, io, json, os, shutil, subprocess, sys, tempfile, threading, unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -1102,9 +1102,112 @@ class PickArmsTest(TimerBase):
         jid = self.asked()
         row = self.row(jid)
         board.cmd_set(self.root, jid, ["stage=build"])
-        with mock.patch.object(self.serve, "resume_refusal", return_value=None), self.assertRaises(SystemExit):
-            self.serve.answer_job("p", self.root, row, [], "a")
+        with mock.patch.object(self.serve, "resume_refusal", return_value=None):
+            self.assertEqual(self.serve.answer_job("p", self.root, row, [], "a"), (409, {"error": self.serve.NOT_WAITING}))
         self.assertEqual((self.row(jid)["stage"], self.path(jid).exists(), self.path(jid, "approval.json").exists()), ("build", False, False))
+
+    def test_card_send_is_never_widened_to_the_other_sends(self):
+        """The card shows one draft: its Send approves that one, and approve-sends may not add the ask's others to it."""
+        self.draft(CALLIE, person="Callie", text="Hi Callie.")
+        jid = self.asked(self.entry(), self.entry(CALLIE, recipient="Callie", message="Hi Callie."))
+        with mock.patch.object(self.serve, "resume_refusal", return_value=None):
+            status, out = self.serve.send_draft("p", self.root, self.row(jid), [], DYLAN, WORDS)
+        self.assertEqual((status, out["command"]), (202, "resume"))
+        kept = self.path(jid, "approval.json").read_text()
+        self.assertEqual(board.cmd_approve_sends(self.root, jid)["recorded"], 0)
+        self.assertEqual(self.path(jid, "approval.json").read_text(), kept)
+        board.cmd_set(self.root, jid, ["stage=build"])
+        with self.assertRaises(SystemExit):
+            board.cmd_send_at(self.root, jid, CALLIE, AT)
+        self.assertFalse(self.path(jid).exists())
+        self.clock += MIN  # asked again with both: a yes to that newer question covers both
+        board.cmd_ask(self.root, jid, "Send both?", [f"Send these words=resume {jid}", f"Approve=approve {jid}"], title="BUILDER_BLOCKED")
+        self.assertEqual(board.cmd_approve_sends(self.root, jid)["recorded"], 2)
+        self.assertEqual(board.cmd_approve_sends(self.root, jid)["recorded"], 2)  # its own file never stands in the way
+        self.path(jid, "approval.json").write_text("[]")
+        self.assertEqual(board.cmd_approve_sends(self.root, jid)["recorded"], 2)
+
+    def test_edited_card_words_survive_approve_sends(self):
+        jid = self.asked(self.entry(stale_after="2027-01-15T06:00:00-08:00"))  # cannot arm, so a session starts
+        with mock.patch.object(self.serve, "resume_refusal", return_value=None):
+            status, out = self.serve.send_draft("p", self.root, self.row(jid), [], DYLAN, "Hi Dylan, 10am instead.")
+        self.assertEqual((status, out["command"]), (202, "resume"))
+        self.assertEqual(board.cmd_approve_sends(self.root, jid)["recorded"], 0)
+        approval = json.loads(self.path(jid, "approval.json").read_text())
+        self.assertEqual((approval["via"], approval["message"]), ("card", "Hi Dylan, 10am instead."))
+        board.cmd_set(self.root, jid, ["stage=build"])
+        board.cmd_send_at(self.root, jid, approval["draft_id"], AT)
+        self.tick(DUE)
+        self.assertIn("--text=Hi Dylan, 10am instead.", self.sent[0][0])
+
+    def test_two_picks_at_once_arm_one_send_and_keep_the_approval(self):
+        jid = self.asked()
+        row, real, both, replies = self.row(jid), board.cmd_approve_sends, threading.Barrier(2), []
+
+        def slow(*args):  # with no lock both clicks get here before either arms
+            out = real(*args)
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both.wait(2)
+            return out
+
+        def click():
+            try:
+                replies.append(self.serve.answer_job("p", self.root, row, [], "a")[0])
+            except SystemExit:
+                replies.append(409)
+        with mock.patch.object(board, "cmd_approve_sends", side_effect=slow):
+            threads = [threading.Thread(target=click) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(60)
+        self.assertEqual(sorted(replies), [200, 409])
+        self.assertTrue(self.path(jid, "approval.json").exists())
+        self.assertEqual([e["status"] for e in self.entries(jid)], ["armed"])
+        self.tick(DUE)
+        self.assertEqual((len(self.sent), self.row(jid)["stage"]), (1, "done"))
+
+    def test_card_send_and_a_pick_at_once_leave_one_yes(self):
+        """The pick waits for the card's Send: it never arms the draft whose words the Send is replacing."""
+        jid = self.asked()
+        row, real, both, replies = self.row(jid), board.edit_draft, threading.Barrier(2), {}
+
+        def meet():
+            with contextlib.suppress(threading.BrokenBarrierError):
+                both.wait(2)
+
+        def slow_edit(*args):
+            started.set()
+            meet()  # with no shared lock the pick arms the old draft here
+            return real(*args)
+        started = threading.Event()
+
+        def click():
+            started.wait(60)
+            replies["pick"] = self.serve.answer_job("p", self.root, row, [], "a")[0]
+            meet()
+        other = threading.Thread(target=click)
+        other.start()
+        with mock.patch.object(board, "edit_draft", side_effect=slow_edit):
+            replies["card"] = self.serve.send_draft("p", self.root, row, [], DYLAN, "Hi Dylan, 10am instead.")[0]
+        both.abort()
+        other.join(60)
+        self.assertEqual(replies, {"card": 200, "pick": 409})
+        self.tick(DUE)
+        self.assertIn("--text=Hi Dylan, 10am instead.", self.sent[0][0])
+
+    def test_a_pick_that_crosses_a_second_is_still_covered(self):
+        """The pick and its timer entry carry one time, so edited card words are never read as an unarmed approval."""
+        jid = self.asked()
+
+        def ticking():
+            self.clock += 1
+            return datetime.fromtimestamp(self.clock, timezone.utc).isoformat(timespec="seconds")
+        with mock.patch.object(board, "now", side_effect=ticking):
+            self.assertEqual(self.serve.send_draft("p", self.root, self.row(jid), [], DYLAN, "Hi Dylan, 10am instead.")[0], 200)
+        self.tick(DUE)
+        self.tick(DUE + 6 * MIN)
+        self.assertEqual((len(self.sent), self.texts, self.row(jid)["stage"]), (1, [], "done"))
 
     def test_an_unreadable_draft_id_falls_back(self):
         jid = self.asked(self.entry(["x"]))

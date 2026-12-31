@@ -2078,7 +2078,9 @@ class Cross:
         for phrase in ("also carries `draft_id`, `send_at` (ISO with offset)", "`stale_after`", "`check`",
                        "`B send-at $ID --draft <draft_id> --at <send_at> [--stale-after <ISO>] [--check <file>]`",
                        "never uses `wait-until` or sleeps for a send", "run it once before arming",
-                       "exit 0 sends, exit 1 never sends", "`send-at` refuses, it asks again", "new time only changes `--at`"):
+                       "exit 0 sends, exit 1 never sends", "`send-at` refuses, it asks again", "new time only changes `--at`",
+                       "the session never runs `approve-sends`", "`B send-at` for `approval.json`'s own `draft_id`",
+                       "arms nothing until that answer"):
             self.assertIn(phrase, timed, phrase)
         self.assertLess(timed.index("`B approve-sends $ID`"), timed.index("`B send-at $ID"))
 

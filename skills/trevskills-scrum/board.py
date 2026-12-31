@@ -75,7 +75,7 @@
                                    Anything else is false (stop for Trevor)
   board.py approve-sends <id>      the approve of a For later task job: write approval.json from the pending-send.json
                                    list its latest ask snapshotted, print {"recorded": N, "reason"}; records nothing
-                                   (0) when that ask is not one or the pick after it was automatic
+                                   (0) when that ask is not one, the pick after it was automatic, or card Send answered it
   board.py send-at <id> --draft <draft_id> --at <ISO with offset> [--stale-after <ISO>] [--check <file>]
                                    put an approved Message Helper draft on the send timer (send_timer.py) and set the job
                                    waiting; print {"id","armed","reason"}. Refuses a draft approval.json does not cover, a
@@ -15422,9 +15422,19 @@ def _latest_ask(root, job_id):
     return ask, auto_picked
 
 
+def _card_approved_since(root, job_id, asked_at) -> bool:
+    """Whether the job's approval.json is a card Send's, no older than the ask of `asked_at`."""
+    try:
+        stored = json.loads((Path(root) / "jobs" / job_id / APPROVAL_FILE).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(stored, dict) and stored.get("via") == "card" and (_epoch(stored.get("at")) or 0) >= (_epoch(asked_at) or 0)
+
+
 def cmd_approve_sends(root, job_id) -> dict:
     """Write approval.json from the sends on the job's latest ask with options (the pending_sends snapshot), for the
-    approve of a For later task job (job 3143). Records nothing when that ask is not Trevor's to approve."""
+    approve of a For later task job (job 3143). Records nothing when that ask is not Trevor's to approve, or when he
+    answered it with card Send: that approved one draft, in the card's words (job 3476)."""
     def nothing(why):
         return {"recorded": 0, "reason": why}
 
@@ -15440,6 +15450,8 @@ def cmd_approve_sends(root, job_id) -> dict:
             return nothing("the job's latest question holds no sends")
         if auto_picked:
             return nothing("the approval was picked automatically, not by Trevor")
+        if _card_approved_since(root, job_id, ask.get("date")):
+            return nothing("Trevor answered with card Send, and approval.json holds the one draft it approved")
         _write_json(Path(root) / "jobs" / job_id / APPROVAL_FILE,
                     {"sends": sends, "approved_by": "trevor", "at": now()})
     return {"recorded": len(sends), "reason": "recorded the sends the job asked about"}
@@ -15600,6 +15612,7 @@ def arm_sends(root, job_id, sends, pick=None) -> dict:
         except (OSError, ValueError) as e:
             raise SystemExit(f"{TIMED_SEND_FILE} is unreadable: {e}") from None
         listed = {s.get("draft_id") for s in approved_sends(root, job_id)}
+        stamp = now()  # one time for the entries and the pick, so an entry never reads as older than its own yes
         for s in sends:
             draft_id, check = s.get("draft_id"), s.get("check")
             at = offset_epoch(s.get("send_at"))
@@ -15625,10 +15638,10 @@ def arm_sends(root, job_id, sends, pick=None) -> dict:
                        or e.get("draft_id") != draft_id and e.get("draft_id") in listed]
             entries.append({"draft_id": draft_id, "recipient": recipient, "send_at": _iso(at), "stale_after": _iso(stale),
                             "check": check, "status": "armed", "reason": None, "attempted_at": None, "late_told": False,
-                            "final_told": False, "armed_at": now()})
+                            "final_told": False, "armed_at": stamp})
         write_timed_sends(root, job_id, entries)
         if pick is not None:
-            questions_log(root, {"date": now(), "job": job_id, "pick": pick})
+            questions_log(root, {"date": stamp, "job": job_id, "pick": pick})
         for k in ("wake", "wake_at", "depends_on", "play_queued", "play_queued_manual", "queued_launch", "answer_note", "stalled"):
             job.pop(k, None)  # nothing but the timer may move it on
         job.update(stage="waiting", updatedAt=now(), **timed_wait(entries))
