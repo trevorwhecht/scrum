@@ -1033,6 +1033,24 @@ class IdleSessionTest(Base):
     def test_idle_after_work_without_a_stop_reason_is_not_ended(self):
         self.assertFalse(self.client(3600, "523", 40).session("sesn_1")["ended"])
 
+    def test_unreadable_reads_leave_an_idle_session_not_ended(self):
+        def down(path):
+            raise RuntimeError("503")
+        events = {"events read fails": down, "page is a list": lambda path: [], "data is null": lambda path: {"data": None},
+                  "event is text": lambda path: {"data": ["x"]},
+                  "no stop_reason": lambda path: {"data": [{"type": "session.status_idle"}]}}
+        for name, page in events.items():
+            with self.subTest(name), mock.patch.object(cloud_runner.time, "sleep"):
+                client = self.client(3600, "523", 40)
+                info = client._call("GET", "/v1/sessions/sesn_1")
+                client._call = lambda method, path, body=None, page=page: page(path) if "/events" in path else info
+                self.assertFalse(client.session("sesn_1")["ended"])
+        for name, key, value in (("no active_seconds", "stats", {}), ("no created_at", "created_at", None)):
+            with self.subTest(name):
+                client = self.client(6)
+                client._call("GET", "/v1/sessions/sesn_1")[key] = value
+                self.assertFalse(client.session("sesn_1")["ended"])
+
     def test_never_run_after_ten_minutes_is_ended(self):
         got, job = self.settle(self.client(cloud_runner.API_START_S + 1))
         self.assertEqual(([c for _, c in got], job["apiCost"]), ([0.0], 0.0))
