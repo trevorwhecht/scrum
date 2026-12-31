@@ -24154,6 +24154,46 @@ class SpecCheckTest(ScratchBoardCase):
         text = self.spec("- `a/real.py`\n- `a/fresh.py` (new)", "See section **Setup steps** in `docs/guide.md`.")
         self.assertEqual(self.check(text), [])
 
+    def debug_spec(self, verify, lane="debug", likely="- `a/real.py`", later=""):
+        return (f"# T\nUI surface: no\nLane: {lane}\n\n## Problem\nx\n\n## Acceptance criteria\n"
+                f"1. Blank sends are skipped. (verify: {verify})\n{later}\n## Likely files\n{likely}\n")
+
+    def test_debug_verify_naming_test_file_is_caught(self):
+        line = ("criterion 1 of a Lane: debug spec names the test file tests/core/test_message_helper.py in its verify: "
+                "name only the repro test, the debugger picks its file")
+        self.assertEqual(self.check(self.debug_spec("test_send_skips_blank in `tests/core/test_message_helper.py`")),
+                         [line])
+        self.assertEqual(self.check(self.debug_spec("tests/core/test_message_helper.py::T::test_send_skips_blank")),
+                         [line])
+        self.assertEqual(self.check(self.debug_spec(
+            "python3 -m unittest discover -s tests -p 'test_board.py' -k SpecCheck")),
+            ["criterion 1 of a Lane: debug spec names the test file test_board.py in its verify: "
+             "name only the repro test, the debugger picks its file"])
+        both = self.debug_spec("`tests/core/test_message_helper.py`", likely="- `a/real.py`, `a/ghost.py`")
+        self.assertEqual(self.check(both), ["a/ghost.py is not marked (new) but does not exist on the base", line])
+
+    def test_debug_verify_naming_only_the_test_passes(self):
+        for verify in ("test_send_skips_blank", "`SpecCheckTest.test_x`", "`SpecCheckTest.test_x` in board.py"):
+            with self.subTest(verify=verify):
+                self.assertEqual(self.check(self.debug_spec(verify)), [])
+
+    def test_debug_rule_skips_other_lanes_and_later_criteria(self):
+        named = "test_send_skips_blank in `tests/core/test_message_helper.py`"
+        for lane in ("standard", "fast", "debugger"):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.check(self.debug_spec(named, lane=lane)), [])
+        later = "2. Also. (verify: `tests/test_later.py`)\n"
+        self.assertEqual(self.check(self.debug_spec("test_send_skips_blank", later=later)), [])
+        self.assertEqual(self.check(self.debug_spec("read `skills/trevskills-scrum/board.py`")), [])
+        self.assertEqual(self.check(self.debug_spec("python3 -m unittest discover -s tests -k SpecCheck")), [])
+        self.assertEqual(self.check(self.debug_spec("python3 -m unittest discover -s tests/unit -k SpecCheck")), [])
+        no_verify = "# T\nLane: debug\n\n## Acceptance criteria\n1. Fix `tests/test_x.py` runs.\n"
+        self.assertEqual(self.check(no_verify), [])
+        no_section = "# T\nLane: debug\n\n## Problem\n1. Fix it. (verify: `tests/test_x.py`)\n"
+        self.assertEqual(self.check(no_section), [])
+        body_lane = "# T\n\n## Problem\nLane: debug\n\n## Acceptance criteria\n1. X (verify: `tests/test_x.py`)\n"
+        self.assertEqual(self.check(body_lane), [])
+
     def test_cli_against_a_repo(self):
         repo = self.root / "repo"
         repo.mkdir()
