@@ -29896,6 +29896,61 @@ class ParkedResumeTickTest(unittest.TestCase):
                 self.assertEqual(s.AUTO_RESUME.get("onewitharts/3003-cpu", [0])[0], len(want))
                 self.assertEqual(stalls.read_text() if stalls.exists() else "", noted)
 
+    def test_pace_light_park_resumes_past_cpu_behind_pace(self):
+        """Job 3458: behind pace at CPU load 400%, an older park that is not pace-light no longer ends the pass: the
+        pace-light cool-down park after it resumes with pace_light=True through resume_gate, resume_refusal, take_room
+        and resume_job, spending the one session the CPU refusal saved, so the pace-light heavy park after it waits on
+        resume_room; a pace-light CPU_PARK job still waits for CPU room. Not behind pace, or free RAM low, resumes
+        nothing; pace_behind is read at most once a pass."""
+        s, b = self.serve, self.serve.board
+        root = self.roots["onewitharts"]
+        cool = "stalled: parked for cool down; resumes when cool down ends"
+        jobs = [dict(self.parked, id="3000-cpu", stage="build", updatedAt="2026-12-10T10:00:00+00:00", reason="stalled: " + b.CPU_PARK),
+                dict(self.parked, id="3001-code", updatedAt="2026-12-10T11:00:00+00:00", reason=cool),
+                dict(self.parked, id="3002-docs", updatedAt="2026-12-10T12:00:00+00:00", reason=cool),
+                dict(self.heavy_parked("3003-notes", at="2026-12-10T13:00:00+00:00"))]
+        for j in jobs:
+            (root / "jobs" / j["id"]).mkdir(exist_ok=True)
+            path = "src/a.py" if j["id"] == "3001-code" else f"docs/{j['id']}.md"
+            (root / "jobs" / j["id"] / "spec.md").write_text(f"# x\n## Likely files\n- `{path}`\n")
+        rows = (("control", True, "60", ["3002-docs"], {"3000-cpu": "cpu_load(400%)", "3001-code": "cpu_load(400%)",
+                                                        "3003-notes": "resume_room"}),
+                ("not behind pace", False, "60", [], {"3000-cpu": "cpu_load(400%)", "3001-code": "cpu_load(400%)"}),
+                ("free RAM low", True, "14", [], {"3000-cpu": "cpu_load(400%)", "3001-code": "ram"}))
+        for name, behind, ram, want, noted in rows:
+            with self.subTest(name):
+                self.put("onewitharts", *jobs)
+                s.AUTO_RESUME.clear()
+                for j in jobs:
+                    (root / "jobs" / j["id"] / "stall-holds.txt").unlink(missing_ok=True)
+                for r in self.roots.values():
+                    s.BOARD_CACHE.pop(str(r), None)
+                s.RESUME_ROOM, s.CPU_ROOM, s.CLAIM_OFF_BY = 1, None, []
+                with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="400", SCRUM_CPU_BUSY_PCT="10", SCRUM_FREE_RAM=ram,
+                                     SCRUM_SWAP_PCT="0", SCRUM_VM_PRESSURE="1", SCRUM_FREE_DISK_GB="500"), \
+                        mock.patch.object(b, "cooling_down", return_value=False), \
+                        mock.patch.object(b, "live_sessions", return_value=0), \
+                        mock.patch.object(b, "heavy_counted", return_value=([], 0)), \
+                        mock.patch.object(b, "pace_behind", return_value=behind) as pace, \
+                        mock.patch.object(b, "resume_gate", wraps=b.resume_gate) as gate, \
+                        mock.patch.object(s, "resume_refusal", wraps=s.resume_refusal) as refusal, \
+                        mock.patch.object(s, "take_room", wraps=s.take_room) as room, \
+                        mock.patch.object(s, "resume_job", return_value="log") as resume:
+                    self.assertEqual(s.parked_resume_tick(), {"onewitharts"} if want else set())
+                self.assertLessEqual(pace.call_count, 1)
+                self.assertEqual([(c.args[2]["id"], c.kwargs.get("pace_light")) for c in resume.call_args_list],
+                                 [(k, True) for k in want])
+                for k in want:  # resume_gate(root, job), resume_refusal(project, root, job), take_room(root, job_id)
+                    self.assertEqual([c.kwargs.get("pace_light") for c in gate.call_args_list if c.args[1]["id"] == k][:1], [True])
+                    self.assertEqual([c.kwargs.get("pace_light") for c in refusal.call_args_list if c.args[2]["id"] == k], [True])
+                    self.assertEqual([c.kwargs.get("pace_light") for c in room.call_args_list if c.args[1] == k], [True])
+                got = {}
+                for j in jobs:
+                    f = root / "jobs" / j["id"] / "stall-holds.txt"
+                    if f.exists():
+                        got[j["id"]] = f.read_text().splitlines()[-1]
+                self.assertEqual({k: v[:len(noted[k])] if k in noted else v for k, v in got.items()}, noted)
+
     def test_heavy_count_read_once_per_pass_and_after_a_resume(self):
         """Job 3395: three jobs parked at the cap cost one heavy_counted call and stay held with the note; with one free
         slot only one resumes."""

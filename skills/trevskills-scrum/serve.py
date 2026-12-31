@@ -1921,7 +1921,10 @@ def parked_resume_tick() -> set[str]:
     only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). A
     CPU_PARK job (job 3343) is held the same way, noted with its CPU gate, while board.cpu_refusal() names a limit, and
     then on the heavy cap as a HEAVY_PARK job. A HEAVY_PARK job a shop pass is sending or sent this tick (shop_may_send,
-    job 3368) is skipped, noted shop_sending and spending no try. Returns the projects where it resumed one or a queued one still holds
+    job 3368) is skipped, noted shop_sending and spending no try. Behind pace (board.pace_behind, read at most once a pass,
+    job 3458) a board.pace_light park other than CPU_PARK gets auto_resume_pass's bypass: resume_gate, resume_refusal,
+    take_room (so it may spend CPU_ROOM) and resume_job get pace_light=True, and a CPU busy or load refusal of an
+    earlier job is noted and skipped instead of ending the pass. Returns the projects where it resumed one or a queued one still holds
     claims (queued_holds_claims), so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
@@ -1939,6 +1942,14 @@ def parked_resume_tick() -> set[str]:
                   and not (j.get("limitResetAt") and j["stage"] in board.WATCHED)]
     started = set()
     at_cap = None  # job 3395: None = not read this pass (or a job resumed since); else whether the heavy count is at the cap
+    behind = []  # job 3458: board.pace_behind, read once a pass, at the first job that may take the pace-light bypass
+
+    def light(root, job):  # {"pace_light": True} for a behind-pace pace-light park (never CPU_PARK), as auto_resume_pass gives
+        if str(job.get("reason") or "").startswith(board.STALL + board.CPU_PARK):
+            return {}
+        if not behind:
+            behind.append(board.pace_behind(now))
+        return {"pace_light": True} if behind[0] and board.pace_light(root, job) else {}
     for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
         key = f"{project}/{job_id}"
         tries = AUTO_RESUME.get(key, [0, 0.0])[0]
@@ -1958,7 +1969,8 @@ def parked_resume_tick() -> set[str]:
             if at_cap:
                 note_stall_hold(root, job_id, "heavy_cap")  # job 3172: the bare token, never the numbered text
                 continue
-        machine = board.resume_gate(root, job)
+        pace = light(root, job)
+        machine = board.resume_gate(root, job, **pace)
         if machine and machine.startswith("free disk"):
             continue  # only this project's volume is full: a later project's park may still resume
         if machine:
@@ -1967,18 +1979,20 @@ def parked_resume_tick() -> set[str]:
                 MACHINE_WHY = machine
             tok = held_gate(machine)
             note_stall_hold(root, job_id, cpu_token() if tok == "cpu_load" else tok)
+            if tok in CPU_GATES and behind and behind[0]:
+                continue  # job 3458: a later pace-light park may still resume past the CPU
             break
-        refusal = resume_refusal(project, root, job)
+        refusal = resume_refusal(project, root, job, **pace)
         if refusal and getattr(refusal, "blocker", None):
             note_stall_hold(root, job_id, "overlap:" + ",".join(refusal.blocker.ids))
             continue
         if refusal:
             break  # a machine or usage wait holds every later park too
-        if not take_room(root, job_id):
+        if not take_room(root, job_id, **pace):
             note_stall_hold(root, job_id, "resume_room")
             break
         AUTO_RESUME[key] = [tries + 1, now]
-        launched = resume_job(project, root, job, jobs)
+        launched = resume_job(project, root, job, jobs, **pace)
         at_cap = None  # a resume may fill a heavy slot: read the count again
         if launched or queued_holds_claims(root, job_id):
             started.add(project)
