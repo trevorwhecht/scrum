@@ -17605,7 +17605,10 @@ class AutoContinueTest(unittest.TestCase):
                  ("free RAM low", True, {"free_ram_pct": 14}, {}, []),
                  ("session ceiling behind the CPU", True, {"live_sessions": b.MAX_SESSIONS}, {}, []),
                  ("usage allowance", True, {"pick_account": (None, b.Allowance(0, "usage held"))}, {}, []),
-                 ("sweep held, nothing new", True, {}, {"held": True}, []))
+                 ("sweep held, nothing new", True, {}, {"held": True}, []),
+                 ("heavy lines only done, setup or waiting", True, {}, {"backlog": "- [x] Done heavy thing\n"
+                  "- [ ] Heavy thing with setup {setup: buy a key}\n- [ ] Fix the typo. Lane: fast {#ab12}\n"
+                  "- [ ] Heavy thing waiting {needs #ab12}\n"}, []))
         for name, behind, patches, sweep, want in cases:
             with self.subTest(name):
                 self.projects.clear()
@@ -17613,7 +17616,8 @@ class AutoContinueTest(unittest.TestCase):
                     shutil.rmtree(self.base / p, ignore_errors=True)
                 s.SWEEP_SEEN.clear(); s.SWEEP_HELD.clear()
                 self.project("a", 1, backlog="- [ ] Fix the footer typo. Lane: fast\n")
-                rb = self.project("b", 1, backlog="- [ ] Add a pricing table to the API\n")
+                rb = self.project("b", 1, backlog=sweep.get("backlog", "- [ ] Add a pricing table to the API\n"))
+                s.PULSE_HOLDS.clear()
                 if sweep.get("held"):
                     s.SWEEP_HELD.add("b")
                     s.SWEEP_SEEN["b"] = s.sweep_items(b.backlog_items(rb))
@@ -17629,6 +17633,7 @@ class AutoContinueTest(unittest.TestCase):
                 self.assertEqual([(c.args[0], c.args[2], c.kwargs.get("pace_light")) for c in spawn.call_args_list],
                                  [(p, "run-all", True) for p in want])
                 if name == "control":
+                    self.assertIn("cpu_load", s.PULSE_HOLDS.get((self.base / "a" / "scrum").resolve(), {}))
                     self.assertNotIn("a", s.SWEEP_HELD)
                     self.assertEqual(s.SWEEP_SEEN.get("b"), ("Add a pricing table to the API",))
 
@@ -19012,7 +19017,7 @@ class IdleClaimTest(unittest.TestCase):
                 self.assertEqual((got, self.started(spawn)), (True, [(want, "start", True)]) if want else (False, []))
                 if want:
                     self.assertIs(spawn.call_args.kwargs.get("pace_light"), True)
-                    self.assertEqual(self.stage(want), "spec")
+                    self.assertEqual((self.stage(want), self.gates(want)), ("spec", ""))
                 for k in kids:
                     if k != want:
                         self.assertEqual(self.stage(k), "waiting")
@@ -19239,6 +19244,7 @@ class IdleClaimTest(unittest.TestCase):
                 ("stored CPU wait", True, b.MACHINE_WAIT + cpu, both, ["003-docs", "002-code", "005-docs"]),
                 ("stored CPU wait, session ceiling behind it", True, b.MACHINE_WAIT + cpu, both, []),
                 ("stored CPU wait, only the heavy child still waiting", True, b.MACHINE_WAIT + cpu, both, ["002-code"]),
+                ("stored CPU wait, every child already started", True, b.MACHINE_WAIT + cpu, both, []),
                 ("heavy-only parent after a CPU hold", True, None, heavy_second, ["003-docs", "002-code"]),
                 ("heavy-only parent, stored CPU wait", True, b.MACHINE_WAIT + cpu, {"004-par": ["002-code"]}, ["002-code"]),
                 ("not behind pace", False, None, both, []))
@@ -19249,8 +19255,9 @@ class IdleClaimTest(unittest.TestCase):
                 paths = {"002-code": ["c.py"], "003-docs": ["a.md"], "005-docs": ["b.md"]}
                 kids = {k: paths[k] for ks in fam.values() for k in ks}
                 jobs = [{"id": p, "stage": "running", "lane": "runall", "children": ks} for p, ks in fam.items()]
-                jobs += [{"id": k, "stage": "spec" if "only the heavy" in name and k != "002-code" else "waiting",
-                          "parent": next(p for p, ks in fam.items() if k in ks), "parallel": True} for k in kids]
+                jobs += [{"id": k, "stage": "spec" if "already started" in name or "only the heavy" in name and k != "002-code" else "waiting",
+                          "parent": next(p for p, ks in fam.items() if k in ks), "parallel": True,
+                          **({"lane": "fast"} if k == "005-docs" else {})} for k in kids]  # 005-docs: pace-light, not heavy
                 for j in jobs:
                     j.update(updatedAt=b.now(), reason=reason if j.get("children") else None)
                 for k, paths in kids.items():
@@ -19265,13 +19272,13 @@ class IdleClaimTest(unittest.TestCase):
                         mock.patch.object(s, "start_ready", wraps=s.start_ready) as start, \
                         mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
                     s.sweep_parents("ic", self.root, self.jobs())
-                if "ceiling" in name:
-                    self.assertEqual(start.call_count, 0, "only the CPU holds a parent past it")
+                if "ceiling" in name or "already started" in name:
+                    self.assertEqual(start.call_count, 0, "only the CPU, and only for a waiting pace-light or heavy child")
                 if not behind:
                     self.assertEqual(start.call_count, 1, "the second parent notes the first one's CPU hold")
                 self.assertEqual([(c.args[2], c.kwargs.get("pace_light")) for c in spawn.call_args_list],
                                  [(k, True) for k in want])
-                self.assertEqual(self.stage("002-code"), "spec" if "002-code" in want else "waiting")
+                self.assertEqual(self.stage("002-code"), "spec" if "002-code" in want or "already started" in name else "waiting")
 
     def test_launch_reserved_behind_pace_heavy_spec_spends_cpu_room(self):
         """Job 3343: a queued heavy spec start behind pace spends the one session a CPU refusal saved (CPU_ROOM) and
@@ -29924,10 +29931,11 @@ class ParkedResumeTickTest(unittest.TestCase):
         rows = (("control", True, "60", ["3002-docs"], {"3000-cpu": "cpu_load(400%)", "3001-code": "cpu_load(400%)",
                                                         "3003-notes": "resume_room"}),
                 ("not behind pace", False, "60", [], {"3000-cpu": "cpu_load(400%)", "3001-code": "cpu_load(400%)"}),
-                ("free RAM low", True, "14", [], {"3000-cpu": "cpu_load(400%)", "3001-code": "ram"}))
+                ("free RAM low", True, "14", [], {"3000-cpu": "cpu_load(400%)", "3001-code": "ram"}),
+                ("not behind pace, the pace-light park first", False, "60", [], {"3002-docs": "cpu_load(400%)"}))
         for name, behind, ram, want, noted in rows:
             with self.subTest(name):
-                self.put("onewitharts", *jobs)
+                self.put("onewitharts", *([jobs[2]] if "first" in name else jobs))
                 s.AUTO_RESUME.clear()
                 for j in jobs:
                     (root / "jobs" / j["id"] / "stall-holds.txt").unlink(missing_ok=True)
