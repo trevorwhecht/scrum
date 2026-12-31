@@ -1298,6 +1298,13 @@ def cpu_hot(manual=False):
     return cpu is not None and cpu > board.MAX_LAUNCH_CPU_LOAD_PCT
 
 
+def cpu_flooded():
+    """True when board.cpu_load_pct() read now is above MAX_EXEMPT_CPU_LOAD_PCT, where spawn queues a pace_light launch
+    too: auto_resume_pass and parked_resume_tick then give no pace_light bypass and spend no try (job 3577)."""
+    cpu = board.cpu_load_pct()
+    return cpu is not None and cpu > board.MAX_EXEMPT_CPU_LOAD_PCT
+
+
 def held_token(held):
     """The note_held token for a cmd_ready `held` reason: ram_room, held_gate's token for a machine_ok refusal, usage_allowance
     for the rest (start_ready and _sweep_parents' per-pass hold share it)."""
@@ -1471,7 +1478,7 @@ def queue_ready_waiting(project, root):
     for job_id, text in capped.items():
         note_held(root, "heavy_cap", [job_id], text)
     if light_ok or past_cpu:
-        note_held(root, held_gate(why), ready_waiting(root), why)
+        note_held(root, held_gate(why), [i for i in ready_waiting(root) if i not in capped], why)  # a capped job keeps heavy_cap
     return queued
 
 
@@ -2000,7 +2007,8 @@ def parked_resume_tick() -> set[str]:
     job 3368) is skipped, noted shop_sending and spending no try. Behind pace (board.pace_behind, read at most once a pass,
     job 3458) a board.pace_light park other than CPU_PARK gets auto_resume_pass's bypass: resume_gate, resume_refusal,
     take_room (so it may spend CPU_ROOM) and resume_job get pace_light=True, and a CPU busy or load refusal of an
-    earlier job is noted and skipped instead of ending the pass. Returns the projects where it resumed one or a queued one still holds
+    earlier job is noted and skipped instead of ending the pass. While cpu_flooded (job 3577) no park gets that bypass, and
+    a resume that did not launch spends no try. Returns the projects where it resumed one or a queued one still holds
     claims (queued_holds_claims), so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
@@ -2025,7 +2033,7 @@ def parked_resume_tick() -> set[str]:
             return {}
         if not behind:
             behind.append(board.pace_behind(now))
-        return {"pace_light": True} if behind[0] and board.pace_light(root, job) else {}
+        return {"pace_light": True} if behind[0] and not cpu_flooded() and board.pace_light(root, job) else {}
     for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
         key = f"{project}/{job_id}"
         tries = AUTO_RESUME.get(key, [0, 0.0])[0]
@@ -2069,6 +2077,8 @@ def parked_resume_tick() -> set[str]:
             break
         AUTO_RESUME[key] = [tries + 1, now]
         launched = resume_job(project, root, job, jobs, **pace)
+        if not launched and cpu_flooded():
+            AUTO_RESUME[key] = [tries, now]  # job 3577: spawn queued it on cpu_load, so no try is spent
         at_cap = None  # a resume may fill a heavy slot: read the count again
         if launched or queued_holds_claims(root, job_id):
             started.add(project)
@@ -4977,7 +4987,7 @@ def auto_resume_pass(project, root, jobs, timed, only=None, launched=None):
             if not behind:
                 behind.append(timed("pace_behind", board.pace_behind, now))
             lights[job["id"]] = bool(behind[0]) and timed("pace_light", board.pace_light, root, job)
-        return {"pace_light": True} if lights[job["id"]] else {}
+        return {"pace_light": True} if lights[job["id"]] and not cpu_flooded() else {}
 
     def check_job(j):
         return j.get("stage") == "check" and not j.get("paused") and not board.stalled(j) and not limit_held(j) \
@@ -5166,7 +5176,8 @@ def auto_resume_pass(project, root, jobs, timed, only=None, launched=None):
         if str(job.get("reason") or "").startswith(PARKED_RESUME_REASONS[:3]):  # cool down over, a heavy slot free or CPU room (job 3343): resumes here
             if refused(job) is None and room(job):
                 AUTO_RESUME[key] = [tries + 1, now]
-                relaunch(job, **light(job))
+                if not relaunch(job, **light(job)) and cpu_flooded():
+                    AUTO_RESUME[key] = [tries, now]  # job 3577: spawn queued it on cpu_load, so no try is spent
             continue
         if str(job.get("reason") or "").startswith(board.STALL + E2E_WAIT):  # a capacity wait: one per tick, lock free
             if checking or e2e_resumed or not timed("e2e_queue_free", e2e_queue_free):
