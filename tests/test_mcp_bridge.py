@@ -5949,6 +5949,27 @@ class ReceiptTest(PhoneStateBase):
         self.assertNotIn("Yes, send it", self.file.read_text())
         self.assertNotIn(d["message"], self.file.read_text())
 
+    def test_send_me_text_and_sessions_send_receipts(self):
+        def text():
+            return mcp_bridge.call_tool("act", {"action": "send_me_text", "params": {"message": "shirts are late"}})
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with unittest.mock.patch.object(mcp_bridge, "notify_to", lambda: "+15555550100"):
+            for reply, want in ((ok, "done"), (subprocess.CompletedProcess([], 1, "", "no"), "not done"),
+                                (subprocess.TimeoutExpired("osascript", 30), "unknown"), (OSError("x"), "not done")):
+                with unittest.mock.patch.object(mcp_bridge.subprocess, "run", side_effect=[reply]):
+                    text()
+                self.assertEqual((str(reply), self.states()[0]), (str(reply), want))
+        for state in ("done", "unknown", "not done"):
+            told = mcp_bridge.Told("said", state)
+            with unittest.mock.patch.object(mcp_bridge, "session_send_mod") as mod:
+                mod.return_value.send.return_value = told
+                mcp_bridge.call_tool("act", {"action": "sessions_send",
+                                             "params": {"session": "shirt chat", "message": "go ahead"}})
+            self.assertEqual(self.states()[0], state)
+        kept = self.file.read_text()
+        for words in ("shirt", "go ahead"):
+            self.assertNotIn(words, kept)
+
     def test_receipt_of_a_crash_is_unknown(self):
         with unittest.mock.patch.object(mcp_bridge, "call_dashboard", side_effect=KeyError("x")), \
                 unittest.mock.patch("sys.stderr", new_callable=io.StringIO):

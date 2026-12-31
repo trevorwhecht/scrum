@@ -453,7 +453,7 @@ def send(session, message):
     with opens_with(NOT_SENT):
         c, reply, note = resolve(session, NOT_SENT)
         if not c:
-            return reply
+            return mcp_bridge.Told(reply, "not done")
         got, down, never = ask_mac(c["mac"], "send", {"id": c["id"], "message": message, "send_id": send_id})
     if not got:
         if never:
@@ -473,7 +473,8 @@ def send(session, message):
         text += " That chat is waiting on him in its window; this message does not answer that."
     if result not in ("held", "refused") and add_watch(c, got):
         text += " He gets one text when it finishes or stops to ask."
-    return f"{text} (send id {got['send_id']}){note or ''}"
+    state = "done" if result in ("delivered", "queued") else "unknown"
+    return mcp_bridge.Told(f"{text} (send id {got['send_id']}){note or ''}", state)
 
 
 def watch(session):

@@ -107,6 +107,7 @@ class SendCase(unittest.TestCase):
         (self.root / "secret").write_text("s3cr3t-" * 6)
         self.texts, self.text_error, self.shop_calls, self.boxes = [], None, [], {}
         for p in (unittest.mock.patch.dict(os.environ, {"HOME": str(self.home), "SCRUM_MCP_SECRET_FILE": str(self.root / "secret"),
+                                                          "SCRUM_REGISTRY": str(self.root / "projects.json"),
                                                          "SCRUM_MCP_PUBLIC_URL_FILE": str(self.root / "none")}),
                   unittest.mock.patch.object(mcp_bridge, "tailnet_name", return_value=None),
                   unittest.mock.patch.object(mcp_bridge, "t_text", side_effect=self.text),
@@ -489,7 +490,7 @@ class SendTest(SendCase):
             gate.wait(30)
             return got
         with unittest.mock.patch.object(session_send, "resolve", side_effect=together):
-            threads = [threading.Thread(target=lambda: out.append(self.send("yellow")[1])) for _ in range(6)]
+            threads = [threading.Thread(target=lambda: out.append(session_send.send("yellow", "make it brighter"))) for _ in range(6)]
             for t in threads:
                 t.start()
             for t in threads:
