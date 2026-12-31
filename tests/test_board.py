@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
+import contextlib, gc, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, warnings
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -16028,6 +16028,17 @@ class GuardMutantsTest(unittest.TestCase):
                               "mod.ts:2 dropped B (unknown: not run, time limit)"])
         self.assertNotIn("already fail", err.getvalue())
 
+    def test_a_group_already_gone_at_the_kill_is_still_a_timeout(self):
+        self.change(self.GUARD, self.SLOW_HALF)
+        real = os.killpg
+
+        def gone(pid, sig):  # the group exits between the timeout and the kill
+            real(pid, sig)
+            raise ProcessLookupError
+        with mock.patch.object(board.os, "killpg", gone):
+            got = board.guard_mutants(self.repo, "main", timeout=3)
+        self.assertEqual(got, ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 3 s)"])
+
     def test_a_spent_limit_starts_no_run(self):
         self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
         real, started = subprocess.Popen, []
@@ -16059,7 +16070,11 @@ class GuardMutantsTest(unittest.TestCase):
             "            p = subprocess.Popen(['sleep', '120'])\n"
             f"            open({str(pid_file)!r}, 'w').write(str(p.pid))\n            time.sleep(120)"))
         began = time.monotonic()
-        got = board.guard_mutants(self.repo, "main", timeout=3)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            got = board.guard_mutants(self.repo, "main", timeout=3)
+            gc.collect()
+        self.assertEqual([str(w.message) for w in caught if "still running" in str(w.message)], [])  # reaped
         self.assertLess(time.monotonic() - began, 60)  # never waits on the child's 120 s
         self.assertEqual(got, ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 3 s)"])
         pid = int(pid_file.read_text())
@@ -17197,6 +17212,10 @@ class RouteCheckTest(unittest.TestCase):
             self.assertEqual(self.docs_lint({"docs/a.md": "x\n"}, "pass (eslint on the 3 changed files)"), "lint narrowed")
         with self.subTest("no changed file"):
             self.assertEqual(self.docs_lint({}, self.DOCS_SKIP), "lint narrowed")
+        with self.subTest("no Lint line on a docs-only diff"):
+            self.git("reset", "-q", "--hard", "main")
+            (self.jd / "check.md").write_text("CHECK: PASS\nTest: skipped, simple lane\n")
+            self.assertIsNone(self.simple({"docs/a.md": "x\n"}))
         with self.subTest("skip line with more text"):
             self.assertEqual(self.docs_lint({"docs/a.md": "x\n"}, self.DOCS_SKIP + " (and more)"), "lint narrowed")
 
