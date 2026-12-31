@@ -556,6 +556,15 @@ class AutoResumeLaneReadTest(unittest.TestCase):
         self.assertEqual(read.call_count, 2)  # feature.md then spec.md, once each: the second no_pr_job use hits the cache
         self.assertEqual(names.count("no_pr_job"), 1)
 
+    def test_a_waiting_job_reads_no_feature_md(self):
+        """Job 3575: nothing resumes a job outside needs-human and board.WATCHED, so its lane is never read; a
+        needs-human job and a check job (the queue waits) still are."""
+        read, names = self.run_pass([{"id": "4", "stage": "waiting"}, {"id": "5", "stage": "running"}])
+        read.assert_not_called()
+        self.assertNotIn("no_pr_job", names)
+        read, names = self.run_pass([{"id": "6", "stage": "needs-human"}, {"id": "7", "stage": "check"}])
+        self.assertEqual(names.count("no_pr_job"), 2)
+
 
 class LogSlowestTest(unittest.TestCase):
     """Job 2316: log_slowest picks the call name with the largest summed seconds, and names `untimed` seconds when

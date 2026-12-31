@@ -40,7 +40,8 @@
   board.py behind-drops <id>       fetch origin; print a JSON list of the base branch's prisma/migrations folders the branch
                                    lacks whose SQL drops or renames a column or table (lanes/migrate.md Check gate)
   board.py spec-check <id>         print each spec.md Likely files path marked (new) that exists on the base, each unmarked
-                                   one that does not, and each doc section it names that is no heading in that doc
+                                   one that does not, each doc section it names that is no heading in that doc, and
+                                   a test file a Lane: debug spec's criterion 1 verify names
   board.py migration-order <id> [--fix]
                                    fetch origin; print {"ok": true}, or {"ok": false, "why", "stale", "newest"} and exit 1
                                    when a prisma/migrations folder the branch adds does not sort after the newest one on
@@ -1608,13 +1609,18 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     and a shop job (its spec.md stays on the shop Mac): each blocks only its own item.
     With plain (serve.py offload_tick, job 2131), an item with no pre-written spec file is claimed too, marked
     cloudSpec, when no cloudSpec job without Likely files is in flight and none was claimed in this call, and no path
-    its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash.
+    its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash. In a proven
+    cloud_database project (job 3578: cloud_proof_pending False) that one-at-a-time limit holds only among items and
+    cloudSpec jobs naming no file: a non-test git_tracked path in the item's text, or in the job's child_files.
     Without plain (the Cloud lane's Dispatch) a cloud_database project is refused (job 3535)."""
     if n < 1:
         raise SystemExit("N must be at least 1")
     if not plain and cloud_database(root):
         raise SystemExit(CLOUD_API_ONLY)
     tracked = git_tracked(Path(root).parent) if plain else []  # read once, before the lock (job 2224)
+    proven = cloud_database(root) is not None and not cloud_proof_pending(root)  # tracked is [] without plain
+    tracked_set = set(tracked)
+    names_file = lambda paths: proven and any(p in tracked_set and not is_test_path(p) for p in paths)  # job 3578
     with locked_board(root) as board:
         lines, items = read_backlog(root)
         taken, blocked_all, writing = set(), False, False
@@ -1622,7 +1628,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             if job.get("stage") in ("cloud", "build") or (job.get("stage") == "spec" and job.get("cloudClaim")):
                 spec = Path(root) / "jobs" / job.get("id", "") / "spec.md"
                 files = likely_files(spec.read_text(encoding="utf-8")) if spec.is_file() else set()
-                writing |= not files and bool(job.get("cloudSpec"))
+                writing |= not files and bool(job.get("cloudSpec")) and not names_file(
+                    child_files(Path(root) / "jobs", job.get("id", "")))
                 blocked_all |= not files and not job.get("cloudSpec") and not job.get("shop")
                 taken |= files
         if plain:  # job 2172: a job held at home (needs-human with a worktree, a local spec or build) holds its files too
@@ -1647,16 +1654,18 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             if needs_live_chat(feature_text(item["text"])) or ops_home({}, feature_text(item["text"])):  # job 3290: a cloud session has no chat; job 3276: ops items stay on this Mac
                 continue
             files = likely_files(text) if spec.is_file() else set()
-            bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
+            spec_less = plain and not spec.is_file()  # job 2131: the cloud writes its spec
             named = ({full_path(Path(root).parent, p, tracked) for p in prose_paths(item["text"]) if "/" in p}
-                     | bare_name_paths(item["text"], tracked)) if bare else set()
+                     | bare_name_paths(item["text"], tracked)) if spec_less else set()
+            lone = not names_file(named)
+            bare = spec_less and not (lone and writing)
             if not (files or bare) or files & taken or shared_files(named, taken):
                 continue
             job_id = add_job(root, board, short_title(item["text"]), started_by="serve")
             board["jobs"][-1]["cloudClaim"] = True  # keeps its files reserved until the dispatcher moves it to stage cloud
             if bare:
-                board["jobs"][-1]["cloudSpec"] = True  # one at a time; held_section lists what jobs here hold for it
-                writing = True
+                board["jobs"][-1]["cloudSpec"] = True  # held_section lists what jobs here hold for it
+                writing |= lone  # one naming no file at a time; a proven cloud database project runs named ones together
             take_spec(root, item["text"], job_id)
             claim_item(lines, item, job_id)
             taken |= files | named
@@ -14819,7 +14828,8 @@ SPEC_DOC_RE = re.compile(r"`([^`\s]+\.md)`")
 def spec_check(spec_text, exists, read_doc) -> list:
     """Lines naming each false repo fact in a spec: a Likely files path marked `(new)` that exists on the base, an
     unmarked one that does not, and a doc section a line names (a backticked `## Heading`, or `section "X"`) that is not
-    a heading in the `.md` doc the same line names. exists(path) and read_doc(path) (text or None) read the base."""
+    a heading in the `.md` doc the same line names, and, in a spec whose header has `Lane: debug`, a test file path
+    criterion 1's `(verify: ...)` names. exists(path) and read_doc(path) (text or None) read the base."""
     out = []
     for line in (md_section(spec_text, "Likely files") or "").splitlines():
         new = set(SPEC_NEW_RE.findall(line))
@@ -14849,6 +14859,14 @@ def spec_check(spec_text, exists, read_doc) -> list:
                 n = n.strip().lstrip("#").strip()
                 if not any(h.startswith(n) for h in heads):
                     out.append(f"{doc} has no heading '{n}'")
+    if re.search(r"^Lane: debug\b", re.split(r"^## ", spec_text, maxsplit=1, flags=re.M)[0], re.M):
+        first = re.search(r"^\s*\d+\.\s.*$", md_section(spec_text, "Acceptance criteria") or "", re.M)
+        verify = first and first.group(0).partition("(verify:")[2]
+        for tok in re.split(r"[\s`'\",()]+|::", verify or ""):
+            if is_test_path(tok) and tok.rpartition(".")[2] in KNOWN_EXTS:
+                out.append(f"criterion 1 of a Lane: debug spec names the test file {tok} in its verify: "
+                           "name only the repro test, the debugger picks its file")
+                break
     return out
 
 
