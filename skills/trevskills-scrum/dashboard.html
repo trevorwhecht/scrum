@@ -396,7 +396,7 @@ button.node:hover,button.node:focus-visible{border-color:var(--accent);outline:n
   <article><table class="usage" data-agent-hint="Latest reading per AI, refreshed every 60 s. Claude: weekly used % from ~/.claude/usage.json (5h shows —), Latest is when the status line last wrote it (it may be stale); hover a % for its reset time. Codex: 5h and weekly used % from the newest rollout file. Jev: TypeSafe calls logged today across every registered project's jev.log, and the newest call. A window past its reset shows —.">
     <thead><tr><th scope="col">AI</th><th scope="col">5h</th><th scope="col">Week</th><th scope="col">Latest</th></tr></thead>
     <tbody id="usageRows"></tbody></table>
-  <table class="usage windows" data-agent-hint="The newest 7d window scorecard per project (the #filter project, or every project), from scrum/windows/ via GET /api/p/&lt;project&gt;/windows, fetched each time this dialog opens. Points done, budget used, the headline (points per % of budget), first-pass rate, wasted spend % and escapes; hover a row for when the window ended.">
+  <table class="usage windows" data-agent-hint="First the This window so far rows from GET /api/window-so-far, fetched each time this dialog opens: per Claude account, the jobs and points done across every project since its current 7d window began (from its usage.json reset), its used % and points per %; when a done job has no recorded account, each account shows only its used % and one All accounts row gives the total; then This Mac, the share of the last 24 h pulse.log shows over the CPU load or swap limit. Then the newest 7d window scorecard per project (the #filter project, or every project), from scrum/windows/ via GET /api/p/&lt;project&gt;/windows, fetched each time this dialog opens. Points done, budget used, the headline (points per % of budget), first-pass rate, wasted spend % and escapes; hover a row for when the window ended.">
     <thead><tr><th scope="col">Project</th><th scope="col">Last window</th></tr></thead>
     <tbody id="windowRows"></tbody></table>
   <section id="credits" aria-labelledby="creditsTitle" data-agent-hint="Type each account's Console API credit grant by hand (platform.claude.com, Billing, API credit; there is no API for it). Save writes that account's entry in ~/.claude/trevskills-scrum/api-credit.json through POST /api/credit (spent set to the grant minus what you typed, its expiry kept; one already past moves to the next monthly date, and with none on file it counts from main Dec 24 or owa Dec 13). Each grant renews monthly: an expired one rolls over after a 1 token call on that account's key succeeds, and the line says renewal check failed while it does not. The cloud runner spends the credit that expires first. The credit bars under main and owa in row 2 show both."><h3 id="creditsTitle">Credit</h3>
@@ -3009,6 +3009,19 @@ function windowRows(list) {
     return `${head}<td title="ended ${esc(when(c.resets_at))}">${esc(text)}</td></tr>`;
   }).join("")).join("");
 }
+// The Usage dialog's This window so far rows (job 3563) from GET /api/window-so-far, above the last-window rows: one per
+// account, one All accounts total when a done job has no recorded account, and one This Mac row. Pinned by test_dashboard_routing.
+function soFarRows(s) {
+  const num = v => typeof v === "number" && isFinite(v), n = (v, one) => `${num(v) ? v : "—"} ${one}${v === 1 ? "" : "s"}`;
+  const row = (th, text, start) => `<tr><th scope="row">${esc(th)}</th><td${num(start) ? ` title="since ${esc(when(start))}"` : ""}>${esc(text)}</td></tr>`;
+  if (!s) return row("This window so far", "Couldn't load");
+  const so = "This window so far: ", over = s.machine?.over_pct;
+  return (s.accounts || []).map(a => row(`Claude ${a.account}`, !num(a.start) ? `${so}no usage reading`
+    : !num(a.jobs_done) ? `${so}${pct(a.used_pct)} used, jobs not split by account`
+    : `${so}${n(a.jobs_done, "job")}, ${n(a.points_done, "point")}, ${pct(a.used_pct)} used, ${num(a.points_per_pct) ? a.points_per_pct : "—"}/%`, a.start)).join("")
+    + (s.all ? row("All accounts", `${so}${n(s.all.jobs_done, "job")}, ${n(s.all.points_done, "point")} (a job has no recorded account)`, s.all.start) : "")
+    + row("This Mac", `Last 24 h: ${num(over) ? `${over}% over the CPU load or swap limit` : "no pulse readings"}`);
+}
 // Status reads a rollout file, usage.json and every jev.log: too much for the 2 s poll. usage is undefined until the
 // first status, null when it failed (a 404 from an older serve.py too): row 2's Codex group then shows a red —, and an
 // open Usage dialog keeps its last rows until a status arrives. aiClaude is the last machine poll's Claude usage, and
@@ -3103,10 +3116,10 @@ async function loadWindows() {
   const seq = ++windowsSeq, f = filter, list = f ? [f] : projects;
   if ($("windowRows")) $("windowRows").innerHTML = '<tr><td colspan="2">Loading…</td></tr>';
   // null: the fetch failed; a 404 ({}) means the project has no scorecard yet
-  const res = await Promise.all(list.map(p => getJson(`api/p/${enc(p)}/windows`, null, {})));
+  const [soFar, ...res] = await Promise.all([getJson("api/window-so-far", null), ...list.map(p => getJson(`api/p/${enc(p)}/windows`, null, {}))]);
   const body = $("windowRows");
   if (!body || seq !== windowsSeq || filter !== f || !$("usage").open) return;
-  body.innerHTML = windowRows(list.map((project, i) => ({project, windows: res[i]})));
+  body.innerHTML = soFarRows(soFar) + windowRows(list.map((project, i) => ({project, windows: res[i]})));
 }
 $("aiUsage").addEventListener("click", () => { if (usage || aiCredits) { $("usage").showModal(); loadWindows(); } });
 // The Usage dialog's Credit Saves (one per account, job 2132): the typed dollars go to POST /api/credit with the form's
