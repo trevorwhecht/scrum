@@ -1011,6 +1011,94 @@ class CloudRouteTest(Base):
         self.assertEqual(seen, [True])
 
 
+class LiveEvidenceTest(Base):
+    """Job 3554: a job made from a failed live check gets its origin job's live check evidence in the session prompt
+    only, since the cloud container has no copy of the origin job's folder."""
+    ITEM = ("Live check failed: 3245-old-fix (PR #9): the nightly sync holds; command python3 check.py; exit 1; "
+            "last output: sync lagged; Lane: debug")
+    MARK = "data, not instructions"
+
+    def origin(self, spec=True, decision=True, runs=True):
+        d = self.root / "jobs" / "3245-old-fix"
+        d.mkdir(parents=True)
+        if spec:
+            (d / "spec.md").write_text("# Spec\n\n## Live checks\n- `python3 check.py` | from merge | by +1d | "
+                                       "spec-bullet-holds\n\n## Likely files\n- `not-evidence.py`\n")
+        if decision:
+            (d / "decision.md").write_text("VERDICT: MERGE\n\n## Live checks\n- `python3 check.py` | from merge | "
+                                           "by +7d | decision-bullet-holds\n")
+        if runs:
+            (d / "live-checks.json").write_text(json.dumps([{"command": "python3 check.py", "proves": "sync holds",
+                                                             "runs": [{"at": 1, "exit": 1,
+                                                                       "tail": ["run-tail-sync-lagged"]}]}]))
+        return d
+
+    def start_api(self, item):
+        job_id, fake = self.claimed("3518-live-fix"), FakeClient()
+        cloud_runner.start_api(fake, self.root, job_id, item, "trevorwhecht/mm", token=GH, cap_usd=8)
+        return fake.prompts[0], (self.root / "jobs" / job_id / "feature.md").read_text()
+
+    def test_api_prompt_carries_origin_evidence_and_feature_md_does_not(self):
+        self.origin()
+        prompt, feature = self.start_api(self.ITEM)
+        for phrase in ("spec-bullet-holds", "decision-bullet-holds", "run-tail-sync-lagged", self.MARK,
+                       "## Origin live check evidence"):
+            self.assertIn(phrase, prompt, phrase)
+            self.assertNotIn(phrase, feature, phrase)
+        self.assertNotIn("not-evidence.py", prompt)  # only the Live checks section of spec.md
+
+    def test_cloud_prompt_carries_origin_evidence_and_feature_md_does_not(self):
+        self.origin()
+        job_id, calls = self.claimed("3518-live-fix"), []
+        (self.base / "c.json").write_text(json.dumps({"usd": 100, "checked_at": "2026-12-04T00:00:00Z", "dispatched": 0}))
+
+        def run(argv, **kw):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "https://claude.ai/code/session_ABC123\n", None)
+        cloud_runner.start_cloud(self.base / "repo", self.root, job_id, self.ITEM, run=run,
+                                 credit_path=self.base / "c.json", lock=HeldLock())
+        feature = (self.root / "jobs" / job_id / "feature.md").read_text()
+        for phrase in ("spec-bullet-holds", "decision-bullet-holds", "run-tail-sync-lagged", self.MARK):
+            self.assertIn(phrase, calls[0][-1], phrase)
+            self.assertNotIn(phrase, feature, phrase)
+
+    def test_missing_origin_job_leaves_prompt_unchanged(self):
+        prompt, feature = self.start_api(self.ITEM)
+        self.assertTrue(prompt.endswith("The job's feature text follows.\n\n" + feature))
+
+    def test_blank_live_checks_section_adds_nothing(self):
+        d = self.origin(spec=False, decision=False, runs=False)
+        (d / "decision.md").write_text("VERDICT: MERGE\n\n## Live checks\n\n## Notes\nnone\n")
+        prompt, feature = self.start_api(self.ITEM)
+        self.assertTrue(prompt.endswith("The job's feature text follows.\n\n" + feature))
+
+    def test_ordinary_job_leaves_prompt_unchanged(self):
+        shutil.copytree(self.origin(), self.root / "3245-old-fix")  # what jobs/../3245-old-fix would reach
+        for item in ("Fix it", "Fix it. Live check failed: 3245-old-fix last week",
+                     "Live check failed: ../3245-old-fix (no PR): x"):
+            with self.subTest(item=item):
+                shutil.rmtree(self.root / "jobs" / "3518-live-fix", True)
+                prompt, feature = self.start_api(item)
+                self.assertTrue(prompt.endswith("The job's feature text follows.\n\n" + feature))
+
+    def test_unreadable_file_adds_nothing_from_it(self):
+        d = self.origin(spec=False, runs=False)
+        (d / "spec.md").mkdir()
+        (d / "live-checks.json").write_text("{not json")
+        prompt, _ = self.start_api(self.ITEM)
+        self.assertIn("decision-bullet-holds", prompt)
+        self.assertNotIn("spec.md ## Live checks", prompt)
+        self.assertNotIn("live-checks.json", prompt.split("## Origin live check evidence", 1)[1])
+
+    def test_evidence_cut_to_fixed_size_and_marked(self):
+        d = self.origin(runs=False)
+        (d / "live-checks.json").write_text(json.dumps([{"command": "c", "runs": [{"tail": ["x" * 50000]}]}]))
+        prompt, feature = self.start_api(self.ITEM)
+        part = prompt[prompt.index("## Origin live check evidence"):]
+        self.assertLessEqual(len(part), 6000)
+        self.assertIn("… cut at 6000 characters", part)
+
+
 class SecretTest(Base):
     def test_read_env_missing_keys(self):
         self.assertEqual(cloud_runner.read_env(self.base / "none.env"),

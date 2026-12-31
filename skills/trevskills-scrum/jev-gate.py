@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Jev decision for the pipeline. Never fails the caller: any error prints the step's fallback.
 
-usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick small-tweak size low-cpu runs-on kind)
+usage: jev-gate.py <step> <job-dir>   (steps: model spec-model promote dupe same-job approver reviewer-security reviewer-ui rank critical prod-error safe-pick design-pick small-tweak size low-cpu runs-on kind)
 stdout is one line, the decision. Every run appends to <job-dir>/jev.log:
 timestamp, step, question, raw answer, decision, elapsed seconds (tab-separated).
 """
@@ -31,6 +31,9 @@ STEPS = {
                    "script reported and worked around (skipped, kept, retried)?", 0.3, "real"),  # prints real or handled
     "safe-pick": ("Does taking the recommended option spend money, change a business or pricing rule, or put words out under "
                   "Trevor's name?", 0.5, ""),
+    "design-pick": ("Are these design options clearly different directions (a new brand look, a whole page layout), or does "
+                    "taking one spend money, change a business or pricing rule, or put public words out?", 0.3,
+                    "ask"),  # prints own (a clear no: the job takes its recommend) or ask; stdin is the question plus the recommend (board.own_design_pick)
     "small-tweak": ("Does this note from Trevor say the work already looks good and ask only for a small tweak (one or two "
                     "minor changes, not a new direction, a redo or a new piece)?", 0.5,
                     "no"),  # prints yes or no; stdin unused, the newest `## ` section of <job-dir>/rework.md is the note
@@ -187,6 +190,17 @@ def safe_pick(text, asked):
     return q, {i: raw for i, (_, raw) in a.items()}, " ".join(i for i, (v, _) in a.items() if v < cut)
 
 
+def design_pick(text, asked):
+    """(question, raw answer, decision) for a design pick's question plus its recommend: `own` at the cutoff or below
+    (a clear no), else `ask`, so unsure asks Trevor; `ask` with no Jev call on empty text. 20 s timeout."""
+    q, cut, _ = STEPS["design-pick"]
+    if not text.strip():
+        return "-", "-", "ask"
+    asked.append(q)
+    v, raw = jev.noul(text.strip(), q, timeout=20)
+    return q, raw, "own" if v <= cut else "ask"
+
+
 def bigboy_child(job):
     """True when the board entry of job (a jobs/<id> folder) has a `parent` whose lane is `bigboy`: its planner ticket
     already names its files. False on any read problem."""
@@ -278,6 +292,8 @@ def decide(step, job, asked):
         return size_ticket(stdin, asked)
     if step == "safe-pick":
         return safe_pick(stdin, asked)
+    if step == "design-pick":
+        return design_pick(stdin, asked)
     if step == "prod-error":
         if not stdin:
             return "-", "-", "real"
