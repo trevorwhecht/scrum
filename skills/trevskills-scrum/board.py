@@ -13043,8 +13043,9 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
     and holder_files and the big_shared paths across calls, so a claim loop reads them once; the board is still read
     fresh under the lock on every call.
     `light_only` (serve.py start_ready behind pace while only the CPU holds it, job 3343) runs machine_ok without its CPU
-    checks and claims only board.pace_light children; every other rule (overlap, finish_first, usage cap, RAM room)
-    holds, and a call that claims nothing leaves the parent as it was."""
+    checks and claims board.pace_light children, and (job 3458) while pace_behind, read once, heavy_job children after
+    them, whose spec board.spawn's cpu_ahead then lets past the CPU; every other rule (overlap, finish_first, usage cap,
+    RAM room, the heavy cap) holds, and a call that claims nothing leaves the parent as it was."""
     timed = timed or untimed
     reads = {} if reads is None else reads
 
@@ -13156,14 +13157,17 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         built = {}  # holder id -> not unbuilt(), so each holder's branch is read once per call
         held_by = lambda pool: [o for o in pool  # a Critical kid skips holders that produced nothing (job 855)
                                 if built.setdefault(o["id"], not unbuilt(root, o))]
-        # Critical kids first, so they take the first ram_room slots; sorted is stable, so the rest keep plan order
-        for k in sorted(kids, key=lambda j: not critical(j)) if go and not machine else []:
+        # job 3458: light_only reads pace_light once per waiting kid; pace_behind once, at the first heavy kid it may let in
+        pace_ok = {k["id"]: timed("cmd_ready.pace_light", is_pace_light, root, k) for k in kids
+                   if k["stage"] == "waiting"} if light_only and go and not machine else {}
+        behind = []
+        # Critical kids first, so they take the first ram_room slots (light_only: pace-light kids before them, job 3458);
+        # sorted is stable, so the rest keep plan order
+        for k in sorted(kids, key=lambda j: (light_only and not pace_ok.get(j["id"]), not critical(j))) if go and not machine else []:
             if k["stage"] != "waiting" or k.get("setup") == "pending" or k.get("wake") or k.get("paused") \
                     or only and k["id"] != only or shop and k["id"] != shop:  # a held (replaced) child is never claimed
                 continue
             if light_hold and k["id"] not in lights:
-                continue
-            if light_only and not timed("cmd_ready.pace_light", is_pace_light, root, k):  # job 3343: the parameter hides pace_light()
                 continue
             if hold := k.get("overlap_hold"):  # a pass that skips the overlap check below (no room, heavy cap) must not keep finished holders
                 live = [i for i in hold.get("ids") or [] if stage.get(i) not in ("done", "aborted")]
@@ -13182,6 +13186,11 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 except (SystemExit, OSError):
                     backlog_items = None  # heavy_job reads for itself and keeps its own handler
             heavy = not shop and not manual and timed("cmd_ready.heavy_job", heavy_job, root, k, parent_lane=parent.get("lane"), items=backlog_items)
+            if light_only and not pace_ok.get(k["id"]):  # job 3343: pace-light kids; job 3458: heavy ones too behind pace
+                if heavy and not behind:
+                    behind.append(timed("cmd_ready.pace_behind", pace_behind, time.time()))
+                if not (heavy and behind[0]):
+                    continue
             if heavy:  # job 1314: counted once per call, then each heavy claim adds one
                 if heavy_n is None:
                     heavy_n, heavy_cap = heavy_count(root), heavy_limit()
