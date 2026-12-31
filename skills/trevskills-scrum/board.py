@@ -1608,13 +1608,18 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
     and a shop job (its spec.md stays on the shop Mac): each blocks only its own item.
     With plain (serve.py offload_tick, job 2131), an item with no pre-written spec file is claimed too, marked
     cloudSpec, when no cloudSpec job without Likely files is in flight and none was claimed in this call, and no path
-    its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash.
+    its text names (prose_paths) is taken; the cloud session writes its spec and checks it with held_clash. In a proven
+    cloud_database project (job 3578: cloud_proof_pending False) that one-at-a-time limit holds only among items and
+    cloudSpec jobs naming no file: a non-test git_tracked path in the item's text, or in the job's child_files.
     Without plain (the Cloud lane's Dispatch) a cloud_database project is refused (job 3535)."""
     if n < 1:
         raise SystemExit("N must be at least 1")
     if not plain and cloud_database(root):
         raise SystemExit(CLOUD_API_ONLY)
     tracked = git_tracked(Path(root).parent) if plain else []  # read once, before the lock (job 2224)
+    proven = plain and cloud_database(root) is not None and not cloud_proof_pending(root)
+    tracked_set = set(tracked)
+    names_file = lambda paths: proven and any(p in tracked_set and not is_test_path(p) for p in paths)  # job 3578
     with locked_board(root) as board:
         lines, items = read_backlog(root)
         taken, blocked_all, writing = set(), False, False
@@ -1622,7 +1627,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             if job.get("stage") in ("cloud", "build") or (job.get("stage") == "spec" and job.get("cloudClaim")):
                 spec = Path(root) / "jobs" / job.get("id", "") / "spec.md"
                 files = likely_files(spec.read_text(encoding="utf-8")) if spec.is_file() else set()
-                writing |= not files and bool(job.get("cloudSpec"))
+                writing |= not files and bool(job.get("cloudSpec")) and not names_file(
+                    child_files(Path(root) / "jobs", job.get("id", "")))
                 blocked_all |= not files and not job.get("cloudSpec") and not job.get("shop")
                 taken |= files
         if plain:  # job 2172: a job held at home (needs-human with a worktree, a local spec or build) holds its files too
@@ -1647,16 +1653,18 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             if needs_live_chat(feature_text(item["text"])) or ops_home({}, feature_text(item["text"])):  # job 3290: a cloud session has no chat; job 3276: ops items stay on this Mac
                 continue
             files = likely_files(text) if spec.is_file() else set()
-            bare = plain and not spec.is_file() and not writing  # job 2131: the cloud writes its spec
+            spec_less = plain and not spec.is_file()  # job 2131: the cloud writes its spec
             named = ({full_path(Path(root).parent, p, tracked) for p in prose_paths(item["text"]) if "/" in p}
-                     | bare_name_paths(item["text"], tracked)) if bare else set()
+                     | bare_name_paths(item["text"], tracked)) if spec_less else set()
+            lone = not names_file(named)
+            bare = spec_less and not (lone and writing)
             if not (files or bare) or files & taken or shared_files(named, taken):
                 continue
             job_id = add_job(root, board, short_title(item["text"]), started_by="serve")
             board["jobs"][-1]["cloudClaim"] = True  # keeps its files reserved until the dispatcher moves it to stage cloud
             if bare:
-                board["jobs"][-1]["cloudSpec"] = True  # one at a time; held_section lists what jobs here hold for it
-                writing = True
+                board["jobs"][-1]["cloudSpec"] = True  # held_section lists what jobs here hold for it
+                writing |= lone  # one naming no file at a time; a proven cloud database project runs named ones together
             take_spec(root, item["text"], job_id)
             claim_item(lines, item, job_id)
             taken |= files | named
