@@ -19047,16 +19047,19 @@ class IdleClaimTest(unittest.TestCase):
 
     def test_start_ready_behind_pace_claims_pace_light_past_cpu(self):
         """Job 3343: behind pace, a start_ready the CPU holds (cmd_ready's CPU load hold at 400%, or cpu_hot at 600%)
-        still claims and spawns the pace-light docs child with pace_light=True; the code child stays waiting with the
-        CPU gate noted; a second call claims nothing twice; not behind pace, or with free RAM low, nothing starts."""
+        still claims and spawns the pace-light docs child with pace_light=True, and (job 3458) the heavy code child after
+        it; a second call claims nothing twice; not behind pace, or with free RAM low, nothing starts and the code child
+        keeps the CPU gate (not behind pace) noted."""
         s = self.serve
-        rows = (("cmd_ready CPU hold", "400", True, {}, ["003-docs"], "cpu_load"),
-                ("cpu_hot", "600", True, {}, ["003-docs"], "cpu_load(600%)"),
-                ("not behind pace", "400", False, {}, [], None),
+        rows = (("cmd_ready CPU hold", "400", True, {}, ["003-docs", "002-code"], None),
+                ("cpu_hot", "600", True, {}, ["003-docs", "002-code"], None),
+                ("not behind pace", "400", False, {}, [], "cpu_load"),
                 ("free RAM low", "400", True, {"SCRUM_FREE_RAM": "14"}, [], None))
         for name, cpu, behind, env, want, gate in rows:
             with self.subTest(name):
                 self.mixed()
+                jobs = [dict(j, parallel=True) if j.get("parent") else j for j in self.jobs()]  # neither runs alone
+                (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
                 for k in ("002-code", "003-docs"):
                     (self.root / "jobs" / k / "queue-gates.txt").unlink(missing_ok=True)
                 self.pace(behind=behind, cpu=cpu)
@@ -19074,30 +19077,35 @@ class IdleClaimTest(unittest.TestCase):
                                  [(k, True) for k in want])
                 if name == "free RAM low":
                     self.assertEqual(ready.call_count, 2, "a RAM hold is no CPU hold: one cmd_ready per call")
-                self.assertEqual((self.stage("002-code"), self.stage("003-docs")), ("waiting", "spec" if want else "waiting"))
+                self.assertEqual((self.stage("002-code"), self.stage("003-docs")), ("spec", "spec") if want else ("waiting", "waiting"))
                 if gate:
                     self.assertIn(gate, self.gates("002-code"))
 
     def test_sweep_parents_behind_pace_reaches_pace_light_child_past_cpu(self):
         """Job 3343: behind pace at CPU load 400%, the sweep calls start_ready for each parent with a pace-light waiting
         child, a parent after one whose start_ready returned the CPU hold included, and for a parent whose stored
-        machine wait the fresh gate repeats as CPU; not behind pace, nothing starts."""
+        machine wait the fresh gate repeats as CPU; job 3458: a heavy waiting child counts as a pace-light one does, so
+        a parent whose only waiting child is heavy is reached too; not behind pace, nothing starts."""
         s, b = self.serve, self.board
         cpu = f"CPU load 400% of {os.cpu_count()} cores (> 300%)"
-        rows = (("no stored wait", True, None, ["003-docs", "005-docs"]),
-                ("stored CPU wait", True, b.MACHINE_WAIT + cpu, ["003-docs", "005-docs"]),
-                ("stored CPU wait, session ceiling behind it", True, b.MACHINE_WAIT + cpu, []),
-                ("stored CPU wait, the light children already started", True, b.MACHINE_WAIT + cpu, []),
-                ("not behind pace", False, None, []))
+        both = {"001-par": ["002-code", "003-docs"], "004-par": ["005-docs"]}
+        heavy_second = {"001-par": ["003-docs"], "004-par": ["002-code"]}
+        rows = (("no stored wait", True, None, both, ["003-docs", "002-code", "005-docs"]),
+                ("stored CPU wait", True, b.MACHINE_WAIT + cpu, both, ["003-docs", "002-code", "005-docs"]),
+                ("stored CPU wait, session ceiling behind it", True, b.MACHINE_WAIT + cpu, both, []),
+                ("stored CPU wait, only the heavy child still waiting", True, b.MACHINE_WAIT + cpu, both, ["002-code"]),
+                ("heavy-only parent after a CPU hold", True, None, heavy_second, ["003-docs", "002-code"]),
+                ("heavy-only parent, stored CPU wait", True, b.MACHINE_WAIT + cpu, {"004-par": ["002-code"]}, ["002-code"]),
+                ("not behind pace", False, None, both, []))
         self.addCleanup(s.SWEEP_TURN.clear)
-        for name, behind, reason, want in rows:
+        for name, behind, reason, fam, want in rows:
             with self.subTest(name):
                 s.SWEEP_TURN.clear()
-                kids = {"002-code": ["c.py"], "003-docs": ["a.md"], "005-docs": ["b.md"]}
-                jobs = [{"id": "001-par", "stage": "running", "lane": "runall", "children": ["002-code", "003-docs"]},
-                        {"id": "004-par", "stage": "running", "lane": "runall", "children": ["005-docs"]}]
-                jobs += [{"id": k, "stage": "spec" if "already" in name and k != "002-code" else "waiting",
-                          "parent": "004-par" if k == "005-docs" else "001-par"} for k in kids]
+                paths = {"002-code": ["c.py"], "003-docs": ["a.md"], "005-docs": ["b.md"]}
+                kids = {k: paths[k] for ks in fam.values() for k in ks}
+                jobs = [{"id": p, "stage": "running", "lane": "runall", "children": ks} for p, ks in fam.items()]
+                jobs += [{"id": k, "stage": "spec" if "only the heavy" in name and k != "002-code" else "waiting",
+                          "parent": next(p for p, ks in fam.items() if k in ks), "parallel": True} for k in kids]
                 for j in jobs:
                     j.update(updatedAt=b.now(), reason=reason if j.get("children") else None)
                 for k, paths in kids.items():
@@ -19112,13 +19120,13 @@ class IdleClaimTest(unittest.TestCase):
                         mock.patch.object(s, "start_ready", wraps=s.start_ready) as start, \
                         mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn:
                     s.sweep_parents("ic", self.root, self.jobs())
-                if "ceiling" in name or "already" in name:
-                    self.assertEqual(start.call_count, 0, "only the CPU, and only for a waiting pace-light child")
+                if "ceiling" in name:
+                    self.assertEqual(start.call_count, 0, "only the CPU holds a parent past it")
                 if not behind:
                     self.assertEqual(start.call_count, 1, "the second parent notes the first one's CPU hold")
                 self.assertEqual([(c.args[2], c.kwargs.get("pace_light")) for c in spawn.call_args_list],
                                  [(k, True) for k in want])
-                self.assertEqual(self.stage("002-code"), "waiting")
+                self.assertEqual(self.stage("002-code"), "spec" if "002-code" in want else "waiting")
 
     def test_launch_reserved_behind_pace_heavy_spec_spends_cpu_room(self):
         """Job 3343: a queued heavy spec start behind pace spends the one session a CPU refusal saved (CPU_ROOM) and

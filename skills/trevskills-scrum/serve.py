@@ -1305,7 +1305,8 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     each spawn are timed as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and start_ready.spawn,
     so a slow one names itself in the caller's slow step (job 2248).
     Behind pace (board.pace_behind, job 3343) a non-manual call the CPU holds (cpu_hot, or a cpu_load / cpu_busy `held`)
-    runs light_ready instead: the pace-light waiting children still claim and start, past the CPU gates only."""
+    runs light_ready instead: the pace-light waiting children, then (job 3458) the heavy ones, still claim and start,
+    past the CPU gates only."""
     timed = timed or board.untimed
     if timed("start_ready.cpu_hot", cpu_hot, manual):
         if timed("start_ready.pace_behind", board.pace_behind, time.time()):  # cpu_hot is never True for a manual call
@@ -1329,8 +1330,9 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
 
 def light_ready(project, root, parent_id, token, why, timed):
     """start_ready behind pace once the CPU alone held it (job 3343): board.cmd_ready(pace_light=True, light_only=True)
-    claims the parent's pace-light waiting children under every other cmd_ready rule (overlap, finish_first, usage cap,
-    RAM room), each is spawned with pace_light=True, and the children left waiting get the CPU gate `token` with `why`
+    claims the parent's pace-light waiting children, then its heavy ones (job 3458: board.spawn marks each cpu_ahead, so
+    it parks for CPU room after its spec), under every other cmd_ready rule (overlap, finish_first, usage cap, RAM room,
+    the heavy cap), each is spawned with pace_light=True, and the children left waiting get the CPU gate `token` with `why`
     (or the light call's own hold). Returns that output with `held` naming the CPU hold, so _sweep_parents sees it."""
     out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), timed=timed,
                 pace_light=True, light_only=True)
@@ -7499,7 +7501,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     start_ready for (SWEEP_TURN, per project; cleared by a pass that skipped none), so every parent gets a turn.
     Behind pace (board.pace_behind, read once a pass, job 3343) a CPU hold (cpu_load or cpu_busy, the fresh gate's or
     the pass's `held`) that machine_ok(pace_light=True) does not repeat still calls start_ready for a parent with a
-    board.pace_light waiting child, whose light_ready claims it."""
+    board.pace_light or (job 3458) board.heavy_job waiting child, whose light_ready claims it."""
     claim_all = claim
     by_id = {j["id"]: j for j in jobs}
     after = SWEEP_TURN.get(project)
@@ -7518,9 +7520,10 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     behind = once(lambda: timed("pace_behind", board.pace_behind, time.time()))
     past_cpu = once(lambda: not timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True))
 
-    def cpu_light(p, held):  # job 3343: only the CPU holds, behind pace, and p has a pace-light waiting child
+    def cpu_light(p, held):  # job 3343: only the CPU holds, behind pace, and p has a pace-light (job 3458: or heavy) waiting child
         return held_gate(held) in CPU_GATES and behind() and past_cpu() and any(
-            by_id[k].get("stage") == "waiting" and timed("pace_light", board.pace_light, root, by_id[k])
+            by_id[k].get("stage") == "waiting" and (timed("pace_light", board.pace_light, root, by_id[k])
+                                                    or timed("heavy_job", board.heavy_job, root, by_id[k], parent_lane=p.get("lane")))
             for k in p["children"] if k in by_id)
 
     def light_waiting(p):  # job 3171: a waiting child a finish_first hold on heavy work may still let through
