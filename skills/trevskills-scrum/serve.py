@@ -1767,7 +1767,7 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
     ahead = launch["action"] == "start" and bool(CPU_ROOM) and timed("launch_queued.cpu_ahead", board.cpu_ahead, root, job)
     took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"], **({"pace_light": True} if ahead else {}))
     machine = now_machine_hold(root) if now and not took else MACHINE_WHY
-    past = not took and not prints and (past_ceiling(root, job, manual) or past_cpu_hold(root, job, manual))  # job 3398: customer work, held by the session ceiling alone; jobs 3438, 3506: or any launch Trevor queued, held by a CPU refusal alone
+    past = not took and not prints and (past_ceiling(root, job, manual) or past_cpu_hold(root, job, manual))  # job 3398: customer work, held by the session ceiling alone; job 3438: or by a CPU refusal alone, when Trevor queued it
     if not took and not prints and not past and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
         noted = RESUME_ROOM is not None and (now or not solo_only(root, job["id"]))
@@ -2065,9 +2065,10 @@ def play_queue_tick(project, root, jobs) -> bool:
             if board.hand_queued(root, job):
                 continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
             manual = bool(job.get("play_queued_manual"))
-            if stopped and not (job.get("customer_waiting") and job.get("queued_launch")) and not (manual and cpu_stop):
-                left.append(job)
-                continue
+            if stopped and not (job.get("customer_waiting") and job.get("queued_launch")):
+                if not (manual and cpu_stop):  # job 3506: a click behind a CPU-only stop still gets its turn
+                    left.append(job)
+                    continue
             if job.get("queued_launch"):
                 is_start = (job["queued_launch"] or {}).get("action") == "start" if isinstance(job["queued_launch"], dict) else False
                 if is_start and (skip_starts and not board.message_job(root, job)  # job 3109: no hard stop holds it
@@ -2089,7 +2090,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                     continue
                 if result == "stop":
                     stopped = waits = True
-                    cpu_stop = RESUME_ROOM == 0 and cpu_only(MACHINE_WHY)
+                    cpu_stop = cpu_only(MACHINE_WHY)
                     continue
                 waits = waits or result == "waits"
                 started = started or result == "started"
@@ -2120,7 +2121,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                 claim_cause(job["id"], project)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs, refused=not room)
                 stopped = waits = True
-                cpu_stop = not room and RESUME_ROOM == 0 and cpu_only(MACHINE_WHY)
+                cpu_stop = not room and cpu_only(MACHINE_WHY)
                 continue
             timed("unqueue", unqueue, root, job)
             claim_cause(job["id"], project)

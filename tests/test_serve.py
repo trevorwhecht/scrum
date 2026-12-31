@@ -3655,6 +3655,35 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual([c.args[2] for c in self.cpu_tick([stalled, pick], **machine).call_args_list], [pick])
                 self.assertTrue(self.stage_of(stalled).get("play_queued"), "the automatic resume stays queued")
 
+    def test_only_a_click_passes_a_cpu_stop(self):
+        """Job 3506: behind a stop that is not CPU alone (RAM), or behind a click whose own launch the gate queued, a
+        later click stays left queued (never re-gated: no machine_hold); behind a CPU stop an unclicked launch does too."""
+        s = self.serve
+        ram = "free RAM 5% (floor 10%)"
+        for name, auto, kw in (("launch", lambda: self.queued_launch_job("Auto RAM held", 2), {"why": ram}),
+                               ("resume", lambda: self.held_job("Auto paused RAM", 2), {"why": ram})):
+            with self.subTest(name):
+                ahead = auto()
+                if name == "resume":
+                    self.edit_job(ahead, paused=True, lane="fast", play_queued="2020-01-01T00:00:00+00:00")  # light: first
+                click = self.clicked_launch(f"Click behind RAM {name}")
+                self.assertEqual(self.cpu_tick([ahead, click], **kw).call_count, 0)
+                self.assertNotIn("machine_hold", self.stage_of(click), "the click was gated again")
+        auto = self.queued_launch_job("Auto CPU held 2", 2)
+        s.board.note_queue_gate(self.root, auto, "cpu_load(600%)")
+        click, later = self.clicked_launch("Click between"), self.queued_launch_job("Unclicked behind", 0.2)
+        self.edit_job(later, play_queued="2026-06-01T00:00:00+00:00")
+        self.assertEqual([c.args[2] for c in self.cpu_tick([auto, click, later], cpu_load_pct=600).call_args_list], [click])
+        self.assertNotIn("machine_hold", self.stage_of(later), "an unclicked launch behind a CPU stop was gated again")
+        first = self.asked("resume 77", play_queued="2020-01-01T00:00:00+00:00", play_queued_manual=True)
+        second = self.asked("resume 77", play_queued="2026-01-01T00:00:00+00:00", play_queued_manual=True)
+        self.calm_machine()
+        with mock.patch.object(s, "RESUME_ROOM", 0), mock.patch.object(s, "MACHINE_WHY", self.CPU_WHY), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(s, "spawn", side_effect=[None, "runs/x.log"]) as spawn, contextlib.redirect_stderr(io.StringIO()):
+            s.play_queue_tick("repo", self.root, [self.stage_of(first), self.stage_of(second)])
+        self.assertEqual([c.args[2] for c in spawn.call_args_list], [first], "a click the gate queued still stops the pass")
+
     def test_click_without_a_customer_past_cpu_still_waits_on_other_gates(self):
         """Job 3506: RAM, swap, a solo run, a non-CPU refusal and the session ceiling still hold a clicked launch, and
         a launch nobody clicked stays held by the CPU."""
@@ -21757,8 +21786,10 @@ class ActionsAlertTest(unittest.TestCase):
                 self.assertEqual((out, [x["result"] for x in lines]), (self.REFUSED, ["alert"]))
         self.serve.ACTIONS_ALERT.clear()
         record.unlink()
-        with mock.patch.object(self.serve.os, "replace", side_effect=OSError("read-only")):
+        with mock.patch.object(self.serve.os, "replace", side_effect=OSError("read-only")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
             (out, _), lines = processes_logged(lambda: self.alert(refused, {2: [0]}))
+        self.assertEqual(err.getvalue(), f"actions alert: {self.repo}: record not written: read-only\n")
         self.assertEqual((out, [x["result"] for x in lines]), (self.REFUSED, ["alert"]))
         self.assertFalse(record.exists())
         self.assertEqual(list((self.repo / "scrum").iterdir()), [], "no tmp file left behind")
