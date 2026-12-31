@@ -17,7 +17,7 @@ mounts the scrum and project repos and runs under a spend cap, pushes branches o
 with that account's key (owa by default) and writes their ids to cloud-runner.env. `python3 cloud_runner.py prove` starts one short Managed Agents session under a
 one-dollar cap and prints its cost: the Human setup's proof that the call path bills the API credit. No value from
 cloud-runner.env is ever printed or logged."""
-import json, math, os, re, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import calendar, http.client, json, math, os, re, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -46,6 +46,7 @@ PROVE_POLL = 5
 SETTLE_POLLS = 6  # most reads settled_session makes of an ended session while its cost is still rising
 SETTLE_GAP_S = 5  # seconds between those reads
 PROVE_PROMPT = "Reply with one word: ok"
+RENEW_RETRY_S = 3600  # seconds between the 1 token calls that check an expired API credit's new monthly grant
 ENV_KEYS = ("ANTHROPIC_API_KEY", "GH_TOKEN", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID")
 API_ACCOUNTS = ("owa", "main")  # the accounts with a Console API credit; a tie in expiry goes to the earlier one
 ACCOUNT_SUFFIX = {"owa": "", "main": "_MAIN"}  # cloud-runner.env names: main's key is ANTHROPIC_API_KEY_MAIN
@@ -639,7 +640,8 @@ def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
     """Under lock: read path's JSON object, and when ok(obj[key]) write obj[key] = add(obj[key], obj) through board._write_json,
     other keys kept. With account, the object is api_entries(file)[account] and the whole per-account
     file is written (an old flat file becomes {"owa": ...}). False (nothing written) for a missing, unreadable or
-    malformed file or entry, or a write that failed (an OSError: the temp file is removed)."""
+    malformed file or entry, an add that returns None, or a write that failed (an OSError: the temp file is
+    removed)."""
     path = Path(path)
     with lock:
         try:
@@ -651,7 +653,10 @@ def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
             obj = top.get(account) if top else None
         if not isinstance(obj, dict) or not ok(obj.get(key)):
             return False
-        obj[key] = add(obj[key], obj)
+        value = add(obj[key], obj)
+        if value is None:
+            return False
+        obj[key] = value
         obj = top
         try:
             board._write_json(path, obj, indent=None)
@@ -660,22 +665,113 @@ def _bump(path: Path, lock, key: str, ok, add, account=None) -> bool:
     return True
 
 
-def add_spend(path: Path, usd: float, lock, account="owa") -> bool:
+def _earlier_grant(entry, born) -> bool:
+    """True when a session created at born ran on the grant before entry's: born is before its starts_at."""
+    starts = _when(entry.get("starts_at")) if isinstance(entry, dict) else None
+    return bool(born and starts and born < starts)
+
+
+def add_spend(path: Path, usd: float, lock, account="owa", born=None) -> bool:
     """Add usd to account's spent_usd (a finite number) in api-credit.json under lock; False and no write when the
-    file has no such entry or number."""
-    return _bump(path, lock, "spent_usd", _num, lambda v, _: round(v + usd, 6), account)
-
-
-def spend_out(path: Path, lock, account) -> bool:
-    """Raise account's spent_usd to its grant_usd in api-credit.json under lock, so pick_route stops picking it: a
-    session that stopped on a billing_error proves the Console balance is gone, whatever the file says."""
+    file has no such entry or number. A session born before the entry's starts_at adds nothing (still True)."""
     return _bump(path, lock, "spent_usd", _num,
-                 lambda v, e: max(v, e["grant_usd"]) if _num(e.get("grant_usd")) else v, account)
+                 lambda v, e: v if _earlier_grant(e, born) else round(v + usd, 6), account)
+
+
+def spend_out(path: Path, lock, account, born=None) -> bool:
+    """Raise account's spent_usd to its grant_usd in api-credit.json under lock, so pick_route stops picking it: a
+    session that stopped on a billing_error proves the Console balance is gone, whatever the file says. A session
+    born before the entry's starts_at proves nothing about this grant: False, nothing written."""
+    def out(v, entry):
+        if _earlier_grant(entry, born):
+            return None
+        return max(v, entry["grant_usd"]) if _num(entry.get("grant_usd")) else v
+    return _bump(path, lock, "spent_usd", _num, out, account)
 
 
 def add_dispatched(path: Path, lock) -> bool:
     """Add 1 to cloud-credit.json's dispatched (an int) under lock; False and no write when it is not."""
     return _bump(path, lock, "dispatched", lambda v: type(v) is int, lambda v, _: v + 1)
+
+
+def next_expiry(expires_at: str, now: datetime) -> tuple[str, str]:
+    """(starts_at, expires_at) of the monthly grant running at now: expires_at plus the fewest whole calendar months
+    (at least one) that put it after now, at the same UTC time, a day the month lacks becoming its last; starts_at is
+    the boundary one month before it in that series (pure)."""
+    first = _when(expires_at)
+
+    def boundary(months):
+        year, month = divmod(first.year * 12 + first.month - 1 + months, 12)
+        return first.replace(year=year, month=month + 1, day=min(first.day, calendar.monthrange(year, month + 1)[1]))
+
+    n = 1
+    while boundary(n) <= now:
+        n += 1
+    return _stamp(boundary(n - 1)), _stamp(boundary(n))
+
+
+def _stamp(when: datetime) -> str:
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ping_key(env: dict) -> None:
+    """One POST /v1/messages with max_tokens 1 on env's ANTHROPIC_API_KEY: a success shows the key has credit.
+    Raises RuntimeError naming the HTTP status or error type, never a value. Never runs under unittest."""
+    if "unittest" in sys.modules:
+        raise RuntimeError("cloud_runner.ping_key never runs under unittest; pass a fake ping")
+    body = {"model": WORKER_MODEL, "max_tokens": 1, "messages": [{"role": "user", "content": "ok"}]}
+    req = urllib.request.Request(HttpClient.BASE + "/v1/messages", method="POST", data=json.dumps(body).encode(),
+                                 headers={"x-api-key": env["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01",
+                                          "content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            r.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"POST /v1/messages: HTTP {e.code}") from None
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise RuntimeError(f"POST /v1/messages: {type(e).__name__}") from None
+
+
+def renew_credits(path, lock, env: dict, now: datetime, ping=ping_key) -> list[tuple[str, str | None]]:
+    """Roll each expired api-credit.json entry with a positive grant_usd to its next month once ping(that account's
+    env) succeeds: spent_usd 0, next_expiry's expires_at and starts_at. A failed ping, or no key, keeps the entry and
+    stamps renew_failed_at, and that account waits RENEW_RETRY_S. ping runs outside lock; the write re-reads under it
+    and is dropped when the entry's expires_at changed meanwhile. Returns [(account, error or None)] per attempt."""
+    path, out = Path(path), []
+    entries = api_entries(board._health_file(path, dict)) or {}
+    for account in API_ACCOUNTS:
+        entry = entries.get(account)
+        if not (isinstance(entry, dict) and _num(entry.get("grant_usd")) and entry["grant_usd"] > 0):
+            continue
+        ends, failed = _when(entry.get("expires_at")), _when(entry.get("renew_failed_at"))
+        if not ends or now <= ends or (failed and (now - failed).total_seconds() < RENEW_RETRY_S):
+            continue
+        own, error = account_env(env, account), None
+        try:
+            if not own.get("ANTHROPIC_API_KEY"):
+                raise RuntimeError(f"cloud-runner.env lacks ANTHROPIC_API_KEY{ACCOUNT_SUFFIX[account]}")
+            ping(own)
+        except Exception as e:
+            error = redact(str(e), env) or type(e).__name__
+        written = None
+        with lock:
+            top = api_entries(board._health_file(path, dict)) or {}
+            live = top.get(account)
+            if isinstance(live, dict) and live.get("expires_at") == entry["expires_at"]:
+                if error:
+                    live["renew_failed_at"] = _stamp(now)
+                else:
+                    live["starts_at"], live["expires_at"] = next_expiry(entry["expires_at"], now)
+                    live["spent_usd"] = 0
+                    live.pop("renew_failed_at", None)
+                board._write_json(path, top, indent=None)
+                written = live["expires_at"]
+        if error:
+            board.log_process("Cloud jobs", "credit renewal failed", account=account, error=error)
+        elif written:
+            board.log_process("Cloud jobs", "credit renewed", account=account, expires_at=written)
+        out.append((account, error))
+    return out
 
 
 def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]:
@@ -685,7 +781,8 @@ def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]
     there, so a second call never adds it again), and log a `spent` line. A credit file add_spend refuses writes
     nothing, keeps the job uncosted for a later call, and prints one stderr line per path. Returns [(id, cost)] written.
     A session not ended API_MAX_HOURS after its created_at gets client.interrupt (it goes idle, so a later call costs
-    it and cloud_tick requeues the job). An ended session with billing_error also gets spend_out on its account."""
+    it and cloud_tick requeues the job). An ended session with billing_error also gets spend_out on its account. A
+    session created before the entry's starts_at (an earlier monthly grant's) gets its apiCost but books nothing."""
     out = []
     for job in board.read_board(root)["jobs"]:
         if not job.get("apiSession") or "apiCost" in job:
@@ -706,12 +803,12 @@ def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]
                 except RuntimeError as e:
                     print(f"offload: interrupt {job['id']}: {e}", file=sys.stderr, flush=True)
             continue
-        cost = round(session_cost(info), 6)
+        cost, born = round(session_cost(info), 6), _when(info.get("created_at"))
         with board.locked_board(root) as b:
             live = board.find(b, job["id"])
             if "apiCost" in live or live.get("apiSession") != job["apiSession"]:
                 continue
-            if not add_spend(credit_path, cost, lock, account):
+            if not add_spend(credit_path, cost, lock, account, born):
                 if str(credit_path) not in SPEND_WARNED:
                     SPEND_WARNED.add(str(credit_path))
                     print(f"offload: {Path(credit_path).name} missing or malformed; session costs wait for it",
@@ -719,7 +816,7 @@ def settle(client_for, root, credit_path: Path, lock) -> list[tuple[str, float]]
                 continue
             live["apiCost"] = cost
         board.log_process("Cloud jobs", "spent", job=job["id"], credit="api", account=account, cost=cost)
-        if info.get("billing_error") is True and spend_out(credit_path, lock, account):
+        if info.get("billing_error") is True and spend_out(credit_path, lock, account, born):
             board.log_process("Cloud jobs", "credit out", job=job["id"], credit="api", account=account)
         out.append((job["id"], cost))
     return out

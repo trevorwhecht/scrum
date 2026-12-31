@@ -1,4 +1,4 @@
-import contextlib, errno, fcntl, hashlib, inspect, io, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, urllib.parse, urllib.request, urllib.error
+import contextlib, errno, fcntl, functools, hashlib, inspect, io, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, urllib.parse, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 from pathlib import Path
@@ -30499,6 +30499,12 @@ class CreditTest(_OwnServer, unittest.TestCase):
         self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / name).write_text(text)
 
+    def pin_now(self, now):
+        """POST /api/credit saves as of `now`, never the machine's date."""
+        patch = mock.patch.object(self.serve, "set_credit", functools.partial(self.serve.set_credit, now=now))
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_credit_status_shapes(self):
         self.write("cloud-credit.json", '{"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3}')
         self.write("api-credit.json", json.dumps({
@@ -30585,6 +30591,7 @@ class CreditTest(_OwnServer, unittest.TestCase):
         self.assertEqual(json.loads((self.dir / "cloud-credit.json").read_text())["grant_usd"], 300)
 
     def test_post_api_keeps_expires_at(self):
+        self.pin_now(self.NOW)
         self.write("api-credit.json", '{"grant_usd": 80, "spent_usd": 30, "expires_at": "2027-01-31T00:00:00Z"}')
         code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 55})
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
@@ -30594,17 +30601,21 @@ class CreditTest(_OwnServer, unittest.TestCase):
 
     def test_post_api_saves_one_account_and_keeps_the_other(self):
         """Job 2132: main's typed grant is written beside owa's entry, which keeps its spend."""
+        self.pin_now(datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc))
         owa = {"grant_usd": 200, "spent_usd": 64.8, "expires_at": "2026-12-13T18:27:00Z"}
         self.write("api-credit.json", json.dumps({"owa": owa}))
         code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "main", "usd": 200})
         self.assertEqual(code, 200)
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
-                         {"owa": owa, "main": {"grant_usd": 200, "expires_at": "2026-12-27T00:00:00Z", "spent_usd": 0}})
+                         {"owa": owa, "main": {"grant_usd": 200, "expires_at": "2027-01-24T18:51:00Z", "spent_usd": 0,
+                                               "starts_at": "2026-12-24T18:51:00Z"}})
         self.assertEqual((out["api"]["owa"]["left"], out["api"]["main"]["left"]), (135.2, 200))
         code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 150})
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
-                         {"owa": {"grant_usd": 200, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 50},
-                          "main": {"grant_usd": 200, "expires_at": "2026-12-27T00:00:00Z", "spent_usd": 0}})
+                         {"owa": {"grant_usd": 200, "expires_at": "2027-01-13T18:27:00Z", "spent_usd": 50,
+                                  "starts_at": "2026-12-13T18:27:00Z"},
+                          "main": {"grant_usd": 200, "expires_at": "2027-01-24T18:51:00Z", "spent_usd": 0,
+                                   "starts_at": "2026-12-24T18:51:00Z"}})
 
     def test_post_api_top_up_above_grant_is_a_new_grant(self):
         self.write("api-credit.json", '{"owa": {"grant_usd": 80, "spent_usd": 30, "expires_at": "2027-01-31T00:00:00Z"}}')
@@ -30613,14 +30624,121 @@ class CreditTest(_OwnServer, unittest.TestCase):
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["owa"]["spent_usd"], 0)
 
     def test_post_api_without_file_uses_default_expiry(self):
+        self.pin_now(datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc))
         code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 80})
         self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()),
-                         {"owa": {"grant_usd": 80, "expires_at": "2026-12-13T18:27:00Z", "spent_usd": 0}})
+                         {"owa": {"grant_usd": 80, "expires_at": "2027-01-13T18:27:00Z", "spent_usd": 0,
+                                  "starts_at": "2026-12-13T18:27:00Z"}})
         self.assertEqual((code, out["api"]["owa"]["grant_usd"]), (200, 80))
         self.write("api-credit.json", '{"main": {"grant_usd": 80, "spent_usd": 0, "expires_at": "soon"}}')
         self.assertEqual(self.call_json("POST", "/api/credit", {"kind": "api", "account": "main", "usd": 70})[0], 200)
-        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["main"]["expires_at"], "2026-12-27T00:00:00Z",
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["main"]["expires_at"], "2027-01-24T18:51:00Z",
                          "an unparseable expires_at falls back to main's Console expiry")
+
+    def test_typed_balance_on_expired_entry_gets_next_month(self):
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        self.write("api-credit.json", json.dumps({
+            "owa": {"grant_usd": 200, "spent_usd": 190, "expires_at": "2026-12-13T18:27:00Z",
+                    "renew_failed_at": "2026-12-30T11:00:00Z"},
+            "main": {"grant_usd": 200, "spent_usd": 10, "expires_at": "2027-01-24T18:51:00Z",
+                     "starts_at": "2026-12-24T18:51:00Z"}}))
+        with mock.patch.object(self.serve.cloud_runner, "ping_key", side_effect=AssertionError("no call")):
+            code, _ = self.serve.set_credit("api", 200, "owa", now=now)
+            self.serve.set_credit("api", 150, "main", now=now)
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text()), {
+            "owa": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2027-01-13T18:27:00Z",
+                    "starts_at": "2026-12-13T18:27:00Z"},
+            "main": {"grant_usd": 200, "spent_usd": 50, "expires_at": "2027-01-24T18:51:00Z",
+                     "starts_at": "2026-12-24T18:51:00Z"}})
+        self.assertEqual(code, 200)
+        (self.dir / "api-credit.json").unlink()
+        self.serve.set_credit("api", 200, "main", now=now)
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["main"]["expires_at"],
+                         "2027-01-24T18:51:00Z")
+
+    def test_save_and_renewal_use_the_time_given_else_the_clock(self):
+        entry = json.dumps({"owa": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2026-12-13T18:27:00Z"}})
+        later = datetime(2031, 5, 1, tzinfo=timezone.utc)
+        self.write("api-credit.json", entry)
+        self.serve.set_credit("api", 50, "owa", now=later)
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["owa"]["expires_at"], "2031-05-13T18:27:00Z")
+        self.write("api-credit.json", entry)
+        envfile = Path(self.tmp.name) / "cloud-runner.env"
+        envfile.write_text("ANTHROPIC_API_KEY=sk-owa-SECRET\n")
+        with mock.patch.dict(os.environ, SCRUM_CLOUD_RUNNER_ENV=str(envfile)):
+            self.serve.api_renew_tick(later, ping=lambda env: None)
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["owa"]["expires_at"], "2031-05-13T18:27:00Z")
+        self.write("api-credit.json", '{"owa": {"grant_usd": 200, "spent_usd": 0, "expires_at": "2099-01-01T00:00:00Z"}}')
+        code, out = self.call_json("POST", "/api/credit", {"kind": "api", "account": "owa", "usd": 50})
+        self.assertEqual((code, out["api"]["owa"]["expires_at"]), (200, "2099-01-01T00:00:00Z"))
+
+    def test_api_renew_tick_bg_runs_one_at_a_time_and_reports_a_failure(self):
+        release, started, err = threading.Event(), threading.Event(), io.StringIO()
+        self.addCleanup(release.set)
+
+        def tick():
+            started.set()
+            release.wait(60)
+            raise RuntimeError("boom")
+
+        def join():
+            for t in list(self.serve.API_RENEW_THREADS):
+                t.join(30)
+        with mock.patch.dict(os.environ, SCRUM_CLOUD_RUNNER_ENV=str(Path(self.tmp.name) / "none.env")), \
+                mock.patch.object(self.serve, "api_renew_tick", tick), contextlib.redirect_stderr(err):
+            self.assertTrue(self.serve.api_renew_tick_bg())
+            self.assertTrue(started.wait(30))
+            self.assertFalse(self.serve.api_renew_tick_bg(), "the last one still runs")
+            release.set()
+            join()
+            self.assertTrue(self.serve.api_renew_tick_bg(), "a failed run frees the lock")
+            join()
+        self.assertIn("watchdog: api renew: boom", err.getvalue())
+
+    def test_credit_status_reports_a_failed_renewal(self):
+        entry = {"grant_usd": 200, "spent_usd": 10, "expires_at": "2026-12-13T18:27:00Z"}
+        self.write("api-credit.json", json.dumps({"owa": {**entry, "renew_failed_at": "2026-12-14T00:00:00Z"},
+                                                  "main": entry}))
+        after = self.serve.credit_status(datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc))["api"]
+        self.assertEqual((after["owa"]["expired"], after["owa"]["renew_failed"]), (True, True))
+        self.assertNotIn("renew_failed", after["main"])
+        self.assertNotIn("renew_failed", self.serve.credit_status(self.NOW)["api"]["owa"], "unexpired")
+
+    def test_api_renew_tick_keeps_a_balance_saved_during_the_ping(self):
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        expired = json.dumps({"owa": {"grant_usd": 200, "spent_usd": 190, "expires_at": "2026-12-13T18:27:00Z"}})
+        self.write("api-credit.json", expired)
+        envfile = Path(self.tmp.name) / "cloud-runner.env"
+        envfile.write_text("ANTHROPIC_API_KEY=sk-owa-SECRET\n")
+        saves = []
+
+        def save_meanwhile(env):  # Trevor's Save lands while the call is out; it needs CREDIT_LOCK
+            saver = threading.Thread(target=lambda: saves.append(self.serve.set_credit("api", 75, "owa", now=now)),
+                                     daemon=True)
+            saver.start()
+            saver.join(30)
+        with mock.patch.dict(os.environ, SCRUM_CLOUD_RUNNER_ENV=str(envfile)):
+            self.serve.api_renew_tick(now, ping=save_meanwhile)
+        self.assertEqual(len(saves), 1, "the call is made outside CREDIT_LOCK")
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["owa"], {
+            "grant_usd": 200, "spent_usd": 125, "expires_at": "2027-01-13T18:27:00Z",
+            "starts_at": "2026-12-13T18:27:00Z"})
+        self.write("api-credit.json", expired)
+        self.serve.MACHINE_CACHE.update(at=time.monotonic(), value={"stale": True})
+        with mock.patch.dict(os.environ, SCRUM_CLOUD_RUNNER_ENV=str(envfile)):
+            self.serve.api_renew_tick(now, ping=lambda env: None)
+        self.assertEqual(self.serve.MACHINE_CACHE, {}, "the next meter read shows the renewal")
+        self.assertEqual(json.loads((self.dir / "api-credit.json").read_text())["owa"]["spent_usd"], 0)
+
+    def test_api_renew_tick_does_nothing_under_unittest_without_an_env(self):
+        self.write("api-credit.json", json.dumps(
+            {"owa": {"grant_usd": 200, "spent_usd": 190, "expires_at": "2026-12-13T18:27:00Z"}}))
+        before = (self.dir / "api-credit.json").read_bytes()
+        with mock.patch.dict(os.environ), mock.patch.object(self.serve.cloud_runner, "read_env", return_value=({}, [])):
+            os.environ.pop("SCRUM_CLOUD_RUNNER_ENV", None)
+            self.serve.api_renew_tick(datetime(2026, 12, 30, tzinfo=timezone.utc))
+            self.assertFalse(self.serve.api_renew_tick_bg())
+        self.assertEqual((self.dir / "api-credit.json").read_bytes(), before)
 
     def test_post_refuses_bad_input(self):
         cloud, api = b'{"usd": 150, "checked_at": "2026-12-01T09:30:00Z", "dispatched": 3}', b'{"grant_usd": 80, "spent_usd": 1, "expires_at": "x"}'

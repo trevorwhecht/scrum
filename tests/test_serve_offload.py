@@ -1067,6 +1067,18 @@ class OffloadThreadTest(OffloadBase):
             os.environ.pop("SCRUM_CLOUD_RUNNER_ENV")
             self.assertFalse(self.serve.offload_tick_bg([("mm", "r", "root", [])]))
 
+    def test_watchdog_renews_an_expired_credit_with_no_offloadable_project(self):
+        self.api_credit(10, expires="2020-01-05T00:00:00Z")
+        with mock.patch.object(self.cr, "ping_key", lambda env: None), \
+                mock.patch.object(self.serve, "actions_alert", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.serve.watchdog_tick()
+            for t in list(self.serve.WINDOW_TICK_THREADS): t.join(30)
+            for t in list(self.serve.API_RENEW_THREADS): t.join(30)
+        entry = json.loads((self.credits / "api-credit.json").read_text())["owa"]
+        self.assertEqual((entry["spent_usd"], entry["expires_at"][-12:]), (0, "05T00:00:00Z"))
+        self.assertGreater(entry["expires_at"], "2026")
+
     def test_watchdog_returns_while_offload_start_hangs(self):
         """A Managed Agents start that hangs holds only the offload thread: watchdog_tick returns while it still waits."""
         release, started = threading.Event(), threading.Event()

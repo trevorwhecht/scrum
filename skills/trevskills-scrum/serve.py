@@ -10424,6 +10424,8 @@ def watchdog_tick():
     to the shop Mac) in loop order; none while the last tick's thread still runs (job 1794). That thread can send a job
     after this tick read its board, so the tick first clears SHOP_SENT, and the job each pass takes from then on is
     left to the shop (shop_may_send).
+    Then api_renew_tick_bg starts one thread (none while the last still runs; job 3536) whose api_renew_tick rolls an
+    expired monthly API credit over, whether or not any project is offloadable.
     Then reply_tick_bg starts one thread that runs each project's reply_tick (Gmail replies to {reply: …} manual
     checks, at most once per REPLY_EVERY per project; job 1922).
     Then live_check_tick runs at most one due `## Live checks` command across every project (job 1496).
@@ -10709,6 +10711,10 @@ def watchdog_tick():
         offload_tick_bg(offloads)  # job 1889: every project's offload_tick, in turn, on one thread; none while the last runs
     except (Exception, SystemExit) as e:
         print(f"watchdog: offload: {e}", file=sys.stderr, flush=True)
+    try:  # its own guard: a thread start failure must not skip the steps below
+        api_renew_tick_bg()  # job 3536: expired monthly API credits, off the watchdog thread (a 1 token call)
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: api renew: {e}", file=sys.stderr, flush=True)
     try:  # its own guard: a thread start failure must not skip the steps below
         reply_tick_bg(replies)  # job 1922: vendor replies to manual checks, off the watchdog thread (Gmail calls)
     except (Exception, SystemExit) as e:
@@ -13545,10 +13551,10 @@ def shop_resume_parked(project, repo, root) -> int:
     return restarted
 
 
-CREDIT_LOCK = threading.Lock()  # set_credit's read-then-write of a credit file
+CREDIT_LOCK = threading.Lock()  # set_credit's and the renewal's read-then-write of a credit file
 CLOUD_GRANT_USD = 250  # claude.ai's "$X of $250": credit_status's cloud grant_usd with none on file
 API_CREDIT_EXPIRES = {"owa": cloud_runner.OWA_API_EXPIRES,  # each account's Console API credit grant end (UTC, read
-                      "main": "2026-12-27T00:00:00Z"}     # 2026-12-07); set_credit's expires_at with none on file
+                      "main": "2026-12-24T18:51:00Z"}     # 2026-12-07); set_credit's expires_at with none on file
 MAX_CREDIT_USD = 100000  # a typo guard: set_credit refuses a typed balance above it
 
 
@@ -13564,7 +13570,8 @@ def credit_status(now=None):
     (not a bool), checked_at a str, dispatched an int and left = usd - 5 * dispatched (the cloud lane's $5 per job
     dispatched since) and grant_usd the file's finite positive grant_usd, else CLOUD_GRANT_USD (the % total). A from api-credit.json: {"grant_usd", "spent_usd", "expires_at", "left", "expired"} with finite
     numeric grant_usd and spent_usd, a parseable ISO expires_at, left = grant_usd - spent_usd and expired true once
-    now (an aware datetime, default the current time) is past expires_at. Never raises on a bad file."""
+    now (an aware datetime, default the current time) is past expires_at; an expired A whose monthly renewal check
+    failed (the entry's renew_failed_at) also has renew_failed true. Never raises on a bad file."""
     now = datetime.now(timezone.utc) if now is None else now
     c, entries = (board._health_file(credit_dir() / f"{k}-credit.json", dict) for k in ("cloud", "api"))
     entries = cloud_runner.api_entries(entries) or {}
@@ -13580,14 +13587,18 @@ def credit_status(now=None):
                 and (ends := cloud_runner._when(a.get("expires_at"))):
             api[name] = {"grant_usd": a["grant_usd"], "spent_usd": a["spent_usd"], "expires_at": a["expires_at"],
                          "left": round(a["grant_usd"] - a["spent_usd"], 2), "expired": now > ends}
+            if now > ends and a.get("renew_failed_at"):
+                api[name]["renew_failed"] = True
     return {"cloud": cloud, "api": api}
 
 
-def set_credit(kind, usd, account=None):
+def set_credit(kind, usd, account=None, now=None):
     """POST /api/credit {"kind": "cloud" | "api", "usd": X, "account": "owa" | "main" (api only)}: Trevor's typed
     balance (claude.ai has no API for it). cloud overwrites cloud-credit.json with {"usd": X, "checked_at": <now UTC,
     seconds, Z>, "dispatched": 0} and keeps the file's valid grant_usd; api sets account's entry in api-credit.json to
     {"grant_usd": G, "expires_at": <the entry's parseable expires_at, else API_CREDIT_EXPIRES[account]>, "spent_usd": G - X}
+    plus any starts_at it has. When that date is already past now (an aware datetime, default the current time), the
+    entry takes cloud_runner.next_expiry's monthly expires_at and starts_at, with no call, and drops renew_failed_at
     (G is the entry's positive grant_usd when X does not exceed it, so the meter's used % follows the typed balance; else
     X, a new grant with spent 0) and keeps the other account's entry (cloud_runner.api_entries: an old flat file is owa's). X is a finite number (not
     a bool) from 0 to MAX_CREDIT_USD and an api account one of cloud_runner.API_ACCOUNTS, else a 400 that writes nothing. The read-then-write holds CREDIT_LOCK and writes a temp file then os.replace; the machine cache is
@@ -13615,12 +13626,51 @@ def set_credit(kind, usd, account=None):
             grant = prev.get("grant_usd")
             if not (cloud_runner._num(grant) and grant > 0 and usd <= grant):
                 grant = usd  # no grant on file, or a top-up above it: the typed balance is the new grant
-            obj[account] = {"grant_usd": grant, "expires_at": old if cloud_runner._when(old) else API_CREDIT_EXPIRES[account],
-                            "spent_usd": round(grant - usd, 6)}
+            ends, starts = old if cloud_runner._when(old) else API_CREDIT_EXPIRES[account], prev.get("starts_at")
+            now = now or datetime.now(timezone.utc)
+            if now > cloud_runner._when(ends):
+                starts, ends = cloud_runner.next_expiry(ends, now)
+            obj[account] = {"grant_usd": grant, "expires_at": ends, "spent_usd": round(grant - usd, 6),
+                            **({"starts_at": starts} if starts else {})}
         board._write_json(path, obj, indent=None)
     with MACHINE_LOCK:
         MACHINE_CACHE.clear()  # after the write, so the meter's next read shows the new balance
     return 200, credit_status()
+
+
+def api_renew_tick(now=None, ping=None):
+    """Roll each account's expired monthly API credit over (cloud_runner.renew_credits, with cloud-runner.env's keys)
+    and clear the meter cache after an attempt. Does nothing under unittest with SCRUM_CLOUD_RUNNER_ENV unset."""
+    if "unittest" in sys.modules and not os.environ.get("SCRUM_CLOUD_RUNNER_ENV"):
+        return
+    env, _ = cloud_runner.read_env()
+    if cloud_runner.renew_credits(credit_dir() / "api-credit.json", CREDIT_LOCK, env,
+                                  now or datetime.now(timezone.utc), ping or cloud_runner.ping_key):
+        with MACHINE_LOCK:
+            MACHINE_CACHE.clear()
+
+
+API_RENEW_LOCK = threading.Lock()  # held while api_renew_tick_bg's thread runs api_renew_tick; one at a time
+API_RENEW_THREADS: list[threading.Thread] = []  # api_renew_tick_bg's threads still alive at the last start (tests join them)
+
+
+def api_renew_tick_bg() -> bool:
+    """Run api_renew_tick on one daemon thread, so its 1 token call never holds the watchdog thread. True when it
+    started the thread; False while the last one runs, or under unittest with SCRUM_CLOUD_RUNNER_ENV unset. A failure
+    prints `watchdog: api renew: <e>`."""
+    if ("unittest" in sys.modules and not os.environ.get("SCRUM_CLOUD_RUNNER_ENV")) \
+            or not API_RENEW_LOCK.acquire(blocking=False):
+        return False
+    tick = api_renew_tick
+
+    def run():
+        try:
+            tick()
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: api renew: {e}", file=sys.stderr, flush=True)
+        finally:
+            API_RENEW_LOCK.release()
+    return start_bg(API_RENEW_LOCK, API_RENEW_THREADS, "api-renew-tick", run)
 
 
 def cut_free_reset_holds(account, now):
