@@ -19575,12 +19575,13 @@ class IdleClaimTest(unittest.TestCase):
     def test_queue_ready_waiting_behind_pace_queues_heavy_past_cpu(self):
         """Job 3577: while only CPU load or busy holds it and the account is behind pace, queue_ready_waiting queues the
         heavy waiting job and notes the CPU gate on the non-heavy one; not behind pace, at the heavy cap, during a
-        solo run or with free RAM low it queues nothing."""
+        solo run, with free RAM low or at the session ceiling it queues nothing."""
         s, b = self.serve, self.board
         cases = (("cpu_load", True, {}, {}, ["002-heavy"]),
                  ("cpu_busy", True, {"SCRUM_CPU_LOAD_PCT": "1", "SCRUM_CPU_BUSY_PCT": "95"}, {}, ["002-heavy"]),
                  ("not behind pace", False, {}, {}, []),
                  ("free RAM", True, {"SCRUM_FREE_RAM": "14"}, {}, []),
+                 ("session ceiling", True, {}, {"session_limit": 0}, []),
                  ("finish_first", True, {}, {"finish_first": b.FINISH_FIRST + ": a solo run"}, []),
                  ("heavy cap", True, {}, {"heavy_cap_reason": "heavy_cap(2/2)", "heavy_ahead_count": 2}, []))
         for name, behind, env, patch, want in cases:
