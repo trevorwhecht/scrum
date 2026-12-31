@@ -15936,6 +15936,104 @@ class GuardMutantsTest(unittest.TestCase):
         self.assertEqual(board.guard_mutants(self.repo, "main", timeout=5),
                          ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 5 s)"])
 
+    # job 3572: a limit on the whole command; ok's operand 1 drop is caught fast, its operand 2 drop sleeps
+    LIMITED = GUARD.replace("    return int(x)\n", "    try:\n        return int(x)\n    except ValueError:\n"
+                            "        return 0\n")
+    SLOW_HALF = ("import sys, time, unittest\nsys.path.insert(0, '.')\nimport mod\n\n\n"
+                 "class T(unittest.TestCase):\n    def test_b(self):\n        if mod.ok(1, 0) == 1:\n"
+                 "            time.sleep(120)\n        self.assertEqual(mod.ok(0, 1), 0)\n")
+
+    def test_the_time_limit_returns_finished_and_lists_the_rest(self):
+        self.change(self.LIMITED, self.SLOW_HALF)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            got = board.guard_mutants_report(self.repo, "main", limit=12)
+        self.assertEqual(got, (["mod.py:2 dropped operand 2 of `and` (unknown: not run, time limit)",
+                                "mod.py:8 dropped `except` (unknown: not run, time limit)"], 0))
+        self.assertIn("guard-mutants: 2/3 mod.py:2 dropped operand 2 of `and`", err.getvalue())
+        self.assertNotIn("3/3", err.getvalue())  # no run starts once the limit is reached
+
+    def test_a_run_timeout_with_time_left_still_reads_timed_out(self):
+        self.change(self.LIMITED, self.SLOW_HALF)
+        got = board.guard_mutants(self.repo, "main", timeout=3, limit=60)
+        self.assertEqual(got, ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 3 s)",
+                               "mod.py:8 dropped `except`"])
+
+    def test_a_fast_run_lists_none_as_not_run(self):
+        self.change(self.LIMITED, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main", limit=480),
+                         ["mod.py:2 dropped operand 1 of `and`", "mod.py:8 dropped `except`"])
+
+    def test_the_time_limit_on_the_unmutated_run_lists_all_as_not_run(self):
+        not_run = ["mod.py:2 dropped operand 1 of `and` (unknown: not run, time limit)",
+                   "mod.py:2 dropped operand 2 of `and` (unknown: not run, time limit)"]
+        with self.subTest("the first run"):
+            self.change(self.GUARD, "import time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_b(self):\n"
+                        "        time.sleep(120)\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(board.guard_mutants(self.repo, "main", limit=4), not_run)
+            self.assertNotIn("already fail", err.getvalue())
+        with self.subTest("the one-module-at-a-time rerun"):
+            marker = Path(self.tmp.name) / "failed-once"
+            (self.repo / "tests/test_mod.py").write_text(
+                self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+            (self.repo / "tests/test_slow.py").write_text(
+                f"import os, time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_c(self):\n"
+                f"        if os.path.exists({str(marker)!r}):\n            time.sleep(120)\n"
+                f"        open({str(marker)!r}, 'w').close()\n        self.fail('first run fails')\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "slow on rerun")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(board.guard_mutants(self.repo, "main", limit=8), not_run)
+            self.assertTrue(marker.exists())
+            self.assertNotIn("already fail", err.getvalue())
+            self.assertNotIn("left out", err.getvalue())
+
+    def test_a_spent_limit_starts_no_run(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        real, started = subprocess.Popen, []
+
+        def popen(cmd, *a, **kw):
+            started.append(cmd)
+            return real(cmd, *a, **kw)
+        with mock.patch.object(board.subprocess, "Popen", popen):
+            got = board.guard_mutants(self.repo, "main", limit=0)
+        self.assertEqual(got, ["mod.py:2 dropped operand 1 of `and` (unknown: not run, time limit)",
+                               "mod.py:2 dropped operand 2 of `and` (unknown: not run, time limit)"])
+        self.assertEqual([c for c in started if "unittest" in c], [])
+
+    def test_each_mutant_prints_a_progress_line(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            board.guard_mutants(self.repo, "main")
+        self.assertEqual([l for l in err.getvalue().splitlines() if l.startswith("guard-mutants: ")],
+                         ["guard-mutants: 1/2 mod.py:2 dropped operand 1 of `and`",
+                          "guard-mutants: 2/2 mod.py:2 dropped operand 2 of `and`"])
+        self.assertEqual(out.getvalue(), "")
+
+    def test_a_timed_out_run_kills_its_children(self):
+        # the slow half starts a child that holds the output pipes and outlives a kill of its parent alone
+        pid_file = Path(self.tmp.name) / "child.pid"
+        self.change(self.GUARD, self.SLOW_HALF.replace(
+            "            time.sleep(120)", "            import subprocess\n"
+            "            p = subprocess.Popen(['sleep', '120'])\n"
+            f"            open({str(pid_file)!r}, 'w').write(str(p.pid))\n            time.sleep(120)"))
+        got = board.guard_mutants(self.repo, "main", timeout=3)
+        self.assertEqual(got, ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 3 s)"])
+        pid = int(pid_file.read_text())
+
+        def alive():
+            st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            return bool(st) and not st.startswith("Z")
+        self.addCleanup(lambda: alive() and os.kill(pid, signal.SIGKILL))
+        deadline = time.monotonic() + 30
+        while alive() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(alive())
+
     # a stand-in for jest: a mutant holding COMPILE prints a TS diagnostic and exits 1, one holding FAILS a failed test
     TS_JEST = ("#!/usr/bin/env node\nconst fs = require('fs'), path = require('path');\n"
                "const a = process.argv.slice(2);\n"

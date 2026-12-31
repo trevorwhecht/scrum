@@ -242,7 +242,10 @@
                                    only the cases naming its function or holding an added line; a jest run with only a
                                    TypeScript compile error is no catch), and print each change no test failed on, one
                                    `file:line what` per line, and `file:line what (unknown: tests timed out after N s)`
-                                   for a timeout (removed lines are not covered)
+                                   for a timeout (removed lines are not covered); the whole command stops starting runs
+                                   at 480 s and prints `file:line what (unknown: not run, time limit)` for each change
+                                   not finished; stderr gets `guard-mutants: <k>/<n> <file>:<line> <what>` before each
+                                   run
   board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
                                    nothing printed for an .md-only diff (lanes/simple.md step 3)
@@ -7604,6 +7607,7 @@ edits.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.st
 console.log(JSON.stringify(edits));
 """
 TS_MUTANT_CAP = 20
+LIMIT = "limit"  # guard_mutants_report's run() status when the whole-command limit cut or barred a run
 
 
 def ts_mutations(wt, base: str, names: list) -> list:
@@ -7646,7 +7650,7 @@ def _jest_tests(wt, files: list) -> list:
                    for l in r.stdout.splitlines() if l.strip()})
 
 
-def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
+def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) -> tuple:
     """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half or bare call in the diff
     base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in
     its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
@@ -7654,11 +7658,16 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
     the job's related tests (`related_tests` for .py, jest `--findRelatedTests` for .ts/.tsx) run there with gh,
     osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit means a test
     caught it, except a jest run with a TypeScript compile error (`error TS<n>:`) and no failed test. A run that
-    times out is listed as `file:line what (unknown: tests timed out after <timeout> s)`. When a related .py test
+    times out is listed as `file:line what (unknown: tests timed out after <timeout> s)`, its whole process group
+    killed. `limit` caps the whole command, counted from entry: each run gets the smaller of `timeout` and the time
+    left, no run starts once it is spent, and every mutant not finished (the one cut mid-run, and all of them when the
+    unmutated run or its one-at-a-time rerun is cut) is listed as `file:line what (unknown: not run, time limit)`.
+    Each mutant run prints `guard-mutants: <k>/<n> <file>:<line> <what>` to stderr first. When a related .py test
     module is over GUARD_LONG_TEST_BYTES no module runs whole: a mutant runs only the cases `guard_cases` picks
     (one with no case is listed as missed). The copy is its own git repo with one commit. When the unmutated .py run
     fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
     SystemExit when none is left, or when the unmutated copy's tests time out."""
+    start = time.monotonic()
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     import ast
@@ -7727,12 +7736,25 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
                "PYTHONPATH": os.pathsep.join(filter(None, [str(copy / "tests"), os.environ.get("PYTHONPATH", "")]))}
 
         def run(cmd: list) -> tuple:
-            """(exit code or None when it timed out, stdout and stderr text)."""
+            """(exit code, None when it timed out or LIMIT when the whole-command limit cut or barred it, output)."""
+            left = limit - (time.monotonic() - start)
+            if left <= 0:
+                return LIMIT, ""
+            p = subprocess.Popen(cmd, cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
             try:
-                r = subprocess.run(cmd, cwd=copy, env=env, capture_output=True, timeout=timeout)
+                out, err = p.communicate(timeout=min(timeout, left))
             except subprocess.TimeoutExpired:
-                return None, ""
-            return r.returncode, (r.stdout + r.stderr).decode(errors="replace")
+                try:  # its own group: a child holding the pipes dies with it
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.communicate()
+                return (None if timeout <= left else LIMIT), ""
+            return p.returncode, (out + err).decode(errors="replace")
+
+        def not_run(ws) -> list:
+            return [f"{w[0]}:{w[1]} {w[2]} (unknown: not run, time limit)" for w in ws]
 
         def compile_only(out: str) -> bool:
             """True when jest's output holds a TypeScript compile error and no failed test."""
@@ -7743,14 +7765,23 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
         for cmd in ([sys.executable, "-m", "unittest", *py_units] if work else None, ts_cmd if ts_work else None):
             if cmd:
                 rc, _ = run(cmd)
+                if rc is LIMIT:
+                    return sorted(missed + not_run(work + ts_work)), left_out
                 if rc is None:
                     raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
                                      "unmutated copy")
                 if rc and cmd is not ts_cmd:
                     # run each module (or picked case) alone and keep the passing ones
-                    good_units = [u for u in py_units if run([sys.executable, "-m", "unittest", u])[0] == 0]
+                    alone = {}
+                    for u in py_units:
+                        alone[u] = run([sys.executable, "-m", "unittest", u])[0]
+                        if alone[u] is LIMIT:
+                            return sorted(missed + not_run(work + ts_work)), left_out
+                    good_units = [u for u in py_units if alone[u] == 0]
                     if good_units:
                         rc2, _ = run([sys.executable, "-m", "unittest", *good_units])  # kept modules may clash together
+                        if rc2 is LIMIT:
+                            return sorted(missed + not_run(work + ts_work)), left_out
                         if rc2 != 0:
                             raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
                         print("guard-mutants: left out, failing on the unmutated copy: "
@@ -7767,11 +7798,18 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
             else:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
         runs += [(w, ts_cmd, True) for w in ts_work]
-        for (f, line, what, mutated), cmd, is_ts in runs:
+        for k, ((f, line, what, mutated), cmd, is_ts) in enumerate(runs, 1):
+            if time.monotonic() - start >= limit:
+                missed += not_run([w for w, _, _ in runs[k - 1:]])
+                break
+            print(f"guard-mutants: {k}/{len(runs)} {f}:{line} {what}", file=sys.stderr, flush=True)
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
             try:
                 rc, out = run(cmd)
+                if rc is LIMIT:
+                    missed += not_run([w for w, _, _ in runs[k - 1:]])
+                    break
                 if rc is None:
                     missed.append(f"{f}:{line} {what} (unknown: tests timed out after {timeout} s)")
                 elif rc == 0 or (is_ts and compile_only(out)):
@@ -7781,9 +7819,9 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
     return sorted(missed), left_out
 
 
-def guard_mutants(wt, base: str, timeout: int = 600) -> list:
+def guard_mutants(wt, base: str, timeout: int = 600, limit: int = 480) -> list:
     """The `missed` half of guard_mutants_report."""
-    return guard_mutants_report(wt, base, timeout)[0]
+    return guard_mutants_report(wt, base, timeout, limit)[0]
 
 
 def cmd_guard_mutants(root, job_id) -> tuple:
