@@ -17035,7 +17035,8 @@ def solo_hold(root=None, jobs=None, waiting=True, read=read_board) -> str | None
     project's, else, only when `waiting`, `<project>/<id> waits for a solo run` for the first solo waiter, else None
     (job 1361). A holder has soloRun equal to its stage (not needs-human, done or aborted), is not paused, has a soloAt
     at most SOLO_RUN_MAX_S old, and is not stalled, or still stalled on its LOAD_SOLO_WAIT reason (resumed, its session
-    has not cleared the stall yet). A waiter is stalled on LOAD_SOLO_WAIT with no soloRun and resume_waits. `read` loads
+    has not cleared the stall yet). A waiter is stalled on LOAD_SOLO_WAIT with no soloRun, resume_waits and no
+    resume_blocker: one that overlaps a running sibling can not start, so it must not idle the Mac. `read` loads
     a project board (serve.py passes cached_board, which raises OSError or ValueError instead of SystemExit)."""
     here = Path(root).resolve() if root else None
     first_wait = None
@@ -17053,7 +17054,8 @@ def solo_hold(root=None, jobs=None, waiting=True, read=read_board) -> str | None
                     and j.get("stage") not in ("needs-human", "done", "aborted") and not j.get("paused") \
                     and at is not None and time.time() - at <= SOLO_RUN_MAX_S and (not stalled(j) or solo):
                 return f"{name}/{j.get('id')} runs alone"
-            if waiting and first_wait is None and solo and not j.get("soloRun") and stalled(j) and resume_waits(j, by_id, scrum):
+            if waiting and first_wait is None and solo and not j.get("soloRun") and stalled(j) and resume_waits(j, by_id, scrum) \
+                    and not resume_blocker(scrum, j["id"], jobs=js):
                 first_wait = f"{name}/{j.get('id')} waits for a solo run"
     return first_wait
 
