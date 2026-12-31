@@ -17189,8 +17189,21 @@ def finish_first(root=None, jobs=None, light=False) -> str | None:
     solo run in flight or a job waiting for one (solo_hold, job 1361) holds it too.
     Job 3171: a queue or resume wait on another project's board (every board with no `root`) stops holding once its
     flight_wait_secs is over FLIGHT_HOLD_SECS (an unreadable time still holds), and neither holds a `light` claim
-    (light_job) on any board. The solo and hand-queued-start holds apply to every claim."""
-    if solo := solo_hold(root, jobs):
+    (light_job) on any board. The solo and hand-queued-start holds apply to every claim.
+    Job 3571: each board is read once per call, shared with solo_hold; a board whose read raises SystemExit, OSError or
+    ValueError is tried once and skipped."""
+    boards = {}
+
+    def read(scrum):  # read_board looked up at call time, so a test's patch still takes effect
+        if scrum not in boards:
+            try:
+                boards[scrum] = read_board(scrum)
+            except (SystemExit, OSError, ValueError) as e:
+                boards[scrum] = e
+        if isinstance(boards[scrum], BaseException):
+            raise boards[scrum]
+        return boards[scrum]
+    if solo := solo_hold(root, jobs, read=read):
         return f"{FINISH_FIRST}: {solo}"
     here = Path(root).resolve() if root else None
     waiting, hand = [], None
@@ -17199,8 +17212,8 @@ def finish_first(root=None, jobs=None, light=False) -> str | None:
         return not light and (scrum == here or (age := flight_wait_secs(job)) is None or age <= FLIGHT_HOLD_SECS)
     for scrum in dict.fromkeys(([here] if here else []) + [(p / "scrum").resolve() for p in projects().values()]):
         try:
-            js = jobs if jobs is not None and scrum == here else read_board(scrum)["jobs"]
-        except SystemExit:
+            js = jobs if jobs is not None and scrum == here else read(scrum)["jobs"]
+        except (SystemExit, OSError, ValueError):
             continue
         name, by_id = scrum.parent.name, {j.get("id"): j for j in js}
         for j in js:
