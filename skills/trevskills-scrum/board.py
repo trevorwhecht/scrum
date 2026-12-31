@@ -10226,9 +10226,9 @@ PW_SKIP_RE = re.compile(r"(?<!\w)test\.skip(?!\w)")  # its own word, so Python's
 
 def cmd_skip_markers(root, job_id) -> dict:
     """{"found": [{"file", "line", "marker"}]}: every SKIP_MARKERS string (a substring, so eslint-disable-next-line counts;
-    Playwright's test skip only as its own word) on an added line of `git diff base...HEAD` in the job's worktree, test files included, minus each marker whose exact
-    string jobs/<id>/feature.md or spec.md holds. {"found": [], "unreadable": true} when the worktree, base or diff can't
-    be read; SystemExit for a job not on the board."""
+    Playwright's test skip only as its own word) on an added line of `git diff base...HEAD` in the job's worktree, test
+    files included, minus each marker whose exact string jobs/<id>/feature.md or spec.md holds. {"found": [],
+    "unreadable": true} when the worktree, base or diff can't be read; SystemExit for a job not on the board."""
     job = find(read_board(root), check_id(job_id))
     wt, base = job.get("worktree"), job.get("base")
     if not wt or not base or base.startswith("-"):
