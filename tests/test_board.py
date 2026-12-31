@@ -15524,6 +15524,17 @@ class GuardMutantsTest(unittest.TestCase):
                     "        self.assertEqual(r.returncode, 0)\n        self.assertEqual(mod.ok(1, 0), 0)\n")
         self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:2 dropped operand 1 of `and`"])
 
+    def test_a_failing_global_git_hook_does_not_stop_the_copy_commit(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        hooks = Path(self.tmp.name) / "hooks"
+        hooks.mkdir()
+        (hooks / "pre-commit").write_text("#!/bin/sh\nexit 1\n")
+        (hooks / "pre-commit").chmod(0o755)
+        config = Path(self.tmp.name) / "gitconfig"
+        config.write_text(f"[core]\n\thooksPath = {hooks}\n")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+            self.assertEqual(board.guard_mutants(self.repo, "main"), ["mod.py:2 dropped operand 1 of `and`"])
+
     def test_a_failing_module_is_left_out_and_the_passing_one_still_runs_the_mutants(self):
         self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
         (self.repo / "tests/test_bad.py").write_text(
