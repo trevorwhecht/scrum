@@ -19684,6 +19684,12 @@ class PipelineFitTest(unittest.TestCase):
         board.fit_cache_save()
         self.assertEqual(board.fit_cache_load(), {url: (20, 5, 1, ([(20, 5, "src/a.py")], ["src/a.py"]))})
 
+    def test_fit_job_without_fresh_calls_fit_diff_with_root_and_job(self):
+        """Job 3571: outside _scorecard, _fit_job passes _fit_diff only (root, job), as callers' stubs expect."""
+        with mock.patch.object(board, "_fit_diff", side_effect=lambda root, job: (None,) * 4):
+            row = board._fit_job(self.root, "1-a", self.FIT_JOB, None)
+        self.assertEqual((row["id"], row["added"], row["files"]), ("1-a", None, None))
+
     def test_fit_cache_save_keeps_other_entries(self):
         file = self.fit_cache_env()
         file.write_text(json.dumps({"https://github.com/acme/app/pull/1": [1, 2, 3, None]}))
