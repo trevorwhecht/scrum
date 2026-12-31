@@ -763,10 +763,28 @@ def loose_item(line):
             ";".join(re.findall(r" \{confirm: ([^{};]*)\}", tail)) or None, phase[1] if phase else None, phase[2] if phase else None)
 
 
+_BACKLOG_CACHE = {}  # job 3571: {path: ((st_mtime_ns, st_size, st_ino), lines, items)}; re-parsed only when one changes
+
+
 def read_backlog(root):
-    """(lines, items). Items remember their line so writes leave headings and notes alone."""
+    """(lines, items). Items remember their line so writes leave headings and notes alone. The parse is kept per path
+    and (st_mtime_ns, st_size, st_ino), statted before the read, so an unchanged backlog.md is not reopened; each call
+    returns its own copies of the lines, the item dicts and their lists."""
     path = Path(root) / "backlog.md"
-    lines = path.read_text().splitlines() if path.exists() else ["# Backlog"]
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return ["# Backlog"], []
+    key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = _BACKLOG_CACHE.get(str(path))
+    if hit is None or hit[0] != key:
+        hit = (key, *_parse_backlog(path.read_text().splitlines()))
+        _BACKLOG_CACHE[str(path)] = hit
+    return list(hit[1]), [{k: list(v) if isinstance(v, list) else v for k, v in it.items()} for it in hit[2]]
+
+
+def _parse_backlog(lines):
+    """(lines, items) for read_backlog."""
     items = []
     for n, line in enumerate(lines):
         if g := loose_item(line):
@@ -4359,11 +4377,12 @@ def fit_cache_save() -> None:
         print(f"fit cache: {e}", file=sys.stderr)
 
 
-def _fit_diff(root, job):
+def _fit_diff(root, job, fresh: list | None = None):
     """(added, deleted, files, paths) from the worktree, else the PR's REST totals; paths is the (rows, names) pair
     _promote_trigger takes, None when unreadable. (None, None, None, None) when the diff is unreadable. A merged PR's
     full read is kept in FIT_PR_CACHE by url, so a later scorecard or tick makes no gh call for it; a failed or partial
-    read, or an open PR, is never kept."""
+    read, or an open PR, is never kept. A newly kept PR is saved with fit_cache_save() at once, or, when `fresh` is a
+    list (_scorecard, job 3571), its url is appended there for the caller's one save."""
     if job.get("worktree") and Path(job["worktree"]).is_dir():
         diff = _route_diff(job)
         if diff is None or any(a is None for a, _, _ in diff[0]):
@@ -4392,7 +4411,7 @@ def _fit_diff(root, job):
     if out[0] + out[1] > FAST_MAX_LINES or out[2] > FAST_MAX_FILES:
         if merged:
             FIT_PR_CACHE[url] = (*out, None)
-            fit_cache_save()
+            fresh.append(url) if fresh is not None else fit_cache_save()
         return *out, None  # too big to be over-routed: no files call
     try:  # one page is enough: at most FAST_MAX_FILES files
         listed = gh_api(Path(root), f"repos/{m[1]}/{m[2]}/pulls/{m[3]}/files")
@@ -4404,11 +4423,12 @@ def _fit_diff(root, job):
         and all(type(n) is str for n in names)
     if ok and merged:
         FIT_PR_CACHE[url] = (*out, (list(rows), list(names)))
-        fit_cache_save()
+        fresh.append(url) if fresh is not None else fit_cache_save()
     return *out, ((rows, names) if ok else None)
 
 
 FIT_PATH_RE = re.compile(r"prod|migrat|payment", re.I)
+FIT_POOL_MAX = 8  # job 3571: threads _scorecard fits its done jobs on, so uncached PRs' GitHub reads overlap
 
 
 def _bumped_lane(folder) -> bool:
@@ -4454,11 +4474,11 @@ def _promoted_on_purpose(folder) -> bool:
                for l in text.splitlines())
 
 
-def _fit_job(root, job_id: str, job: dict, globs) -> dict:
+def _fit_job(root, job_id: str, job: dict, globs, fresh: list | None = None) -> dict:
     """One pipeline-fit row for job_id (its board entry `job`, {} when gone): lane, agents spawned, diff size,
     verdicts per round, fix rounds, over_routed and the cheapest lane that would have done; `excluded`
     (_fit_excluded) is never over_routed. A fast job fits simple on one clean round with a simple-sized, readable,
-    non-UI diff that _promote_trigger passes."""
+    non-UI diff that _promote_trigger passes. `fresh` goes to _fit_diff."""
     folder = Path(root) / "jobs" / job_id
     lane = job.get("lane") or "standard"
     rounds = sorted(int(p.name[6:]) for p in folder.glob("round-*")
@@ -4469,7 +4489,7 @@ def _fit_job(root, job_id: str, job: dict, globs) -> dict:
     agents += ["approver"] if (folder / "decision.md").is_file() else []
     verdicts = {str(n): {r: first_word(folder / f"round-{n}" / f"review-{r}.md", ("PASS", "CHANGES"))
                          for r in REVIEWERS} for n in rounds}
-    added, deleted, files, paths = _fit_diff(root, job)
+    added, deleted, files, paths = _fit_diff(root, job) if fresh is None else _fit_diff(root, job, fresh)
     size = None if added is None else added + deleted
     sensitive = _bumped_lane(folder) or bool(paths and any(FIT_PATH_RE.search(n) for n in paths[1]))
     excluded = _fit_excluded(folder, lane, paths)
@@ -6376,7 +6396,12 @@ def _scorecard(root, e, t, board, questions, acc=None):
     points_done = sum(d["points"] or 0 for d in done_jobs)
     mark("done_jobs")
     globs = ui_globs(root)
-    fits = [_fit_job(root, i, jobs[i], globs) for i in done if jobs[i].get("lane") not in ("bigboy", "runall")]
+    fit_ids = [i for i in done if jobs[i].get("lane") not in ("bigboy", "runall")]
+    fresh = []  # job 3571: PRs read on the pool, then one fit_cache_save
+    with ThreadPoolExecutor(max_workers=max(1, min(FIT_POOL_MAX, len(fit_ids)))) as pool:
+        fits = list(pool.map(lambda i: _fit_job(root, i, jobs[i], globs, fresh), fit_ids))
+    if fresh:
+        fit_cache_save()
     mark("fit_jobs")
     # tokens: only this project's rows
     me = root.resolve().parent
@@ -9174,23 +9199,25 @@ SHOP_ROOM_TTL = 180  # seconds serve.py's shop-room.json counts as fresh
 SHOP_FIRST_MAX_S = 300  # seconds an `any` waiting child is left to the shop before this Mac claims it anyway
 
 
-_RUNS_ON_CACHE = {}  # {path: (st_mtime_ns, feature.md's header Runs on)}; re-read only when the mtime changes
+_RUNS_ON_CACHE = {}  # {path: ((st_mtime_ns, st_size), feature.md's header Runs on)}; re-read only when either changes
 _RUNS_ON_LOCK = threading.Lock()  # board requests run on threads
 
 
 def _header_runs_on(path: Path) -> str | None:
-    """header_value(path, "Runs on", RUNS_ON), kept per path and st_mtime_ns so an unchanged feature.md is not re-read."""
+    """header_value(path, "Runs on", RUNS_ON), kept per path, st_mtime_ns and st_size so an unchanged feature.md is not
+    re-read."""
     try:
-        mtime = path.stat().st_mtime_ns
+        st = path.stat()
     except OSError:
         return None
+    stamp = (st.st_mtime_ns, st.st_size)
     key = str(path)
     with _RUNS_ON_LOCK:
         hit = _RUNS_ON_CACHE.get(key)
-        if hit and hit[0] == mtime:
+        if hit and hit[0] == stamp:
             return hit[1]
         value = header_value(path, "Runs on", RUNS_ON)
-        _RUNS_ON_CACHE[key] = (mtime, value)
+        _RUNS_ON_CACHE[key] = (stamp, value)
         return value
 
 
@@ -17231,8 +17258,21 @@ def finish_first(root=None, jobs=None, light=False) -> str | None:
     solo run in flight or a job waiting for one (solo_hold, job 1361) holds it too.
     Job 3171: a queue or resume wait on another project's board (every board with no `root`) stops holding once its
     flight_wait_secs is over FLIGHT_HOLD_SECS (an unreadable time still holds), and neither holds a `light` claim
-    (light_job) on any board. The solo and hand-queued-start holds apply to every claim."""
-    if solo := solo_hold(root, jobs):
+    (light_job) on any board. The solo and hand-queued-start holds apply to every claim.
+    Job 3571: each board is read once per call, shared with solo_hold; a board whose read raises SystemExit, OSError or
+    ValueError is tried once and skipped."""
+    boards = {}
+
+    def read(scrum):  # read_board looked up at call time, so a test's patch still takes effect
+        if scrum not in boards:
+            try:
+                boards[scrum] = read_board(scrum)
+            except (SystemExit, OSError, ValueError) as e:
+                boards[scrum] = e
+        if isinstance(boards[scrum], BaseException):
+            raise boards[scrum]
+        return boards[scrum]
+    if solo := solo_hold(root, jobs, read=read):
         return f"{FINISH_FIRST}: {solo}"
     here = Path(root).resolve() if root else None
     waiting, hand = [], None
@@ -17241,8 +17281,8 @@ def finish_first(root=None, jobs=None, light=False) -> str | None:
         return not light and (scrum == here or (age := flight_wait_secs(job)) is None or age <= FLIGHT_HOLD_SECS)
     for scrum in dict.fromkeys(([here] if here else []) + [(p / "scrum").resolve() for p in projects().values()]):
         try:
-            js = jobs if jobs is not None and scrum == here else read_board(scrum)["jobs"]
-        except SystemExit:
+            js = jobs if jobs is not None and scrum == here else read(scrum)["jobs"]
+        except (SystemExit, OSError, ValueError):
             continue
         name, by_id = scrum.parent.name, {j.get("id"): j for j in js}
         for j in js:
