@@ -10746,7 +10746,7 @@ class DigestTest(unittest.TestCase):
         real, starts = subprocess.Popen, []
 
         def popen(argv, *a, **kw):
-            if len(argv) > 1 and str(argv[1]).endswith("replay.py"):
+            if any(str(a).endswith("replay.py") for a in argv):
                 starts.append((argv, kw))
                 return mock.Mock(pid=pid or os.getpid())
             return real(argv, *a, **kw)
@@ -10899,6 +10899,14 @@ class DigestTest(unittest.TestCase):
         p = subprocess.Popen(["true"])
         p.wait()
         return p.pid
+
+    def test_replay_gate_starts_under_utility(self):
+        """Job 3475: the gate runs claude sessions, so it never takes serve.py's own priority."""
+        self.replay_held()
+        with mock.patch.dict(os.environ, {"SCRUM_TASKPOLICY": sys.executable}):  # any program: the start is caught
+            [(argv, _)] = self.tick()
+        self.assertEqual(argv[:5], [sys.executable, "-c", "utility", sys.executable,
+                                    str(Path(self.serve.__file__).resolve().parent / "replay.py")])
 
     def test_replay_start_is_single_and_capped(self):
         _, rdir = self.replay_held()

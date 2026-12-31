@@ -11651,7 +11651,7 @@ def refresh_usage(acc, run=subprocess.run, _real=subprocess.run):
         return False
     try:
         with tempfile.TemporaryDirectory() as cwd:
-            r = run(["claude", "-p", ".", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", "haiku", *SLIM_FLAGS],
+            r = run(clamped(["claude", "-p", ".", "--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", "haiku", *SLIM_FLAGS]),
                     cwd=cwd, env=account_env(acc), capture_output=True, text=True, timeout=90)
         # job 2088: the stream holds the rate_limit_event even when the probe exits nonzero, so the exit code is not checked
         limits = usage_from_stream(r.stdout)
@@ -20066,6 +20066,12 @@ def spawn_prefix() -> list:
     return [path, "-c", "utility"] if path and os.access(path, os.X_OK) else []
 
 
+def clamped(argv: list) -> list:
+    """argv under spawn_prefix, for a build, a test run or a claude that serve.py starts: a child takes serve.py's own
+    priority otherwise. argv alone when its program is missing: taskpolicy would start without it, and no error show."""
+    return [*(spawn_prefix() if shutil.which(argv[0]) else []), *argv]
+
+
 def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags=("--permission-mode", "acceptEdits"),
           model: str | None = None, account: str | None = None, nice: int = SESSION_NICE,
           caller: int | None = None, hot_hold: bool = True, now_task: bool = False,
@@ -20178,8 +20184,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
                   MESSAGE_UNUSED_TOOLS if messages else ("Agent",) if job_lane(root, job) == "task" else ())))]  # job 3239
     try:
         with open(log, "w") as fh:
-            prefix = spawn_prefix() if shutil.which(CLAUDE) else []  # taskpolicy would start without claude, and no error show here
-            proc = subprocess.Popen([*prefix, *argv], cwd=root.parent,
+            proc = subprocess.Popen(clamped(argv), cwd=root.parent,
                                     stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
                                     env=env)
     except OSError:  # never started (e.g. the claude CLI missing mid-update): no empty log that reads like a dead session

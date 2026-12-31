@@ -328,22 +328,31 @@ class Watch:
                 return 0
 
     def outages(self, since) -> list | None:
-        """(name, start, seconds) of each local outage over OUTAGE_S at or after `since`; None when the log is unreadable."""
+        """(name, start, seconds) of each local outage over OUTAGE_S at or after `since`; None when the log is unreadable.
+        An outage ends when the Mac slept (`slept` is logged on waking, `s` after the last step), and at the last line
+        before a `start` unless the watch had just exited for new code: until then the Mac was off or nothing watched."""
         try:
             lines = log_path().read_text(errors="replace").splitlines()
         except OSError:
             return None
-        spans, start = [], {}
+        spans, start, last = [], {}, (0.0, "")  # last: the line before
         for line in lines:
             try:
                 e = json.loads(line)
-                t, event, name = float(e["t"]), e["event"], e.get("name")
+                t, event, name, s = float(e["t"]), e["event"], e.get("name"), float(e.get("s", 0))
             except (ValueError, KeyError, TypeError):
                 continue  # launchd puts this process's stderr here too
             if event == "down" and name in LOCAL:
                 start.setdefault(name, t)
-            for n in (list(start) if event == "slept" else [name] if event == "up" and name in start else []):
-                spans.append((n, start.pop(n), t))
+            ended, end = [], t
+            if event == "slept":
+                ended, end = list(start), t - s
+            elif event == "start" and (last[1] != "exit" or t - last[0] > SLEEP_GAP_S):
+                ended, end = list(start), last[0]
+            elif event == "up" and name in start:
+                ended = [name]
+            spans += [(n, start.pop(n), end) for n in ended]
+            last = (t, event)
         spans += [(n, t, self.now()) for n, t in start.items()]
         return [(n, max(a, since), b - max(a, since)) for n, a, b in spans if b - max(a, since) > OUTAGE_S]
 

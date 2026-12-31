@@ -661,9 +661,9 @@ class CheckTest(WatchBase):
             code = self.w.check(self.w.clock - 3600 if since is None else since)
         return code, out.getvalue()
 
-    def line(self, event, ago, name="serve"):
+    def line(self, event, ago, name="serve", **fields):
         with open(self.dir / "connector-watch.log", "a") as fh:
-            fh.write(json.dumps({"t": self.w.clock - ago, "event": event, "name": name}) + "\n")
+            fh.write(json.dumps({"t": self.w.clock - ago, "event": event, "name": name, **fields}) + "\n")
 
     def test_check_exit_codes(self):
         self.assertEqual(self.check()[0], 0)
@@ -701,6 +701,48 @@ class CheckTest(WatchBase):
         self.assertEqual(self.check(self.w.clock - 500)[0], 0)  # before LIVE_CHECK_SINCE
         self.line("down", 61, "bridge")  # still open
         self.assertEqual(self.check(self.w.clock - 500)[0], 1)
+
+    def test_check_never_counts_sleep(self):
+        self.line("down", 3400)  # a probe failed just before the Mac slept for almost an hour
+        self.line("slept", 100, s=3295)
+        self.assertEqual(self.check()[0], 0)
+
+    def test_check_counts_an_outage_up_to_the_sleep(self):
+        self.line("down", 3400)
+        self.line("slept", 100, s=3200)
+        code, out = self.check()
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"^the dashboard is not answering for 100 s from ")
+
+    def test_check_never_counts_a_powered_off_mac(self):
+        self.line("down", 3400)
+        self.line("restart failed", 3390)
+        self.line("start", 100)  # no `exit` before it: the Mac went off
+        self.line("up", 90)
+        self.assertEqual(self.check()[0], 0)
+
+    def test_check_never_counts_a_quick_reboot(self):
+        self.line("down", 200)
+        self.line("restart failed", 150)
+        self.line("start", 100)
+        self.line("up", 90)  # 110 s after the down, 50 s of them watched
+        self.assertEqual(self.check()[0], 0)
+
+    def test_check_never_counts_time_off_after_a_code_change_exit(self):
+        self.line("down", 3400)
+        self.line("exit", 3390)
+        self.line("start", 100)
+        self.line("up", 90)
+        self.assertEqual(self.check()[0], 0)
+
+    def test_check_counts_an_outage_across_a_code_change_restart(self):
+        self.line("down", 200)
+        self.line("exit", 150)
+        self.line("start", 140)
+        self.line("up", 100)
+        code, out = self.check()
+        self.assertEqual(code, 1)
+        self.assertRegex(out, r"^the dashboard is not answering for 100 s from ")
 
     def test_a_first_answer_closes_an_outage_a_stopped_watch_left_open(self):
         self.line("down", 50)
