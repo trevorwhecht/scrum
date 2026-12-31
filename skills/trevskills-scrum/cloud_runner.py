@@ -71,6 +71,8 @@ AGENT_DESCRIPTION = ("Runs one scrum job's pipeline steps. A copy runs one scrum
 ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # an agent, environment or session id the API returns
 SCRUM_SLUG = "trevorwhecht/scrum"  # the scrum tooling repo every API session mounts
 TOOLING_MOUNT = "/workspace/scrum-tooling"
+SKILLS_SLUG = "trevorwhecht/trevorhecht-skills"  # job 3555: mounted when GH_TOKEN can read it, for the nextjs-ui skill
+UI_SKILL = "nextjs/skills/trevskills-nextjs-ui"  # that skill's folder in SKILLS_SLUG, linked into ~/.claude/skills
 SESSION_URL_RE = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
 API_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~%/?=&-]*)?")  # a session link the dashboard may show
 SLUG_RE = re.compile(r"(?:https://github\.com/|git@github\.com:)([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
@@ -327,17 +329,27 @@ def launch_prompt(job_id: str, feature: str) -> str:
     return LAUNCH.replace("$ID", job_id).replace("$FEAT", feature)
 
 
-def mounts(repo_slug: str, token: str) -> tuple[list[dict], str, str]:
-    """(resources, tooling path, project path) for POST /v1/sessions: the scrum repo at TOOLING_MOUNT and the project
-    at /workspace/<repo name>, each a github_repository the session's git proxy authorizes with token (never sent into
-    the container); a project that is the scrum repo itself is mounted once, at /workspace/scrum."""
+def mounts(repo_slug: str, token: str, skills: bool = False) -> tuple[list[dict], str, str, str | None]:
+    """(resources, tooling path, project path, skills path) for POST /v1/sessions: the scrum repo at TOOLING_MOUNT and
+    the project at /workspace/<repo name>, each a github_repository the session's git proxy authorizes with token (never
+    sent into the container); a project that is the scrum repo itself is mounted once, at /workspace/scrum. skills
+    (job 3555: GH_TOKEN can read SKILLS_SLUG) adds SKILLS_SLUG at /workspace/trevorhecht-skills, once when it is the
+    project; the skills path is that mount, None without skills."""
     def repo(slug, path):
         return {"type": "github_repository", "url": f"https://github.com/{slug}", "authorization_token": token,
                 "mount_path": path}
     if repo_slug.lower() == SCRUM_SLUG.lower():
-        return [repo(SCRUM_SLUG, "/workspace/scrum")], "/workspace/scrum", "/workspace/scrum"
-    project = f"/workspace/{repo_slug.split('/')[-1]}"
-    return [repo(SCRUM_SLUG, TOOLING_MOUNT), repo(repo_slug, project)], TOOLING_MOUNT, project
+        tooling = project = "/workspace/scrum"
+        resources = [repo(SCRUM_SLUG, tooling)]
+    else:
+        tooling, project = TOOLING_MOUNT, f"/workspace/{repo_slug.split('/')[-1]}"
+        resources = [repo(SCRUM_SLUG, tooling), repo(repo_slug, project)]
+    if not skills:
+        return resources, tooling, project, None
+    if repo_slug.lower() == SKILLS_SLUG.lower():
+        return resources, tooling, project, project
+    path = f"/workspace/{SKILLS_SLUG.split('/')[-1]}"
+    return resources + [repo(SKILLS_SLUG, path)], tooling, project, path
 
 
 WORKER_MARK = ("for f in ~/.bashrc ~/.profile ~/.zshenv; do "
@@ -356,8 +368,10 @@ def commands_text(project: str, commands: dict | None) -> str:
             f"first-run setup, replacing what setup wrote:\n- Test: {commands['test']}\n{build}- E2E: none\n")
 
 
-def api_prompt(job_id: str, feature: str, tooling: str, project: str, commands: dict | None = None) -> str:
-    """A Managed Agents session's first message: link the mounted skill and agents into ~/.claude, read SKILL.md and
+def api_prompt(job_id: str, feature: str, tooling: str, project: str, commands: dict | None = None,
+               skills: str | None = None) -> str:
+    """A Managed Agents session's first message: link the mounted skill and agents (and UI_SKILL from the skills
+    mount, when skills names one) into ~/.claude, read SKILL.md and
     lanes/cloud.md by path, and run that file's Cloud job step with its API job deltas for job_id in the project
     mount, ending with commands_text (board.cloud_database's commands) and the feature text. It carries WORKER_MARK, so board.py's on_worker() is true there. It names no token and no slash command: the session has neither."""
     skill = f"{tooling}/skills/trevskills-scrum"
@@ -366,7 +380,8 @@ def api_prompt(job_id: str, feature: str, tooling: str, project: str, commands: 
     return (f"You run one scrum job in a fresh container with no slash commands, no Agent tool and no gh. {where} "
             f"(the project's main checkout; its scrum/ folder is this job's throwaway board). First run: "
             f"mkdir -p ~/.claude/skills && ln -sfn {skill} ~/.claude/skills/trevskills-scrum && "
-            f"ln -sfn {tooling}/agents ~/.claude/agents && "
+            + (f"ln -sfn {skills}/{UI_SKILL} ~/.claude/skills/trevskills-nextjs-ui && " if skills else "")
+            + f"ln -sfn {tooling}/agents ~/.claude/agents && "
             f"{WORKER_MARK}. Start every later Bash call that runs board.py with export SCRUM_API_WORKER=1 "
             f"(it may be a new shell). Then read {skill}/SKILL.md and {skill}/lanes/cloud.md with "
             "the Read tool and follow those files, not any skill text loaded at session start. Run that file's Cloud "
@@ -472,6 +487,20 @@ class HttpClient:
     def create_credential(self, vault_id, body) -> str:
         """POST /v1/vaults/<id>/credentials; the new credential's id."""
         return self._create(f"/v1/vaults/{urllib.parse.quote(vault_id, safe='')}/credentials", body)
+
+    def can_read(self, slug: str, token: str) -> bool:
+        """True when GitHub's GET /repos/<slug> answers 200 to token (start_api's check before it mounts SKILLS_SLUG);
+        False for an empty token or any error, so a missing grant never stops a session."""
+        if not token:
+            return False
+        req = urllib.request.Request(f"https://api.github.com/repos/{slug}", method="GET",
+                                     headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                              "User-Agent": "trevskills-scrum"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return getattr(r, "status", 200) == 200
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
 
     def update_environment(self, environment_id, body) -> None:
         """POST /v1/environments/<id>: new containers only; running sessions keep their config."""
@@ -591,8 +620,8 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
     """Start the claimed job in one Managed Agents session (client.start(api_prompt, on_session=..., resources=mounts,
     budget_cents=cap_usd in cents) once) and mark it stage cloud with cloud=<session url>, runner "api",
     apiSession=<id>, apiCap=<the cap in dollars> and apiAccount=account (the credit client bills, which settle books
-    its cost to). token (GH_TOKEN) goes only into the resources' authorization_token,
-    never the prompt, feature.md or the board. vault_ids (MANAGED_VAULT_ID: the Jev key credential) is passed to
+    its cost to). token (GH_TOKEN) goes only into the resources' authorization_token and client.can_read's check
+    (job 3555: SKILLS_SLUG is mounted only when that is True), never the prompt, feature.md or the board. vault_ids (MANAGED_VAULT_ID: the Jev key credential) is passed to
     client.start only when non-empty. commands (board.cloud_database, None for every other project) goes to api_prompt. The mark is written as soon as the session exists, before the prompt is
     sent (on_session), so a failed send leaves the job in stage cloud with its apiSession and never requeues it.
     The prompt (not feature.md) also carries with_held's parts: a cloudSpec job's board.held_section (job 2131) and a
@@ -603,7 +632,11 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
     cents = round(cap_usd * 100) if _num(cap_usd) else 0
     if cents < 1:
         raise RuntimeError("the session cap is under one cent")
-    resources, tooling, project = mounts(repo_slug, token)
+    try:
+        readable = client.can_read(SKILLS_SLUG, token) is True
+    except Exception:  # a failed check starts the session without the skills mount
+        readable = False
+    resources, tooling, project, skills = mounts(repo_slug, token, readable)
     text = write_feature(root, job_id, feature)
     marked = []
 
@@ -618,7 +651,7 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
 
     extra = {"vault_ids": list(vault_ids)} if vault_ids else {}
     text = with_held(root, job_id, text)
-    return mark(client.start(api_prompt(job_id, text, tooling, project, commands), on_session=mark, resources=resources,
+    return mark(client.start(api_prompt(job_id, text, tooling, project, commands, skills), on_session=mark, resources=resources,
                              budget_cents=cents, **extra))
 
 

@@ -13579,6 +13579,26 @@ class AutoResumeTest(unittest.TestCase):
             self.assertFalse(s.take_room(scrum, "012-other"))
             self.assertTrue(s.take_room(scrum, "011-wait"))
 
+    def test_auto_resume_long_solo_waiter_spends_its_own_reservation(self):
+        """2026-12-30: RESUME_ONLY named billmeez 1376, but auto_resume asked take_room without a job, so the waiter itself
+        was refused every tick."""
+        s = self.serve
+        self.addCleanup(setattr, s, "RESUME_ONLY", None)
+        self.addCleanup(setattr, s, "RESUME_ROOM", None)
+        s.RESUME_ONLY, s.RESUME_ROOM = (str(Path(self.root).resolve()), "solo"), 3
+        resume, hold, mark = self.aged_solo_sweep(3, None, 0)
+        mark.assert_called_once_with(self.root, "solo")
+        resume.assert_called_once()
+        hold.assert_not_called()
+
+    def test_resume_budget_overlapped_solo_waiter_holds_none(self):
+        s = self.serve
+        self.long_wait_board(2 * 3600 + 600)
+        with mock.patch.object(s.board, "ram_room", return_value=3), \
+                mock.patch.object(s.board, "resume_blocker", return_value="overlaps 012-other"):
+            self.assertEqual(s.resume_budget(), 3)
+            self.assertIsNone(s.RESUME_ONLY)
+
     def test_resume_budget_newer_solo_waiter_holds_none(self):
         s = self.serve
         scrum = self.long_wait_board(2 * 3600 - 600)
@@ -26850,6 +26870,16 @@ class StuckAlertTest(unittest.TestCase):
         self.addCleanup(setattr, self.serve, "PULSE_SNAPSHOT", None)
         self.quiet_run(15)
         self.assertEqual(self.sent[0][2], "Nothing is running though 2 items could start: held:finish_first, ram_room")
+
+    def test_idle_text_fires_beside_a_shop_job_only_when_work_could_start_here(self):
+        """2026-12-30: the shop Mac worked all night, so nobody was told this Mac sat idle with 104 claimable items."""
+        shop = [{"id": "010-x", "stage": "cloud", "shop": "4242", "worker": "shopmac"}]
+        self.put_board(shop, project_md="- Auto continue: 1\n")
+        self.quiet_run(20)
+        self.assertEqual(self.sent, [], "nothing claimable: the shop job explains the quiet")
+        (self.base / "app" / "scrum" / "backlog.md").write_text("# Backlog\n- [ ] One\n")
+        self.quiet_run(15)
+        self.assertEqual(self.sent[0][2], "Nothing is running though 1 items could start: no gate shown")
 
     def test_idle_text_with_work_and_no_gate_says_so(self):
         (self.base / "app" / "scrum" / "backlog.md").write_text("# Backlog\n- [ ] One\n")

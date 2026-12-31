@@ -39,9 +39,13 @@ class FakeClient:
     """start(prompt, on_session, resources=, budget_cents=) -> {"id", "url"}, each call's keywords kept in starts;
     session(id) -> the next queued info for that id (the last one repeats)."""
 
-    def __init__(self, sessions=None, fail=None):
+    def __init__(self, sessions=None, fail=None, readable=False):
         self.prompts, self.asked, self.sessions, self.fail = [], [], dict(sessions or {}), fail
-        self.starts = []
+        self.starts, self.readable, self.reads = [], readable, []
+
+    def can_read(self, slug, token):
+        self.reads.append((slug, token))
+        return self.readable
 
     def start(self, prompt, on_session=None, *, resources=(), budget_cents=None, vault_ids=()):
         info = {"id": "sesn_1", "url": SESSION_URL}
@@ -390,6 +394,80 @@ class ApiRouteTest(Base):
              "mount_path": "/workspace/scrum"}])
         self.assertEqual(fake.starts[0]["budget_cents"], 2000)
         self.assertNotIn("/workspace/scrum-tooling", fake.prompts[0])
+
+    SKILLS_MOUNT = {"type": "github_repository", "url": "https://github.com/trevorwhecht/trevorhecht-skills",
+                    "authorization_token": GH, "mount_path": "/workspace/trevorhecht-skills"}
+    UI_LINK = ("ln -sfn /workspace/trevorhecht-skills/nextjs/skills/trevskills-nextjs-ui "
+               "~/.claude/skills/trevskills-nextjs-ui")
+
+    def test_start_api_mounts_skills_repo(self):
+        """Job 3555: a readable trevorhecht-skills is mounted and its nextjs-ui skill linked beside trevskills-scrum."""
+        job_id, fake = self.claimed(), FakeClient(readable=True)
+        cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8)
+        self.assertEqual(fake.reads, [("trevorwhecht/trevorhecht-skills", GH)])
+        self.assertEqual(fake.starts[0]["resources"], [
+            {"type": "github_repository", "url": "https://github.com/trevorwhecht/scrum", "authorization_token": GH,
+             "mount_path": "/workspace/scrum-tooling"},
+            {"type": "github_repository", "url": "https://github.com/trevorwhecht/mm", "authorization_token": GH,
+             "mount_path": "/workspace/mm"}, self.SKILLS_MOUNT])
+        prompt = fake.prompts[0]
+        self.assertIn(self.UI_LINK, prompt)
+        self.assertLess(prompt.index("ln -sfn /workspace/scrum-tooling/skills/trevskills-scrum"), prompt.index(self.UI_LINK))
+        self.assertLess(prompt.index(self.UI_LINK), prompt.index("SKILL.md"))
+        self.assertNotIn(GH, prompt)
+
+    def test_scrum_project_mounts_skills_repo(self):
+        job_id, fake = self.claimed(), FakeClient(readable=True)
+        cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/scrum", token=GH, cap_usd=8)
+        self.assertEqual(fake.starts[0]["resources"], [
+            {"type": "github_repository", "url": "https://github.com/trevorwhecht/scrum", "authorization_token": GH,
+             "mount_path": "/workspace/scrum"}, self.SKILLS_MOUNT])
+        self.assertIn(self.UI_LINK, fake.prompts[0])
+
+    def test_skills_project_mounts_skills_repo_once(self):
+        job_id, fake = self.claimed(), FakeClient(readable=True)
+        cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/trevorhecht-skills", token=GH, cap_usd=8)
+        self.assertEqual([r["mount_path"] for r in fake.starts[0]["resources"]],
+                         ["/workspace/scrum-tooling", "/workspace/trevorhecht-skills"])
+        self.assertIn(self.UI_LINK, fake.prompts[0])
+
+    def test_unreadable_skills_repo_starts_without_mount(self):
+        """A GH_TOKEN with no grant on trevorhecht-skills still starts the session, with no mount and no link."""
+        job_id, fake = self.claimed(), FakeClient(readable=False)
+        cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8)
+        self.assertEqual(fake.reads, [("trevorwhecht/trevorhecht-skills", GH)])
+        self.assertEqual([r["mount_path"] for r in fake.starts[0]["resources"]], ["/workspace/scrum-tooling", "/workspace/mm"])
+        self.assertNotIn("trevskills-nextjs-ui", fake.prompts[0])
+        self.assertNotIn("trevorhecht-skills", fake.prompts[0])
+        self.assertEqual(self.job(job_id)["stage"], "cloud")
+
+    def test_http_can_read_asks_github(self):
+        client = object.__new__(cloud_runner.HttpClient)
+        seen = []
+
+        class Resp(io.BytesIO):
+            status = 200
+
+        def ok(req, timeout=None):
+            seen.append((req.full_url, req.get_header("Authorization"), req.get_method()))
+            return Resp(b'{"full_name": "trevorwhecht/trevorhecht-skills"}')
+        with mock.patch("urllib.request.urlopen", side_effect=ok):
+            self.assertIs(client.can_read("trevorwhecht/trevorhecht-skills", GH), True)
+        self.assertEqual(seen, [("https://api.github.com/repos/trevorwhecht/trevorhecht-skills", f"Bearer {GH}", "GET")])
+        for err in (urllib.error.HTTPError("u", 404, "Not Found", {}, None), urllib.error.URLError("down"),
+                    TimeoutError("slow")):
+            with self.subTest(err=type(err).__name__), mock.patch("urllib.request.urlopen", side_effect=err):
+                self.assertIs(client.can_read("trevorwhecht/trevorhecht-skills", GH), False)
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("no call without a token")):
+            self.assertIs(client.can_read("trevorwhecht/trevorhecht-skills", ""), False)
+
+    def test_failed_skills_check_starts_without_mount(self):
+        job_id, fake = self.claimed(), FakeClient(readable=True)
+        fake.can_read = mock.Mock(side_effect=RuntimeError("boom"))
+        cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8)
+        self.assertEqual(len(fake.starts[0]["resources"]), 2)
+        self.assertNotIn("trevskills-nextjs-ui", fake.prompts[0])
+        self.assertEqual(self.job(job_id)["stage"], "cloud")
 
     def test_http_start_posts_resources_and_budget(self):
         client = object.__new__(cloud_runner.HttpClient)  # no __init__: it refuses under unittest; _call is stubbed
