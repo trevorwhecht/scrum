@@ -150,11 +150,12 @@ class EmptyLoopsTest(unittest.TestCase):
         procs = EIGHT + [(4242, 1, "/usr/local/bin/claude -p x"), (101, 4242, INC),
                          (102, 1, INC), (103, 102, "npm run build"), (109, 1, INC), (111, 1, INC),
                          (108, 1, SNAP + "'grep -n \"while :; do :; done\" notes.md'"),
-                         (10, 1, "node /private/tmp/scrum1894-explore/explore.mjs")]
-        times = {**{p: (75.0, 30.0) for p, _, _ in EIGHT}, 109: (10.0, 10.0), 111: (100.0, 9.9), 108: (600.0, 0.0)}
+                         (10, 1, "node /private/tmp/scrum1894-explore/explore.mjs"), (os.getpid(), 1, INC)]
+        times = {**{p: (75.0, 30.0) for p, _, _ in EIGHT}, 109: (10.0, 10.0), 111: (100.0, 9.9), 108: (600.0, 0.0),
+                 os.getpid(): (600.0, 300.0)}  # the script itself
         killed, out = [], io.StringIO()
         with contextlib.redirect_stdout(out):
-            got = ns["main"](["1894"], [], procs=procs, cwds={}, tmp=self.tmp, times=times,
+            got = ns["main"](["1894"], [], procs=procs, cwds={301: "/private/tmp/scrum1894-explore"}, tmp=self.tmp, times=times,
                              kill=lambda p, s: killed.append((p, s)))
         self.assertEqual(sorted(killed), [(10, 15)] + [(p, 15) for p in range(301, 309)])
         self.assertEqual(got, (9, 0))

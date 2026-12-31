@@ -9305,9 +9305,7 @@ def stop_empty_loops(procs: list[tuple[int, int, str]], skip=()) -> list[int]:
         return []
     times, cmds, killed = proc_times(cands), {p: c for p, _, c in procs}, []
     for pid in cands:
-        if pid not in times:
-            continue
-        age, cpu = times[pid]
+        age, cpu = times.get(pid, (0.0, 0.0))  # a pid ps no longer lists reads 0 minutes old
         if age <= LEFTOVER_GRACE_MIN or cpu < age / 10:
             continue
         try:
@@ -9473,7 +9471,7 @@ def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os
                  if len(f) == 3 and f[0].isdigit()}
     for p in loops:
         age, cpu = times.get(p, (0.0, 0.0))
-        if p not in times or age <= GRACE or cpu < age / 10:
+        if age <= GRACE or cpu < age / 10:  # a pid ps does not list reads 0 minutes old
             continue
         try:
             kill(p, 15)
@@ -10153,8 +10151,6 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
     pack_due = []
     for cmd, members in packs.items():
         st = HOG_PACKS.setdefault(cmd, {"members": {}, "cpu": 0.0, "readings": [], "run": None})
-        if st["readings"] and now <= st["readings"][-1][0]:
-            continue
         st["cpu"] += sum(max(cpu - st["members"][p], 0) for p, cpu in members.items() if p in st["members"])
         st["members"] = dict(members)
         if hog_step(st, now, st["cpu"]) and "/.claude/worktrees/" not in cmd \
