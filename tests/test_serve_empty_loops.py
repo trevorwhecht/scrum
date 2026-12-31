@@ -148,7 +148,7 @@ class EmptyLoopsTest(unittest.TestCase):
         ns = {"__name__": "scrum_cleanup_test", "NUMS": ["1894"], "IDS": []}
         exec(serve.SHOP_CLEANUP_SCRIPT, ns)
         procs = EIGHT + [(4242, 1, "/usr/local/bin/claude -p x"), (101, 4242, INC),
-                         (102, 1, INC), (103, 102, "npm run build"), (109, 1, INC), (111, 1, INC),
+                         (102, 1, INC), (103, 102, "npm run build"), (109, 1, INC), (110, 1, INC), (111, 1, INC),
                          (108, 1, SNAP + "'grep -n \"while :; do :; done\" notes.md'"),
                          (10, 1, "node /private/tmp/scrum1894-explore/explore.mjs"), (os.getpid(), 1, INC)]
         times = {**{p: (75.0, 30.0) for p, _, _ in EIGHT}, 109: (10.0, 10.0), 111: (100.0, 9.9), 108: (600.0, 0.0),
