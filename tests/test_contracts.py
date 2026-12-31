@@ -6908,6 +6908,14 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
                        "`Proof: none \u2014 <why>`", "no UI-glob match", "no `Dev command:`", "Chrome cannot run"):
             self.assertIn(phrase, step)
 
+    def test_simple_route_retries_a_timed_out_render_once(self):
+        """Job 3560: a timed-out proof render runs once more, then becomes a manual check, never a stop for Trevor."""
+        text = (SKILL_DIR / "lanes" / "simple.md").read_text()
+        step = text[text.index("4. **Route.**"):text.index("\n5. ")]
+        for phrase in ("A true `render_retry`", "run step 3's render.py command once more", "B manual-add",
+                       "never a `B ask` for Trevor"):
+            self.assertIn(phrase, step)
+
     def test_simple_jest_test_runs_related_and_simple_tests(self):
         """Jobs 3283 and 3304: a simple jest Test also runs tests reaching a changed file through an importer."""
         text = (SKILL_DIR / "lanes" / "simple.md").read_text()
