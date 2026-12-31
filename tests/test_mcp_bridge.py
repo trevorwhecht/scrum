@@ -93,7 +93,7 @@ class FakeHelper:
             self.made += 1
             draft_id = f"{self.made:016x}"
             record = {"id": draft_id, "person": "Nick Poma", "channel": args[1].split("=", 1)[1], "to": "+1555",
-                      "text": f"Draft number {self.made}", "created": time.time()}
+                      "text": f"Draft number {self.made}", "created": time.time(), "proof": {"source": "tag"}}
             record.update({k[2:].split("=")[0]: k.split("=", 1)[1] for k in args if k.startswith("--subject=")})
             (self.drafts / f"{draft_id}.json").write_text(json.dumps({**record, "sent": None}))
             if self.on_draft:
@@ -5549,8 +5549,9 @@ class ScheduledTextTest(PhoneStateBase):
                           "message": "Draft number 1", "send_at": when})
         self.assertTrue(out["say"].startswith(f"Scheduled #1 to Nick Poma for {when}. At "), out["say"])
         self.assertEqual(self.sends(), [])
-        self.assertEqual(self.sq.queue_rows(self.root), [{"id": 1, "to": "+1555", "text": "Draft number 1",
-                                                          "send_at": self.sq.epoch(at), "status": "pending", "draft_id": 0}])
+        self.assertEqual(self.sq.queue_rows(self.root), [{"id": 1, "handle": "+1555", "chat_guid": "", "draft_id": 0,
+                                                          "body": "Draft number 1", "send_at": self.sq.epoch(at),
+                                                          "status": "pending"}])
         self.assertEqual(self.queue_calls, [["add", draft["draft_id"], f"--at={at}"]])
         now = self.draft()  # without send_at it sends now, as before
         self.assertEqual(self.reply(self.act("message_send", draft_id=now["draft_id"], person=now["person"],
@@ -5616,10 +5617,10 @@ class ScheduledTextTest(PhoneStateBase):
     def test_message_scheduled_lists_pending(self):
         read = mcp_bridge.call_tool("read", {"action": "message_scheduled"})
         self.assertEqual(self.reply(read), "Nothing is scheduled.")
-        store = __import__("message_manager.core.store", fromlist=["Store"]).Store()
-        store.add_queued_send("+15555550199", "Queued by a self-text", time.time() + 7200)
-        store.add_queued_send("+15555550142", "Past its time", time.time() - 60)
-        store.add_queued_send("+15555550100", "Already gone", time.time() + 60)
+        store = self.sq.stub_store(self.root)
+        store.add_queued_send("+15555550199", "Queued by a self-text", time.time() + 7200, "a")
+        store.add_queued_send("+15555550142", "Past its time", time.time() - 60, "b")
+        store.add_queued_send("+15555550100", "Already gone", time.time() + 60, "c")
         store.set_scheduled_status(3, "sent")
         store.set_flag("connector_sched_name:2", "Kevin Mclogan")
         rows = self.reply(mcp_bridge.call_tool("read", {"action": "message_scheduled"}))
@@ -5651,8 +5652,9 @@ class ScheduledTextTest(PhoneStateBase):
         for bad in ("next tuesday", (datetime.now(self.sq.PACIFIC) - timedelta(days=1)).strftime("%Y-%m-%d %H:%M")):
             with self.subTest(bad=bad):
                 self.assertIn("not moved", self.error(self.act("message_move", id=1, send_at=bad, his_yes="yes")))
-        with unittest.mock.patch.dict(os.environ, {"SEND_QUEUE_STUB_POLICY": json.dumps({"scheduled_enabled": False})}):
-            self.assertIn("policy.md", self.error(self.act("message_move", id=1, send_at=new, his_yes="yes")))
+        (self.root / "policy.md").write_text("scheduled_enabled: false\nscheduled_dry_run: false\n")
+        self.assertIn("policy.md", self.error(self.act("message_move", id=1, send_at=new, his_yes="yes")))
+        (self.root / "policy.md").write_text(self.sq.ON)
         self.assertNotEqual(self.sq.queue_rows(self.root)[0]["send_at"], self.sq.epoch(new))
         moved = self.reply(self.act("message_move", id="1", send_at=new, his_yes="Yes, make it 2:05"))
         self.assertEqual((moved["status"], moved["id"], moved["send_at"]), ("moved", 1, self.said(new)))
@@ -5667,9 +5669,9 @@ class ScheduledTextTest(PhoneStateBase):
         self.assertEqual(self.sends(), [])
 
     def test_move_and_cancel_leave_finished_rows(self):
-        store = __import__("message_manager.core.store", fromlist=["Store"]).Store()
+        store = self.sq.stub_store(self.root)
         for state in ("sent", "failed", "cancelled"):
-            store.add_queued_send("+15555550100", f"Row {state}", time.time() + 3600)
+            store.add_queued_send("+15555550100", f"Row {state}", time.time() + 3600, state)
         for n, state in enumerate(("sent", "failed", "cancelled"), 1):
             store.set_scheduled_status(n, state)
         before = self.sq.queue_rows(self.root)
