@@ -165,7 +165,7 @@ For `## Waste`, use `DIGEST_DIR/waste.md`:
 
 For `## Token sinks`, use `DIGEST_DIR/tokens.md`:
 - Write one line per `## Flagged` job, costliest first. The median is its `<x.x>x lane median` reason, else `-`. `<per line>` is copied from the job's `## Jobs` line as written, never recomputed, `-` included.
-- `cause` says in one line where the money went, from its reasons and costliest-agent lines (an image-heavy reviewer, a round that cost as much as round 1).
+- `cause` says in one line where the money went; a `remote` job whose board.json entry has a `shop` field ran on the shop Mac, not paid API.
 - Judge it `needed` when its `decision.md` or `round-*/review-*.md` show the extra rounds found a real bug, or it ran one round and its `## Flagged` reasons are `top 3 cost`, a `main` or `scrum-bigboy-reviewer` `<N>% of job cost` share, or both, and `not needed` when the pipeline caused it (an agent off its pinned model, a reviewer rebuilding its harness or worktree). `source` is the file you judged from.
 - Any `two sessions` or `two agents` flag is always written under `## Token sinks`, even for one job, as a scheduling bug (`not needed`), never as normal cost.
 - Write `None` when the file is missing or has no flagged job.
