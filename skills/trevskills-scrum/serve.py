@@ -7940,6 +7940,9 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
     this tick's later starts, except a disk refusal (one volume): that project is skipped and the next is tried.
     A gate hold marks the project (SWEEP_HELD); once marked, no sweep starts until its claimable items differ from
     the last sweep's (job 1132: 129 sweeps in 5 h while swap, CPU and memory gates flickered, nothing new to claim).
+    Job 3575: each return that stops the tick on a hold (machine_ok, finish_first, the behind-pace finish_first, heavy_cap
+    or RAM hold, the usage allowance) also notes that hold on every later project the tick would have tried
+    (note_later_holds), so pulse counts their minutes as gated, not idle; only the held project joins SWEEP_HELD.
     At this Mac's heavy cap (board.heavy_cap_reason, job 1314) a project whose claimable lines are all heavy
     (board.heavy_job) starts no sweep once the spec-ahead room is full too (board.heavy_claim_reason, job 3368: while
     fewer than board.heavy_limit() heavy jobs stand ahead of the build, the sweep starts and their specs run ahead):
@@ -7988,14 +7991,17 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                         cap = None if fin else timed("heavy_cap_reason", board.heavy_cap_reason, root)
                         ram = None if fin or cap or timed("ram_room", board.ram_room, floor=0) >= 1 else board.ram_hold_head()
                         if fin or cap or ram:
-                            note_hold(root, held_gate(fin) if fin else "heavy_cap" if cap else ram, fin or cap or ram)
+                            token = held_gate(fin) if fin else "heavy_cap" if cap else ram
+                            note_hold(root, token, fin or cap or ram)
                             SWEEP_HELD.add(project)
+                            note_later_holds(project, busy, skip, token, fin or cap or ram)
                             return
                         refused, pace = None, {"pace_light": True}
                     # no room on this machine, or work in flight first
                     if refused or (fin := timed("finish_first", board.finish_first, root, light=True)):  # job 3171
                         note_hold(root, held_gate(refused or fin), refused or fin)
                         SWEEP_HELD.add(project)
+                        note_later_holds(project, busy, skip, held_gate(refused or fin), refused or fin)
                         return
                     # job 1314: only heavy lines left: the shop takes them
                     if timed("heavy_claim_reason", board.heavy_claim_reason, root) and not any(
@@ -8006,8 +8012,10 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                     live = timed("live_sessions", board.live_sessions)
                     allow = timed("pick_account", board.pick_account, time.time(), live)[1]
                     if allow is not None and live >= allow:  # the 5h/7d budget is low; retry next tick
-                        note_hold(root, "usage_pace" if "pace 5h" in allow.reason else "usage_allowance")
+                        token = "usage_pace" if "pace 5h" in allow.reason else "usage_allowance"
+                        note_hold(root, token)
                         SWEEP_HELD.add(project)
+                        note_later_holds(project, busy, skip, token)
                         return
                     items = sweep_items(timed("backlog_items", board.backlog_items, root))
                     if project in SWEEP_HELD and SWEEP_SEEN.get(project) == items:
@@ -8020,6 +8028,25 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
     finally:
         log_slowest("auto_continue_tick", calls, started)
+
+
+def note_later_holds(project: str, busy: dict[str, bool], skip: frozenset, reason: str, text: str | None = None) -> None:
+    """Job 3575: auto_continue_tick stopped the tick on project's hold, so give the same note_hold(reason, text) to every
+    project after it in board.projects() order that the tick would have tried: Auto continue on, in busy, not in skip,
+    with a claimable backlog line. A project whose read raises prints `watchdog: <project>: <error>` and the rest go on."""
+    later = False
+    for other, repo in board.projects().items():
+        if other == project:
+            later = True
+            continue
+        if not later or other not in busy or other in skip:
+            continue
+        root = repo / "scrum"
+        try:
+            if auto_continue(root) is not None and claimable(root):
+                note_hold(root, reason, text)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: {other}: {e}", file=sys.stderr, flush=True)
 
 
 def files_open(path: Path) -> bool:
