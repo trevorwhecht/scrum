@@ -8190,6 +8190,31 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", {}, {})[0]
         self.assertEqual((cells[3], cells[6]), ("5h10m", "40m"))  # 10m to the start plus the 5h wait; the round keeps 40m
 
+    def test_timing_answered_ask_to_next_run_is_queue(self):
+        """Jobs 424, 429: an ask answered inside a round, the resume 11h later and no job file written in between, is
+        Queue and comes off the round; with no later run log, or a file written in the gap, nothing changes."""
+        t0 = 1_700_000_000
+        for at, rel in ((0, "spec.md"), (43200, "round-1/head.txt")):
+            os.utime(self.write(f"j/{rel}", "x\n"), (t0 + at, t0 + at))
+        (self.root / "runs").mkdir()
+        def run(at, action):
+            stamp = datetime.fromtimestamp(t0 + at, timezone.utc).strftime("%Y%m%d-%H%M%S")
+            (self.root / "runs" / f"{stamp}-{action}-j.log").write_text("x")
+        def cells(queued=()):
+            c = board._timing_row(self.root, "j", {}, {}, (), [(t0 + 1200, t0 + 1800)], queued)[0]
+            return c[3], c[6], c[7]
+        run(600, "start")
+        unchanged = ("10m", "11h40m", "10m")
+        self.assertEqual(cells(), unchanged)  # no later run log
+        run(41400, "resume")
+        self.assertEqual(cells(), ("11h10m", "40m", "10m"))
+        os.utime(self.write("j/queue-gates.txt", "cpu_load(90%)\n"), (t0 + 20000, t0 + 20000))  # a hold note is not work
+        self.write("j/dep-waits.txt", f"{t0 + 3000} 354\n")  # a dep wait and a queue wait inside the gap count once
+        self.assertEqual(cells([t0 + 5000]), ("11h10m", "40m", "10m"))
+        (self.root / "jobs/j/dep-waits.txt").unlink()
+        os.utime(self.write("j/build.md", "x\n"), (t0 + 20000, t0 + 20000))  # a live session went on working
+        self.assertEqual(cells(), unchanged)
+
     def test_timing_dep_wait_ends_at_shop_dispatch(self):
         """A shop job's dep-waits.txt span ends at shop-at.txt, never at the next run log: the cloud run is not Queue."""
         t0 = 1_700_000_000
