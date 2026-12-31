@@ -490,9 +490,10 @@ class HttpClient:
 
     def can_read(self, slug: str, token: str) -> bool:
         """True when GitHub's GET /repos/<slug>/contents/<UI_SKILL> answers 200 to token (start_api's check before it
-        mounts SKILLS_SLUG). It probes the skill folder, not the repo itself (/repos/<slug>), because a metadata-only fine-grained
-        token gets 200 there yet the session's git proxy cannot clone the repo with it (job 3585). False for an empty
-        token or any error (a 403 or 404 for a token without Contents read), so a missing grant never stops a session."""
+        mounts SKILLS_SLUG). It probes the skill folder, not the repo itself (/repos/<slug>), because a metadata-only
+        fine-grained token gets 200 there yet the session's git proxy cannot clone the repo with it (job 3585). False
+        for an empty token or any error (a 403 or 404 for a token without Contents read), so a missing grant never
+        stops a session."""
         if not token:
             return False
         req = urllib.request.Request(f"https://api.github.com/repos/{slug}/contents/{UI_SKILL}", method="GET",
