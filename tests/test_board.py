@@ -24772,6 +24772,28 @@ class DbPortItemTest(unittest.TestCase):
         board.cmd_backlog_add(self.root, [self.item("src/b.test.ts", 5433, "1548-lost-db")])
         self.assertEqual(self.open_texts(), [first, self.item("src/b.test.ts", 5433, "1548-lost-db")])
 
+    def test_a_line_whose_job_is_not_on_the_board_does_not_block_the_add(self):
+        self.claimed("build")
+        (self.root / "board.json").write_text(json.dumps({"jobs": []}))
+        self.assertEqual(board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1571-lost-db")]),
+                         [self.item("src/a.test.ts", 5433, "1571-lost-db")])
+
+    def test_an_item_with_no_leading_test_file_or_no_port_is_added_as_today(self):
+        board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1458-lost-db")])
+        no_file = "Postgres at 127.0.0.1:5433 is down, not the diff; make it independent of that cause (from 1548-lost-db)"
+        no_port = self.item("src/b.test.ts", 5433, "1548-lost-db").replace(" at 127.0.0.1:5433", " locally")
+        self.assertEqual(board.cmd_backlog_add(self.root, [no_file, no_port]), [no_file, no_port])
+        self.assertEqual(len(self.open_texts()), 3)
+
+    def test_a_merge_drops_the_old_texts_waiting_spec(self):
+        first = self.item("src/a.test.ts", 5433, "1458-lost-db")
+        board.cmd_backlog_add(self.root, [first])
+        spec = board.spec_path(self.root, first)
+        spec.parent.mkdir(parents=True)
+        spec.write_text("## Likely files\n")
+        board.cmd_backlog_add(self.root, [self.item("src/b.test.ts", 5433, "1548-lost-db")])
+        self.assertFalse(spec.exists())
+
     def test_merge_runs_before_dupe_mark(self):
         board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1458-lost-db")])
         with mock.patch.object(board, "jev_gate", side_effect=AssertionError("dupe_mark ran")):

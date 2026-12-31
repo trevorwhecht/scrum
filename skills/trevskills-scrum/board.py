@@ -2140,11 +2140,11 @@ DB_HEAD_RE = re.compile(r"\A([^\s:,]+(?:, [^\s:,]+)*): ")  # `<test file>[, <tes
 
 def db_port_shape(text):
     """(test files, ports) of a lost local database test item: it ends `not the diff; make it independent of that
-    cause` (before any ` (from <id>)`), leads with its test file names and names `127.0.0.1:<port>` or `port <port>`;
-    None for any other text."""
-    t = unmarked(clean(text or "", ITEM_MAX))
+    cause` (before any ` (from <id>)`) and leads with its test file names; ports are the `127.0.0.1:<port>` and
+    `port <port>` it names (empty when none, so it matches no other item). None for any other text."""
+    t = unmarked(clean(text, ITEM_MAX))
     head, ports = DB_HEAD_RE.match(t), set(DB_PORT_RE.findall(t))
-    if not DB_CAUSE_RE.search(t) or not head or not ports:
+    if not DB_CAUSE_RE.search(t) or not head:
         return None
     return head[1].split(", "), ports
 
@@ -2173,7 +2173,7 @@ def db_port_merge(root, text):
             write_backlog(root, lines)
             drop_spec(root, old, items)
             return [new]
-        stage = {j.get("id"): j.get("stage") for j in board.get("jobs") or []}
+        stage = {j.get("id"): j.get("stage") for j in board["jobs"]}
         if any(i["job"] in stage and stage[i["job"]] not in ("done", "aborted") and named.search(i["text"]) for i in same):
             return []
     return None
