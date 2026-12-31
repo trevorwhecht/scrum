@@ -149,6 +149,7 @@ class SendAtTest(TimedSendBase):
         refused("stale no offset", "offset", stale_after="2027-01-15T09:00:00")
         for bad in ("../out.py", "gone.py", "sub", "", ".", str(folder / "check.py")):
             refused(f"check {bad!r}", "check", check=bad)
+        refused("check not a string", "check", check=5)
         refused("unknown draft", "no draft", draft=CALLIE)
         self.draft(CALLIE, person="Callie", text="Hi Callie.")
         refused("draft not in the approval", "approv", draft=CALLIE)
@@ -167,6 +168,13 @@ class SendAtTest(TimedSendBase):
         refused("approval unreadable", "approval.json")
         self.path(jid, "approval.json").unlink()
         refused("no approval", "approval")
+        card = {"draft_id": DYLAN, "person": "Dylan", "channel": "gmail", "message": WORDS, "approved_by": "trevor", "via": "card"}
+        self.path(jid, "approval.json").write_text(json.dumps(card))
+        self.draft(CALLIE)
+        refused("a card's approval, same words, another draft", "another draft", draft=CALLIE)
+        self.draft(text="Other words.")
+        refused("a card's approval, words changed", "message differs")
+        self.draft()
         self.approve(jid)
         self.clock = DUE + 3 * 3600
         refused("the latest time has passed", "passed")
@@ -201,7 +209,12 @@ class SendAtTest(TimedSendBase):
             board.find(b, jid).update(parent=parent)
         out = board.cmd_ready(self.root, parent, manual=True)
         self.assertEqual(out["ready"], [])
-        self.assertEqual((self.row(jid)["stage"], self.row(parent)["stage"]), ("waiting", "running"))
+        self.assertEqual((self.row(jid)["stage"], self.row(parent)["stage"], self.row(parent)["reason"]),
+                         ("waiting", "running", f"waiting on you in: {jid}"))
+        by_id = {j["id"]: j for j in board.read_board(self.root)["jobs"]}
+        bigboy = {**by_id[parent], "lane": "bigboy"}
+        self.assertTrue(board.parked_bigboy(bigboy, by_id, set(), self.root))  # nothing is about to start
+        self.assertFalse(board.parked_bigboy(bigboy, {**by_id, jid: {**by_id[jid], "sendAt": None}}, set(), self.root))
         with board.locked_board(self.root) as b:  # without the timer it is an ordinary child and is claimed
             board.find(b, jid).pop("sendAt")
         self.assertEqual(board.cmd_ready(self.root, parent, manual=True)["ready"], [jid])
@@ -228,6 +241,15 @@ class SendAtTest(TimedSendBase):
         board.cmd_send_at(self.root, both, DYLAN, AT)
         board.cmd_send_at(self.root, both, CALLIE, AT)
         self.assertEqual([e["draft_id"] for e in self.entries(both)], [DYLAN, CALLIE])
+        # another person's send, approved earlier, stays; so does one to Dylan that is out
+        entries = self.entries(both)
+        entries[0]["status"], entries[1]["recipient"] = "sent", "Callie"
+        self.path(both).write_text(json.dumps(entries))
+        self.draft("aaaaaaaaaaaaaaaa", text="Third.")
+        self.approve(both, self.entry("aaaaaaaaaaaaaaaa", message="Third."))
+        board.cmd_send_at(self.root, both, "aaaaaaaaaaaaaaaa", AT)
+        self.assertEqual([e["draft_id"] for e in self.entries(both)], [DYLAN, CALLIE, "aaaaaaaaaaaaaaaa"])
+        self.approve(both)
         for status in ("sending", "sent"):
             with self.subTest(status):
                 entries = self.entries(both)
@@ -238,6 +260,39 @@ class SendAtTest(TimedSendBase):
                     board.cmd_send_at(self.root, both, DYLAN, AT)
                 self.assertIn(status, str(caught.exception))
                 self.assertEqual(self.path(both).read_text(), before)
+
+    def test_a_malformed_timer_file_is_refused(self):
+        jid = self.armed()
+        (good,) = self.entries(jid)
+        self.assertEqual(board.read_timed_sends(self.root, jid), [good])
+        cases = {"an object": {"a": 1}, "not objects": ["x"], "no recipient": [{**good, "recipient": None}], "no status": [{**good, "status": None}],
+                 "bad send_at": [{**good, "send_at": "2027-01-15T07:00:00"}], "no draft": [{**good, "draft_id": None}],
+                 "no stale_after": [{**good, "stale_after": None}], "no armed_at": [{**good, "armed_at": None}]}
+        for why, data in cases.items():
+            with self.subTest(why):
+                self.path(jid).write_text(json.dumps(data))
+                with self.assertRaises(ValueError):
+                    board.read_timed_sends(self.root, jid)
+                with self.assertRaises(SystemExit) as caught:
+                    board.cmd_send_at(self.root, jid, DYLAN, AT)
+                self.assertIn("unreadable", str(caught.exception))
+        unarmed = [{"recipient": "Dylan", "send_at": good["send_at"], "status": "unarmed"}]
+        self.path(jid).write_text(json.dumps(unarmed))
+        self.assertEqual(board.read_timed_sends(self.root, jid), unarmed)
+
+    def test_asked_timed_sends_need_a_time_and_a_draft_each(self):
+        jid = self.job()
+        self.assertEqual(board.asked_timed_sends(self.root, jid), [])
+
+        def ask(*sends):
+            with board.locked_board(self.root):
+                board.questions_log(self.root, {"job": jid, "options": [{"key": "a"}], **({"sends": list(sends)} if sends else {})})
+            return board.asked_timed_sends(self.root, jid)
+        self.assertEqual(ask(self.entry(), self.entry(CALLIE)), [self.entry(), self.entry(CALLIE)])
+        self.assertEqual(ask(self.entry(), self.entry(send_at=None)), [])
+        self.assertEqual(ask(self.entry(None)), [])
+        self.assertEqual(ask(self.entry(message="")), [])
+        self.assertEqual(ask(), [])
 
 
 class TimerBase(TimedSendBase):
@@ -311,6 +366,9 @@ class SendTimerTest(TimerBase):
         self.assertEqual(self.path(jid, "report.md").read_text().splitlines(),
                          ["Drafted both.", "SENT 2027-01-15 7:00 am PST to Dylan by gmail: Hi Dylan, the shirts are ready.\\nSee you by 9am."])
         self.assertEqual(self.row(jid)["stage"], "waiting")
+        log = (self.root / "timed-send.log").read_text()
+        self.assertIn(f"{jid} {DYLAN} to Dylan: sent\n", log)
+        self.assertNotIn("text:", log)
         board.cmd_send_at(self.root, jid, CALLIE, "2027-01-15T08:00:00-08:00")
         self.assertEqual(self.row(jid)["reason"], "sends at 8:00 AM Pacific")
         self.tick(DUE + 60 * MIN)
@@ -329,6 +387,65 @@ class SendTimerTest(TimerBase):
         self.assertEqual(self.row(jid)["reason"], "sends at 7:00 AM Pacific")
         self.tick(DUE)
         self.assertEqual((self.row(jid)["stage"], self.row(jid)["reason"]), ("waiting", "sends at 8:00 AM Pacific"))
+        row = self.row(jid)
+        self.tick(DUE + MIN)
+        self.assertEqual(self.row(jid), row)  # written once, not every tick
+        stale_row = {**row, "sendAt": DUE}
+        board.cmd_set(self.root, jid, ["stage=build"])  # moved on between the timer's read and its write
+        with mock.patch.object(self.timer, "job_row", return_value=stale_row):
+            self.timer.finish(self.root, jid, self.entries(jid), {})
+        self.assertNotIn("sendAt", self.row(jid))
+
+    def sent_entry(self, jid, **over):
+        entries = self.entries(jid)
+        entries[0].update(status="sent", sent_at="2027-01-15T15:00:00+00:00", **over)
+        self.path(jid).write_text(json.dumps(entries))
+
+    def test_a_sent_message_is_reported_after_a_restart(self):
+        """serve.py died between the send and its report line: the next tick writes it once, the draft file gone or not."""
+        jid = self.armed()
+        self.sent_entry(jid)
+        (self.drafts / f"{DYLAN}.json").unlink()
+        self.tick(DUE + MIN)
+        self.assertEqual((self.sent, self.row(jid)["stage"]), ([], "done"))
+        self.assertEqual(self.path(jid, "report.md").read_text(),
+                         "SENT 2027-01-15 7:00 am PST to Dylan by an unknown channel: (the draft file is gone)\n"
+                         "Done: sent to Dylan by an unknown channel.\n")
+
+    def test_only_a_job_waiting_for_the_timer_is_closed(self):
+        def pause(jid):
+            with board.locked_board(self.root) as b:
+                board.find(b, jid)["paused"] = True
+
+        def other_wait(jid):
+            with board.locked_board(self.root) as b:
+                board.find(b, jid).pop("sendAt")
+        for why, move in (("paused", pause), ("waiting on something else", other_wait)):
+            with self.subTest(why):
+                self.setUp()
+                jid = self.armed()
+                self.sent_entry(jid)
+                move(jid)
+                self.tick(DUE + MIN)
+                self.assertEqual((self.row(jid)["stage"], "Done:" in self.path(jid, "report.md").read_text()), ("waiting", False))
+        self.setUp()  # nothing went out: never done
+        jid = self.armed()
+        self.sent_entry(jid)
+        self.path(jid).write_text(json.dumps([{**self.entries(jid)[0], "status": "failed", "asked": True, "final_told": True}]))
+        self.tick(DUE + MIN)
+        self.assertEqual((self.row(jid)["stage"], self.path(jid, "report.md").exists()), ("waiting", False))
+
+    def test_a_failed_send_handed_back_does_not_keep_the_job_open(self):
+        jid = self.armed()
+        self.reply = {"status": "failed", "reason": "no Gmail"}
+        self.tick(DUE)
+        self.assertEqual(self.row(jid)["stage"], "needs-human")
+        self.draft(CALLIE, person="Callie", text="Hi Callie.")
+        self.approve(jid, self.entry(CALLIE, recipient="Callie", message="Hi Callie."))
+        board.cmd_send_at(self.root, jid, CALLIE, "2027-01-15T08:00:00-08:00")
+        self.reply = {"status": "sent"}
+        self.tick(DUE + 60 * MIN)
+        self.assertEqual((self.row(jid)["stage"], len(self.texts)), ("done", 1))
 
     def test_check_exit_codes(self):
         def armed():
@@ -345,6 +462,8 @@ class SendTimerTest(TimerBase):
         self.assertEqual((argv, kw["cwd"], kw["timeout"]), (["python3", str(self.path(jid, "check.py"))], str(self.repo), 60))
         self.assertEqual(len(self.sent), 1)
 
+        self.assertEqual(self.timer.run_check(self.path(jid, "check.py"), self.repo, lambda *a, **kw: subprocess.CompletedProcess(a, 1, " \n", "a\nTypeError: x\n")),
+                         ("stop", "TypeError: x"))  # a script that crashed says so on stderr
         for out, reason in (("looking\nhe already replied\n\n", "he already replied"), ("", "no detail")):
             with self.subTest(out=out):
                 jid = armed()
@@ -392,6 +511,10 @@ class SendTimerTest(TimerBase):
                 self.clock = DUE
                 self.timer.tick(self.root, now=DUE, run=run, alert=self.alert)
                 self.assertEqual(self.sent, [])
+                if why == "aborted":
+                    self.assertEqual((self.entries(jid)[0]["reason"], self.texts), (None, []))
+                    self.timer.tell(self.root, jid, lambda: DUE + 180 * MIN, self.alert, {})  # closed after the tick listed it
+                    self.assertEqual(self.texts, [])
 
     def test_late_text_once_with_reason(self):
         jid = self.armed()
@@ -422,8 +545,10 @@ class SendTimerTest(TimerBase):
             self.setUp()
             jid = self.armed()
             close(jid)
-            for at in (DUE, DUE + 6 * MIN, DUE + 180 * MIN):
-                self.tick(at)
+            with mock.patch.object(self.timer, "attempts") as attempts:
+                for at in (DUE, DUE + 6 * MIN, DUE + 180 * MIN):
+                    self.tick(at)
+            self.assertEqual(attempts.call_count, 0)
             self.assertEqual((self.sent, self.texts), ([], []))
 
     def pick(self, label, sends, **over):
@@ -462,6 +587,51 @@ class SendTimerTest(TimerBase):
                 self.tick(DUE + 6 * MIN)
                 self.assertEqual(self.texts, [text.format(jid)] if told else [])
                 self.assertEqual(self.sent, [])
+                self.assertFalse((self.root / "timed-send.log").exists())  # no failure was swallowed
+
+    def test_unarmed_text_follows_the_log_and_the_approval(self):
+        def log(**line):
+            with board.locked_board(self.root):
+                board.questions_log(self.root, {"date": board.now(), **line})
+        self.draft()
+        jid = self.pick(None, [self.entry()])
+        self.tick(DUE + 5 * MIN)
+        self.assertEqual(self.texts, [])
+        log(job=jid, pick="Approve")  # picked after a tick already read the log
+        log(job=jid, kind="stall")  # not an answer
+        log(job=jid, options=[{"key": "a"}])  # a later question about something else, and its answer
+        log(job=jid, pick="Carry on")
+        self.tick(DUE + 6 * MIN)
+        self.assertEqual(len(self.texts), 1)
+
+        def told(entries, *sends, at=True):
+            """How many unarmed texts an approval gives beside these timer entries."""
+            self.setUp()
+            self.draft()
+            jid = self.job()
+            self.approve(jid, *sends)
+            if not at:
+                stored = json.loads(self.path(jid, "approval.json").read_text())
+                self.path(jid, "approval.json").write_text(json.dumps({**stored, "at": None}))
+            base = {"draft_id": DYLAN, "recipient": "Dylan", "send_at": "2027-01-15T18:00:00+00:00", "stale_after": "2027-01-15T19:00:00+00:00",
+                    "check": None, "reason": None, "status": "armed", "armed_at": "2027-01-15T14:30:00+00:00"}
+            self.path(jid).write_text(json.dumps([{**base, **e} for e in entries]))
+            self.tick(DUE + 5 * MIN)
+            return sum("never put on the send timer" in t for t in self.texts)
+        failed = {"status": "failed", "final_told": True, "asked": True}
+        self.assertEqual(told([{}]), 0)
+        self.assertEqual(told([{}], at=False), 0)
+        self.assertEqual(told([{"draft_id": CALLIE, "recipient": "Callie"}]), 1)  # someone else's
+        self.assertEqual(told([{**failed}]), 0)  # it failed after this yes: its own text said so
+        self.assertEqual(told([{**failed, "armed_at": "2027-01-14T14:30:00+00:00"}]), 1)  # an older try; this yes was never armed
+        second = self.entry(CALLIE, message="And a text.")
+        self.assertEqual(told([{}], self.entry(), second), 1)  # two sends to Dylan, only one armed
+
+    def test_ordinary_jobs_get_no_timer_files(self):
+        jid = self.job()
+        self.tick(DUE)
+        self.assertEqual(sorted(p.name for p in (self.root / "jobs" / jid).iterdir()), ["feature.md"])
+        self.assertFalse((self.root / "timed-send.log").exists())
 
     def test_unarmed_text_skips_what_is_armed_or_sent(self):
         jid = self.armed()
@@ -517,6 +687,27 @@ class SendTimerTest(TimerBase):
                          ("needs-human", words, [("Try again", f"resume {jid}"), ("Remove this job", f"abort {jid} --cascade")]))
         self.tick(DUE + 121 * MIN)
         self.assertEqual((self.sent, len(self.texts)), ([], 1))
+        with board.locked_board(self.root) as b:  # picked up and parked on something else: not asked again
+            board.find(b, jid).update(stage="waiting")
+        self.tick(DUE + 122 * MIN)
+        self.assertEqual((self.row(jid)["stage"], len(self.texts)), ("waiting", 1))
+        self.setUp()  # the last refusal is the reason
+        self.armed()
+        self.reply = {"status": "refused", "reason": "busy"}
+        self.tick(DUE)
+        self.tick(DUE + 120 * MIN)
+        self.assertIn("Why: busy.", self.texts[-1])
+        self.setUp()  # Trevor's pause holds the question, not the text
+        jid = self.armed()
+        with board.locked_board(self.root) as b:
+            board.find(b, jid)["paused"] = True
+        self.tick(DUE + 120 * MIN)
+        self.assertEqual((len(self.texts), self.row(jid)["stage"]), (1, "waiting"))
+        self.assertNotIn("text:", (self.root / "timed-send.log").read_text())
+        with board.locked_board(self.root) as b:
+            board.find(b, jid).pop("paused")
+        self.tick(DUE + 121 * MIN)
+        self.assertEqual((len(self.texts), self.row(jid)["stage"]), (1, "needs-human"))
         self.setUp()
         self.armed(stale_after="2027-01-15T07:30:00-08:00")
         self.tick(DUE + 30 * MIN - 1)
@@ -543,10 +734,14 @@ class SendTimerTest(TimerBase):
         self.tick(DUE)
         self.tick(DUE + 20)
         self.assertEqual((len(self.sent), self.texts), (2, []))
+        self.assertEqual(self.entries(jid)[0]["attempted_at"], "2027-01-15T15:00:00+00:00")  # the first try
+        self.reply = {"status": "refused"}
+        self.tick(DUE + 30)
+        self.assertEqual(self.entries(jid)[0]["reason"], "Message Helper gave no reason")
         self.reply = {"status": "failed", "reason": "Messages did not send it."}
         self.tick(DUE + 40)
         self.tick(DUE + 60)
-        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(len(self.sent), 4)
         self.assertEqual(self.texts, [f"Job {jid}'s message to Dylan was not sent and will not be sent by itself. "
                                       "It was due 7:00 AM. Why: Messages did not send it."])
         self.setUp()
@@ -606,6 +801,7 @@ class SendTimerTest(TimerBase):
                 else:
                     self.reply = reply
                 self.tick(DUE)
+                self.assertEqual(len(self.texts), 1)  # told at once
                 self.reply = {"status": "sent"}
                 self.tick(DUE + 20)
                 self.assertEqual(len(self.sent), tries)
@@ -647,6 +843,7 @@ class SendTimerTest(TimerBase):
         board.cmd_send_at(self.root, jid, CALLIE, "2027-01-15T08:00:00-08:00")
         self.reply = {"status": "failed", "reason": "no Gmail"}
         self.tick(DUE)
+        self.tick(DUE + 20)
         self.assertEqual((len(self.texts), self.row(jid)["stage"]), (1, "waiting"))
         self.reply = {"status": "sent"}
         self.tick(DUE + 60 * MIN)
@@ -666,7 +863,49 @@ class SendTimerTest(TimerBase):
         with contextlib.redirect_stderr(err):
             self.tick(DUE)
         self.assertEqual((len(self.sent), self.row(good)["stage"]), (1, "done"))
-        self.assertIn(bad, (self.root / "timed-send.log").read_text())
+        self.tick(DUE + 20)
+        log = (self.root / "timed-send.log").read_text()
+        self.assertIn(bad, log)
+        self.assertEqual(log.count(f"{raising} send: IsADirectoryError"), 1)  # a lasting failure is one line, not one a tick
+
+    def test_a_log_that_cannot_be_written_holds_nothing(self):
+        self.armed()
+        (self.root / "timed-send.log").mkdir()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.tick(DUE)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("not logged", err.getvalue())
+
+    def test_uv_is_found_without_a_shell_path(self):
+        with mock.patch.object(self.timer.shutil, "which", return_value=None):
+            for there, want in (("/opt/homebrew/bin/uv", "/opt/homebrew/bin/uv"), (str(Path.home() / ".local/bin/uv"),) * 2,
+                                (None, "/opt/homebrew/bin/uv")):
+                with mock.patch.object(self.timer.os, "access", side_effect=lambda p, mode: p == there):
+                    self.assertEqual(self.timer.uv_path(), want)
+        with mock.patch.object(self.timer.shutil, "which", return_value="/x/uv"):
+            self.assertEqual(self.timer.uv_path(), "/x/uv")
+
+    def test_no_test_can_send_a_real_message(self):
+        with self.assertRaises(RuntimeError):
+            self.timer.tick(self.root, now=DUE)
+
+    def test_no_repo_sends_nothing(self):
+        jid = self.armed()
+        (self.tmp / "projects.json").write_text("[]")
+        self.tick(DUE)
+        self.assertEqual((self.sent, self.entries(jid)[0]["reason"]), ([], "the messageManager repo is not registered on this Mac"))
+
+    def test_live_check_command(self):
+        def cli(*args):
+            r = subprocess.run([sys.executable, str(ROOT / "skills" / "trevskills-scrum" / "send_timer.py"), *args], capture_output=True, text=True,
+                               timeout=120, env={**os.environ})
+            return r.returncode, r.stdout + r.stderr
+        self.assertEqual(cli("live-check"), (75, "no timed send has come due yet\n"))
+        code, out = cli("send")
+        self.assertEqual((code, "usage: send_timer.py live-check" in out), (1, True))
+        (self.root / "board.json").write_text("{nope")
+        code, out = cli("live-check")
+        self.assertEqual((code, "board.json is not valid JSON" in out), (1, True))
 
     def test_unreadable_timer_file_still_tells_trevor(self):
         jid = self.armed()
@@ -681,8 +920,12 @@ class SendTimerTest(TimerBase):
     def test_live_check_exit_codes(self):
         def check(at):
             self.clock = at
-            with contextlib.redirect_stdout(io.StringIO()):
-                return self.timer.live_check([self.root])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = self.timer.live_check([self.root])
+            self.assertIn({0: "attempted within 5 minutes", 1: "Dylan" if "nope" not in "".join(
+                p.read_text() for p in self.root.glob("jobs/*/timed-send.json")) else "001-", 75: "no timed send"}[code], out.getvalue())
+            return code
         self.assertEqual(check(DUE), 75)
         jid = self.armed()
         self.assertEqual(check(DUE - 1), 75)

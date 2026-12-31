@@ -65,15 +65,15 @@ def deliver(record, repo, run):
     """(status, reason) of one attempt: `sent`, `refused` (nothing went out, it can be tried again) or `failed`."""
     try:
         out = run(send_argv(record), cwd=str(repo), capture_output=True, text=True, errors="replace", timeout=SEND_TIMEOUT_S, check=False)
-        result = json.loads((out.stdout or "").strip().splitlines()[-1])
-        status, reason = result["status"], str(result.get("reason") or "")
+        result = json.loads(out.stdout.strip().splitlines()[-1])
+        status, reason = result["status"], result.get("reason")
     except (FileNotFoundError, PermissionError) as e:  # the command never started
         return "refused", f"the send command could not start ({type(e).__name__})"
     except Exception:  # a timeout, no output, output that is not its one JSON object
         return "failed", UNSURE
     if status not in ("sent", "refused", "failed"):
         return "failed", UNSURE
-    return status, reason or ("" if status == "sent" else "Message Helper gave no reason")
+    return status, None if status == "sent" else str(reason or "Message Helper gave no reason")
 
 
 def run_check(path, repo, run):
@@ -88,8 +88,8 @@ def run_check(path, repo, run):
         return "send", ""
     if out.returncode != 1:
         return "retry", NO_CHECK
-    lines = [ln.strip() for ln in ((out.stdout or "").strip() or (out.stderr or "")).splitlines() if ln.strip()]
-    return "stop", lines[-1] if lines else "no detail"
+    lines = (out.stdout.strip() or out.stderr.strip()).splitlines()
+    return "stop", lines[-1].strip() if lines else "no detail"
 
 
 def job_row(root, job_id):
@@ -144,7 +144,7 @@ class Entry:
                 return
         self.save(status="sending", reason=None, **tried)
         status, reason = deliver(record, repo, run)
-        self.save(status="armed" if status == "refused" else status, reason=reason or None,
+        self.save(status="armed" if status == "refused" else status, reason=reason,
                   **({"sent_at": board._iso(clock())} if status == "sent" else {}))
 
 
@@ -168,13 +168,13 @@ def finish(root, job_id, entries, asks) -> None:
             board.write_timed_sends(root, job_id, entries)
     sent = [e for e in entries if e["status"] == "sent"]
     job = job_row(root, job_id)
-    if not sent or closed(job) or job["stage"] != "waiting" or job.get("paused") or not job.get("sendAt"):
+    if not sent or not job.get("sendAt") or job.get("paused"):  # sendAt: the job waits for this timer, not for something else
         return
     if any(e["status"] in ("armed", "sending") for e in entries):
         if (wait := board.timed_wait(entries)) and wait["sendAt"] != job["sendAt"]:
             with board.locked_board(root) as b:
                 live = board.find(b, job_id)
-                if live["stage"] == "waiting" and live.get("sendAt"):
+                if live.get("sendAt"):
                     live.update(wait, updatedAt=board.now())
         return
     if any(e["status"] == "failed" and not e.get("asked") for e in entries) or unarmed(root, job_id, entries, asks):
@@ -248,10 +248,10 @@ def unarmed(root, job_id, entries, asks) -> list:
         def covers(e, s):
             if e["status"] == "unarmed":
                 return False
-            if s.get("draft_id") and e["draft_id"] == s["draft_id"] and e["status"] in ("armed", "sending", "sent"):
+            if e["draft_id"] == s.get("draft_id") and e["status"] in ("armed", "sending", "sent"):
                 return True
             return board._same_words(e["recipient"]) == board._same_words(s["recipient"]) \
-                and (board._epoch(e.get("armed_at")) or 0) >= since and (e["draft_id"] == s.get("draft_id") or e["draft_id"] not in drafts)
+                and board._epoch(e["armed_at"]) >= since and (e["draft_id"] == s.get("draft_id") or e["draft_id"] not in drafts)
         for s in sends:
             due = board.offset_epoch(s.get("send_at"))
             if due is None or any(covers(e, s) for e in entries):
@@ -266,7 +266,7 @@ def tell(root, job_id, clock, alert, asks) -> None:
     """Text Trevor about each approved send of the job that is late or will not go, once each, and ask on the job about the
     ones that will not go. A text that fails is tried again on the next tick."""
     folder = Path(root) / "jobs" / job_id
-    if not folder.is_dir() or not (job_id in asks or (folder / board.TIMED_SEND_FILE).exists() or (folder / board.APPROVAL_FILE).exists()):
+    if not (job_id in asks or (folder / board.TIMED_SEND_FILE).exists() or (folder / board.APPROVAL_FILE).exists()):
         return
     with board.timed_send_lock(root, job_id):
         entries = board.read_timed_sends(root, job_id)
@@ -323,7 +323,7 @@ def tick(root, now=None, run=subprocess.run, alert=None) -> None:
         raise RuntimeError("a test must pass its own run: this sends real messages")
     root = Path(root)
     clock = time.time if now is None else lambda: now
-    jobs = [j["id"] for j in board.read_board(root)["jobs"] if j.get("id") and j.get("stage") not in CLOSED]
+    jobs = [j["id"] for j in board.read_board(root)["jobs"] if j.get("stage") not in CLOSED]
     asks = asked_sends(root)
     steps = [("send", lambda i: attempts(root, i, clock, run, asks))]
     if alert is not None:
@@ -333,16 +333,16 @@ def tick(root, now=None, run=subprocess.run, alert=None) -> None:
             try:
                 step(job_id)
             except (Exception, SystemExit) as e:
-                note(root, job_id, f"{name}: {type(e).__name__}: {e}")
+                note(root, job_id, name, f"{type(e).__name__}: {e}")
 
 
-NOTED: dict = {}  # (root, job) -> the last failure logged, so a lasting one is one line, not one every tick
+NOTED: dict = {}  # (root, job, step) -> the last failure logged, so a lasting one is one line, not one every tick
 
 
-def note(root, job_id, text) -> None:
-    if NOTED.get((str(root), job_id)) != text:
-        NOTED[(str(root), job_id)] = text
-        log(root, job_id, text)
+def note(root, job_id, step, text) -> None:
+    if NOTED.get((str(root), job_id, step)) != text:
+        NOTED[(str(root), job_id, step)] = text
+        log(root, job_id, f"{step}: {text}")
 
 
 def live_check(roots) -> int:

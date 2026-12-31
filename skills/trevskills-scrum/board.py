@@ -13298,7 +13298,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
         jobs = read_board(root)["jobs"]
         by_id = {j["id"]: j for j in jobs}
         for k in [by_id[i] for i in (by_id.get(parent_id) or {}).get("children") or [] if i in by_id]:
-            if k["stage"] == "waiting" and k.get("setup") != "pending" and not k.get("wake") and not k.get("sendAt") \
+            if k["stage"] == "waiting" and k.get("setup") != "pending" and not k.get("wake") \
                     and only in (None, k["id"]) and not shop_excluded(root, k, jobs):
                 try:
                     tag_runs_on(root, k["id"], k)
@@ -13336,7 +13336,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
             machine = timed("cmd_ready.finish_first", finish_first, root, board["jobs"]) or False
             if machine and not timed("cmd_ready.finish_first", finish_first, root, board["jobs"], light=True):
                 lights = {k["id"] for k in kids if k["stage"] == "waiting" and k.get("setup") != "pending"
-                          and not k.get("wake") and not k.get("sendAt") and not k.get("paused")
+                          and not k.get("wake") and not k.get("paused")
                           and all(d in met for d in k.get("depends_on") or []) and light_job(root, k)}
                 if lights:
                     light_hold, machine = machine, False
@@ -13536,7 +13536,7 @@ def cmd_ready(root, parent_id, live=(), manual=False, only: str | None = None, s
                 if d not in sibs and stage.get(d) not in (None, "done", "aborted")))
             waits = waits or [f"{k['id']} until {_iso(k['wake_at'])[:10]}" for k in kids  # cmd_wait_until: wake_waiting claims it
                               if k["stage"] == "waiting" and isinstance(k.get("wake_at"), (int, float)) and k["wake_at"] > time.time()]
-            waits = waits or [k["id"] for k in kids if k["stage"] == "waiting" and k.get("sendAt")]  # job 3476: send_timer.py ends it
+            waits = waits or [k["id"] for k in kids if k.get("sendAt")]  # job 3476: send_timer.py ends it
             aborted = [k["id"] for k in kids if k["stage"] == "aborted" and k["id"] not in met]
             if waits:  # every action is on a child, so the parent keeps running and names them
                 new = "running", WAITING_ON + ", ".join(waits)
@@ -15510,7 +15510,8 @@ def read_timed_sends(root, job_id) -> list:
     if not isinstance(entries, list) or not all(
             isinstance(e, dict) and isinstance(e.get("recipient"), str) and isinstance(e.get("status"), str)
             and offset_epoch(e.get("send_at")) is not None
-            and (e["status"] == "unarmed" or isinstance(e.get("draft_id"), str) and offset_epoch(e.get("stale_after")) is not None)
+            and (e["status"] == "unarmed" or isinstance(e.get("draft_id"), str) and offset_epoch(e.get("stale_after")) is not None
+                 and offset_epoch(e.get("armed_at")) is not None)
             for e in entries):
         raise ValueError(f"{TIMED_SEND_FILE} is not a list of timed sends")
     return entries
@@ -15609,7 +15610,7 @@ def arm_sends(root, job_id, sends, pick=None) -> dict:
                 raise SystemExit("stale-after must be later than the send time")
             if stale <= time.time():
                 raise SystemExit(f"the latest time to send this, {timed_text(stale)} Pacific, has passed; ask Trevor for a new time")
-            if check is not None and not (isinstance(check, str) and check not in ("", ".", "..") and Path(check).name == check
+            if check is not None and not (isinstance(check, str) and Path(check).name == check
                                           and (folder / check).is_file()):
                 raise SystemExit(f"bad check file {check!r}; expected the name of a file in the job folder")
             recipient, record, why = approved_draft(root, job_id, draft_id)
