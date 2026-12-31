@@ -12019,6 +12019,7 @@ NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": Fals
     for matcher, script in (("Agent|Task", "agent-model-clamp.py"), ("Bash", "send-guard.py"))]}})
 SESSION_NICE = 10  # spawn: every headless claude -p session runs at this nice level, below Trevor's own apps
 MAX_LAUNCH_CPU_LOAD_PCT = 500  # serve.spawn queues every non-manual job launch (resume, approve, rework, start) above this load
+MAX_EXEMPT_CPU_LOAD_PCT = 800  # ... and above this one serve.spawn's pace_light, cpu_ahead and cpu_exempt passes stop too (job 3577)
 CPU_SAMPLES = 3  # cpu_busy_pct: the mean of at most this many watchdog samples (record_cpu_sample) ...
 CPU_SAMPLE_SECS = 300  # ... from the last this many seconds (about 3 watchdog ticks), so one spike never flips the gate
 SWAP_FREE_RAM_PCT = 35  # ... but swap alone is stale (macOS keeps it until pressure returns): it blocks only below this free RAM

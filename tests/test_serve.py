@@ -2106,6 +2106,38 @@ class ServeTest(unittest.TestCase):
                 else:
                     self.assertTrue(gates.startswith("ram_room("), gates)
 
+    def test_spawn_exempt_passes_stop_above_second_ceiling(self):
+        """Job 3577: the cpu_exempt pass starts its small fast job at CPU load 600%, not at 900% (over
+        MAX_EXEMPT_CPU_LOAD_PCT), where it queues on cpu_load; a click, a now task and a print task still start."""
+        self.own_board()
+        b = self.serve.board
+        rows = (  # name, board lane, cpu, manual, now task, print task, launches
+            ("exempt at 600%", "fast", 600.0, False, False, False, True),
+            ("exempt at 900%", "fast", 900.0, False, False, False, False),
+            ("click at 900%", "fast", 900.0, True, False, False, True),
+            ("now task at 900%", "task", 900.0, False, True, False, True),
+            ("print task at 900%", "task", 900.0, False, True, True, True))
+        for name, lane, cpu, manual, now, prints, launches in rows:
+            with self.subTest(name):
+                job_id = self.gate_job(name, stage="spec")
+                with b.locked_board(self.root) as data:
+                    b.find(data, job_id)["lane"] = lane
+                (self.root / "jobs" / job_id / "spec.md").write_text("# x\n\n## Likely files\n- `src/a.py`\n")
+                with mock.patch.dict(self.serve.RUNS, {}, clear=True), \
+                        mock.patch.object(b, "ram_room", return_value=1), \
+                        mock.patch.object(b, "cpu_load_pct", return_value=cpu), \
+                        mock.patch.object(b, "live_sessions", return_value=0), \
+                        mock.patch.object(b, "session_ages", return_value=[]), \
+                        mock.patch.object(b, "now_task", return_value=now), \
+                        mock.patch.object(b, "print_task", return_value=prints), \
+                        mock.patch.object(b, "print_disk_hold", return_value=None), \
+                        mock.patch.object(self.serve, "now_task_holder", return_value=None), \
+                        mock.patch.object(b, "spawn", return_value=(mock.Mock(), "runs/a.log")):
+                    got = self.serve.spawn("repo", self.root, job_id, "start", "/p", manual=manual)
+                self.assertEqual(got, "runs/a.log" if launches else None)
+                if not launches:
+                    self.assertEqual(self.gates_file(job_id).read_text(), "cpu_load(900%)\n")
+
     def test_spawn_cpu_exempt_skips_cpu_queue(self):
         """Job 1866: a cpu_exempt start (a fast job of docs only) launches while another CPU-held launch is cpu_first;
         a start that is not exempt is queued behind it (cpu_queue), and the RAM gate still holds the exempt one."""
@@ -12486,6 +12518,46 @@ class AutoResumeTest(unittest.TestCase):
                 self.assertEqual(stalls.read_text() if stalls.exists() else "", noted)
                 self.assertEqual([c.kwargs for c in room.call_args_list], [{}] * len(want[0]), "no pace-light bypass")
 
+    def test_auto_resume_pace_light_stops_above_exempt_ceiling(self):
+        """Job 3577: above 800% CPU load spawn queues a pace-light resume, so auto_resume holds a cool-down park and a
+        limit-held job on cpu_load with no resume_job call and no try spent; at 600% both still resume. An approved stall
+        passes the CPU gate at 900% (its own load), and its launch, queued by spawn, spends no try either."""
+        s, b = self.serve, self.serve.board
+        park = {"id": "pk", "stage": "build", "stalled": True, "lane": "standard", "reason": b.STALL + b.COOLDOWN_PARK}
+        held = {"id": "lh", "stage": "build", "lane": "standard", "limitResetAt": int(time.time()) - 600}
+        for name in ("RESUME_ROOM", "CPU_ROOM", "MACHINE_WHY"):
+            self.addCleanup(setattr, s, name, None)
+        rows = (  # name, job, CPU load, launched, resume_job's pace_light flags, tries left in AUTO_RESUME, hold noted
+            ("park at 900%", park, "900", None, [], None, "cpu_load(900%)"),
+            ("park at 600%", park, "600", "runs/x.log", [True], 1, None),
+            ("limit-held at 900%", held, "900", None, [], None, None),
+            ("limit-held at 600%", held, "600", "runs/x.log", [True], 1, None),
+            ("approved stall at 900%", dict(park, id="ap", stage="review"), "900", None, [None], 0, None),
+            ("approved stall launched at 900%", dict(park, id="ap", stage="review"), "900", "runs/x.log", [None], 1, None),
+            ("park not launched at 600%", park, "600", None, [True], 1, None))
+        for name, job, cpu, launched, flags, tries, hold in rows:
+            with self.subTest(name):
+                s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
+                s.RESUME_ROOM = s.CPU_ROOM = None
+                (self.root / "jobs" / job["id"]).mkdir(parents=True, exist_ok=True)
+                if job["id"] == "ap":
+                    (self.root / "jobs" / "ap" / "decision.md").write_text("APPROVE\n")
+                self.jobs = [dict(job)]
+                notes = []
+                with mock.patch.dict(os.environ, {"SCRUM_CPU_LOAD_PCT": cpu, "SCRUM_CPU_BUSY_PCT": "10", "SCRUM_FREE_RAM": "60",
+                                                  "SCRUM_SWAP_PCT": "0", "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500",
+                                                  "SCRUM_NET_UP": "1"}), \
+                        mock.patch.object(b, "pace_behind", return_value=True), mock.patch.object(b, "pace_light", return_value=True), \
+                        mock.patch.object(b, "live_sessions", return_value=0), mock.patch.object(b, "cooling_down", return_value=False), \
+                        mock.patch.object(b, "pick_account", return_value=("main", None)), \
+                        mock.patch.object(s, "note_stall_hold", side_effect=lambda root, job_id, gate: notes.append(gate)), \
+                        mock.patch.object(s, "resume_job", return_value=launched) as resume, \
+                        mock.patch.object(s, "running", return_value=False):
+                    s.auto_resume("p", self.root, self.jobs)
+                self.assertEqual([c.kwargs.get("pace_light") for c in resume.call_args_list], flags)
+                self.assertEqual(s.AUTO_RESUME.get("p/" + job["id"], [None])[0], tries)
+                self.assertEqual(notes, [hold] if hold else [])
+
     def test_auto_resume_behind_pace_resumes_pace_light_past_cpu(self):
         """Job 3343: behind pace, a stalled pace-light job resumes (pace_light=True to resume_job) while only CPU load or
         busy refuses it, on a budget a CPU refusal saved too; free RAM, a not pace-light job, not behind pace, a RAM-zeroed
@@ -19540,6 +19612,59 @@ class IdleClaimTest(unittest.TestCase):
                     self.assertEqual(gates.get("002-heavy"), "heavy_cap")
                     self.assertEqual(gates.get("003-docs", "")[:8], "cpu_load")
 
+    def test_cpu_flooded_only_above_a_known_load_of_800(self):
+        for load, want in ((None, False), (800, False), (801, True)):
+            with self.subTest(load), mock.patch.object(self.board, "cpu_load_pct", return_value=load):
+                self.assertIs(self.serve.cpu_flooded(), want)
+
+    def test_cpu_only_hold_is_false_for_another_gate(self):
+        """Job 3577: a hold that is not the CPU's is never passed, even when the machine reads clear a moment later."""
+        with mock.patch.object(self.board, "pace_behind", return_value=True), \
+                mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.object(self.board, "finish_first", return_value=None):
+            for why, want in ((None, False), ("free RAM 14% (< 20%)", False), ("CPU load 400% of 8 cores (> 300%)", True)):
+                with self.subTest(why):
+                    self.assertIs(self.serve.cpu_only_hold(self.root, why), want)
+
+    def test_queue_ready_waiting_behind_pace_queues_heavy_past_cpu(self):
+        """Job 3577: while only CPU load or busy holds it and the account is behind pace, queue_ready_waiting queues the
+        heavy waiting job and notes the CPU gate on the non-heavy one; not behind pace, at the heavy cap, during a
+        solo run, with free RAM low or at the session ceiling it queues nothing."""
+        s, b = self.serve, self.board
+        cases = (("cpu_load", True, {}, {}, ["002-heavy"]),
+                 ("cpu_busy", True, {"SCRUM_CPU_LOAD_PCT": "1", "SCRUM_CPU_BUSY_PCT": "95"}, {}, ["002-heavy"]),
+                 ("not behind pace", False, {}, {}, []),
+                 ("free RAM", True, {"SCRUM_FREE_RAM": "14"}, {}, []),
+                 ("session ceiling", True, {}, {"session_limit": 0}, []),
+                 ("finish_first", True, {}, {"finish_first": b.FINISH_FIRST + ": a solo run"}, []),
+                 ("heavy cap", True, {}, {"heavy_cap_reason": "heavy_cap(2/2)", "heavy_ahead_count": 2}, []))
+        for name, behind, env, patch, want in cases:
+            with self.subTest(name):
+                dep = {"stage": "waiting", "depends_on": ["001-first"], "reason": "waiting on 001-first"}
+                self.write({"id": "001-first", "stage": "done"}, dict(dep, id="002-heavy", lane="standard"),
+                           dict(dep, id="005-small"), kids={})
+                self.files("002-heavy", ["x.py"]); self.files("005-small", ["y.py"])
+                (self.root / "jobs" / "005-small" / "feature.md").write_text("# x\nPoints: 2\n")
+                self.pace(behind=behind, cpu="400")
+                notes = {}
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
+                                                                     "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500",
+                                                                     "SCRUM_CPU_BUSY_PCT": "10", **env}))
+                    stack.enter_context(mock.patch.object(b, "live_sessions", return_value=0))
+                    for fn, value in patch.items():
+                        stack.enter_context(mock.patch.object(b, fn, return_value=value))
+                    stack.enter_context(mock.patch.object(s, "note_held", side_effect=lambda root, gate, ids, text=None, timed=None:
+                                                          notes.update((i, gate) for i in ids)))
+                    got = s.queue_ready_waiting("ic", self.root)
+                self.assertEqual(got, want)
+                self.assertEqual(self.stage("002-heavy"), "spec" if want else "waiting")
+                self.assertEqual(self.stage("005-small"), "waiting")
+                if want:
+                    self.assertEqual(notes, {"005-small": name})
+                elif name == "heavy cap":  # the capped job keeps heavy_cap as its last hold, never the CPU gate
+                    self.assertEqual(notes, {"002-heavy": "heavy_cap", "005-small": "cpu_load"})
+
     def test_idle_claim_pace_pass_is_reread_each_run(self):
         self.mixed()
         (self.root / "jobs" / "003-docs" / "queue-gates.txt").write_text("cpu_load(400%)\n")
@@ -19610,27 +19735,30 @@ class IdleClaimTest(unittest.TestCase):
 
     def test_spawn_pace_light_passes_every_cpu_gate(self):
         self.write(kids={"003-docs": ["a.md"]})
-        for pace_light in (True, False):
-            with self.subTest(pace_light=pace_light):
+        for pace_light, cpu in ((True, 600.0), (False, 600.0), (True, 900.0)):  # job 3577: no pass at 900%
+            launches = pace_light and cpu == 600.0
+            with self.subTest(pace_light=pace_light, cpu=cpu):
                 (self.root / "jobs" / "003-docs" / "queue-gates.txt").unlink(missing_ok=True)
                 with mock.patch.dict(self.serve.RUNS, {}, clear=True), \
                         mock.patch.object(self.board, "ram_room", return_value=1), \
-                        mock.patch.object(self.board, "cpu_load_pct", return_value=600.0), \
+                        mock.patch.object(self.board, "cpu_load_pct", return_value=cpu), \
                         mock.patch.object(self.serve, "cpu_first", return_value=("other", "999-held")), \
                         mock.patch.object(self.board, "spawn", return_value=(mock.Mock(), "runs/a.log")) as launch:
                     got = self.serve.spawn("ic", self.root, "003-docs", "start", "/p", idle=True,
                                            **({"pace_light": True} if pace_light else {}))
-                self.assertEqual(got, "runs/a.log" if pace_light else None)
-                self.assertEqual(self.gates("003-docs"), "" if pace_light else "cpu_load(600%)\n")
-                if pace_light:
+                self.assertEqual(got, "runs/a.log" if launches else None)
+                self.assertEqual(self.gates("003-docs"), "" if launches else f"cpu_load({cpu:.0f}%)\n")
+                if launches:
                     self.assertIs(launch.call_args.kwargs.get("pace_light"), True)
 
     def test_spawn_behind_pace_heavy_spec_passes_cpu(self):
         """Job 3343: behind pace at CPU load 600%, serve.spawn launches a heavy, not pace-light stage-spec `start` with
         no shop field past the CPU gate and the cpu_queue wait; not behind pace, a resume, a build-stage start, a shop
-        job or a pace-light job stays queued on cpu_load as before; RAM still holds the heavy spec start."""
+        job or a pace-light job stays queued on cpu_load as before; RAM still holds the heavy spec start. At 900% (over
+        MAX_EXEMPT_CPU_LOAD_PCT, job 3577) the control row queues too."""
         rows = (  # name, behind, action, job fields, docs-only spec, ram room, launches
             ("control", True, "start", {}, False, 1, True),
+            ("over the second ceiling", True, "start", {}, False, 1, False),
             ("not behind pace", False, "start", {}, False, 1, False),
             ("resume", True, "resume", {}, False, 1, False),
             ("build stage", True, "start", {"stage": "build"}, False, 1, False),
@@ -19638,6 +19766,7 @@ class IdleClaimTest(unittest.TestCase):
             ("pace-light job", True, "start", {}, True, 1, False),
             ("no RAM room", True, "start", {}, False, 0, False))
         for name, behind, action, fields, docs, room, launches in rows:
+            cpu = 900.0 if name == "over the second ceiling" else 600.0
             with self.subTest(name):
                 job = {"id": "005-heavy", "stage": "spec", "lane": "standard", "updatedAt": self.board.now(), **fields}
                 (self.root / "board.json").write_text(json.dumps({"jobs": [job]}))
@@ -19647,7 +19776,7 @@ class IdleClaimTest(unittest.TestCase):
                         mock.patch.object(self.board, "pace_behind", return_value=behind), \
                         mock.patch.object(self.board, "ram_room", return_value=room), \
                         mock.patch.object(self.board, "session_ages", return_value=[]), \
-                        mock.patch.object(self.board, "cpu_load_pct", return_value=600.0), \
+                        mock.patch.object(self.board, "cpu_load_pct", return_value=cpu), \
                         mock.patch.object(self.serve, "cpu_first", return_value=("other", "999-held")), \
                         mock.patch.object(self.board, "spawn", return_value=(mock.Mock(), "runs/a.log")) as launch:
                     got = self.serve.spawn("ic", self.root, "005-heavy", action, "/p")
@@ -19657,7 +19786,7 @@ class IdleClaimTest(unittest.TestCase):
                     self.assertEqual(gates, "")
                     self.assertNotIn("pace_light", launch.call_args.kwargs, "board.spawn reads cpu_ahead itself")
                 elif room:
-                    self.assertEqual(gates, "cpu_load(600%)\n")
+                    self.assertEqual(gates, f"cpu_load({cpu:.0f}%)\n")
 
     def test_start_ready_behind_pace_claims_pace_light_past_cpu(self):
         """Job 3343: behind pace, a start_ready the CPU holds (cmd_ready's CPU load hold at 400%, or cpu_hot at 600%)
@@ -30630,6 +30759,47 @@ class ParkedResumeTickTest(unittest.TestCase):
             self.assertEqual(s.parked_resume_tick(), set())
         resume.assert_not_called()
         self.assertEqual((s.RESUME_ROOM, s.MACHINE_WHY), (0, self.CPU))
+
+    def test_pace_light_park_waits_above_exempt_ceiling(self):
+        """Job 3577: above 800% CPU load spawn queues a pace-light resume, so behind pace each pace-light park is held on
+        cpu_load with no resume_job call and no try spent, 14 ticks in a row; at 600% the oldest still resumes. An approved
+        stall passes the CPU gate at 900% (its own load), and its launch, queued by spawn, spends no try either."""
+        s, b = self.serve, self.serve.board
+        root = self.roots["onewitharts"]
+        ids = ("3001-docs", "3002-docs")
+        parks = [dict(self.parked, id=k, updatedAt=f"2026-12-10T1{n}:00:00+00:00") for n, k in enumerate(ids)]
+        approved = [dict(self.parked, id="3003-ok", stage="review")]
+        for k in (*ids, "3003-ok"):
+            (root / "jobs" / k).mkdir()
+        (root / "jobs" / "3003-ok" / "decision.md").write_text("APPROVE\n")
+        rows = (  # name, jobs, CPU load, ticks, resume_job's result, resumed, AUTO_RESUME tries, holds noted
+            ("900%", parks, "900", 14, None, [], {}, {"3001-docs": "cpu_load(900%)", "3002-docs": "cpu_load(900%)"}),
+            ("600%", parks, "600", 1, "log", ["3001-docs"], {"onewitharts/3001-docs": 1}, {"3002-docs": "resume_room"}),
+            ("approved stall at 900%", approved, "900", 14, None, ["3003-ok"] * 14, {"onewitharts/3003-ok": 0}, {}),
+            ("approved stall launched at 900%", approved, "900", 1, "log", ["3003-ok"], {"onewitharts/3003-ok": 1}, {}),
+            ("not launched at 600%", parks[:1], "600", 1, None, ["3001-docs"], {"onewitharts/3001-docs": 1}, {}))
+        for name, jobs, cpu, ticks, launched, resumed, tries, noted in rows:
+            with self.subTest(name):
+                self.put("onewitharts", *jobs)
+                s.AUTO_RESUME.clear()
+                for r in self.roots.values():
+                    s.BOARD_CACHE.pop(str(r), None)
+                notes = {}
+                with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT=cpu, SCRUM_CPU_BUSY_PCT="10", SCRUM_FREE_RAM="60",
+                                     SCRUM_SWAP_PCT="0", SCRUM_VM_PRESSURE="1", SCRUM_FREE_DISK_GB="500"), \
+                        mock.patch.object(b, "cooling_down", return_value=False), \
+                        mock.patch.object(b, "live_sessions", return_value=0), \
+                        mock.patch.object(b, "pace_behind", return_value=True), \
+                        mock.patch.object(b, "pace_light", return_value=True), \
+                        mock.patch.object(s, "queued_holds_claims", return_value=False), \
+                        mock.patch.object(s, "note_stall_hold", side_effect=lambda root, job_id, gate: notes.update({job_id: gate})), \
+                        mock.patch.object(s, "resume_job", return_value=launched) as resume:
+                    for _ in range(ticks):
+                        s.RESUME_ROOM, s.CPU_ROOM, s.CLAIM_OFF_BY = 1, None, []
+                        s.parked_resume_tick()
+                self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], resumed)
+                self.assertEqual({k: v[0] for k, v in s.AUTO_RESUME.items()}, tries)
+                self.assertEqual(notes, noted)
 
     def test_cpu_refusal_keeps_the_pace_light_budget(self):
         """Job 3173: a park the CPU gate refuses leaves the tick's room for pace-light starts only."""
