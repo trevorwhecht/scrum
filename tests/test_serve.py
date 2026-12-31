@@ -1,4 +1,4 @@
-import contextlib, errno, fcntl, functools, hashlib, inspect, io, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, urllib.parse, urllib.request, urllib.error
+import contextlib, errno, fcntl, functools, hashlib, inspect, io, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, types, unittest, urllib.parse, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 from pathlib import Path
@@ -34768,6 +34768,752 @@ class DraftCardTest(unittest.TestCase):
                 self.assertEqual(sorted(results), [202, 409])
                 self.assertEqual(len(self.started), 1)
                 self.assertEqual(len(self.files()), 1 if texts[0] == texts[1] else 2)
+
+
+class WatcherTest(unittest.TestCase):
+    """Job 3601: watch_tick fixes or texts, once each, work that few sessions take, one gate on every project and a
+    stall held for hours."""
+
+    NOW = 1_800_040_000.0  # 11 h after a Pacific midnight
+
+    def setUp(self):
+        self.serve = serve
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.roots = {}
+        for name in ("billmeez", "onewitharts"):
+            root = self.base / name / "scrum"
+            (root / "jobs").mkdir(parents=True)
+            (root / "project.md").write_text("# Project\n- Test: x\n")
+            (root / "backlog.md").write_text("# Backlog\n")
+            (root / "board.json").write_text(json.dumps({"jobs": []}))
+            self.roots[name] = root
+        reg = self.base / "projects.json"
+        reg.write_text(json.dumps([str(r.parent) for r in self.roots.values()]))
+        self.refusal, self.sessions, self.cooling, self.texts = None, 0, False, []
+        self.calls = []
+        for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg), SCRUM_PULSE=str(self.base / "pulse.log"),
+                                  HOME=str(self.base / "home")),
+                  mock.patch.object(serve.board, "machine_ok", side_effect=self.machine_ok),
+                  mock.patch.object(serve.board, "live_sessions", side_effect=lambda: self.sessions),
+                  mock.patch.object(serve.board, "cooling_down", side_effect=lambda: self.cooling),
+                  mock.patch.object(serve, "stuck_usage_hold", return_value=None),
+                  mock.patch.object(serve, "launched_since", return_value=False),
+                  mock.patch.object(serve, "auto_continue_tick", side_effect=lambda *a, **k: self.calls.append(("auto_continue", k.get("skip")))),
+                  mock.patch.object(serve, "reclaim_disk", side_effect=lambda repo, jobs: self.calls.append(("reclaim", repo.name))),
+                  mock.patch.object(serve, "stop_leftovers", side_effect=lambda: self.calls.append(("leftovers",))),
+                  mock.patch.object(serve, "idle_cleanup_bg", side_effect=lambda busy: self.calls.append(("idle_cleanup",))),
+                  mock.patch.object(serve, "alert_missing", return_value=None),
+                  mock.patch.object(serve, "alert_argv", side_effect=lambda text: ["send", text])):
+            p.start()
+            self.addCleanup(p.stop)
+        for r in self.roots.values():
+            self.addCleanup(serve.BOARD_CACHE.pop, str(r), None)
+
+    def machine_ok(self, root, *a, **k):
+        if isinstance(self.refusal, dict):
+            return self.refusal.get(Path(root).parent.name)
+        return self.refusal
+
+    def send(self, argv):
+        self.texts.append(argv[1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def watch(self, minutes=0.0, claimed=False, waited=frozenset()):
+        self.serve.watch_tick({"billmeez": False}, claimed, self.NOW, waited, now=self.NOW + minutes * 60,
+                              send=self.send, background=False)
+
+    def logged(self):
+        log = self.base / "processes.log"
+        rows = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+        return [(r["result"], r.get("cause"), r.get("fix")) for r in rows if r["process"] == "Watcher"]
+
+    def owed(self):
+        state = json.loads((self.base / "watch.json").read_text())
+        return state.get("gate"), state.get("owed")
+
+    def work(self, items=2):
+        (self.roots["billmeez"] / "project.md").write_text("# Project\n- Test: x\n- Auto continue: 1\n")
+        (self.roots["billmeez"] / "backlog.md").write_text("# Backlog\n" + "".join(f"- [ ] Item {i}\n" for i in range(items)))
+
+    def stall(self, project, job_id, hours, gates=None, reason="stalled: no board or job-dir change"):
+        at = datetime.fromtimestamp(self.NOW - hours * 3600, timezone.utc).isoformat(timespec="seconds")
+        path = self.roots[project] / "board.json"
+        jobs = json.loads(path.read_text())["jobs"]
+        jobs = [j for j in jobs if j["id"] != job_id]
+        jobs.append({"id": job_id, "stage": "check", "stalled": True, "worktree": "/tmp/wt", "runlog": "x.log",
+                     "title": job_id, "reason": reason, "updatedAt": at})
+        path.write_text(json.dumps({"jobs": jobs}))
+        self.serve.BOARD_CACHE.pop(str(self.roots[project]), None)
+        if gates:
+            (self.roots[project] / "jobs" / job_id).mkdir(exist_ok=True)
+            (self.roots[project] / "jobs" / job_id / "stall-gates.json").write_text(json.dumps(
+                {head: {"at": self.NOW - ago, "text": head, "held": 1, "spans": []} for head, ago in gates.items()}))
+
+    def spend(self, seconds_ago, cost, credit="api"):
+        with open(self.base / "processes.log", "a") as f:
+            f.write(json.dumps({"t": int(self.NOW - seconds_ago), "process": "Cloud jobs", "result": "spent",
+                                "job": "001-a", "credit": credit, "account": "main", "cost": cost}) + "\n")
+
+    def test_a_healthy_tick_reads_the_machine_once(self):
+        self.work()
+        self.sessions = 3
+        self.watch()
+        self.assertEqual(serve.board.machine_ok.call_count, 1)
+
+    def test_two_different_gates_are_not_one_gate(self):
+        self.work()
+        self.refusal = {"billmeez": "free RAM 3% (< 10%)", "onewitharts": "the network is down"}
+        self.watch()
+        self.assertEqual((self.calls, self.logged()), ([], []))
+
+    def test_a_usage_hold_explains_idle_and_stalls(self):
+        self.work()
+        self.stall("billmeez", "010-a", 4)
+        self.refusal = "free RAM 3% (< 10%)"
+        with mock.patch.object(serve, "stuck_usage_hold", return_value="no account has room"):
+            self.watch(); self.watch(11)
+        self.assertEqual((self.calls, self.texts, self.logged()), ([], [], []))
+
+    def test_a_held_gate_is_not_also_claimed_and_owes_the_alert_one_tick(self):
+        self.work()
+        self.refusal = "free RAM 3% (< 10%)"
+        self.watch()
+        self.assertEqual(self.owed(), ("ram", self.NOW))
+        self.watch(11)
+        self.assertEqual((self.owed(), [c[0] for c in self.calls]), (("ram", None), ["leftovers", "idle_cleanup"]))
+
+    def test_a_gate_with_no_fix_owes_the_alert_nothing(self):
+        self.work()
+        self.refusal = "the network is down"
+        self.watch()
+        self.assertEqual(self.owed(), ("other", None))
+
+    def test_a_next_gate_with_no_fix_drops_the_last_gates_owed_fix(self):
+        self.work()
+        self.refusal = "free RAM 3% (< 10%)"
+        self.watch()
+        self.refusal = "the network is down"
+        self.watch(1)
+        self.assertEqual(self.owed(), ("other", None))
+
+    def test_the_mark_of_a_stall_that_is_gone_is_dropped(self):
+        (self.base / "watch.json").write_text(json.dumps({"sent:stall:billmeez/009-gone:then": self.NOW}))
+        self.watch()
+        self.assertEqual(json.loads((self.base / "watch.json").read_text()), {})
+
+    def test_a_mark_written_while_the_tick_runs_is_kept(self):
+        self.stall("billmeez", "010-a", 4)
+        path = self.base / "watch.json"
+        key = "sent:stall:billmeez/010-a:" + json.loads((self.roots["billmeez"] / "board.json").read_text())["jobs"][0]["updatedAt"]
+        real = self.serve.board.log_process
+
+        def late_send(*a, **k):  # the last tick's send finishing now marks its stall
+            if a[0] == "Watcher":
+                self.serve.stuck_mark(path, self.NOW, key)
+            real(*a, **k)
+
+        path.write_text("{}")
+        self.send = lambda argv: subprocess.CompletedProcess(argv, 1, "", "no")  # this tick's own text marks nothing
+        with mock.patch.object(self.serve.board, "log_process", side_effect=late_send):
+            self.watch()
+        self.assertEqual(json.loads(path.read_text()).get(key), self.NOW)
+
+    def test_a_stall_marked_sent_while_the_tick_runs_is_not_texted_again(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        self.stall("onewitharts", "020-b", 5)
+        path = self.base / "watch.json"
+        key = "sent:stall:billmeez/010-a:" + json.loads((self.roots["billmeez"] / "board.json").read_text())["jobs"][0]["updatedAt"]
+        real = self.serve.board.log_process
+
+        def late_send(*a, **k):  # the last tick's send finishing now marks its stall
+            if a[0] == "Watcher":
+                self.serve.stuck_mark(path, self.NOW, key)
+            real(*a, **k)
+
+        path.write_text("{}")
+        with mock.patch.object(self.serve.board, "log_process", side_effect=late_send):
+            self.watch()
+        self.assertEqual(self.texts, ["onewitharts job 020-b has been stalled for 5 hours: stalled: no board or "
+                                      "job-dir change. API credit spent today: $0.00."])
+
+    def test_no_stall_text_starts_while_the_last_send_is_still_running(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        done = threading.Event()
+        last = threading.Thread(target=done.wait, daemon=True)
+        last.start()
+        self.addCleanup(done.set)
+        with mock.patch.object(serve, "STUCK_SEND", last):
+            self.watch()
+            self.assertEqual(self.texts, [])
+            done.set()
+            last.join(30)
+            self.watch(1)
+        self.assertEqual(len(self.texts), 1)
+
+    def test_a_gate_noted_before_this_stall_began_is_not_its_cause(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4, gates={"e2e_queue": 5 * 3600})
+        self.watch()
+        self.assertEqual(self.texts, ["billmeez job 010-a has been stalled for 4 hours: stalled: no board or "
+                                      "job-dir change. API credit spent today: $0.00."])
+        self.assertEqual(self.logged(), [("no safe fix", "billmeez 010-a held 4 h: stalled: no board or job-dir change", None)])
+
+    def test_a_tick_that_launched_is_not_claimed_again(self):
+        self.work()
+        self.watch()
+        with mock.patch.object(serve, "launched_since", return_value=True):
+            self.watch(11)
+        self.assertEqual(self.calls, [])
+
+    def test_a_stall_under_a_gate_with_nothing_running_is_left_to_stuck_alert(self):
+        self.stall("billmeez", "010-a", 4)
+        self.refusal = "free RAM 3% (< 10%)"
+        self.watch()
+        self.assertEqual(self.texts, [])
+        self.sessions = 2
+        self.watch(1)
+        self.assertEqual(len(self.texts), 1)
+
+    def test_a_paused_or_running_stall_is_not_texted(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        path = self.roots["billmeez"] / "board.json"
+        jobs = json.loads(path.read_text())["jobs"]
+        path.write_text(json.dumps({"jobs": [{**jobs[0], "paused": True}]}))
+        self.serve.BOARD_CACHE.pop(str(self.roots["billmeez"]), None)
+        self.watch()
+        self.stall("billmeez", "020-b", 4)
+        with mock.patch.object(serve, "running", return_value=True):
+            self.watch(1)
+        self.assertEqual(self.texts, [])
+
+    def test_a_stall_is_logged_once_while_its_text_fails_and_forgotten_once_gone(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        self.send = lambda argv: subprocess.CompletedProcess(argv, 1, "", "boom")
+        self.watch()
+        self.serve.STUCK_FAILS.clear()
+        self.watch(1)
+        self.assertEqual(len(self.logged()), 1)
+        (self.roots["billmeez"] / "board.json").write_text(json.dumps({"jobs": []}))
+        self.serve.BOARD_CACHE.pop(str(self.roots["billmeez"]), None)
+        self.watch(2)
+        self.assertEqual(json.loads((self.base / "watch.json").read_text()), {})
+
+    def test_todays_spend_starts_at_pacific_midnight_on_both_clock_change_days(self):
+        utc = lambda *a: datetime(*a, tzinfo=timezone.utc).timestamp()
+        for now, midnight in ((utc(2026, 11, 1, 20), utc(2026, 11, 1, 7)), (utc(2027, 3, 14, 19), utc(2027, 3, 14, 8))):
+            (self.base / "processes.log").write_text("".join(json.dumps(
+                {"t": int(midnight + at), "process": process, "result": result, "credit": "api", "cost": cost}) + "\n"
+                for at, process, result, cost in ((-60, "Cloud jobs", "spent", 4.0), (60, "Cloud jobs", "spent", 1.0),
+                                                  (60, "Cloud jobs", "started", 8.0), (60, "Weekly digest", "spent", 16.0))))
+            self.assertEqual(serve.api_spent_today(now), 1.0)
+
+    def test_a_project_without_auto_continue_has_no_claimable_work(self):
+        (self.roots["billmeez"] / "backlog.md").write_text("# Backlog\n- [ ] Item\n")
+        self.watch(); self.watch(11)
+        self.assertEqual(self.calls, [])
+
+    def test_one_projects_unreadable_claim_count_leaves_the_others(self):
+        self.work()
+        (self.roots["onewitharts"] / "project.md").write_text("# Project\n- Auto continue: 1\n")
+        real = serve.claimable_count
+
+        def count(root):
+            if root.parent.name == "onewitharts":
+                raise SystemExit("bad backlog")
+            return real(root)
+
+        with mock.patch.object(serve, "claimable_count", side_effect=count):
+            self.watch(); self.watch(11)
+        self.assertEqual([c[0] for c in self.calls], ["auto_continue"])
+
+    def test_a_stall_with_no_session_and_no_gate_is_texted(self):
+        self.stall("billmeez", "010-a", 4)
+        self.watch()
+        self.assertEqual(len(self.texts), 1)
+
+    def test_the_cause_skips_unreadable_gate_entries_and_a_job_with_no_reason_says_stalled(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4, reason="")
+        (self.roots["billmeez"] / "jobs" / "010-a").mkdir()
+        (self.roots["billmeez"] / "jobs" / "010-a" / "stall-gates.json").write_text('{"x": 5, "y": {"text": "no time"}}')
+        self.watch()
+        self.assertEqual(self.texts, ["billmeez job 010-a has been stalled for 4 hours: stalled. "
+                                      "API credit spent today: $0.00."])
+
+    def test_unreadable_spend_rows_are_skipped(self):
+        good = {"t": int(self.NOW - 60), "process": "Cloud jobs", "result": "spent", "credit": "api", "cost": 1.0}
+        rows = [json.dumps(good), '{"spent"', '["spent"]', json.dumps({**good, "result": "kept", "job": "spent"}),
+                json.dumps({k: v for k, v in good.items() if k != "t"}), json.dumps({**good, "cost": "2"})]
+        (self.base / "processes.log").write_text("\n".join(rows) + "\n")
+        self.assertEqual(serve.api_spent_today(self.NOW), 1.0)
+
+    def test_the_real_pulse_folder_is_never_written_under_unittest(self):
+        self.work()
+        self.refusal = "free RAM 3% (< 10%)"
+        default = self.base / "home" / ".claude" / "trevskills-scrum"
+        default.mkdir(parents=True)
+        (default / "projects.json").write_text((self.base / "projects.json").read_text())
+        with mock.patch.dict(os.environ):
+            del os.environ["SCRUM_PULSE"], os.environ["SCRUM_REGISTRY"]  # the default paths, under the temp HOME
+            self.watch()
+            self.assertEqual(self.calls, [])
+            with mock.patch.object(serve, "sys", types.SimpleNamespace(modules={}, stderr=sys.stderr)):
+                self.watch()
+        self.assertEqual([c[0] for c in self.calls], ["leftovers", "idle_cleanup"])
+
+    def test_healthy_scrum_does_nothing(self):
+        self.sessions = 3
+        self.work()
+        self.stall("billmeez", "010-fresh", 0.5)
+        self.watch(); self.watch(30)
+        self.assertEqual((self.calls, self.texts, self.logged()), ([], [], []))
+        self.assertFalse((self.base / "watch.json").exists())
+
+    def test_claimable_work_with_one_session_runs_auto_continue_once_after_ten_minutes(self):
+        self.sessions = 1
+        self.work()
+        self.watch(); self.watch(9)
+        self.assertEqual(self.calls, [])
+        self.watch(11, waited=frozenset({"onewitharts"}))
+        self.watch(12)
+        self.assertEqual(self.calls, [("auto_continue", frozenset({"onewitharts"}))])
+        self.assertEqual(self.logged(), [("fixed", "2 items claimable with 1 session running for 11 min", "ran auto continue")])
+        self.assertEqual(self.texts, [])
+
+    def test_a_new_low_session_episode_is_fixed_again(self):
+        self.work()
+        self.watch(); self.watch(11)
+        self.sessions = 4
+        self.watch(12)
+        self.sessions = 0
+        self.watch(13)
+        self.assertEqual(len(self.calls), 1)
+        self.watch(24)
+        self.assertEqual([c[0] for c in self.calls], ["auto_continue", "auto_continue"])
+
+    def test_a_tick_that_claimed_is_not_claimed_again(self):
+        self.work()
+        self.watch(); self.watch(11, claimed=True)
+        self.assertEqual(self.calls, [])
+
+    def test_no_claimable_work_is_not_a_low_session_state(self):
+        self.work(0)
+        self.watch(); self.watch(11)
+        self.assertEqual((self.calls, self.logged()), ([], []))
+
+    def test_disk_gate_on_every_project_reclaims_once(self):
+        self.work()
+        self.refusal = "free disk 3 GB (< 10 GB)"
+        self.watch(); self.watch(1)
+        self.assertEqual(self.calls, [("reclaim", "billmeez"), ("reclaim", "onewitharts")])
+        self.assertEqual(self.logged(), [("fixed", "free disk 3 GB (< 10 GB)", "reclaimed finished worktrees")])
+
+    def test_ram_gate_stops_leftovers_and_idle_servers(self):
+        self.work()
+        self.refusal = "free RAM 3% (< 10%)"
+        self.watch()
+        self.assertEqual(self.calls, [("leftovers",), ("idle_cleanup",)])
+        self.assertEqual(self.logged(), [("fixed", "free RAM 3% (< 10%)", "stopped leftover sessions and idle dev servers")])
+
+    def test_cpu_gate_stops_leftovers(self):
+        self.work()
+        self.refusal = "CPU load 400% of 8 cores (> 300%)"
+        self.watch()
+        self.assertEqual(self.calls, [("leftovers",)])
+        self.assertEqual(self.logged(), [("fixed", "CPU load 400% of 8 cores (> 300%)", "stopped leftover sessions")])
+
+    def test_a_gate_with_no_fix_is_logged_once(self):
+        self.work()
+        self.refusal = "the network is down"
+        self.watch(); self.watch(1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.logged(), [("no safe fix", "the network is down", None)])
+
+    def test_a_gate_is_left_alone_unless_it_holds_every_project_with_work(self):
+        self.refusal = "free RAM 3% (< 10%)"
+        self.watch()  # no work
+        self.work()
+        for refusal in ({"billmeez": "free RAM 3% (< 10%)"}, "12 sessions running (ceiling 12)"):
+            self.refusal = refusal
+            self.watch(1)
+        self.cooling, self.refusal = True, "free RAM 3% (< 10%)"
+        self.watch(2)
+        self.assertEqual((self.calls, self.logged()), ([], []))
+
+    def test_a_cleared_gate_that_comes_back_is_fixed_again(self):
+        self.work()
+        self.refusal = "CPU load 400% of 8 cores (> 300%)"
+        self.watch()
+        self.refusal = None
+        self.watch(1)
+        self.refusal = "CPU load 500% of 8 cores (> 300%)"
+        self.watch(2)
+        self.assertEqual(self.calls, [("leftovers",), ("leftovers",)])
+        self.assertEqual([r[0] for r in self.logged()], ["fixed", "fixed"])
+
+    def test_a_stall_held_hours_texts_once_with_cause_and_todays_api_spend(self):
+        self.sessions = 3
+        self.spend(60, 1.25); self.spend(3600, 0.25); self.spend(2 * 86400, 9.0); self.spend(60, 3.0, credit="subscription")
+        self.stall("onewitharts", "020-old", 4, gates={"heavy_cap": 60, "swap": 7200})
+        self.watch(); self.watch(1)
+        self.assertEqual(self.texts, ["onewitharts job 020-old has been stalled for 4 hours: heavy_cap. "
+                                      "API credit spent today: $1.50."])
+        self.assertEqual(self.logged(), [("no safe fix", "onewitharts 020-old held 4 h: heavy_cap", None)])
+
+    def test_two_held_stalls_share_one_text_and_the_reason_stands_in_for_no_gate(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 3.5, reason="stalled: session exited")
+        self.stall("onewitharts", "020-b", 5, gates={"resume_room": 60})
+        self.watch()
+        self.assertEqual(self.texts, ["2 stalled jobs have been held for hours: onewitharts job 020-b 5 hours: resume_room; "
+                                      "billmeez job 010-a 3 hours: stalled: session exited. API credit spent today: $0.00."])
+
+    def test_a_stall_that_resumed_and_stalled_again_texts_again(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        self.watch()
+        self.stall("billmeez", "010-a", 3.5)
+        self.watch(1)
+        self.assertEqual(len(self.texts), 2)
+
+    def test_a_stall_under_three_hours_or_in_cool_down_is_not_texted(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 2.9)
+        self.watch()
+        self.cooling = True
+        self.stall("billmeez", "010-a", 9)
+        self.watch(1)
+        self.assertEqual((self.texts, self.logged()), ([], []))
+
+    def test_a_failed_text_is_tried_again(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        ok, self.send = self.send, lambda argv: subprocess.CompletedProcess(argv, 1, "", "boom")
+        self.watch()
+        self.send = ok
+        self.serve.STUCK_FAILS.clear()
+        self.watch(1)
+        self.assertEqual(len(self.texts), 1)
+
+
+class WatcherAlertTest(unittest.TestCase):
+    """Job 3601: stuck_alert and starved_alert add the API credit spent today, and stuck_alert waits out the watcher's fix."""
+
+    NOW = 1_800_040_000.0
+
+    def setUp(self):
+        self.serve = serve
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.texts = []
+        for p in (mock.patch.dict(os.environ, SCRUM_PULSE=str(self.base / "pulse.log"), HOME=str(self.base / "home"),
+                                  SCRUM_REGISTRY=str(self.base / "none.json")),
+                  mock.patch.object(serve, "stuck_boot_grace", return_value=False),
+                  mock.patch.object(serve, "stuck_usage_hold", return_value=None),
+                  mock.patch.object(serve, "stuck_process", return_value=""),
+                  mock.patch.object(serve, "memory_list", return_value=""),
+                  mock.patch.object(serve, "memory_clause", return_value=""),
+                  mock.patch.object(serve, "stuck_idle_facts", return_value=(1, [], [], 0)),
+                  mock.patch.object(serve, "alert_missing", return_value=None),
+                  mock.patch.object(serve, "alert_argv", side_effect=lambda text: ["send", text])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def send(self, argv):
+        self.texts.append(argv[1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def alert(self, seconds):
+        self.serve.stuck_alert(self.NOW + seconds, "free RAM 3% (< 10%)", 0, send=self.send, background=False)
+
+    def spend(self):
+        with open(self.base / "processes.log", "a") as f:
+            f.write(json.dumps({"t": int(self.NOW - 60), "process": "Cloud jobs", "result": "spent", "credit": "api",
+                                "cost": 2.5}) + "\n")
+
+    def test_stuck_alert_waits_for_the_watchers_fix_and_then_texts_the_spend(self):
+        self.spend()
+        (self.base / "watch.json").write_text(json.dumps({"gate": "ram", "owed": self.NOW}))
+        self.alert(0); self.alert(60)
+        self.assertEqual(self.texts, [])
+        self.alert(11 * 60)
+        self.assertEqual(self.texts, ["This Mac stopped starting scrum jobs and none are running. Cause: free RAM 3% (< 10%). "
+                                      "API credit spent today: $2.50."])
+
+    def test_stuck_alert_waits_only_for_a_fix_of_its_own_gate(self):
+        for state in ({"gate": "disk", "owed": self.NOW}, {"gate": "ram"}):
+            with self.subTest(state=state):
+                (self.base / "watch.json").write_text(json.dumps(state))
+                (self.base / "stuck-alert.json").unlink(missing_ok=True)
+                self.texts.clear()
+                self.alert(0); self.alert(60)
+                self.assertEqual(len(self.texts), 1)
+
+    def test_starved_alert_adds_the_spend(self):
+        self.spend()
+        entry = {"billmeez": {"auto": True, "claimable": 2, "busy": False, "gates": []}}
+        for at in range(0, 2 * 3600 + 601, 600):
+            self.serve.starved_alert(self.NOW + at - 7200, entry, [], send=self.send, background=False)
+        self.assertEqual(self.texts, ["billmeez has 2 claimable items and nothing has started for 2 hours. Gates: none shown. "
+                                      "API credit spent today: $2.50."])
+
+
+# Job 3601: every watchdog_tick step that reaches outside the temp dirs (ssh, git, install.sh, a claude process, a Mac
+# reading) or starts work of its own; the tick tests below leave only the resume passes real.
+QUIET_STEPS = ("account_check_tick", "actions_alert", "agent_links_tick", "api_renew_tick_bg", "auto_answer_bg",
+               "auto_continue_tick", "checkout_alert_bg", "claude_migrate", "closed_triage_tick", "cloud_tick_bg",
+               "cooldown_boot_end", "cooldown_chime", "cooldown_eta_tick", "draft_text_bg", "e2e_full_tick",
+               "e2e_lock_reap", "e2e_runaway_tick", "free_reset_scan_tick", "hand_queue_tick", "hard_stop_tick",
+               "hot_stop_tick", "idle_claim", "idle_cleanup_bg", "live_check_tick", "mac_limit_tick", "main_ff_tick",
+               "note_tick_bg", "notes_backup_tick", "offload_tick_bg", "play_queue_tick", "port_sweep_tick",
+               "prod_errors_tick", "prune_worktrees_bg", "record_outcomes", "render_reap_tick", "reply_tick_bg",
+               "report_hogs", "respawn_exited", "restart_when_safe_tick", "shop_reclaim_tick", "shop_stats",
+               "shop_tick_bg", "shop_tunnel_tick", "slow_ticks_bg", "stop_leftovers", "stop_same_tests",
+               "stop_two_sessions", "sweep_parents", "terminal_batch_tick", "ui_sweep_tick", "usage_refresh_tick",
+               "wake_waiting", "weekly_tick", "window_tick_bg", "write_shop_room")
+
+
+def quiet_watchdog(test, keep=()):
+    """Mock QUIET_STEPS (but those in keep) for one test; returns {name: mock}."""
+    empty = {"hand_queue_tick": set(), "restart_when_safe_tick": {}}
+    mocks = {}
+    for name in QUIET_STEPS:
+        if name in keep or not hasattr(serve, name):
+            continue
+        patcher = mock.patch.object(serve, name, return_value=empty.get(name))
+        mocks[name] = patcher.start()
+        test.addCleanup(patcher.stop)
+    return mocks
+
+
+class StallFirstTest(unittest.TestCase):
+    """Job 3601: a stall held over 2 hours, longest across projects, gets the first try at the tick's resume room."""
+
+    def setUp(self):
+        self.serve = serve
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.roots = {}
+        for name in ("billmeez", "onewitharts"):  # billmeez is first in board.projects()
+            root = Path(tmp.name) / name / "scrum"
+            (root / "jobs").mkdir(parents=True)
+            self.roots[name] = root
+        reg = Path(tmp.name) / "projects.json"
+        reg.write_text(json.dumps([str(r.parent) for r in self.roots.values()]))
+        self.machine = None
+        quiet_watchdog(self)
+        for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg), SCRUM_PULSE=str(Path(tmp.name) / "pulse.log"),
+                                  HOME=str(Path(tmp.name) / "home")),
+                  mock.patch.object(serve.board, "record_cpu_sample"),
+                  mock.patch.object(serve.board, "free_disk_gb", return_value=1000),
+                  mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal under test")),
+                  mock.patch.object(serve.board, "pick_account", return_value=("acct", None)),
+                  mock.patch.object(serve.board, "solo_hold", return_value=None),
+                  mock.patch.object(serve.board, "cooling_down", return_value=False),
+                  mock.patch.object(serve.board, "live_sessions", return_value=0),
+                  mock.patch.object(serve.board, "session_alive_fn", return_value=lambda job: False),
+                  mock.patch.object(serve.board, "machine_ok", side_effect=lambda *a, **k: self.machine),
+                  mock.patch.object(serve.board, "cmd_watchdog", return_value=[]),
+                  mock.patch.object(serve, "resume_budget", return_value=1),
+                  mock.patch.object(serve, "watch_tick"),  # its own tests are WatcherTest's
+                  mock.patch.object(serve, "AUTO_RESUME", {}),
+                  mock.patch.object(serve, "STALL_RESUMED", set()),
+                  mock.patch.object(serve, "STALL_TRIED", set())):
+            p.start()
+            self.addCleanup(p.stop)
+        for r in self.roots.values():
+            self.addCleanup(serve.BOARD_CACHE.pop, str(r), None)
+
+    def stall(self, project, job_id, hours):
+        at = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+        job = {"id": job_id, "stage": "check", "stalled": True, "worktree": "/tmp/wt", "runlog": "x.log",
+               "title": job_id, "reason": "stalled: no board or job-dir change", "updatedAt": at}
+        (self.roots[project] / "board.json").write_text(json.dumps({"jobs": [job]}))
+
+    def tick(self):
+        with mock.patch.object(serve, "resume_job", return_value="log") as resume:
+            serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS):
+                t.join(30)
+        return [c.args[2]["id"] for c in resume.call_args_list]
+
+    def test_stall_held_three_hours_in_the_last_project_resumes_before_a_fresh_stall_in_the_first(self):
+        self.stall("billmeez", "010-fresh", 0.1)
+        self.stall("onewitharts", "020-old", 3)
+        self.assertEqual(self.tick(), ["020-old"])
+
+    def test_the_longer_held_of_two_old_stalls_goes_first(self):
+        self.stall("billmeez", "010-three", 3)
+        self.stall("onewitharts", "020-nine", 9)
+        self.assertEqual(self.tick(), ["020-nine"])
+
+    def test_a_paused_or_running_stall_is_not_tried_first(self):
+        self.stall("onewitharts", "020-old", 3)
+        with mock.patch.object(serve, "running", return_value=True):
+            self.assertEqual(serve.held_stalls(time.time(), 7200), [])
+        path = self.roots["onewitharts"] / "board.json"
+        job = json.loads(path.read_text())["jobs"][0]
+        path.write_text(json.dumps({"jobs": [{**job, "paused": True}]}))
+        serve.BOARD_CACHE.pop(str(self.roots["onewitharts"]), None)
+        self.assertEqual(serve.held_stalls(time.time(), 7200), [])
+
+    def test_a_first_try_that_starts_nothing_is_not_tried_again_this_tick(self):
+        self.stall("onewitharts", "020-old", 3)
+        with mock.patch.object(serve, "resume_job", return_value=None) as resume:
+            serve.watchdog_tick()
+        self.assertEqual(resume.call_count, 1)
+
+    def test_a_stall_that_cannot_resume_gives_the_room_to_the_next_longest(self):
+        self.stall("billmeez", "010-three", 3)
+        self.stall("onewitharts", "020-nine", 9)
+        with mock.patch.object(serve, "resume_refusal", side_effect=lambda p, r, job, **k:
+                               "can't resume yet" if job["id"] == "020-nine" else None):
+            self.assertEqual(self.tick(), ["010-three"])
+
+    def test_queued_solo_or_no_room_stalls_are_not_tried(self):
+        self.stall("onewitharts", "020-old", 3)
+        serve.STALL_TRIED.clear()
+        with mock.patch.object(serve, "auto_resume") as auto:
+            with mock.patch.object(serve, "solo_only", return_value=True):
+                serve.stall_first_tick()
+            with mock.patch.object(serve, "RESUME_ROOM", 0), mock.patch.object(serve, "CPU_ROOM", None):
+                serve.stall_first_tick()
+            path = self.roots["onewitharts"] / "board.json"
+            job = json.loads(path.read_text())["jobs"][0]
+            path.write_text(json.dumps({"jobs": [{**job, "queued_launch": {"at": "x"}}]}))
+            serve.BOARD_CACHE.pop(str(self.roots["onewitharts"]), None)
+            serve.stall_first_tick()
+        self.assertEqual((auto.call_count, serve.STALL_TRIED), (0, set()))
+
+    def test_one_projects_broken_try_leaves_the_next(self):
+        self.stall("billmeez", "010-three", 3)
+        self.stall("onewitharts", "020-nine", 9)
+        real = serve.auto_resume
+
+        def flaky(project, *a, **k):
+            if project == "onewitharts":
+                raise OSError("disk went away")
+            return real(project, *a, **k)
+
+        with mock.patch.object(serve, "auto_resume", side_effect=flaky), mock.patch("sys.stderr", new=io.StringIO()) as err, \
+                mock.patch.object(serve, "resume_job", return_value="log") as resume, \
+                mock.patch.object(serve, "claim_cause") as cause:
+            self.assertEqual(serve.stall_first_tick(), {"billmeez"})
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["010-three"])
+        cause.assert_called_once_with("010-three", "billmeez")
+        self.assertEqual(err.getvalue(), "watchdog: stall first: onewitharts 020-nine: disk went away\n")
+
+    def test_only_a_stalled_job_is_held(self):
+        self.stall("onewitharts", "020-old", 3)
+        path = self.roots["onewitharts"] / "board.json"
+        job = json.loads(path.read_text())["jobs"][0]
+        path.write_text(json.dumps({"jobs": [{**job, "stalled": False}]}))
+        serve.BOARD_CACHE.pop(str(self.roots["onewitharts"]), None)
+        self.assertEqual(serve.held_stalls(time.time(), 7200), [])
+
+    def test_cpu_room_left_for_a_pace_light_job_is_still_tried(self):
+        self.stall("onewitharts", "020-old", 3)
+        with mock.patch.object(serve, "auto_resume", return_value=False) as auto, \
+                mock.patch.object(serve, "RESUME_ROOM", 0), mock.patch.object(serve, "CPU_ROOM", 1):
+            serve.stall_first_tick()
+        self.assertEqual(auto.call_count, 1)
+
+    def test_a_job_gone_from_the_fresh_board_is_skipped_quietly(self):
+        self.stall("onewitharts", "020-old", 3)
+        with mock.patch.object(serve.board, "read_board", return_value={"jobs": []}), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertEqual(serve.stall_first_tick(), set())
+        self.assertEqual(err.getvalue(), "")
+
+    def test_a_job_refused_first_is_not_asked_again_by_its_projects_pass(self):
+        self.stall("onewitharts", "020-old", 3)
+        with mock.patch.object(serve, "resume_refusal", return_value="can't resume yet") as refusal:
+            self.assertEqual(self.tick(), [])
+        self.assertEqual(refusal.call_count, 1)
+
+    def test_a_try_marked_last_tick_is_forgotten(self):
+        self.stall("billmeez", "010-fresh", 0.1)
+        with mock.patch.object(serve, "STALL_TRIED", {"billmeez/010-fresh"}):
+            self.assertEqual(self.tick(), ["010-fresh"])
+
+    def test_a_launch_that_started_nothing_is_not_logged_as_a_fix(self):
+        self.stall("onewitharts", "020-old", 3)
+        with mock.patch.object(serve.board, "log_process") as log, \
+                mock.patch.object(serve, "resume_job", return_value=None):
+            serve.watchdog_tick()
+        self.assertEqual([c for c in log.call_args_list if c.args[0] == "Watcher"], [])
+
+    def test_a_projects_own_pass_resumes_without_a_launched_list(self):
+        self.stall("billmeez", "010-fresh", 0.1)
+        with mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertEqual(self.tick(), ["010-fresh"])
+        self.assertNotIn("billmeez", err.getvalue())
+
+    def test_a_stall_with_no_reason_is_logged_as_stalled(self):
+        self.stall("onewitharts", "020-old", 3)
+        path = self.roots["onewitharts"] / "board.json"
+        job = json.loads(path.read_text())["jobs"][0]
+        path.write_text(json.dumps({"jobs": [{k: v for k, v in job.items() if k != "reason"}]}))
+        serve.BOARD_CACHE.pop(str(self.roots["onewitharts"]), None)
+        with mock.patch.object(serve.board, "log_process") as log, \
+                mock.patch.object(serve, "auto_resume", side_effect=lambda *a, **k: k["launched"].append("log")):
+            serve.stall_first_tick()
+        self.assertEqual(log.call_args.kwargs["cause"], "stall held 3.0 h: stalled")
+
+    def test_a_broken_first_pass_leaves_the_tick_running(self):
+        self.stall("billmeez", "010-fresh", 0.1)
+        with mock.patch.object(serve, "stall_first_tick", side_effect=OSError("boom")), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertEqual(self.tick(), ["010-fresh"])
+        self.assertIn("watchdog: stall first: boom", err.getvalue())
+
+    def test_the_tick_tells_the_watcher_whether_it_claimed(self):
+        with mock.patch.object(serve, "watch_tick") as watch:
+            serve.watchdog_tick()
+            busy, claimed, began, waited = watch.call_args.args
+            self.assertEqual((claimed, waited), (True, frozenset()))
+            serve.hand_queue_tick.return_value = {"billmeez"}
+            with mock.patch.object(serve, "CLAIM_OFF_SINCE", None):
+                serve.watchdog_tick()
+                self.assertEqual(watch.call_args.args[1], False)
+            with mock.patch.object(serve, "CLAIM_OFF_SINCE", 0.0), \
+                    mock.patch.object(serve, "launched_since", return_value=False):
+                serve.watchdog_tick()
+                self.assertEqual(watch.call_args.args[1:4:2], (True, frozenset({"billmeez"})))
+
+    def test_a_broken_watcher_leaves_the_tick_running(self):
+        with mock.patch.object(serve, "watch_tick", side_effect=OSError("boom")), \
+                mock.patch("sys.stderr", new=io.StringIO()) as err:
+            serve.watchdog_tick()
+        self.assertIn("watchdog: watcher: boom", err.getvalue())
+        serve.window_tick_bg.assert_called()
+
+    def test_under_two_hours_keeps_project_order(self):
+        self.stall("billmeez", "010-fresh", 0.1)
+        self.stall("onewitharts", "020-hour", 1.5)
+        self.assertEqual(self.tick(), ["010-fresh"])
+
+    def test_a_machine_gate_still_holds_the_long_stall(self):
+        self.stall("billmeez", "010-fresh", 0.1)
+        self.stall("onewitharts", "020-old", 3)
+        self.machine = "CPU load 340% of 8 cores (> 300%)"
+        self.assertEqual(self.tick(), [])
+
+    def test_a_resume_is_logged_with_cause_and_fix(self):
+        self.stall("onewitharts", "020-old", 3)
+        with mock.patch.object(serve.board, "log_process") as log:
+            self.assertEqual(self.tick(), ["020-old"])
+        rows = [c for c in log.call_args_list if c.args[0] == "Watcher"]
+        self.assertEqual([(c.args[1], c.kwargs["job"], c.kwargs["fix"], c.kwargs["cause"]) for c in rows],
+                         [("fixed", "020-old", "resumed it first",
+                           "stall held 3.0 h: stalled: no board or job-dir change")])
 
 
 if __name__ == "__main__":

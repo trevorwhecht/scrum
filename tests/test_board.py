@@ -12203,6 +12203,8 @@ class CloudSyncTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json")})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("CLAUDE_CODE_REMOTE", None)  # a cloud or API worker session's env makes board.on_worker() true
+        os.environ.pop("SCRUM_API_WORKER", None)
         for name, value in (("merge_refusal", None), ("artifacts_pushed", False)):
             p = mock.patch.object(board, name, return_value=value)
             p.start()
