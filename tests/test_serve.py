@@ -21301,6 +21301,14 @@ class ChatCooldownTest(unittest.TestCase):
         self.assertEqual(code, 202, out)
         self.assertEqual(self.spawn.call_args.args[2:4], (out["id"], "start"))
 
+    def test_cooldown_lets_a_direct_print_ask_through(self):
+        for text in ("print 3 box labels for order 55", "reprint the label for tub 4"):
+            self.assertIsNone(self.serve.cooldown_refusal({}, text), text)
+        for body, text in (({}, "pause spotify"), ({}, "print the report"),
+                           ({}, "print 3 box labels for order 55 {for-later}"),
+                           ({"approved_by_trevor": {}}, "print 3 box labels for order 55")):
+            self.assertEqual(self.serve.cooldown_refusal(body, text), self.REFUSAL, text)
+
 
 class DropMallocLoggingTest(unittest.TestCase):
     def test_drop_malloc_logging(self):
