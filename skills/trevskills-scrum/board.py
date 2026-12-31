@@ -2398,10 +2398,8 @@ HUMAN_CHECK_RE = re.compile(
 
 def dev_db_check(text) -> bool:
     """True when the manual check `text` is a dev DB render or walkthrough a job can run: not one that needs a login
-    (the project's E2E and test sign-ins aside), prod or Trevor's eye, or that waits on a reply. The trailing
+    (the project's E2E and test sign-ins aside), prod or Trevor's eye. The trailing
     `(from <id>)` is not read: its slug can hold any of those words."""
-    if reply_marker(text):
-        return False
     body = TEST_SIGN_IN_RE.sub("", FROM_JOB_END_RE.sub("", text))
     return bool(DEV_DB_RE.search(body) and DEV_WALK_RE.search(body) and not HUMAN_CHECK_RE.search(body))
 
