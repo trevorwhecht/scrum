@@ -214,7 +214,9 @@
                                    files one direct-script backlog item per listed type in --dir's backlog.md
   board.py review-plan <id> [--incremental|--behind-main]  SKILL.md Review step 2 minus the Jev gate: incremental re-review (only with
                                    --incremental) or full review, write round-N's carried-forward or UI/UX and security
-                                   skip files, print {"spawn","since"} (since null = full review)
+                                   skip files, print {"spawn","since"} (since null = full review), plus "ux_scope" (the
+                                   sorted since..HEAD files also in the job's base...HEAD diff) on an incremental round
+                                   that spawns ux only because the fix hits Output globs
   board.py dev-migrate-safe <id> [--sql <file>]  print {"ok": true}, or {"ok": false, "hits": [{"path","line"}]} when a
                                    migration.sql the diff adds (or, for a schema-only diff, the --sql file) renames or drops a
                                    column or table; {"ok": false, "needs_sql": true} for a schema-only diff with no --sql
@@ -240,7 +242,10 @@
                                    only the cases naming its function or holding an added line; a jest run with only a
                                    TypeScript compile error is no catch), and print each change no test failed on, one
                                    `file:line what` per line, and `file:line what (unknown: tests timed out after N s)`
-                                   for a timeout (removed lines are not covered)
+                                   for a timeout (removed lines are not covered); the whole command stops starting runs
+                                   at 480 s and prints `file:line what (unknown: not run, time limit)` for each change
+                                   not finished; stderr gets `guard-mutants: <k>/<n> <file>:<line> <what>` before each
+                                   run
   board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
                                    nothing printed for an .md-only diff (lanes/simple.md step 3)
@@ -7602,6 +7607,7 @@ edits.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.st
 console.log(JSON.stringify(edits));
 """
 TS_MUTANT_CAP = 20
+LIMIT = "limit"  # guard_mutants_report's run() status when the whole-command limit cut or barred a run
 
 
 def ts_mutations(wt, base: str, names: list) -> list:
@@ -7644,7 +7650,7 @@ def _jest_tests(wt, files: list) -> list:
                    for l in r.stdout.splitlines() if l.strip()})
 
 
-def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
+def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) -> tuple:
     """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half or bare call in the diff
     base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in
     its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
@@ -7652,11 +7658,16 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
     the job's related tests (`related_tests` for .py, jest `--findRelatedTests` for .ts/.tsx) run there with gh,
     osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit means a test
     caught it, except a jest run with a TypeScript compile error (`error TS<n>:`) and no failed test. A run that
-    times out is listed as `file:line what (unknown: tests timed out after <timeout> s)`. When a related .py test
+    times out is listed as `file:line what (unknown: tests timed out after <timeout> s)`, its whole process group
+    killed. `limit` caps the whole command, counted from entry: each run gets the smaller of `timeout` and the time
+    left, no run starts once it is spent, and every mutant not finished (the one cut mid-run, and all of them when the
+    unmutated run or its one-at-a-time rerun is cut) is listed as `file:line what (unknown: not run, time limit)`.
+    Each mutant run prints `guard-mutants: <k>/<n> <file>:<line> <what>` to stderr first. When a related .py test
     module is over GUARD_LONG_TEST_BYTES no module runs whole: a mutant runs only the cases `guard_cases` picks
     (one with no case is listed as missed). The copy is its own git repo with one commit. When the unmutated .py run
     fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
     SystemExit when none is left, or when the unmutated copy's tests time out."""
+    start = time.monotonic()
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
     import ast
@@ -7724,13 +7735,29 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
                # a test module may `import test_serve` by bare name, as CLAUDE.md says
                "PYTHONPATH": os.pathsep.join(filter(None, [str(copy / "tests"), os.environ.get("PYTHONPATH", "")]))}
 
-        def run(cmd: list) -> tuple:
-            """(exit code or None when it timed out, stdout and stderr text)."""
+        def run(cmd: list, progress: str = "") -> tuple:
+            """(exit code, None when it timed out or LIMIT when the whole-command limit cut or barred it, output).
+            `progress` goes to stderr once the run is sure to start."""
+            left = limit - (time.monotonic() - start)
+            if left <= 0:
+                return LIMIT, ""
+            if progress:
+                print(progress, file=sys.stderr, flush=True)
+            p = subprocess.Popen(cmd, cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
             try:
-                r = subprocess.run(cmd, cwd=copy, env=env, capture_output=True, timeout=timeout)
+                out, err = p.communicate(timeout=min(timeout, left))
             except subprocess.TimeoutExpired:
-                return None, ""
-            return r.returncode, (r.stdout + r.stderr).decode(errors="replace")
+                try:  # its own group: a child holding the pipes dies with it
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.communicate()
+                return (None if timeout <= left else LIMIT), ""
+            return p.returncode, (out + err).decode(errors="replace")
+
+        def not_run(ws) -> list:
+            return [f"{w[0]}:{w[1]} {w[2]} (unknown: not run, time limit)" for w in ws]
 
         def compile_only(out: str) -> bool:
             """True when jest's output holds a TypeScript compile error and no failed test."""
@@ -7741,14 +7768,23 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
         for cmd in ([sys.executable, "-m", "unittest", *py_units] if work else None, ts_cmd if ts_work else None):
             if cmd:
                 rc, _ = run(cmd)
+                if rc is LIMIT:
+                    return sorted(missed + not_run(work + ts_work)), left_out
                 if rc is None:
                     raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
                                      "unmutated copy")
                 if rc and cmd is not ts_cmd:
                     # run each module (or picked case) alone and keep the passing ones
-                    good_units = [u for u in py_units if run([sys.executable, "-m", "unittest", u])[0] == 0]
+                    alone = {}
+                    for u in py_units:
+                        alone[u] = run([sys.executable, "-m", "unittest", u])[0]
+                        if alone[u] is LIMIT:
+                            return sorted(missed + not_run(work + ts_work)), left_out
+                    good_units = [u for u in py_units if alone[u] == 0]
                     if good_units:
                         rc2, _ = run([sys.executable, "-m", "unittest", *good_units])  # kept modules may clash together
+                        if rc2 is LIMIT:
+                            return sorted(missed + not_run(work + ts_work)), left_out
                         if rc2 != 0:
                             raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
                         print("guard-mutants: left out, failing on the unmutated copy: "
@@ -7765,11 +7801,14 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
             else:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
         runs += [(w, ts_cmd, True) for w in ts_work]
-        for (f, line, what, mutated), cmd, is_ts in runs:
+        for k, ((f, line, what, mutated), cmd, is_ts) in enumerate(runs, 1):
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
             try:
-                rc, out = run(cmd)
+                rc, out = run(cmd, f"guard-mutants: {k}/{len(runs)} {f}:{line} {what}")
+                if rc is LIMIT:
+                    missed += not_run([w for w, _, _ in runs[k - 1:]])
+                    break
                 if rc is None:
                     missed.append(f"{f}:{line} {what} (unknown: tests timed out after {timeout} s)")
                 elif rc == 0 or (is_ts and compile_only(out)):
@@ -7779,9 +7818,9 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
     return sorted(missed), left_out
 
 
-def guard_mutants(wt, base: str, timeout: int = 600) -> list:
+def guard_mutants(wt, base: str, timeout: int = 600, limit: int = 480) -> list:
     """The `missed` half of guard_mutants_report."""
-    return guard_mutants_report(wt, base, timeout)[0]
+    return guard_mutants_report(wt, base, timeout, limit)[0]
 
 
 def cmd_guard_mutants(root, job_id) -> tuple:
@@ -8350,7 +8389,10 @@ def _output_hit(root, files) -> bool:
 
 
 def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_main: bool = False) -> dict:
-    """{"spawn": reviewers to spawn in REVIEWERS order, "since": SINCE sha or None}. Writes the round's carried-forward
+    """{"spawn": reviewers to spawn in REVIEWERS order, "since": SINCE sha or None}, plus "ux_scope" (the sorted files
+    changed in since..HEAD that are also in base...HEAD) on an incremental round that spawns ux only because the fix
+    hits Output globs (not for a ux CHANGES, a REWORK fix-now, an unrendered UI-glob diff or a behind-main UI merge).
+    Writes the round's carried-forward
     (incremental) or UI/UX (no UI file, or project.md `- Has UI: no`) and security skip files (full); never writes
     board.json. behind_main (the Merge step's `Auto-rework: behind main` round, also inferred from rework.md plus an APPROVE
     round-(N-1)/decision.md) implies incremental and also spawns
@@ -8386,8 +8428,6 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
         extra = rework | _unrendered_roles(root, rd.parent, n, wt, base)
         new, mine = _names(wt, since, "HEAD"), _names(wt, f"{base}...HEAD")
         out_inc = new is not None and mine is not None and _output_hit(root, new & mine)
-        if out_inc:
-            extra = extra | {"ux"}  # a fix to print output code gets a fresh UX look
         if behind_main:
             if not carry_code:
                 extra = extra | {"code"}
@@ -8397,6 +8437,9 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
             globs = ui_globs(root) or []
             if any(f and not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, globs) for f in both):
                 extra = extra | {"ui", "ux"}
+        out_only = out_inc and "ux" not in extra and verdicts["ux"] != "CHANGES"
+        if out_inc:
+            extra = extra | {"ux"}  # a fix to print output code gets a fresh UX look
         spawn = [r for r in REVIEWERS if verdicts[r] == "CHANGES" or r in extra]
         rd.mkdir(parents=True, exist_ok=True)
         for r in REVIEWERS:
@@ -8404,6 +8447,8 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
                 (rd / f"review-{r}.md").write_text(CARRIED.format(n - 1), encoding="utf-8")
         spawn = _apply_visual_skip(root, job_id, rd, spawn, keep=rework | {r for r in REVIEWERS if verdicts[r] == "CHANGES"} | ({"ux"} if out_inc else set()))
         _drop_stale(rd, spawn)
+        if out_only:  # ux re-looks only at the output the fix's own files affect
+            return {"spawn": spawn, "since": since, "ux_scope": sorted(f for f in new & mine if f)}
         return {"spawn": spawn, "since": since}
     spawn = list(REVIEWERS)
     out_hit = False
@@ -8484,9 +8529,15 @@ def _simple_trigger(rows, names, feature_text: str) -> str | None:
     return None
 
 
-def _simple_lint_narrowed(root, check_dir) -> str | None:
+DOCS_LINT_SKIP = "Lint: skipped, docs and images only"
+DOCS_ONLY_EXTS = (".md", ".txt", ".png", ".jpg", ".jpeg", ".webp")
+
+
+def _simple_lint_narrowed(root, check_dir, names) -> str | None:
     """`lint narrowed` when a passed simple check.md's `Lint:` line lacks project.md's Lint command and that command is
-    not `eslint .` or `npx eslint .`, the only two the Check gate may narrow (jobs 277, 282, 284, 3128)."""
+    not `eslint .` or `npx eslint .`, the only two the Check gate may narrow (jobs 277, 282, 284, 3128). A line that
+    is exactly DOCS_LINT_SKIP passes when `names` (the diff's changed paths) is non-empty and every one ends in
+    DOCS_ONLY_EXTS (lanes/simple.md step 3; billmeez job 2228)."""
     try:
         lint = project_value((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"), "Lint")
         check = Path(check_dir) / "check.md"
@@ -8497,6 +8548,8 @@ def _simple_lint_narrowed(root, check_dir) -> str | None:
     if not lint or lint.lower() == "none" or lint in ("eslint .", "npx eslint .") or first_word(check, ("PASS", "FAIL")) != "PASS":
         return None
     line = next((ln for ln in text.splitlines() if re.match(r"^\s*Lint:", ln)), None)
+    if line is not None and line.strip() == DOCS_LINT_SKIP and names and all(p.endswith(DOCS_ONLY_EXTS) for p in names):
+        return None
     return "lint narrowed" if line is not None and lint not in line and "pre-existing" not in line else None
 
 
@@ -8728,7 +8781,7 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
         feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         promote = "check failed 3 times" if check_fails >= 3 else \
             _simple_trigger(*diff, feature) if diff else "diff unreadable"
-        promote = promote or _simple_lint_narrowed(root, last if rounds else d) \
+        promote = promote or _simple_lint_narrowed(root, last if rounds else d, names) \
             or _simple_test_narrowed(root, last if rounds else d) \
             or _simple_test_skipped(root, last if rounds else d, names, job)
     # a criterion build.md marks NOT RUN has a live check only the approver files (messageManager jobs 291, 318, 320)
