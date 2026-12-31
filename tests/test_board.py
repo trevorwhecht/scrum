@@ -17034,6 +17034,35 @@ class RouteCheckTest(unittest.TestCase):
         (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nLint: pass (eslint on the 3 changed files)\n")
         self.assertEqual(self.simple_lint("npm run lint", "pass (npm run lint)"), "lint narrowed")
 
+    DOCS_SKIP = "skipped, docs and images only"
+
+    def docs_lint(self, files, check_lint):
+        """simple_lint's promote for a diff of exactly `files` ({path: text}) on a fresh job branch."""
+        self.git("reset", "-q", "--hard", "main")
+        (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: npm run lint\n")
+        self.jd.mkdir(parents=True, exist_ok=True)
+        (self.jd / "check.md").write_text(f"CHECK: PASS\nLint: {check_lint}\n")
+        return self.simple(files)
+
+    def test_route_check_simple_docs_only_lint_skip_stays(self):  # job 3572
+        for ext in (".md", ".txt", ".png", ".jpg", ".jpeg", ".webp"):
+            with self.subTest(ext):
+                self.assertIsNone(self.docs_lint({f"docs/a{ext}": "x\n"}, self.DOCS_SKIP))
+        self.assertIsNone(self.docs_lint({"docs/a.md": "x\n", "docs/b.txt": "y\n", "img/c.webp": "z\n"}, self.DOCS_SKIP))
+
+    def test_route_check_simple_docs_lint_skip_with_code_promotes(self):  # job 3572
+        for files in ({"src/a.py": "x\n"}, {"docs/a.mdx": "x\n"}, {"a.json": "{}\n"},
+                      {"docs/a.md": "x\n", "src/b.py": "y\n"}, {"docs/a.md": "x\n", "docs/b.mdx": "y\n"},
+                      {"docs/a.md": "x\n", "c.json": "{}\n"}):
+            with self.subTest(sorted(files)):
+                self.assertEqual(self.docs_lint(files, self.DOCS_SKIP), "lint narrowed")
+        with self.subTest("other line on a docs-only diff"):
+            self.assertEqual(self.docs_lint({"docs/a.md": "x\n"}, "pass (eslint on the 3 changed files)"), "lint narrowed")
+        with self.subTest("no changed file"):
+            self.assertEqual(self.docs_lint({}, self.DOCS_SKIP), "lint narrowed")
+        with self.subTest("skip line with more text"):
+            self.assertEqual(self.docs_lint({"docs/a.md": "x\n"}, self.DOCS_SKIP + " (and more)"), "lint narrowed")
+
     def test_route_check_simple_narrowed_eslint_dot_stays(self):
         self.assertIsNone(self.simple_lint("eslint .", "pass (eslint on the 3 changed files)"))
         self.assertIsNone(self.simple_lint("npx eslint .", "pass (eslint on the 3 changed files)"))

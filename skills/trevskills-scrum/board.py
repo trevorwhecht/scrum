@@ -8492,9 +8492,15 @@ def _simple_trigger(rows, names, feature_text: str) -> str | None:
     return None
 
 
-def _simple_lint_narrowed(root, check_dir) -> str | None:
+DOCS_LINT_SKIP = "Lint: skipped, docs and images only"
+DOCS_ONLY_EXTS = (".md", ".txt", ".png", ".jpg", ".jpeg", ".webp")
+
+
+def _simple_lint_narrowed(root, check_dir, names) -> str | None:
     """`lint narrowed` when a passed simple check.md's `Lint:` line lacks project.md's Lint command and that command is
-    not `eslint .` or `npx eslint .`, the only two the Check gate may narrow (jobs 277, 282, 284, 3128)."""
+    not `eslint .` or `npx eslint .`, the only two the Check gate may narrow (jobs 277, 282, 284, 3128). A line that
+    is exactly DOCS_LINT_SKIP passes when `names` (the diff's changed paths) is non-empty and every one ends in
+    DOCS_ONLY_EXTS (lanes/simple.md step 3; billmeez job 2228)."""
     try:
         lint = project_value((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"), "Lint")
         check = Path(check_dir) / "check.md"
@@ -8505,6 +8511,8 @@ def _simple_lint_narrowed(root, check_dir) -> str | None:
     if not lint or lint.lower() == "none" or lint in ("eslint .", "npx eslint .") or first_word(check, ("PASS", "FAIL")) != "PASS":
         return None
     line = next((ln for ln in text.splitlines() if re.match(r"^\s*Lint:", ln)), None)
+    if line is not None and line.strip() == DOCS_LINT_SKIP and names and all(p.endswith(DOCS_ONLY_EXTS) for p in names):
+        return None
     return "lint narrowed" if line is not None and lint not in line and "pre-existing" not in line else None
 
 
@@ -8736,7 +8744,7 @@ def cmd_route_check(root, job_id: str, check_fails: int = 0, clean_start: bool =
         feature = feature.read_text(encoding="utf-8", errors="replace") if feature.is_file() else ""
         promote = "check failed 3 times" if check_fails >= 3 else \
             _simple_trigger(*diff, feature) if diff else "diff unreadable"
-        promote = promote or _simple_lint_narrowed(root, last if rounds else d) \
+        promote = promote or _simple_lint_narrowed(root, last if rounds else d, names) \
             or _simple_test_narrowed(root, last if rounds else d) \
             or _simple_test_skipped(root, last if rounds else d, names, job)
     # a criterion build.md marks NOT RUN has a live check only the approver files (messageManager jobs 291, 318, 320)
