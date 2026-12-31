@@ -4902,7 +4902,9 @@ HEALTH_LIMITS = {"stops_per_job": 0.5, "resume_abort_stops": 0, "waiting_on_job_
 HEALTH_UNUSED_PCT = 15  # a window left more than this % unused at reset
 HEALTH_EARLY_90_SHARE = 0.2  # a window that reached 90% more than this share of its span before reset burned too early
 HEALTH_WAITING_RE = re.compile(r"(?i)blocked on sibling|waiting (?:on|for) (?:job |another job|\d{3})")
-HEALTH_PLANNED_STOP_RE = re.compile(r"(?i)(\b(?:never|not)\s+)?stop\s+at\s+needs-human")  # group 1: the words forbid it
+HEALTH_PLANNED_STOP_RE = re.compile(r"(?i)(\b(?:never|not)\s+)?(?:stop\s+at\s+needs-human"
+                                    r"|discuss\s+with\s+trevor\s+before\s+any\s+build"
+                                    r"|list\s+them\s+in\s+needs[\s-]+human\s+for\s+trevor\s+to\s+pick)")  # group 1: the words forbid it
 HEALTH_UNREADABLE_RE = re.compile(r"[\w.-]*/[\w.-]+\.[A-Za-z]{1,5}\b|\brule \d+\b", re.I)
 
 
@@ -5039,7 +5041,8 @@ def cmd_process_health(root, digest_id: str) -> dict:
     broken input counts 0. auto_stalls ({"value", "jobs"}, no limit or flag) counts the auto stall lines of those jobs.
     A For later job's first ask, when it offers only approve and abort, is its planned approval: no stops_per_job hit.
     A job's first ask titled DIGEST is planned too, as is one titled PICK or PRODUCT_QUESTION when its feature.md says
-    "stop at needs-human" (not right after "never" or "not"): no stops_per_job hit.
+    "stop at needs-human", "discuss with Trevor before any build" or "list them in needs human for Trevor to pick"
+    (not right after "never" or "not"): no stops_per_job hit.
     An ask repeating the job's previous stopTitle and question with no pick between adds no second stops_per_job hit.
     A macOS permission ask (MAC_PERMISSION), a printer ask (PRINTER_BLOCKED), or an ask titled one of RESUME_ANSWER_TITLES, is no resume_abort_stops hit.
     A message job's send approval (message_send_ask) is no waiting_on_job_stops, resume_abort_stops or unreadable_asks hit.
