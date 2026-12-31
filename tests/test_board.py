@@ -16675,6 +16675,58 @@ class RouteCheckTest(unittest.TestCase):
             self.commit(files)
         return self.route(**kw)["promote"]
 
+    def render_retry(self, pages=None, check="CHECK: PASS\n"):
+        """Job 3560: a simple job whose proof render timed out gets one more render.py run."""
+        board.cmd_set(self.root, self.job, ["lane=simple"])
+        (self.jd / "feature.md").write_text("Tiny change\n")
+        (self.jd / "check.md").write_text(check)
+        if pages is not None:
+            (self.jd / "proof").mkdir(exist_ok=True)
+            (self.jd / "proof" / "manifest.json").write_text(json.dumps({"url": "http://x", "pages": [
+                {"path": p, "status": s} for p, s in pages]}))
+        self.commit({"src/a.py": "x\n"})
+        return self.route()
+
+    def test_route_check_simple_timeout_page_gives_render_retry(self):
+        self.assertIs(self.render_retry([("/", "ok"), ("/jobs", "timeout")])["render_retry"], True)
+
+    def test_route_check_simple_all_ok_manifest_no_render_retry(self):
+        self.assertIs(self.render_retry([("/", "ok"), ("/jobs", "redirected")])["render_retry"], False)
+
+    def test_route_check_simple_proof_none_no_render_retry(self):
+        r = self.render_retry(check="CHECK: PASS\nProof: none \u2014 render.py timed out: no Chrome\n")
+        self.assertIs(r["render_retry"], False)
+
+    def test_route_check_simple_check_md_render_timeout_without_manifest_gives_render_retry(self):
+        r = self.render_retry(check="CHECK: PASS\nProof: render.py timed out at CPU load 792%\n")
+        self.assertIs(r["render_retry"], True)
+
+    def test_route_check_simple_manifest_beats_check_md_timeout(self):
+        r = self.render_retry([("/", "ok")], check="CHECK: PASS\nProof: render.py timed out\n")
+        self.assertIs(r["render_retry"], False)
+
+    def test_route_check_simple_second_timeout_asks_no_third_render(self):
+        self.assertIs(self.render_retry([("/", "timeout")])["render_retry"], True)
+        self.assertIs(self.route()["render_retry"], False)
+
+    def test_route_check_simple_unreadable_proof_no_render_retry(self):
+        self.render_retry([("/", "timeout")])
+        (self.jd / board.RENDER_RETRY_MARK).unlink()
+        (self.jd / "proof" / "manifest.json").write_text('{"pages": [{"path": "/", "status": "time')
+        self.assertIs(self.route()["render_retry"], False)
+        (self.jd / "proof" / "manifest.json").unlink()
+        (self.jd / "check.md").unlink()
+        self.assertIs(self.route()["render_retry"], False)
+
+    def test_route_check_render_retry_only_on_simple(self):
+        self.fast()
+        (self.jd / "proof").mkdir()
+        (self.jd / "proof" / "manifest.json").write_text(json.dumps({"pages": [{"path": "/", "status": "timeout"}]}))
+        self.commit({"src/a.py": "x\n"})
+        self.round(1)
+        self.assertNotIn("render_retry", self.route())
+        self.assertIn('(+"render_retry" on a simple job: true once when a proof page timed out)', board.__doc__)
+
     def test_route_check_simple_30_lines_stays(self):
         self.assertIsNone(self.simple({"src/a.py": "x\n" * 20, "src/b.py": "y\n" * 5, "src/c.py": "z\n" * 5}))
 
