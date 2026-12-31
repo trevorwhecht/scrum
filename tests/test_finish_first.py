@@ -182,6 +182,16 @@ class FinishFirst(unittest.TestCase):
         self.assertIsNone(board.solo_hold(waiting=False))
         self.assertEqual(board.solo_hold(), "other/091-wait waits for a solo run")
 
+    def test_solo_wait_blocked_by_overlap_holds_no_claims(self):
+        """2026-12-30: a waiter overlapping shop jobs could not start, yet held every claim on the Mac all night."""
+        wait = {"id": "091-wait", "stage": "check", "stalled": True, "reason": self.SOLOWAIT, "loadWaits": 3, "loadSolo": 1}
+        self.other_jobs(wait)
+        with mock.patch.object(board, "resume_blocker", return_value="overlaps 092-shop"):
+            self.assertIsNone(board.solo_hold())
+            self.assertIsNone(board.finish_first(self.root))
+            self.other_jobs(dict(wait, soloRun="check", soloAt=board.now()))
+            self.assertEqual(board.solo_hold(), "other/091-wait runs alone", "a run already reserved still holds")
+
     def test_solo_hold_resolves_each_project_once(self):
         """Job 3186: solo_hold caches each registered project's resolved scrum path; a newly registered project is still seen."""
         board.SCRUM_PATHS.clear()
