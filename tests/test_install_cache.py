@@ -14,6 +14,8 @@ import board  # noqa: E402
 FAKE_NPM = """#!/bin/sh
 echo "$PWD|$HOME|$CLAUDE_HOME|$CODEX_HOME|$*" >> "$FAKE_LOG"
 if [ "${FAKE_NPM_FAIL:-}" = "$1" ]; then exit 3; fi
+# FAKE_PLAIN_FILL_FAIL=1 makes the Install without --ignore-scripts exit 5 inside a fill folder.
+if [ -n "${FAKE_PLAIN_FILL_FAIL:-}" ] && [ "$*" = "ci" ]; then case "$PWD" in */.fill-*) exit 5 ;; esac; fi
 case "$1" in
   ci|install) if [ -n "${FAKE_NPM_EMPTY:-}" ]; then exit 0; fi; mkdir -p node_modules/dep && echo built > node_modules/dep/index.js; /bin/cp package.json node_modules/seen-package.json ;;
   run) if [ "${FAKE_RUN_FAIL:-}" = "$2" ]; then exit 4; fi ;;
@@ -50,7 +52,7 @@ class InstallCacheTest(unittest.TestCase):
                                            "FAKE_CP_LOG": str(self.cp_log)})
         env.start()
         self.addCleanup(env.stop)
-        for k in ("FAKE_NPM_FAIL", "FAKE_RUN_FAIL", "FAKE_CP_FAIL", "FAKE_NPM_EMPTY"):
+        for k in ("FAKE_NPM_FAIL", "FAKE_RUN_FAIL", "FAKE_CP_FAIL", "FAKE_NPM_EMPTY", "FAKE_PLAIN_FILL_FAIL"):
             os.environ.pop(k, None)
         self.project("npm ci")
         nv = mock.patch.object(board, "_node_version", side_effect=lambda env=None: self.node_version)
@@ -214,21 +216,43 @@ class InstallCacheTest(unittest.TestCase):
                 os.environ["FAKE_NPM_FAIL"] = step
                 d = self.target(f"a-{step}")
                 rc, out = self.run_install(d)
-                self.assertFalse(self.key().exists())
-                self.assertEqual([p.name for p in (self.cache / "billmeez").iterdir()], [".lock"])
                 last = (self.cache / "install.log").read_text().splitlines()[-1].split("\t")
+                self.assertNotIn("install: fallback", out)
                 if step == "ci":
+                    self.assertFalse(self.key().exists())
+                    self.assertEqual([p.name for p in (self.cache / "billmeez").iterdir()], [".lock"])
                     self.assertEqual(rc, 3)
-                    self.assertNotIn("install: fallback", out)
                     self.assertFalse((d / "node_modules").exists())
                     self.assertEqual(last[3:], ["fill", "3"])
-                else:  # a failed rebuild (optional native build) falls back to the plain Install in the target
+                else:  # a failed rebuild (optional native build) is redone by the plain Install in the fill folder
                     self.assertEqual(rc, 0)
-                    self.assertTrue(any(l.startswith("install: fallback, ") for l in out.splitlines()), out)
-                    self.assertIn("npm rebuild exited 3", out)
-                    c = self.calls()[-1].split("|")
-                    self.assertEqual((c[0], c[-1]), (str(d), "ci"))
-                    self.assertEqual(last[3:], ["fallback", "0"])
+                    self.assertTrue((self.key() / "node_modules" / "dep" / "index.js").is_file())
+                    fill = [c.split("|") for c in self.calls() if c.split("|")[-1] == "ci"]
+                    self.assertEqual([Path(c[0]).parent for c in fill], [self.cache / "billmeez"])
+                    self.assertTrue((d / "node_modules" / "dep" / "index.js").is_file())
+                    self.assertEqual(last[3:], ["fill", "0"])
+
+    def test_second_target_clones_the_key_kept_after_a_failed_rebuild(self):
+        os.environ["FAKE_NPM_FAIL"] = "rebuild"
+        self.run_install(self.target("a"))
+        before = len(self.calls())
+        d = self.target("b")
+        rc, _ = self.run_install(d)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c.split("|")[-1] for c in self.calls()[before:]],
+                         ["run postinstall --if-present", "run prepare --if-present"])
+        self.assertTrue((d / "node_modules" / "dep" / "index.js").is_file())
+
+    def test_failed_rebuild_and_failed_plain_install_fall_back_with_no_cache(self):
+        os.environ["FAKE_NPM_FAIL"] = "rebuild"
+        os.environ["FAKE_PLAIN_FILL_FAIL"] = "1"
+        d = self.target("a")
+        rc, out = self.run_install(d)
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.key().exists())
+        self.assertIn("install: fallback, npm rebuild exited 3", out)
+        c = self.calls()[-1].split("|")
+        self.assertEqual((c[0], c[-1]), (str(d), "ci"))
 
     def test_leftover_temp_dir_ignored(self):
         proj = self.cache / "billmeez"
