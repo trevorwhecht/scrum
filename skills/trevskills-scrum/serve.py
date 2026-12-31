@@ -12311,10 +12311,12 @@ def spend_note(now: float) -> str:
     return f" API credit spent today: ${spent:.2f}." if spent > 0 else ""
 
 
-def stall_cause(root, job: dict) -> str:
-    """What holds a stalled job: the gate last noted in its stall-gates.json, else its reason."""
+def stall_cause(root, job: dict, since: float) -> str:
+    """What holds a job stalled since `since`: the gate last noted in its stall-gates.json from then on (the file keeps
+    every earlier stall's gates), else its reason."""
     gates = board._health_file(root / "jobs" / job["id"] / board.STALL_GATES, dict)
-    seen = [(g["at"], head) for head, g in gates.items() if isinstance(g, dict) and board.is_num(g.get("at"))]
+    seen = [(g["at"], head) for head, g in gates.items() if isinstance(g, dict) and board.is_num(g.get("at"))
+            and g["at"] >= since]
     return max(seen)[1] if seen else str(job.get("reason") or "stalled")
 
 
@@ -12417,7 +12419,7 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
         live.add(key)
         if explained or f"sent:{key}" in state or gate and not board.live_sessions():
             continue  # a gate with nothing running is stuck_alert's text
-        cause = stall_cause(root, job)
+        cause = stall_cause(root, job, now - held)
         if f"noted:{key}" not in state:
             board.log_process("Watcher", "no safe fix", cause=f"{project} {job_id} held {int(held // 3600)} h: {cause}")
             state[f"noted:{key}"] = now
@@ -12428,7 +12430,9 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
         state.update({k: v for k, v in board._health_file(path, dict).items()
                       if k.startswith("sent:") and k.split(":", 1)[1] in live})
         stuck_write_to(path, state, old)
-    if not due:
+        sending = STUCK_SEND is not None and STUCK_SEND.is_alive()  # its mark may not be written yet: the next tick texts
+    due = [d for d in due if d[-1] not in state]
+    if not due or sending:
         return
     if len(due) == 1:
         project, job_id, hours, cause, _ = due[0]

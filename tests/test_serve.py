@@ -34718,6 +34718,48 @@ class WatcherTest(unittest.TestCase):
             self.watch()
         self.assertEqual(json.loads(path.read_text()).get(key), self.NOW)
 
+    def test_a_stall_marked_sent_while_the_tick_runs_is_not_texted_again(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        self.stall("onewitharts", "020-b", 5)
+        path = self.base / "watch.json"
+        key = "sent:stall:billmeez/010-a:" + json.loads((self.roots["billmeez"] / "board.json").read_text())["jobs"][0]["updatedAt"]
+        real = self.serve.board.log_process
+
+        def late_send(*a, **k):  # the last tick's send finishing now marks its stall
+            if a[0] == "Watcher":
+                self.serve.stuck_mark(path, self.NOW, key)
+            real(*a, **k)
+
+        path.write_text("{}")
+        with mock.patch.object(self.serve.board, "log_process", side_effect=late_send):
+            self.watch()
+        self.assertEqual(self.texts, ["onewitharts job 020-b has been stalled for 5 hours: stalled: no board or "
+                                      "job-dir change. API credit spent today: $0.00."])
+
+    def test_no_stall_text_starts_while_the_last_send_is_still_running(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        done = threading.Event()
+        last = threading.Thread(target=done.wait, daemon=True)
+        last.start()
+        self.addCleanup(done.set)
+        with mock.patch.object(serve, "STUCK_SEND", last):
+            self.watch()
+            self.assertEqual(self.texts, [])
+            done.set()
+            last.join(30)
+            self.watch(1)
+        self.assertEqual(len(self.texts), 1)
+
+    def test_a_gate_noted_before_this_stall_began_is_not_its_cause(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4, gates={"e2e_queue": 5 * 3600})
+        self.watch()
+        self.assertEqual(self.texts, ["billmeez job 010-a has been stalled for 4 hours: stalled: no board or "
+                                      "job-dir change. API credit spent today: $0.00."])
+        self.assertEqual(self.logged(), [("no safe fix", "billmeez 010-a held 4 h: stalled: no board or job-dir change", None)])
+
     def test_a_tick_that_launched_is_not_claimed_again(self):
         self.work()
         self.watch()
