@@ -2469,7 +2469,8 @@ MAYBE_SCHEDULED = "it may be scheduled: check message_scheduled before trying ag
 
 
 def _send_queue(name, args, after=MAYBE_SCHEDULED):
-    """send_queue.py's JSON object; a refusal is a ToolError starting not_done."""
+    """send_queue.py's JSON object (status scheduled, ok or refused); a failed, timed out or unreadable run is a ToolError
+    ending with after."""
     return _helper_json(name, args, after, timed_out=after, script=SEND_QUEUE)
 
 
