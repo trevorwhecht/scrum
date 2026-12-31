@@ -8589,14 +8589,14 @@ def _render_retry(d: Path, check_md: Path) -> bool:
     if (d / RENDER_RETRY_MARK).exists():
         return False
     try:
-        pages = json.loads((d / "proof" / "manifest.json").read_text(encoding="utf-8")).get("pages") or []
-        timed_out = any(isinstance(p, dict) and p.get("status") == "timeout" for p in pages)
+        pages = json.loads((d / "proof" / "manifest.json").read_text(encoding="utf-8"))["pages"]
+        timed_out = any(p.get("status") == "timeout" for p in pages)
     except FileNotFoundError:
         try:
             timed_out = bool(RENDER_TIMEOUT_RE.search(check_md.read_text(encoding="utf-8", errors="replace")))
         except OSError:
             timed_out = False
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, KeyError):  # a manifest render.py left half written
         timed_out = False
     if timed_out:
         (d / RENDER_RETRY_MARK).write_text(f"render.py re-run asked {now()}\n", encoding="utf-8")

@@ -16709,6 +16709,15 @@ class RouteCheckTest(unittest.TestCase):
         self.assertIs(self.render_retry([("/", "timeout")])["render_retry"], True)
         self.assertIs(self.route()["render_retry"], False)
 
+    def test_route_check_simple_unreadable_proof_no_render_retry(self):
+        self.render_retry([("/", "timeout")])
+        (self.jd / board.RENDER_RETRY_MARK).unlink()
+        (self.jd / "proof" / "manifest.json").write_text('{"pages": [{"path": "/", "status": "time')
+        self.assertIs(self.route()["render_retry"], False)
+        (self.jd / "proof" / "manifest.json").unlink()
+        (self.jd / "check.md").unlink()
+        self.assertIs(self.route()["render_retry"], False)
+
     def test_route_check_render_retry_only_on_simple(self):
         self.fast()
         (self.jd / "proof").mkdir()
