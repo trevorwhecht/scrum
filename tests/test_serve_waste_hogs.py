@@ -110,7 +110,8 @@ class HogsTest(unittest.TestCase):
                  steady(9131, 40, "/opt/fake/bin/lone"),  # a single orphan under one core
                  steady(9141, 150, "/opt/fake/bin/build"),  # a single orphan in the registered repo
                  steady(9151, 60, "/opt/fake/bin/kid", ppid=4000), steady(9152, 60, "/opt/fake/bin/kid", ppid=4000),
-                 steady(9161, 150, "/opt/fake/bin/twin", ppid=4001), steady(9162, 150, "/opt/fake/bin/twin", ppid=4001)]
+                 steady(9161, 150, "/opt/fake/bin/twin", ppid=4001), steady(9162, 150, "/opt/fake/bin/twin", ppid=4001),
+                 steady(9171, 30, "/opt/fake/bin/twin"), steady(9172, 30, "/opt/fake/bin/twin")]  # an orphan pack of theirs
         self.cwds = {9141: str(self.repo)}
         got = self.series(lambda t: [p(t) for p in procs], range(0, 601, 60))
         self.assertEqual(got[:-1], [[]] * 10)

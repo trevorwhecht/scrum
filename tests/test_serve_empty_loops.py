@@ -63,6 +63,9 @@ class EmptyLoopsTest(unittest.TestCase):
         self.assertEqual(got, want)
         self.assertEqual(kills, [(p, signal.SIGTERM) for p in want])
         self.assertEqual(asked, [want], "one proc_times call for every candidate")
+        with mock.patch.object(serve.os, "kill") as kill, mock.patch.object(serve, "proc_times", return_value=times):
+            self.assertEqual(serve.stop_empty_loops(EIGHT[:2], skip={301}), [302], "a pid in skip is left alone")
+        kill.assert_called_once_with(302, signal.SIGTERM)
 
     def test_live_loop_real_work_and_near_misses_are_spared(self):
         me = os.getpid()
@@ -87,6 +90,8 @@ class EmptyLoopsTest(unittest.TestCase):
         self.assertEqual((got, kills, asked), ([], [], []))
 
     def test_stop_is_logged_as_waste(self):
+        self.pulse = Path(self.tmp) / "new" / "pulse.log"  # its folder does not exist yet
+        os.environ["SCRUM_PULSE"] = str(self.pulse)
         procs = [(201, 1, INC), (202, 1, INC), (203, 1, INC)]
 
         def kill(p):
@@ -157,7 +162,7 @@ class EmptyLoopsTest(unittest.TestCase):
 
     def test_shop_cleanup_logs_worker_loops(self):
         jobs = {"p": [{"id": "1894-x", "stage": "done"}]}
-        ok = subprocess.CompletedProcess([], 0, "loop 301 75.0 30.0\nloop 302 80.5 12.25\n2 0\n", "")
+        ok = subprocess.CompletedProcess([], 0, "loop 301 75.0 30.0\n\nnote from the shell\nloop 302 80.5 12.25\n2 0\n", "")
         with mock.patch.object(serve.shop, "workers", return_value=[shop.Worker("a", 2, ("owa",))]), \
                 mock.patch.object(serve.board, "cooling_down", return_value=False), \
                 mock.patch.object(serve.shop, "run", return_value=ok), \
