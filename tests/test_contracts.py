@@ -1488,6 +1488,21 @@ class Cross:
                       "prompt line `Also perform each render check JOB_DIR/decision.md marks fix-now render-only.`; "
                       "no other reviewer gets it", step3)
 
+    def test_review_passes_ux_scope(self):
+        """Job 3572: an incremental ux re-look for an Output-globs fix gets UX_SCOPE and no full render line."""
+        review = self.lane("review")
+        step2 = next(l for l in review.splitlines() if l.startswith("2. **Which reviewers run.**"))
+        self.assertIn("plus `ux_scope`", step2)
+        step3 = next(l for l in review.splitlines() if l.startswith("3. Spawn **in ONE message**"))
+        self.assertIn("When step 2's JSON has `ux_scope`, the `scrum-review-ux` spawn, and any step 4 re-spawn of it, "
+                      "also gets `UX_SCOPE=<files>` and `Your scope is the fix's changed files in UX_SCOPE: open again only "
+                      "the output they affect (Open what it makes) and check your earlier blocking findings. Skip Walk the "
+                      "task, step 3's click-through and every step unrelated to that output, render a UI-glob file only "
+                      "when UX_SCOPE lists it, and never call a skipped step not rendered, not exercised or not compared. "
+                      "Still write your Rendered: and Output: lines.`", step3)
+        self.assertIn("That `scrum-review-ux` spawn gets no `Render at this HEAD` line; `scrum-review-ui` still does.",
+                      step3)
+
     def test_review_step4_respawns_unrendered_once(self):
         # job 2389: sync's `unrendered` re-spawns those ui/ux reviewers once, before step 5 routes
         review = self.lane("review")
