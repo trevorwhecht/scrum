@@ -380,15 +380,20 @@ def past_ceiling(root, job, manual=False) -> bool:
         and board.ram_room(floor=0, light=board.light_job(root, job), ceiling=False) >= 1
 
 
+def cpu_only(why) -> bool:
+    """True when the machine_ok refusal `why` (MACHINE_WAIT-prefixed or not) is CPU load or CPU busy (CPU_GATES)."""
+    return bool(why) and held_gate(why) in CPU_GATES
+
+
 def past_cpu_hold(root, job, manual=False) -> bool:
-    """True when only a CPU refusal (cpu_load or cpu_busy, which zeroed the tick's budget) holds this customer_waiting
-    job's launch Trevor queued (manual: play_queued_manual): no solo run holds the Mac, and board.machine_ok (as a
-    click, ceiling off) and board.ram_room pass. Automatic launches (manual False) stay held."""
-    return bool(job.get("customer_waiting")) and bool(manual) and RESUME_ROOM == 0 \
-        and bool(MACHINE_WHY) and held_gate(MACHINE_WHY) in CPU_GATES \
+    """True when only a CPU refusal (cpu_load or cpu_busy, which zeroed the tick's budget) holds a launch Trevor
+    clicked or picked (manual: play_queued_manual), customer waiting or not (job 3506): no solo run holds the Mac, and
+    board.machine_ok (as a click) and board.ram_room pass, with the session ceiling off only for a customer_waiting job
+    (past_ceiling_kw). Automatic launches (manual False) stay held."""
+    return bool(manual) and RESUME_ROOM == 0 and cpu_only(MACHINE_WHY) \
         and not SOLO_HOLDER and not solo_only(root, job.get("id")) \
-        and board.machine_ok(root, manual=True, ceiling=False) is None \
-        and board.ram_room(floor=0, light=board.light_job(root, job), ceiling=False) >= 1
+        and board.machine_ok(root, manual=True, **past_ceiling_kw(job)) is None \
+        and board.ram_room(floor=0, light=board.light_job(root, job), **past_ceiling_kw(job)) >= 1
 
 
 def mark_ram_hold(project, root, jobs, skip=None, refused=False):
@@ -1834,12 +1839,13 @@ def hand_queue_pass(calls, timers) -> set[str]:
     for n, (other, _, project, job_id, root, job, jobs) in enumerate(ordered):
         if other and solo_only(root, job_id):
             continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
-        if stopped and not job.get("customer_waiting"):
+        clicked = bool(job.get("play_queued_manual"))  # job 3506: Trevor's click, gated as his click: no CPU checks
+        if stopped and not (clicked if cpu_only(stopped[0]) else job.get("customer_waiting")):
             behind.append(ordered[n])
             continue
         timed = timer(project)
         printing = board.print_task(root, job)  # job 3247: spawn holds it only on a full disk, HardStop or net_down
-        refused = None if printing else timed("machine_ok", board.machine_ok, root, **({} if other else {"manual": True}), **past_ceiling_kw(job))
+        refused = None if printing else timed("machine_ok", board.machine_ok, root, **({"manual": True} if clicked or not other else {}), **past_ceiling_kw(job))
         if refused and refused.startswith("free disk"):
             if not other:
                 timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused), reason=refused)
@@ -1852,6 +1858,8 @@ def hand_queue_pass(calls, timers) -> set[str]:
             timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
                   reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
             stopped = stopped or [refused]
+            if cpu_only(refused):
+                continue  # job 3506: a later click still gets its turn; every other later start is left behind
             if "sessions running" not in refused:  # any other refusal holds customer work too
                 behind += ordered[n + 1:]
                 break
@@ -2035,6 +2043,8 @@ def play_queue_tick(project, root, jobs) -> bool:
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     t0, timed = time.monotonic(), step_timer(calls, project)
     started = waits = stopped = False  # stopped: a refusal ended the pass for all but customer launches (job 3398)
+    cpu_stop = False  # job 3506: that refusal was CPU load or CPU busy alone, so Trevor's clicks still get their turn
+    left_why = None  # the machine guard's CPU refusal of a queued resume, noted on what it left queued
     left: list[dict] = []  # what it left queued, noted once the customer launches had their turn
     skip_starts = skip_heavy = False  # job 2405: a machine-wide hold or a heavy_cap hold ends the later `start` spawns
     readings = board.machine_readings()  # job 2309: held launches in one pass read the machine once
@@ -2051,10 +2061,10 @@ def play_queue_tick(project, root, jobs) -> bool:
                 continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
             if board.hand_queued(root, job):
                 continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
-            if stopped and not (job.get("customer_waiting") and job.get("queued_launch")):
+            manual = bool(job.get("play_queued_manual"))
+            if stopped and not (job.get("customer_waiting") and job.get("queued_launch")) and not (manual and cpu_stop):
                 left.append(job)
                 continue
-            manual = bool(job.get("play_queued_manual"))
             if job.get("queued_launch"):
                 is_start = (job["queued_launch"] or {}).get("action") == "start" if isinstance(job["queued_launch"], dict) else False
                 if is_start and (skip_starts and not board.message_job(root, job)  # job 3109: no hard stop holds it
@@ -2076,6 +2086,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                     continue
                 if result == "stop":
                     stopped = waits = True
+                    cpu_stop = RESUME_ROOM == 0 and cpu_only(MACHINE_WHY)
                     continue
                 waits = waits or result == "waits"
                 started = started or result == "started"
@@ -2089,10 +2100,15 @@ def play_queue_tick(project, root, jobs) -> bool:
                 if answered:  # job 2211: an answered pick the machine guard queues names its hold in timing.md's Queue gate
                     board.note_queue_gate(root, job["id"], held_gate(refusal), reason=refusal)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs)
+                if cpu_only(refusal):  # job 3506: a later click still gets its turn; the rest are noted with this refusal
+                    stopped = cpu_stop = True
+                    left_why = refusal
+                    continue
                 if "sessions running" not in refusal:  # it holds customer work too
                     note_left_queued(root, order[n + 1:], refusal)  # job 2297
                     break
                 stopped = True
+                cpu_stop = False
                 continue
             if refusal:
                 continue
@@ -2106,7 +2122,7 @@ def play_queue_tick(project, root, jobs) -> bool:
             claim_cause(job["id"], project)
             started = True
         if left:
-            note_left_queued(root, left)  # job 2297
+            note_left_queued(root, left, left_why)  # job 2297
         return started or waits
     finally:
         PASS_CPU_FIRST.pop(threading.get_ident(), None)
@@ -2551,13 +2567,15 @@ def waiting_on(blocker):
     return {"ids": list(blocker.ids), "why": ", ".join(dict.fromkeys(parts))}
 
 
-def approve_job(project, root, job_id, migrated=False, picked=None):
+def approve_job(project, root, job_id, migrated=False, picked=None, manual=False):
     """The Approve & merge button, and an `approve` answer. picked: the absolute path Trevor picked among an edit job's
-    2 or more previews; the command then ends `— Trevor picked "<path>"` (a JSON string, so a quote or emoji in the name is safe)."""
+    2 or more previews; the command then ends `— Trevor picked "<path>"` (a JSON string, so a quote or emoji in the name is safe).
+    manual (Trevor's click or pick, job 3506) skips the CPU gates and queues with play_queued_manual when the RAM gate
+    holds it, as rework_job's does."""
     note = " — Trevor confirms /trevskills-migrate has already been run for this job." if migrated else ""
     if picked:
         note += f" — Trevor picked {json.dumps(picked, ensure_ascii=False)}"
-    return spawn(project, root, job_id, "approve", f"/trevskills-scrum approve {job_id}{note}")
+    return spawn(project, root, job_id, "approve", f"/trevskills-scrum approve {job_id}{note}", manual=manual)
 
 
 def queue_busy_rework(project, root, job_id, prompt):
@@ -3062,7 +3080,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         return 200, {"id": job_id, "action": "answer", "command": "followup", "stage": "done"}
     board.drop_dead_deps(root, job_id)  # every verb left runs the job: it goes without an aborted or missing blocker
     if verb == "approve":
-        started = approve_job(project, root, job_id, migrated=arg == "migrated", picked=picked_file)
+        started = approve_job(project, root, job_id, migrated=arg == "migrated", picked=picked_file, manual=not auto)
     elif verb == "rework":
         started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""), manual=not auto)
     elif verb == "resume":
@@ -19898,7 +19916,7 @@ class Handler(BaseHTTPRequestHandler):
         if board.replaced_hold(job):  # job 3134: approve, rework and discuss wait for Play
             return 409, {"error": REPLACED_MSG}
         if action == "approve":
-            started = approve_job(project, root, job_id, bool(body.get("migrated")))
+            started = approve_job(project, root, job_id, bool(body.get("migrated")), manual=body.get("manual") is True)
         elif action == "discuss":  # interactive, in its own Ghostty window; it records its tty, so it isn't in RUNS
             board.check_item_length(body.get("feedback") or "")
             note = board.clean(body.get("feedback") or "", board.ITEM_MAX)

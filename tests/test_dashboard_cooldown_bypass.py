@@ -36,7 +36,7 @@ class DashboardCooldownBypass(unittest.TestCase):
         self.assertEqual(res["resume"], {"manual": True, "cooldown_bypass": True})
         self.assertEqual(res["rework"], {"feedback": "f", "cooldown_bypass": True})
         self.assertEqual(res["reopen"], {"note": "n", "cooldown_bypass": True})
-        self.assertEqual(res["approve"], {"migrated": False})  # not a start: no flag
+        self.assertEqual(res["approve"], {"migrated": False, "manual": True})  # job 3506: Trevor's click; not a start: no bypass
         self.assertEqual(res["pause"], {})
 
     def test_run_now_body_carries_the_bypass(self):

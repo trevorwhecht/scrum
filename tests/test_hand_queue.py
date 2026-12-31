@@ -376,7 +376,36 @@ class HandQueueTickTest(Base):
         self.assertIn("free disk 1.0 GB", self.gate_texts(self.a, "003-disk"))
         approve = self.child("004-approve")
         approve["queued_launch"]["action"] = "approve"
-        self.assertEqual(self.play(approve, why="CPU busy 95% (> 90%)"), [], "only a start skips the CPU")
+        self.assertEqual(self.play(approve, why="CPU busy 95% (> 90%)"), ["004-approve"], "job 3506: a clicked approve passes the CPU too")
+
+    def test_clicked_hand_start_passes_a_cpu_only_refusal(self):
+        """Job 3506: a hand-queued start Trevor clicked (not a now task) starts under CPU load and busy, also behind an
+        older automatic hand start the CPU holds; a hand start nobody clicked stays held."""
+        self.hot()
+        auto = start("001-auto", "2026-11-24T22:40:00+00:00", started_by="hand")
+        click = start("002-click", "2026-11-24T22:45:00+00:00", started_by="wake", play_queued_manual=True)
+        self.put(self.a, auto)
+        self.put(self.b, click)
+        self.folders(self.a, "001-auto")
+        self.folders(self.b, "002-click")
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn:
+            serve.RESUME_ROOM = 3
+            self.assertEqual(serve.hand_queue_tick(), {"b"})
+        self.assertEqual(self.spawned(spawn), [("b", "002-click", "start")])
+        self.assertTrue(spawn.call_args.kwargs["manual"])
+        self.assertTrue(self.jobs(self.a)["001-auto"].get("play_queued"), "the automatic start stays queued")
+        self.assertIn("cpu_busy", self.gates(self.a, "001-auto"))
+        for why in ("CPU load 600% of 8 cores (> 300%)", "CPU busy 95% (> 90%)"):
+            with self.subTest(why=why), mock.patch.object(serve, "spawn", return_value="log") as spawn:
+                serve.RESUME_ROOM, serve.MACHINE_WHY = 0, why  # watchdog_tick zeroed the budget on the CPU
+                self.put(self.b, click)
+                serve.hand_queue_tick()
+                self.assertEqual(self.spawned(spawn), [("b", "002-click", "start")])
+        with mock.patch.object(serve, "spawn", return_value="log") as spawn:
+            serve.RESUME_ROOM, serve.MACHINE_WHY = 3, None
+            self.put(self.b)
+            serve.hand_queue_tick()
+        spawn.assert_not_called()
 
     def test_now_task_child_left_behind_names_ram_or_the_refusal(self):
         self.hot()

@@ -3604,8 +3604,8 @@ class ServeTest(unittest.TestCase):
     CPU_WHY = "CPU load 600% (limit 500%)"
 
     def cpu_tick(self, job_id, why=CPU_WHY, solo=None, **machine):
-        """play_queue_tick over one job with the tick's budget zeroed by `why` (as watchdog_tick leaves it); returns the
-        spawn mock. machine: board readings that override calm_machine's."""
+        """play_queue_tick over one job (or a list of job ids, in board order) with the tick's budget zeroed by `why` (as
+        watchdog_tick leaves it); returns the spawn mock. machine: board readings that override calm_machine's."""
         s, b = self.serve, self.serve.board
         self.calm_machine()
         patches = contextlib.ExitStack()
@@ -3617,8 +3617,59 @@ class ServeTest(unittest.TestCase):
                 mock.patch.object(s, "running", return_value=False), mock.patch.object(b, "cooling_down", return_value=False), \
                 mock.patch.object(b, "stored_runs_on", return_value=None), \
                 mock.patch.object(s, "spawn", return_value="runs/x.log") as spawn, contextlib.redirect_stderr(io.StringIO()):
-            s.play_queue_tick("repo", self.root, [self.stage_of(job_id)])
+            s.play_queue_tick("repo", self.root, [self.stage_of(i) for i in (job_id if isinstance(job_id, list) else [job_id])])
         return spawn
+
+    def clicked_launch(self, title, action="approve", **fields):
+        """A queued launch Trevor clicked (play_queued_manual) on a job no customer waits on."""
+        job_id = self.queued_launch_job(title, 0.1)
+        self.edit_job(job_id, play_queued_manual=True, queued_launch={"action": action, "prompt": "p", "stage": "needs-human"},
+                      **fields)
+        return job_id
+
+    def test_click_without_a_customer_starts_past_a_cpu_zeroed_budget(self):
+        """Job 3506: every launch Trevor clicked or picked starts while only CPU load or CPU busy zeroed the budget."""
+        for why in (self.CPU_WHY, "CPU busy 95% (limit 90%)"):
+            for action in ("rework", "resume", "approve"):
+                with self.subTest(action=action, why=why):
+                    job_id = self.clicked_launch(f"Click {action} {why[:8]}", action)
+                    self.assertEqual([c.args[2] for c in self.cpu_tick(job_id, why, cpu_load_pct=600).call_args_list], [job_id])
+            with self.subTest("picked resume", why=why):
+                pick = self.asked("resume 77", play_queued="2020-01-01T00:00:00+00:00", play_queued_manual=True)
+                self.assertEqual([c.args[2] for c in self.cpu_tick(pick, why, cpu_load_pct=600).call_args_list], [pick])
+
+    def test_click_starts_behind_a_cpu_held_automatic_launch(self):
+        """Job 3506: an automatic launch the CPU held ahead in the queue (a cpu_held launch, or a stalled resume the
+        machine guard refuses on CPU) never leaves the clicked one behind it."""
+        auto = self.queued_launch_job("Auto CPU held", 2)
+        board_gate = self.serve.board.note_queue_gate
+        board_gate(self.root, auto, "cpu_load(600%)")
+        click = self.clicked_launch("Clicked behind it")
+        self.assertTrue(self.serve.cpu_held(self.root, self.stage_of(auto)), "the automatic one sorts first")
+        self.assertEqual([c.args[2] for c in self.cpu_tick([auto, click], cpu_load_pct=600).call_args_list], [click])
+        stalled = self.held_job("Auto stalled", 2)
+        self.edit_job(stalled, paused=True, play_queued="2020-01-01T00:00:00+00:00")
+        click2 = self.clicked_launch("Clicked behind the stall")
+        self.edit_job(click2, play_queued="2026-01-01T00:00:00+00:00")
+        self.assertEqual([c.args[2] for c in self.cpu_tick([stalled, click2], cpu_load_pct=600).call_args_list], [click2])
+        self.assertTrue(self.stage_of(stalled).get("play_queued"), "the automatic resume stays queued")
+
+    def test_click_without_a_customer_past_cpu_still_waits_on_other_gates(self):
+        """Job 3506: RAM, swap, a solo run, a non-CPU refusal and the session ceiling still hold a clicked launch, and
+        a launch nobody clicked stays held by the CPU."""
+        job_id = self.clicked_launch("Click behind RAM")
+        for name, kw in (("ram", {"ram_room": 0}), ("memory pressure", {"vm_pressure_reason": "memory pressure critical"}),
+                         ("ceiling", {"live_sessions": 99})):
+            with self.subTest(name):
+                self.assertEqual(self.cpu_tick(job_id, **kw).call_count, 0)
+        with self.subTest("solo run"):
+            self.assertEqual(self.cpu_tick(job_id, solo=("elsewhere", "2-y")).call_count, 0)
+        with self.subTest("not a CPU refusal"):
+            self.assertEqual(self.cpu_tick(job_id, why="free RAM 5% (floor 10%)").call_count, 0)
+        with self.subTest("unclicked"):
+            auto = self.queued_launch_job("Nobody clicked", 0.1)
+            self.assertEqual(self.cpu_tick(auto, cpu_load_pct=600).call_count, 0)
+            self.assertEqual(self.cpu_tick(auto, "CPU busy 95% (limit 90%)").call_count, 0)
 
     def test_customer_click_starts_past_a_cpu_zeroed_budget(self):
         """Job 3438: a launch Trevor queued on a customer job starts while only CPU load or CPU busy refuses."""
@@ -3676,6 +3727,105 @@ class ServeTest(unittest.TestCase):
         job = self.stage_of(job_id)
         self.assertTrue(job.get("play_queued_manual"))
         self.assertEqual(job["queued_launch"]["action"], "rework")
+
+    MIGRATED = " \u2014 Trevor confirms /trevskills-migrate has already been run for this job."
+
+    def cpu_approve(self, job_id, body=None, auto=None, ram=5):
+        """One approve at 600% CPU load (launch limit 500%) through the real serve.spawn: POST the route with body, or
+        (body None) answer option a with auto. Returns (status, reply, the fake board.spawn)."""
+        s, b = self.serve, self.serve.board
+        self.calm_machine()
+        with mock.patch.object(b, "cpu_load_pct", return_value=600.0), \
+                mock.patch.object(b, "ram_room", return_value=ram), \
+                mock.patch.object(b, "ram_room_reason", return_value="ram_room"), \
+                mock.patch.object(b, "cooling_down", return_value=False), \
+                mock.patch.object(b, "caller_claude_pid", return_value=None), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(b, "spawn", return_value=(mock.Mock(), "runs/x.log")) as launch, \
+                contextlib.redirect_stderr(io.StringIO()):
+            if body is None:
+                code, out = s.answer_job("repo", self.root, self.stage_of(job_id), [self.stage_of(job_id)], "a", auto=auto)
+            else:
+                code, out = self.raw_post(f"/api/p/repo/jobs/{job_id}/approve", body)
+        return code, out, launch
+
+    def test_clicked_approve_starts_past_cpu_load(self):
+        """Job 3506: Trevor's Approve & merge click (manual: true) and his approve pick start at 600% CPU load."""
+        job_id = self.asked("resume 77")
+        code, out, launch = self.cpu_approve(job_id, {"migrated": True, "manual": True})
+        self.assertEqual(code, 202, out)
+        self.assertEqual([c.args[1:4] for c in launch.call_args_list],
+                         [(job_id, "approve", f"/trevskills-scrum approve {job_id}{self.MIGRATED}")])
+        self.assertTrue(self.stage_of(job_id).get("manual_run"))
+        for command, note in (("approve 77", ""), ("approve 77 --migrated", self.MIGRATED)):
+            with self.subTest(command=command):
+                pick = self.asked(command)
+                code, out, launch = self.cpu_approve(pick, auto=False)
+                self.assertEqual(code, 202, out)
+                self.assertEqual([c.args[1:4] for c in launch.call_args_list],
+                                 [(pick, "approve", f"/trevskills-scrum approve {pick}{note}")])
+
+    def test_clicked_approve_ram_queued_starts_from_the_play_queue_under_cpu_load(self):
+        """Job 3506: a clicked approve RAM holds is queued as his click, then starts once RAM allows, CPU load or not."""
+        s, b = self.serve, self.serve.board
+        job_id = self.asked("resume 77")
+        code, out, launch = self.cpu_approve(job_id, {"manual": True}, ram=0)
+        self.assertEqual((code, out.get("queued")), (202, True), out)
+        launch.assert_not_called()
+        job = self.stage_of(job_id)
+        self.assertTrue(job.get("play_queued_manual"))
+        self.assertEqual(job["queued_launch"]["action"], "approve")
+        self.calm_machine()
+        with mock.patch.object(s, "RESUME_ROOM", 0), mock.patch.object(s, "MACHINE_WHY", self.CPU_WHY), \
+                mock.patch.object(b, "cpu_load_pct", return_value=600.0), \
+                mock.patch.object(b, "cooling_down", return_value=False), \
+                mock.patch.object(b, "stored_runs_on", return_value=None), \
+                mock.patch.object(b, "caller_claude_pid", return_value=None), \
+                mock.patch.object(s, "running", return_value=False), \
+                mock.patch.object(b, "spawn", return_value=(mock.Mock(), "runs/x.log")) as launch, \
+                contextlib.redirect_stderr(io.StringIO()):
+            s.play_queue_tick("repo", self.root, [self.stage_of(job_id)])
+        self.assertEqual([c.args[1:4] for c in launch.call_args_list],
+                         [(job_id, "approve", f"/trevskills-scrum approve {job_id}")])
+        self.assertNotIn("play_queued", self.stage_of(job_id))
+
+    def test_automatic_approve_still_waits_on_cpu_load(self):
+        """Job 3506: an Auto answer approve, a route body without manual: true and the wake_waiting retry stay held."""
+        s, b = self.serve, self.serve.board
+        with self.subTest("auto answer"):
+            pick = self.asked("approve 77")
+            code, out, launch = self.cpu_approve(pick, auto=True)
+            launch.assert_not_called()
+            self.assertEqual((code, out.get("queued")), (202, True), out)
+            self.assertNotIn("play_queued_manual", self.stage_of(pick))
+        for body in ({}, {"manual": "true"}, {"manual": 1}):
+            with self.subTest(body=body):
+                job_id = self.asked("resume 77")
+                code, out, launch = self.cpu_approve(job_id, body)
+                launch.assert_not_called()
+                self.assertEqual((code, out.get("queued")), (202, True), out)
+                self.assertNotIn("play_queued_manual", self.stage_of(job_id))
+        with self.subTest("wake_waiting retry"):
+            first, wake = b.cmd_new(self.root, "Blocker"), b.cmd_new(self.root, "Then approve")
+            self.edit_job(first, stage="done")
+            self.edit_job(wake, stage="waiting", depends_on=[first], reason=f"waiting on {first}", wake=f"approve {wake}")
+            self.addCleanup(lambda: s.unqueue(self.root, self.stage_of(wake)))  # a CPU-held queue holds later starts (cpu_first)
+            self.calm_machine()
+            with mock.patch.object(b, "cpu_load_pct", return_value=600.0), \
+                    mock.patch.object(b, "machine_ok", return_value=None), \
+                    mock.patch.object(b, "finish_first", return_value=None), \
+                    mock.patch.object(s, "cpu_hot", return_value=False), \
+                    mock.patch.object(b, "usage_allowance", return_value=None), \
+                    mock.patch.object(b, "cooling_down", return_value=False), \
+                    mock.patch.object(b, "caller_claude_pid", return_value=None), \
+                    mock.patch.object(s, "running", return_value=False), \
+                    mock.patch.object(b, "spawn", return_value=(mock.Mock(), "runs/x.log")) as launch, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                s.wake_waiting("repo", self.root)
+            launch.assert_not_called()
+            job = self.stage_of(wake)
+            self.assertEqual((job["stage"], job["queued_launch"]["action"]), ("needs-human", "approve"))
+            self.assertNotIn("play_queued_manual", job)
 
     def test_answer_resume_pick_meeting_a_live_session_leaves_nothing_queued(self):
         """Job 3438: spawn meets a live session and unqueues; the rewrite must not queue the older launch again."""

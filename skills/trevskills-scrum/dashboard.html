@@ -1882,7 +1882,7 @@ $("actions").addEventListener("submit", async e => {
   if (act === "rework" || act === "discuss") { sending[key] = true; syncNoteButtons(key); }
   try {
     // cooldown_bypass: Trevor's click starts work while cool down holds a chat's curl (job 2021)
-    const body = act === "approve" ? {migrated: !!form.migrated?.checked} : act === "abort" ? {requeue: form.requeue.checked}
+    const body = act === "approve" ? {migrated: !!form.migrated?.checked, manual: true} : act === "abort" ? {requeue: form.requeue.checked}
       : act === "reopen" ? {note: form.note.value, cooldown_bypass: true} : act === "resume" ? {manual: true, cooldown_bypass: true}
       : act === "pause" || act === "setup-done" ? {} : {feedback: form.feedback.value, cooldown_bypass: true};
     const out = await post(`api/p/${enc(job.project)}/jobs/${enc(job.id)}/${act}`, body);
