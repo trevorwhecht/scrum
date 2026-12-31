@@ -993,9 +993,9 @@ class SettledSessionTest(Base):
 class IdleSessionTest(Base):
     """Job 3594: a new Managed Agents session reads idle until its first turn runs."""
 
-    def client(self, age_s, cents="0", active=0, stop_reason=None):
+    def client(self, age_s, cents="0", active=0, stop_reason=None, status="idle"):
         born = datetime.now(timezone.utc) - timedelta(seconds=age_s)
-        info = {"status": "idle", "model": "claude-opus-5-5", "stats": {"active_seconds": active},
+        info = {"status": status, "model": "claude-opus-5-5", "stats": {"active_seconds": active},
                 "created_at": born.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "usage": {"list_cost": {"amount": cents, "currency": "USD"}}}
         events = [{"type": "session.status_idle", "stop_reason": stop_reason}] if stop_reason else []
@@ -1032,6 +1032,12 @@ class IdleSessionTest(Base):
 
     def test_idle_after_work_without_a_stop_reason_is_not_ended(self):
         self.assertFalse(self.client(3600, "523", 40).session("sesn_1")["ended"])
+
+    def test_running_session_is_never_ended(self):
+        for name, args in (("idled before", (3600, "523", 40, {"type": "end_turn"})),
+                           ("no cost after ten minutes", (cloud_runner.API_START_S + 1,))):
+            with self.subTest(name), mock.patch.object(cloud_runner.time, "sleep"):
+                self.assertFalse(self.client(*args, status="running").session("sesn_1")["ended"])
 
     def test_unreadable_reads_leave_an_idle_session_not_ended(self):
         def down(path):
