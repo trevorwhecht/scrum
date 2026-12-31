@@ -1767,7 +1767,7 @@ def launch_reserved(project, root, job, jobs, launch, manual, timed=None) -> str
     ahead = launch["action"] == "start" and bool(CPU_ROOM) and timed("launch_queued.cpu_ahead", board.cpu_ahead, root, job)
     took = False if prints else timed("launch_queued.take_room", take_room, root, job["id"], **({"pace_light": True} if ahead else {}))
     machine = now_machine_hold(root) if now and not took else MACHINE_WHY
-    past = not took and not prints and (past_ceiling(root, job, manual) or past_cpu_hold(root, job, manual))  # job 3398: customer work, held by the session ceiling alone; job 3438: or by a CPU refusal alone, when Trevor queued it
+    past = not took and not prints and (past_ceiling(root, job, manual) or past_cpu_hold(root, job, manual))  # job 3398: customer work, held by the session ceiling alone; jobs 3438, 3506: or any launch Trevor queued, held by a CPU refusal alone
     if not took and not prints and not past and not (now and not machine and board.ram_room(floor=0, light=True) >= 1):
         timed("launch_queued.mark_ram_hold", mark_ram_hold, project, root, jobs, refused=True)
         noted = RESUME_ROOM is not None and (now or not solo_only(root, job["id"]))
@@ -1803,10 +1803,12 @@ def hand_queue_tick() -> set[str]:
     registered project's hand-queued starts (board.hand_queued), oldest play_queued first across projects (ties: project,
     then id), each through launch_queued on the tick's resume budget. Now tasks (board.now_task) go before every other
     hand start, oldest first among themselves; their machine_ok is manual=True (no CPU checks), solo_only never skips them,
-    and a free-disk refusal notes their queue gate. Before each, board.machine_ok(root): a refusal
+    and a free-disk refusal notes their queue gate. Before each, board.machine_ok(root) (manual=True for a start Trevor
+    clicked, play_queued_manual, job 3506): a refusal
     other than free disk sets RESUME_ROOM to 0 (inside a tick), writes the refusal as that job's machine_hold
     (note_machine_hold, job 1540) and its held_gate queue gate (job 1780) and ends the pass, a free-disk refusal skips that job; a "stop" from
-    launch_queued ends the pass too. A job solo_only holds is skipped (job 1375). Returns the projects where one started
+    launch_queued ends the pass too. A CPU-only refusal (cpu_only) ends it for all but the later clicked starts, which
+    start past it (past_cpu_hold); the session ceiling ends it for all but customer work. A job solo_only holds is skipped (job 1375). Returns the projects where one started
     ("started"), waits on spawn's gate ("waits", for up to WAIT_CLAIM_SECS since play_queued, job 1938) or was left
     queued by a "stop", so watchdog_tick claims nothing new. A
     "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start. When the pass runs
@@ -2030,7 +2032,8 @@ def play_queue_tick(project, root, jobs) -> bool:
     job no longer resumable, limit-held (a sibling-blocked click) or answered, or already running, is dropped from the
     queue; another kind of refusal keeps it queued and moves on; a machine-guard refusal or a spent resume budget
     (take_room) stops here and keeps it and every later one queued, but the later customer launches, which the session
-    ceiling does not hold (past_ceiling), still get their turn. A launch spawn's gate queued (queued_launch) goes
+    ceiling does not hold (past_ceiling), still get their turn, and so, when that refusal is CPU load or CPU busy alone
+    (cpu_only), do the later launches Trevor clicked or picked (play_queued_manual, past_cpu_hold, job 3506). A launch spawn's gate queued (queued_launch) goes
     through launch_queued (dropped when its job is running or left that stage; a spent budget stops here; a gate
     hold waits and the next one is tried; a Runs on shop `start` is skipped and stays queued for shop_tick). A click
     Trevor made (play_queued_manual) is gated as his click: no CPU gate. A hand-queued start (board.hand_queued) is
