@@ -380,15 +380,20 @@ def past_ceiling(root, job, manual=False) -> bool:
         and board.ram_room(floor=0, light=board.light_job(root, job), ceiling=False) >= 1
 
 
+def cpu_only(why) -> bool:
+    """True when the machine_ok refusal `why` (MACHINE_WAIT-prefixed or not) is CPU load or CPU busy (CPU_GATES)."""
+    return bool(why) and held_gate(why) in CPU_GATES
+
+
 def past_cpu_hold(root, job, manual=False) -> bool:
-    """True when only a CPU refusal (cpu_load or cpu_busy, which zeroed the tick's budget) holds this customer_waiting
-    job's launch Trevor queued (manual: play_queued_manual): no solo run holds the Mac, and board.machine_ok (as a
-    click, ceiling off) and board.ram_room pass. Automatic launches (manual False) stay held."""
-    return bool(job.get("customer_waiting")) and bool(manual) and RESUME_ROOM == 0 \
-        and bool(MACHINE_WHY) and held_gate(MACHINE_WHY) in CPU_GATES \
+    """True when only a CPU refusal (cpu_load or cpu_busy, which zeroed the tick's budget) holds a launch Trevor
+    clicked or picked (manual: play_queued_manual), customer waiting or not (job 3506): no solo run holds the Mac, and
+    board.machine_ok (as a click) and board.ram_room pass, with the session ceiling off only for a customer_waiting job
+    (past_ceiling_kw). Automatic launches (manual False) stay held."""
+    return bool(manual) and RESUME_ROOM == 0 and cpu_only(MACHINE_WHY) \
         and not SOLO_HOLDER and not solo_only(root, job.get("id")) \
-        and board.machine_ok(root, manual=True, ceiling=False) is None \
-        and board.ram_room(floor=0, light=board.light_job(root, job), ceiling=False) >= 1
+        and board.machine_ok(root, manual=True, **past_ceiling_kw(job)) is None \
+        and board.ram_room(floor=0, light=board.light_job(root, job), **past_ceiling_kw(job)) >= 1
 
 
 def mark_ram_hold(project, root, jobs, skip=None, refused=False):
@@ -1799,10 +1804,12 @@ def hand_queue_tick() -> set[str]:
     registered project's hand-queued starts (board.hand_queued), oldest play_queued first across projects (ties: project,
     then id), each through launch_queued on the tick's resume budget. Now tasks (board.now_task) go before every other
     hand start, oldest first among themselves; their machine_ok is manual=True (no CPU checks), solo_only never skips them,
-    and a free-disk refusal notes their queue gate. Before each, board.machine_ok(root): a refusal
+    and a free-disk refusal notes their queue gate. Before each, board.machine_ok(root) (manual=True for a start Trevor
+    clicked, play_queued_manual, job 3506): a refusal
     other than free disk sets RESUME_ROOM to 0 (inside a tick), writes the refusal as that job's machine_hold
     (note_machine_hold, job 1540) and its held_gate queue gate (job 1780) and ends the pass, a free-disk refusal skips that job; a "stop" from
-    launch_queued ends the pass too. A job solo_only holds is skipped (job 1375). Returns the projects where one started
+    launch_queued ends the pass too. A CPU-only refusal (cpu_only) ends it for all but the later clicked starts, which
+    start past it (past_cpu_hold); the session ceiling ends it for all but customer work. A job solo_only holds is skipped (job 1375). Returns the projects where one started
     ("started"), waits on spawn's gate ("waits", for up to WAIT_CLAIM_SECS since play_queued, job 1938) or was left
     queued by a "stop", so watchdog_tick claims nothing new. A
     "capped" launch (held only on heavy_cap, job 1668) is none of these: it holds no light start. When the pass runs
@@ -1835,12 +1842,13 @@ def hand_queue_pass(calls, timers) -> set[str]:
     for n, (other, _, project, job_id, root, job, jobs) in enumerate(ordered):
         if other and solo_only(root, job_id):
             continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
-        if stopped and not job.get("customer_waiting"):
+        clicked = bool(job.get("play_queued_manual"))  # job 3506: Trevor's click, gated as his click: no CPU checks
+        if stopped and not (clicked if cpu_only(stopped[0]) else job.get("customer_waiting")):
             behind.append(ordered[n])
             continue
         timed = timer(project)
         printing = board.print_task(root, job)  # job 3247: spawn holds it only on a full disk, HardStop or net_down
-        refused = None if printing else timed("machine_ok", board.machine_ok, root, **({} if other else {"manual": True}), **past_ceiling_kw(job))
+        refused = None if printing else timed("machine_ok", board.machine_ok, root, **({"manual": True} if clicked or not other else {}), **past_ceiling_kw(job))
         if refused and refused.startswith("free disk"):
             if not other:
                 timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused), reason=refused)
@@ -1853,6 +1861,8 @@ def hand_queue_pass(calls, timers) -> set[str]:
             timed("note_queue_gate", board.note_queue_gate, root, job_id, held_gate(refused),  # job 1780: timing.md's Queue gate
                   reason=f"{refused} {clause}" if (clause := held_memory_clause(refused)) else refused)
             stopped = stopped or [refused]
+            if cpu_only(refused):
+                continue  # job 3506: a later click still gets its turn; every other later start is left behind
             if "sessions running" not in refused:  # any other refusal holds customer work too
                 behind += ordered[n + 1:]
                 break
@@ -2023,7 +2033,8 @@ def play_queue_tick(project, root, jobs) -> bool:
     job no longer resumable, limit-held (a sibling-blocked click) or answered, or already running, is dropped from the
     queue; another kind of refusal keeps it queued and moves on; a machine-guard refusal or a spent resume budget
     (take_room) stops here and keeps it and every later one queued, but the later customer launches, which the session
-    ceiling does not hold (past_ceiling), still get their turn. A launch spawn's gate queued (queued_launch) goes
+    ceiling does not hold (past_ceiling), still get their turn, and so, when that refusal is CPU load or CPU busy alone
+    (cpu_only), do the later launches Trevor clicked or picked (play_queued_manual, past_cpu_hold, job 3506). A launch spawn's gate queued (queued_launch) goes
     through launch_queued (dropped when its job is running or left that stage; a spent budget stops here; a gate
     hold waits and the next one is tried; a Runs on shop `start` is skipped and stays queued for shop_tick). A click
     Trevor made (play_queued_manual) is gated as his click: no CPU gate. A hand-queued start (board.hand_queued) is
@@ -2036,6 +2047,8 @@ def play_queue_tick(project, root, jobs) -> bool:
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this run
     t0, timed = time.monotonic(), step_timer(calls, project)
     started = waits = stopped = False  # stopped: a refusal ended the pass for all but customer launches (job 3398)
+    cpu_stop = False  # job 3506: that refusal was CPU load or CPU busy alone, so Trevor's clicks still get their turn
+    left_why = None  # the machine guard's CPU refusal of a queued resume, noted on what it left queued
     left: list[dict] = []  # what it left queued, noted once the customer launches had their turn
     skip_starts = skip_heavy = False  # job 2405: a machine-wide hold or a heavy_cap hold ends the later `start` spawns
     readings = board.machine_readings()  # job 2309: held launches in one pass read the machine once
@@ -2052,10 +2065,11 @@ def play_queue_tick(project, root, jobs) -> bool:
                 continue  # job 1375: beside a queued solo holder only its launch starts; this one stays queued
             if board.hand_queued(root, job):
                 continue  # job 1454: hand_queue_tick owns a hand-queued start; it stays queued for that pass
-            if stopped and not (job.get("customer_waiting") and job.get("queued_launch")):
-                left.append(job)
-                continue
             manual = bool(job.get("play_queued_manual"))
+            if stopped and not (job.get("customer_waiting") and job.get("queued_launch")):
+                if not (manual and cpu_stop):  # job 3506: a click behind a CPU-only stop still gets its turn
+                    left.append(job)
+                    continue
             if job.get("queued_launch"):
                 is_start = (job["queued_launch"] or {}).get("action") == "start" if isinstance(job["queued_launch"], dict) else False
                 if is_start and (skip_starts and not board.message_job(root, job)  # job 3109: no hard stop holds it
@@ -2077,6 +2091,7 @@ def play_queue_tick(project, root, jobs) -> bool:
                     continue
                 if result == "stop":
                     stopped = waits = True
+                    cpu_stop = cpu_only(MACHINE_WHY)
                     continue
                 waits = waits or result == "waits"
                 started = started or result == "started"
@@ -2090,10 +2105,15 @@ def play_queue_tick(project, root, jobs) -> bool:
                 if answered:  # job 2211: an answered pick the machine guard queues names its hold in timing.md's Queue gate
                     board.note_queue_gate(root, job["id"], held_gate(refusal), reason=refusal)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs)
+                if cpu_only(refusal):  # job 3506: a later click still gets its turn; the rest are noted with this refusal
+                    stopped = cpu_stop = True
+                    left_why = refusal
+                    continue
                 if "sessions running" not in refusal:  # it holds customer work too
                     note_left_queued(root, order[n + 1:], refusal)  # job 2297
                     break
                 stopped = True
+                cpu_stop = False
                 continue
             if refusal:
                 continue
@@ -2102,12 +2122,13 @@ def play_queue_tick(project, root, jobs) -> bool:
                 claim_cause(job["id"], project)
                 timed("mark_ram_hold", mark_ram_hold, project, root, jobs, refused=not room)
                 stopped = waits = True
+                cpu_stop = not room and cpu_only(MACHINE_WHY)
                 continue
             timed("unqueue", unqueue, root, job)
             claim_cause(job["id"], project)
             started = True
         if left:
-            note_left_queued(root, left)  # job 2297
+            note_left_queued(root, left, left_why)  # job 2297
         return started or waits
     finally:
         PASS_CPU_FIRST.pop(threading.get_ident(), None)
@@ -2552,13 +2573,15 @@ def waiting_on(blocker):
     return {"ids": list(blocker.ids), "why": ", ".join(dict.fromkeys(parts))}
 
 
-def approve_job(project, root, job_id, migrated=False, picked=None):
+def approve_job(project, root, job_id, migrated=False, picked=None, manual=False):
     """The Approve & merge button, and an `approve` answer. picked: the absolute path Trevor picked among an edit job's
-    2 or more previews; the command then ends `— Trevor picked "<path>"` (a JSON string, so a quote or emoji in the name is safe)."""
+    2 or more previews; the command then ends `— Trevor picked "<path>"` (a JSON string, so a quote or emoji in the name is safe).
+    manual (Trevor's click or pick, job 3506) skips the CPU gates and queues with play_queued_manual when the RAM gate
+    holds it, as rework_job's does."""
     note = " — Trevor confirms /trevskills-migrate has already been run for this job." if migrated else ""
     if picked:
         note += f" — Trevor picked {json.dumps(picked, ensure_ascii=False)}"
-    return spawn(project, root, job_id, "approve", f"/trevskills-scrum approve {job_id}{note}")
+    return spawn(project, root, job_id, "approve", f"/trevskills-scrum approve {job_id}{note}", manual=manual)
 
 
 def queue_busy_rework(project, root, job_id, prompt):
@@ -3063,7 +3086,7 @@ def answer_job(project, root, job, jobs, key, note=None, raise_window=False, aut
         return 200, {"id": job_id, "action": "answer", "command": "followup", "stage": "done"}
     board.drop_dead_deps(root, job_id)  # every verb left runs the job: it goes without an aborted or missing blocker
     if verb == "approve":
-        started = approve_job(project, root, job_id, migrated=arg == "migrated", picked=picked_file)
+        started = approve_job(project, root, job_id, migrated=arg == "migrated", picked=picked_file, manual=not auto)
     elif verb == "rework":
         started = rework_job(project, root, job_id, prefix + (note if board.clean(note or "") else arg or ""), manual=not auto)
     elif verb == "resume":
@@ -8387,11 +8410,13 @@ def prod_deployment_commit(repo, deployment) -> str | None:
 AUTO_ANSWER_EVERY = 300  # one auto-answer sweep per project every 5 minutes
 AUTO_ANSWER_MIN_AGE = 0  # a needs-human ask is a candidate at once
 # An artifact Trevor picks from, a fact only he knows, or a recommend that claims he did a step by hand: never auto-answered.
-# An option whose label speaks as Trevor (AUTO_ANSWER_FIRST_PERSON: "I ...", "... I ...", "I've") claims a manual step too.
+# An option whose label speaks as Trevor (AUTO_ANSWER_FIRST_PERSON: "I ...", "... I ...", "I've") claims a manual step too,
+# and so does one that says a step is done (AUTO_ANSWER_DONE_CLAIM: "CSVs added", "It is in Downloads", job 3506).
 AUTO_ANSWER_HUMAN_TITLES = {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS", "MD_CONTRADICTION",
                             "PROD_SETUP_NEEDED", "CLOUD_SETUP", "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "CONFIRM"}
 AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup", "apply", "abort")  # abort in any form; never shell, datafix, simple
 AUTO_ANSWER_FIRST_PERSON = re.compile(r"(?:^|\s)I(?:\s|'ve|\u2019ve)")  # a label in Trevor's voice, capital I as a whole word
+AUTO_ANSWER_DONE_CLAIM = re.compile(r"\b(?:added|uploaded|exported)\b|\bin (?:(?:my|the) )?downloads\b", re.I)  # any case; whole words
 AUTO_ANSWER_PLACEHOLDER = re.compile(r"<[^<>\s][^<>]*>")  # an unfilled `<fix text>` in an option's command (job 3107)
 AUTO_ANSWER_GATE_TIMEOUT = 120  # seconds jev-gate.py safe-pick may take
 
@@ -8409,7 +8434,7 @@ def auto_answer_candidate(job, now, project=None):
     """True when the watchdog may offer needs-human `job` to Jev: stage needs-human, a recommend naming one of its options,
     updatedAt at least AUTO_ANSWER_MIN_AGE old, a stopTitle (or none) outside AUTO_ANSWER_HUMAN_TITLES, a recommended
     command that is rework, resume, approve, followup, apply or abort in any form (option_command), lane not edit, a recommended label
-    that does not speak as Trevor (AUTO_ANSWER_FIRST_PERSON), and (given project) no running session. A DIGEST job titled `Digest <id> <pid>` (a for_trevor proposal from weekly_ask, job 1814)
+    that does not speak as Trevor (AUTO_ANSWER_FIRST_PERSON) or say a manual step is done (AUTO_ANSWER_DONE_CLAIM), and (given project) no running session. A DIGEST job titled `Digest <id> <pid>` (a for_trevor proposal from weekly_ask, job 1814)
     is never a candidate; one titled `Weekly digest ...` still is. A Main checkout guard ask (`board.is_guard_ask`) is never a candidate. shell:, datafix and simple commands are refused. A job with `play_queued` or
     `queued_launch` set is never a candidate: answer_job left its held pick at needs-human, so asking again would re-pick it."""
     if not isinstance(job, dict) or job.get("stage") != "needs-human" or job.get("lane") == "edit":
@@ -8427,8 +8452,9 @@ def auto_answer_candidate(job, now, project=None):
     at = board._epoch(job.get("updatedAt"))
     if at is None or now - at < AUTO_ANSWER_MIN_AGE:
         return False
-    if AUTO_ANSWER_FIRST_PERSON.search(str(opt.get("label") or "")):
-        return False  # only Trevor may pick an option that says he did a manual step (boisepartyco job 549)
+    label = str(opt.get("label") or "")
+    if AUTO_ANSWER_FIRST_PERSON.search(label) or AUTO_ANSWER_DONE_CLAIM.search(label):
+        return False  # only Trevor may pick an option that says he did a manual step (boisepartyco job 549, job 3506)
     parsed = option_command(opt.get("command"))
     if not parsed or not (parsed[0] in AUTO_ANSWER_VERBS):
         return False
@@ -9001,16 +9027,36 @@ def actions_alert(repo: Path) -> str | None:
     (a) The newest completed run failed and every job gh run view lists has 0 steps: GitHub refused to start it
     (billing or spending limit). (b) Per workflow, the newest completed `schedule` run failed, started up wrong or
     timed out. gh run list is newest first, so a later success (or a later run that started steps) clears each.
-    A result that differs from the ACTIONS_ALERT value cached for repo (none cached: None) logs one board.log_process line.
+    A result that differs from the last logged one logs one board.log_process line and records it in repo's
+    scrum/actions-alert.json (job 3506: so a serve.py restart logs no unchanged alert again). The last logged one is the
+    ACTIONS_ALERT value cached for repo, else that record (actions_alert_logged; none: None).
     A no-git project (board.no_git, job 1362) has no GitHub Actions: None, with no gh call."""
     if board.no_git(repo / "scrum"):
         return None
     hit = ACTIONS_ALERT.get(str(repo))
     alert = actions_alert_check(repo)
-    if alert != (hit[1] if hit else None):
+    if alert != (hit[1] if hit else actions_alert_logged(repo)):
         board.log_process("Actions alerts", "alert" if alert else "clear", repo=str(repo),
                           **({"alert": alert} if alert else {}))
+        path = repo / "scrum" / "actions-alert.json"
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(alert), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:  # the line is logged; the next restart may log it once more
+            tmp.unlink(missing_ok=True)
+            print(f"actions alert: {repo}: record not written: {e}", file=sys.stderr)
     return alert
+
+
+def actions_alert_logged(repo: Path) -> str | None:
+    """The alert actions_alert last logged for repo, from scrum/actions-alert.json: a string, else None (a clear, or a
+    missing, unreadable or wrong-shaped record)."""
+    try:
+        alert = json.loads((repo / "scrum" / "actions-alert.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return alert if isinstance(alert, str) else None
 
 
 def actions_alert_check(repo: Path) -> str | None:
@@ -19898,7 +19944,7 @@ class Handler(BaseHTTPRequestHandler):
         if board.replaced_hold(job):  # job 3134: approve, rework and discuss wait for Play
             return 409, {"error": REPLACED_MSG}
         if action == "approve":
-            started = approve_job(project, root, job_id, bool(body.get("migrated")))
+            started = approve_job(project, root, job_id, bool(body.get("migrated")), manual=body.get("manual") is True)
         elif action == "discuss":  # interactive, in its own Ghostty window; it records its tty, so it isn't in RUNS
             board.check_item_length(body.get("feedback") or "")
             note = board.clean(body.get("feedback") or "", board.ITEM_MAX)
