@@ -48,6 +48,8 @@ class HogsTest(unittest.TestCase):
         self.addCleanup(env.stop)
         serve.HOG_READINGS.clear()
         self.addCleanup(serve.HOG_READINGS.clear)
+        serve.HOG_PACKS.clear()
+        self.addCleanup(serve.HOG_PACKS.clear)
         hogs = mock.patch.object(serve, "HOGS", [])
         hogs.start()
         self.addCleanup(hogs.stop)
@@ -89,6 +91,44 @@ class HogsTest(unittest.TestCase):
         later = self.series(spin, range(660, 901, 60))
         self.assertEqual(later, [[{"name": "spin", "pid": 4242, "pct": 150, "minutes": m}] for m in (11, 12, 13, 14, 15)])
         self.assertEqual(self.lines(), [])
+
+    def test_orphan_pack_of_eight_counts_as_one_hog(self):
+        cmd = "/bin/zsh -c source /Users/t/.claude/shell-snapshots/snapshot-zsh-1.sh && eval '(while :; do :; done) &'"
+        pack = [steady(pid, 40, cmd) for pid in (9005, 9002, 9001, 9008, 9003, 9007, 9004, 9006)]
+        self.cwds = {pid: str(self.repo) for pid in range(9001, 9009)}  # the incident pack sat in a main checkout
+        got = self.series(lambda t: [p(t) for p in pack], range(0, 601, 60))
+        self.assertEqual(got[:-1], [[]] * 10)
+        self.assertEqual(got[-1], [{"name": "zsh", "pid": 9001, "pct": 320, "minutes": 10}])
+        self.assertEqual(self.lines(), [])
+
+    def test_pack_exclusions_and_non_orphans(self):
+        procs = [steady(9101, 200, "/usr/local/bin/claude -p x"), steady(9102, 200, "/usr/local/bin/claude -p x"),
+                 steady(9111, 200, "node /opt/homebrew/bin/codex exec x"),
+                 steady(9112, 200, "node /opt/homebrew/bin/codex exec x"),
+                 steady(9121, 200, "/opt/fake/bin/vite /u/app/.claude/worktrees/scrum-1-a"),
+                 steady(9122, 200, "/opt/fake/bin/vite /u/app/.claude/worktrees/scrum-1-a"),
+                 steady(9131, 40, "/opt/fake/bin/lone"),  # a single orphan under one core
+                 steady(9141, 150, "/opt/fake/bin/build"),  # a single orphan in the registered repo
+                 steady(9151, 60, "/opt/fake/bin/kid", ppid=4000), steady(9152, 60, "/opt/fake/bin/kid", ppid=4000),
+                 steady(9161, 150, "/opt/fake/bin/twin", ppid=4001), steady(9162, 150, "/opt/fake/bin/twin", ppid=4001)]
+        self.cwds = {9141: str(self.repo)}
+        got = self.series(lambda t: [p(t) for p in procs], range(0, 601, 60))
+        self.assertEqual(got[:-1], [[]] * 10)
+        self.assertEqual(got[-1], [{"name": "twin", "pid": 9161, "pct": 150, "minutes": 10},
+                                   {"name": "twin", "pid": 9162, "pct": 150, "minutes": 10}])
+
+    def test_pack_member_joining_or_leaving_adds_no_spike(self):
+        cmd = "/opt/fake/bin/spinner --x"
+        a, b = steady(9201, 60, cmd), steady(9202, 60, cmd)
+        joiner = lambda t: (9200, 1, 500.0, cmd)  # already holds 500 CPU minutes when first seen, grows no more
+
+        def scan(t):
+            return [a(t), b(t)] + ([joiner(t)] if 300 <= t < 420 else [])
+        got = self.series(scan, range(0, 421, 60))
+        self.assertEqual(self.run_pass([], 480), [], "a failed scan")
+        got += self.series(scan, (540, 600))
+        self.assertEqual(got[:-1], [[]] * 9)
+        self.assertEqual(got[-1], [{"name": "spinner", "pid": 9201, "pct": 120, "minutes": 10}])
 
     def test_hog_name(self):
         with tempfile.TemporaryDirectory() as d:

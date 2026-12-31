@@ -9990,6 +9990,7 @@ HOG_PCT = 100  # report_hogs: % of one core every interval must be strictly abov
 HOG_SPAN_S = 600  # report_hogs: seconds a process must stay over HOG_PCT before it is reported; fixed, not a setting
 # ponytail: in-memory, like LEFTOVER_LOGGED; a serve.py restart starts every reading over and may log a hog once more
 HOG_READINGS: dict[tuple[int, str], dict] = {}  # (pid, command) -> {"readings": [(t, cpu min)], "run": t or None}
+HOG_PACKS: dict[str, dict] = {}  # orphan command -> {"members": {pid: cpu min}, "cpu": summed growth, "readings", "run"}
 HOGS: list[dict] = []  # report_hogs' last list, replaced whole (never edited in place) so machine_status can read it
 
 
@@ -10013,15 +10014,37 @@ def is_codex(cmd: str) -> bool:
     return "@openai/codex" in cmd or any(os.path.basename(w) in ("codex", "codex.js") for w in cmd.split()[:2])
 
 
+def hog_step(st: dict, now: float, cpu: float) -> bool:
+    """report_hogs' run rule for one key's state st ({"readings", "run"}) given its CPU minutes at now: True once its run
+    over HOG_PCT is HOG_SPAN_S old. A now not past the newest reading adds nothing."""
+    rs = st["readings"]
+    if not rs or now > rs[-1][0]:
+        if rs:
+            t0, c0 = rs[-1]
+            if (cpu - c0) * 60 / (now - t0) * 100 > HOG_PCT:
+                st["run"] = t0 if st["run"] is None else st["run"]
+            else:
+                st["run"] = None
+        rs = rs + [(now, cpu)] if st["run"] is not None else [(now, cpu)]  # a reading before the run is never an anchor
+        old = [r for r in rs if r[0] <= now - HOG_SPAN_S]
+        st["readings"] = old[-1:] + [r for r in rs if r[0] > now - HOG_SPAN_S]
+    return st["run"] is not None and now - st["run"] >= HOG_SPAN_S
+
+
 def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: float | None = None) -> list[dict]:
     """Waste kind cpu-hog: report, never signal, each process that held more than one core for the whole last
     HOG_SPAN_S. Per (pid, command) key (HOG_READINGS) each interval's rate, CPU minutes grown * 60 / wall seconds * 100,
     above HOG_PCT starts or continues a run and any other rate ends it; a call whose now is not past a key's newest
-    reading adds nothing for it. A process qualifies once its run is HOG_SPAN_S old, and becomes {"name": hog_name,
-    "pid", "pct": its % of one core from the anchor (newest reading at or before now - HOG_SPAN_S) to now, "minutes":
-    whole minutes since its run started}, sorted by pct descending, then pid. It writes no waste line: hog_alert's
-    caught line is the only cpu-hog writer. The list replaces HOGS and is returned. procs defaults to process_scan() and now
-    to time.monotonic(). SCRUM_IDLE_CLEANUP=0 returns [] with no scan, as stop_same_tests."""
+    reading adds nothing for it (hog_step). A process qualifies once its run is HOG_SPAN_S old, and becomes {"name":
+    hog_name, "pid", "pct": its % of one core from the anchor (newest reading at or before now - HOG_SPAN_S) to now,
+    "minutes": whole minutes since its run started}, sorted by pct descending, then pid. Job 3516: two or more orphans
+    (ppid 1) with the identical command are one pack (HOG_PACKS, keyed by command) under the same rule, its CPU the sum
+    of each member's growth since the last reading (a member first seen or gone adds nothing), its pid the lowest
+    member's; a pack is reported even with its cwd in a registered project, but never for a claude or codex line or a
+    /.claude/worktrees/ command. A pack that drops to one process, or a lone process that gains a twin, starts over.
+    It writes no waste line: hog_alert's caught line is the only cpu-hog writer. The list replaces HOGS and is returned.
+    procs defaults to process_scan() and now to time.monotonic(). SCRUM_IDLE_CLEANUP=0 returns [] with no scan, as
+    stop_same_tests."""
     global HOGS
     if os.environ.get("SCRUM_IDLE_CLEANUP") == "0":
         return []
@@ -10029,25 +10052,31 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
     if not procs:  # ps failed: keep every reading, so the next good scan measures across the gap
         return HOGS
     now = time.monotonic() if now is None else now
-    live = {(pid, cmd) for pid, _, _, cmd in procs}
-    for key in [k for k in HOG_READINGS if k not in live]:  # gone, or its pid now runs another command
+    orphans: dict[str, dict[int, float]] = {}
+    for pid, ppid, cpu, cmd in procs:
+        if ppid == 1:
+            orphans.setdefault(cmd, {})[pid] = cpu
+    packs = {cmd: members for cmd, members in orphans.items() if len(members) > 1}
+    for cmd in [c for c in HOG_PACKS if c not in packs]:
+        del HOG_PACKS[cmd]
+    singles = [p for p in procs if not (p[1] == 1 and p[3] in packs)]
+    live = {(pid, cmd) for pid, _, _, cmd in singles}
+    for key in [k for k in HOG_READINGS if k not in live]:  # gone, in a pack, or its pid now runs another command
         del HOG_READINGS[key]
     due = []
-    for pid, _, cpu, cmd in procs:
-        st = HOG_READINGS.setdefault((pid, cmd), {"readings": [], "run": None})
-        rs = st["readings"]
-        if not rs or now > rs[-1][0]:
-            if rs:
-                t0, c0 = rs[-1]
-                if (cpu - c0) * 60 / (now - t0) * 100 > HOG_PCT:
-                    st["run"] = t0 if st["run"] is None else st["run"]
-                else:
-                    st["run"] = None
-            rs = rs + [(now, cpu)] if st["run"] is not None else [(now, cpu)]  # a reading before the run is never an anchor
-            old = [r for r in rs if r[0] <= now - HOG_SPAN_S]
-            st["readings"] = old[-1:] + [r for r in rs if r[0] > now - HOG_SPAN_S]
-        if st["run"] is not None and now - st["run"] >= HOG_SPAN_S:
+    for pid, _, cpu, cmd in singles:
+        if hog_step(HOG_READINGS.setdefault((pid, cmd), {"readings": [], "run": None}), now, cpu):
             due.append((pid, cmd))
+    pack_due = []
+    for cmd, members in packs.items():
+        st = HOG_PACKS.setdefault(cmd, {"members": {}, "cpu": 0.0, "readings": [], "run": None})
+        if st["readings"] and now <= st["readings"][-1][0]:
+            continue
+        st["cpu"] += sum(max(cpu - st["members"][p], 0) for p, cpu in members.items() if p in st["members"])
+        st["members"] = dict(members)
+        if hog_step(st, now, st["cpu"]) and "/.claude/worktrees/" not in cmd \
+                and not board._is_claude(cmd) and not is_codex(cmd):
+            pack_due.append((min(members), cmd, st))
     parent, cmds, me = {p: pp for p, pp, _, _ in procs}, {p: c for p, _, _, c in procs}, os.getpid()
 
     def scrum(pid):  # this process, a claude or codex line, or anything below one
@@ -10062,15 +10091,17 @@ def report_hogs(procs: list[tuple[int, int, float, str]] | None = None, now: flo
     due = [(pid, cmd) for pid, cmd in due if "/.claude/worktrees/" not in cmd and not scrum(pid)]
     cwds = proc_cwds(sorted(pid for pid, _ in due)) if due else {}
     repos = [os.path.realpath(repo) for repo in board.projects().values()] if due else []
-    hogs = []
+
+    def entry(pid, cmd, st):
+        (t0, c0), (t1, c1) = st["readings"][0], st["readings"][-1]
+        pct = round((c1 - c0) * 60 / (t1 - t0) * 100)
+        return {"name": hog_name(cmd), "pid": pid, "pct": pct, "minutes": int((now - st["run"]) // 60)}
+    hogs = [entry(pid, cmd, st) for pid, cmd, st in pack_due]
     for pid, cmd in due:
         cwd = cwds.get(pid)  # a cwd lsof cannot read counts as outside the scrum: this pass only reports
         if cwd and any(cwd == real or cwd.startswith(real + os.sep) for real in repos):
             continue
-        st = HOG_READINGS[(pid, cmd)]
-        (t0, c0), (t1, c1) = st["readings"][0], st["readings"][-1]
-        pct = round((c1 - c0) * 60 / (t1 - t0) * 100)
-        hogs.append({"name": hog_name(cmd), "pid": pid, "pct": pct, "minutes": int((now - st["run"]) // 60)})
+        hogs.append(entry(pid, cmd, HOG_READINGS[(pid, cmd)]))
     HOGS = sorted(hogs, key=lambda h: (-h["pct"], h["pid"]))
     return HOGS
 
