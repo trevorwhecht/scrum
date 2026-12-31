@@ -17591,6 +17591,46 @@ class AutoContinueTest(unittest.TestCase):
             parent["children"] = children
         return [parent] + [{"id": f"{i+2}-kid", "stage": st, "parent": "1-parent"} for i, st in enumerate(kids)]
 
+    def test_auto_continue_tick_behind_pace_sweeps_heavy_line_past_cpu(self):
+        """Job 3458: behind pace at CPU load 400%, a higher-ranked project with only a light line (Lane: fast) is noted
+        and passed over, and the next project's heavy line gets a run-all started with pace_light=True. Not behind
+        pace, finish_first, the heavy cap, no RAM room, free RAM low (a non-CPU refusal), the usage allowance or a
+        SWEEP_HELD project with nothing new start nothing."""
+        s, b = self.serve, self.board
+        cases = (("control", True, {}, {}, ["b"]),
+                 ("not behind pace", False, {}, {}, []),
+                 ("finish_first", True, {"finish_first": b.FINISH_FIRST + ": a solo run"}, {}, []),
+                 ("heavy cap", True, {"heavy_cap_reason": "heavy_cap(2/2): 2 heavy jobs"}, {}, []),
+                 ("no RAM room", True, {"ram_room": 0}, {}, []),
+                 ("free RAM low", True, {"free_ram_pct": 14}, {}, []),
+                 ("usage allowance", True, {"pick_account": (None, b.Allowance(0, "usage held"))}, {}, []),
+                 ("sweep held, nothing new", True, {}, {"held": True}, []))
+        for name, behind, patches, sweep, want in cases:
+            with self.subTest(name):
+                self.projects.clear()
+                for p in ("a", "b"):
+                    shutil.rmtree(self.base / p, ignore_errors=True)
+                s.SWEEP_SEEN.clear(); s.SWEEP_HELD.clear()
+                self.project("a", 1, backlog="- [ ] Fix the footer typo. Lane: fast\n")
+                rb = self.project("b", 1, backlog="- [ ] Add a pricing table to the API\n")
+                if sweep.get("held"):
+                    s.SWEEP_HELD.add("b")
+                    s.SWEEP_SEEN["b"] = s.sweep_items(b.backlog_items(rb))
+                with self.calm_machine(), contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.dict(os.environ, SCRUM_REGISTRY=str(self.base / "projects.json"),
+                                                        SCRUM_COOLDOWN=str(self.base / "no-cooldown")))
+                    for fn, value in {"cpu_load_pct": 400.0, "pace_behind": behind, **patches}.items():
+                        stack.enter_context(mock.patch.object(b, fn, return_value=value))
+                    stack.enter_context(mock.patch.object(b, "projects", return_value=self.projects))
+                    stack.enter_context(mock.patch.object(s, "running", return_value=False))
+                    spawn = stack.enter_context(mock.patch.object(s, "spawn", return_value="runs/x.log"))
+                    s.auto_continue_tick({"a": False, "b": False})
+                self.assertEqual([(c.args[0], c.args[2], c.kwargs.get("pace_light")) for c in spawn.call_args_list],
+                                 [(p, "run-all", True) for p in want])
+                if name == "control":
+                    self.assertNotIn("a", s.SWEEP_HELD)
+                    self.assertEqual(s.SWEEP_SEEN.get("b"), ("Add a pricing table to the API",))
+
     def test_finished_bigboy_parent_does_not_block_auto_continue(self):
         self.assertEqual([c[:3] for c in self.tick_run_all(self.parent_jobs(["done", "aborted", "done"]))],
                          [c[:3] for c in self.started("a")])

@@ -7887,12 +7887,23 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
     (board.heavy_job) starts no sweep once the spec-ahead room is full too (board.heavy_claim_reason, job 3368: while
     fewer than board.heavy_limit() heavy jobs stand ahead of the build, the sweep starts and their specs run ahead):
     noted heavy_cap, the shop takes them.
+    Job 3458: behind pace (board.pace_behind, read once a tick), when machine_ok refuses only on CPU busy or load
+    (machine_ok(pace_light=True) passes), a project with an open heavy (board.heavy_job) line, not done, setup or
+    waiting, starts its sweep with pace_light=True once board.finish_first(root) and board.heavy_cap_reason(root) are
+    None and board.ram_room(floor=0) >= 1 (else that hold is noted and stops the tick); the allowance and SWEEP_HELD
+    rules still apply. A project with no such line is noted with the CPU gate and passed over.
     A project missing from busy (its sweep failed this tick) is never a target.
     When the tick runs past SLOW_STEP_S (early returns too), its slowest timed call (claimable, machine_ok,
     finish_first, heavy_claim_reason, backlog_items, live_sessions, pick_account, spawn) is logged as a Watchdog
     `slow step` with its project and seconds (job 2118), so a digest names the cause."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this tick
     started = time.monotonic()
+    behind = []  # job 3458: board.pace_behind, read once a tick, at the first CPU refusal
+
+    def is_behind(timed):
+        if not behind:
+            behind.append(timed("pace_behind", board.pace_behind, time.time()))
+        return behind[0]
 
     try:
         for project, repo in board.projects().items():
@@ -7900,6 +7911,7 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
             if auto_continue(root) is None or project not in busy or project in skip:
                 continue
             timed = step_timer(calls, project)
+            pace = {}
             try:
                 if running(project, "run-all") and timed("claimable", claimable, root):
                     note_hold(root, "run_all_running")  # its children start through start_ready, not a new sweep
@@ -7908,6 +7920,21 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                     if refused and refused.startswith("free disk"):  # only this project's volume is full: try the next
                         note_hold(root, held_gate(refused), refused)
                         continue
+                    if refused and held_gate(refused) in CPU_GATES and is_behind(timed) \
+                            and not timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True):
+                        # job 3458: behind pace, only the CPU holds: a heavy line's spec may run ahead (board.cpu_ahead)
+                        if not any(not i["done"] and not i["setup"] and not i["waits"] and board.heavy_job(root, i)
+                                   for i in timed("backlog_items", board.backlog_items, root)):
+                            note_hold(root, held_gate(refused), refused)
+                            continue  # passed over: a later project's heavy line is still reached
+                        fin = timed("finish_first", board.finish_first, root)
+                        cap = None if fin else timed("heavy_cap_reason", board.heavy_cap_reason, root)
+                        ram = None if fin or cap or timed("ram_room", board.ram_room, floor=0) >= 1 else board.ram_hold_head()
+                        if fin or cap or ram:
+                            note_hold(root, held_gate(fin) if fin else "heavy_cap" if cap else ram, fin or cap or ram)
+                            SWEEP_HELD.add(project)
+                            return
+                        refused, pace = None, {"pace_light": True}
                     # no room on this machine, or work in flight first
                     if refused or (fin := timed("finish_first", board.finish_first, root, light=True)):  # job 3171
                         note_hold(root, held_gate(refused or fin), refused or fin)
@@ -7931,7 +7958,7 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                         continue  # a gate held since the last sweep and it has nothing new to claim
                     SWEEP_SEEN[project] = items
                     SWEEP_HELD.discard(project)
-                    timed("spawn", spawn, project, root, "run-all", "run-all", "/trevskills-scrum run-all")
+                    timed("spawn", spawn, project, root, "run-all", "run-all", "/trevskills-scrum run-all", **pace)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
     finally:
