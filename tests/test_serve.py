@@ -7989,6 +7989,16 @@ class LatestWindowsTest(unittest.TestCase):
             self.assertEqual((res.code, json.loads(res.read())), (404, {"error": "no such project"}))
         self.assertEqual(self.req("GET", "/api/p/repo/windows", headers={"Host": "evil.example"})[0], 403)
 
+    def test_window_so_far_endpoint(self):
+        """Job 3563: GET /api/window-so-far returns board.window_so_far at the request time; read-only, same-origin only."""
+        reply = {"accounts": [{"account": "main", "jobs_done": 2}], "all": None, "machine": {"hours": 24, "over_pct": 7.5}}
+        with mock.patch.object(self.serve.board, "window_so_far", return_value=reply) as so_far:
+            before = time.time()
+            self.assertEqual(self.req("GET", "/api/window-so-far"), (200, reply))
+            at, = so_far.call_args.args
+            self.assertTrue(before <= at <= time.time(), at)
+            self.assertEqual(self.req("GET", "/api/window-so-far", headers={"Host": "evil.example"})[0], 403)
+
 
 class AiSettingsTest(unittest.TestCase):
     """A fake home: CLAUDE_HOME, ~/.claude.json, one registered project, one listed only in ~/.claude.json, one found by

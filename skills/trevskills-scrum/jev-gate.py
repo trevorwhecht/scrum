@@ -323,16 +323,18 @@ def main(argv=None):
 
 def run(step, fn, log_path):
     """Call fn(asked) -> (question, raw, decision), append the 6-field line to log_path and return the decision.
-    Any error gives the step's fallback. board.py rank-backlog calls this too, so both log the same way."""
+    Any error gives the step's fallback and logs its type and message (key masked, cut to 200 characters).
+    board.py rank-backlog calls this too, so both log the same way."""
     start = time.monotonic()
     asked = []
+    key = os.environ.get("TYPESAFE_API_KEY", "").strip()
+    safe = lambda s: re.sub(r"[\t\r\n]", " ", s.replace(key, "***") if key else s)
     try:
         q, raw, decision = fn(asked)
         raw = raw if isinstance(raw, str) else json.dumps(raw, separators=(",", ":"))
     except Exception as e:  # the gate never fails the caller
-        q, raw, decision = asked[0] if asked else "-", type(e).__name__, STEPS[step][2]
-    key = os.environ.get("TYPESAFE_API_KEY", "").strip()
-    safe = lambda s: re.sub(r"[\t\r\n]", " ", s.replace(key, "***") if key else s)
+        raw = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        q, raw, decision = asked[0] if asked else "-", safe(raw)[:200], STEPS[step][2]
     decision = safe(decision)
     fields = [datetime.now().isoformat(timespec="seconds"), step, q, raw, decision, f"{time.monotonic() - start:.2f}"]
     try:
