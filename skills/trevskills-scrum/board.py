@@ -7573,7 +7573,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600) -> tuple:
                         ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__", ".next"))
         # a repo of its own, never a link to the real .git, so tests that run git in the repo work
         for g in (["init", "-q"], ["add", "-A"], ["-c", "user.email=g@g", "-c", "user.name=g", "-c",
-                                                 "commit.gpgsign=false", "commit", "-q", "-m", "copy"]):
+                                                 "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                                                 "commit", "-q", "-m", "copy"]):
             subprocess.run(["git", "-C", str(copy), *g], check=True, capture_output=True)
         if ts_work and (wt / "node_modules").exists():
             (copy / "node_modules").symlink_to((wt / "node_modules").resolve())
