@@ -6584,6 +6584,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
 
 
 SO_FAR_HOURS = 24  # window_so_far: the machine line covers this many hours of pulse.log
+SO_FAR_TAIL_BYTES = 4_000_000  # window_so_far first reads this much of the end of pulse.log, then 4x as much
 PULSE_NOT_TICK = ("orphan_killed", "idle_release", "login_session_gone")  # pulse.log lines that are no watchdog tick
 
 
@@ -6633,8 +6634,18 @@ def window_so_far(now=None):
         for r in rows:
             r.update(jobs_done=None, points_done=None, points_per_pct=None)
     since = now - SO_FAR_HOURS * 3600
-    ticks = sorted((l for l in _json_lines(pulse_path()) if is_num(l.get("t")) and since <= l["t"] <= now
-                    and not any(k in l for k in PULSE_NOT_TICK)), key=lambda l: l["t"])
+    path, back = pulse_path(), SO_FAR_TAIL_BYTES
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    while True:  # widen the tail until its first tick is older than the span, or it is the whole file
+        lines, _, tail = _json_lines_from(path, max(0, size - back))
+        read = [l for l in lines + tail if is_num(l.get("t")) and not any(k in l for k in PULSE_NOT_TICK)]
+        if back >= size or read and read[0]["t"] < since:
+            break
+        back *= 4
+    ticks = sorted((l for l in read if since <= l["t"] <= now), key=lambda l: l["t"])
     over = lambda l, key, cap: is_num(l.get(key)) and l[key] > cap
     secs = sum(min(nxt["t"] - l["t"], PULSE_TICK_CAP_S) if nxt else PULSE_LAST_S
                for l, nxt in zip(ticks, ticks[1:] + [None])

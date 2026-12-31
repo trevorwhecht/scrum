@@ -28825,6 +28825,20 @@ class WindowSoFarTest(unittest.TestCase):
         self.pulse.write_text("".join(json.dumps(l) + "\n" for l in lines))
         self.assertEqual(board.window_so_far(N)["machine"], {"hours": 24, "over_pct": 50.0})
 
+    def test_pulse_read_is_a_tail_widened_past_the_span(self):
+        N, D = self.N, self.DAY
+        over = board.MAX_CPU_LOAD_PCT + 1
+        lines = [{"t": N - 3 * D + k, "cpu_load": over} for k in range(100)]  # old: the tail never needs them
+        lines.append({"t": N - D - 50, "cpu_load": 10})
+        lines += [{"t": N - D + 100 * k, "cpu_load": over if k < 432 else 10} for k in range(864)]
+        self.pulse.write_text("".join(json.dumps(l) + "\n" for l in lines))
+        with mock.patch.object(board, "SO_FAR_TAIL_BYTES", 1000), \
+                mock.patch.object(board, "_json_lines_from", side_effect=board._json_lines_from) as spy:
+            self.assertEqual(board.window_so_far(N)["machine"], {"hours": 24, "over_pct": 50.0})
+        offsets = [c.args[1] for c in spy.call_args_list if c.args[0] == self.pulse]
+        self.assertGreater(len(offsets), 1)  # widened
+        self.assertEqual(offsets, sorted(offsets, reverse=True))
+
     def test_empty_or_missing_pulse_log(self):
         self.assertEqual(board.window_so_far(self.N)["machine"], {"hours": 24, "over_pct": None})
         self.pulse.write_text("")
