@@ -8386,8 +8386,6 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
         extra = rework | _unrendered_roles(root, rd.parent, n, wt, base)
         new, mine = _names(wt, since, "HEAD"), _names(wt, f"{base}...HEAD")
         out_inc = new is not None and mine is not None and _output_hit(root, new & mine)
-        if out_inc:
-            extra = extra | {"ux"}  # a fix to print output code gets a fresh UX look
         if behind_main:
             if not carry_code:
                 extra = extra | {"code"}
@@ -8397,6 +8395,9 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
             globs = ui_globs(root) or []
             if any(f and not RUNTIME_EXCLUDE_RE.search(f) and glob_match(f, globs) for f in both):
                 extra = extra | {"ui", "ux"}
+        out_only = out_inc and "ux" not in extra and verdicts["ux"] != "CHANGES"
+        if out_inc:
+            extra = extra | {"ux"}  # a fix to print output code gets a fresh UX look
         spawn = [r for r in REVIEWERS if verdicts[r] == "CHANGES" or r in extra]
         rd.mkdir(parents=True, exist_ok=True)
         for r in REVIEWERS:
@@ -8404,6 +8405,8 @@ def cmd_review_plan(root: Path, job_id: str, incremental: bool = False, behind_m
                 (rd / f"review-{r}.md").write_text(CARRIED.format(n - 1), encoding="utf-8")
         spawn = _apply_visual_skip(root, job_id, rd, spawn, keep=rework | {r for r in REVIEWERS if verdicts[r] == "CHANGES"} | ({"ux"} if out_inc else set()))
         _drop_stale(rd, spawn)
+        if out_only and "ux" in spawn:  # ux re-looks only at the output the fix's own files affect
+            return {"spawn": spawn, "since": since, "ux_scope": sorted(f for f in new & mine if f)}
         return {"spawn": spawn, "since": since}
     spawn = list(REVIEWERS)
     out_hit = False

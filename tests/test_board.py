@@ -13848,7 +13848,8 @@ class ReviewPlanTest(unittest.TestCase):
         self.commit("src/print/out.ts", "export const o = 2;\n")
         with self.subTest("output-file"):
             out = board.cmd_review_plan(self.root, self.job, incremental=True)
-            self.assertEqual(out, {"spawn": ["ux", "code"], "since": since})
+            self.assertEqual(out, {"spawn": ["ux", "code"], "since": since,
+                                   "ux_scope": ["src/a.py", "src/print/out.test.ts", "src/print/out.ts"]})
             self.assertNotIn("review-ux.md", self.files(2))
         with self.subTest("visual-skip-keeps-ux"):
             (self.root / "jobs" / self.job / "spec.md").write_text("UI surface: no\nComplex: no\n")
@@ -13856,6 +13857,81 @@ class ReviewPlanTest(unittest.TestCase):
             out = board.cmd_review_plan(self.root, self.job, incremental=True)
             self.assertEqual(out["spawn"], ["ux", "code"])
             self.assertNotIn("review-ux.md", self.files(2))
+
+    def test_review_plan_ux_scope_leaves_out_files_only_main_changed(self):  # job 3572
+        self.project("*.html", output="src/print/")
+        self.commit("src/print/out.ts", "export const o = 1;\n")
+        since = self.round_one({"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "CHANGES"})
+        self.main_edit("src/print/main.ts", "export const m = 1;\n")  # main's own output file, merged in
+        self.commit("src/print/out.ts", "export const o = 2;\n")
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ux", "code"], "since": since, "ux_scope": ["src/print/out.ts"]})
+
+    def test_review_plan_ux_scope_only_for_output_hit(self):  # job 3572
+        def plan(verdicts, setup=None, behind=False, ui_file=False):
+            self.tearDown()
+            self.setUp()
+            self.project("*.html", output="src/print/")
+            self.commit("src/print/out.ts", "export const o = 1;\n")
+            if ui_file:
+                self.commit("index.html", "<p>x</p>\n")
+            self.round_one(verdicts)
+            if setup:
+                setup()
+            self.commit("src/print/out.ts", "export const o = 2;\n")
+            return board.cmd_review_plan(self.root, self.job, incremental=not behind, behind_main=behind)
+        ok = {"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "CHANGES"}
+        with self.subTest("ux was CHANGES"):
+            out = plan({**ok, "ux": "CHANGES"})
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("REWORK fix-now names ux"):
+            out = plan(ok, lambda: (self.rdir(1) / "decision.md").write_text("REWORK\n- fix-now: ux must recheck\n"))
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("unrendered ui file in the job diff"):
+            out = plan(ok, ui_file=True)
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("behind main merges a job ui file"):
+            self.tearDown()
+            self.setUp()
+            self.project("*.html", output="src/print/")
+            lines = "".join(f"<p>{i}</p>\n" for i in range(10))
+            code = "".join(f"export const c{i} = {i};\n" for i in range(10))
+            self.main_edit("index.html", lines)
+            self.main_edit("src/print/out.ts", code)
+            board.cmd_set(self.root, self.job, ["base=" + self.git(self.repo, "rev-parse", "main")])
+            self.round_one({**ok, "code": "PASS"})
+            self.commit("index.html", lines.replace("<p>0</p>", "<p>job</p>"))
+            self.commit("src/print/out.ts", code.replace("c0 = 0", "c0 = 5"))
+            (self.rdir(1) / "head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+            since = self.git(self.wt, "rev-parse", "HEAD")
+            self.main_edit("index.html", lines.replace("<p>9</p>", "<p>main</p>"))
+            self.main_edit("src/print/out.ts", code.replace("c9 = 9", "c9 = 99"))
+            with mock.patch.object(board, "_unrendered_roles", return_value=set()):
+                out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+            self.assertEqual(out["since"], since)
+            self.assertIn("ui", out["spawn"])
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("ux not spawned"):
+            self.tearDown()
+            self.setUp()
+            self.project("*.html", output="src/print/")
+            self.round_one(ok)
+            self.commit("src/a.py", "a = 3\n")
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out["spawn"], ["code"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("full review"):
+            self.tearDown()
+            self.setUp()
+            self.project("*.html", output="src/print/")
+            self.commit("src/print/out.ts", "export const o = 1;\n")
+            out = board.cmd_review_plan(self.root, self.job)
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
 
     # --- job 1907: baseline.json and renames ---
     def test_review_plan_baseline_json_skips_ui_ux(self):
