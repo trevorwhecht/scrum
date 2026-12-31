@@ -411,7 +411,7 @@ class ProcessCoverageTest(unittest.TestCase):
         self.assertEqual([p[0] for p in procs], [
             "Session starts", "Stalls and exits", "Full E2E on main", "UI sweep", "Prod error sweep", "Auto answer", "Stuck stops", "Port sweep", "Actions alerts",
             "Disk reclaim", "Idle cleanup", "Leftover sessions", "Two sessions", "Same tests", "CPU hogs", "E2E lock reaps", "E2E runaway stop", "Agent links", "Digest retry", "Digest",
-            "Weekly digest", "Cloud jobs", "Usage windows", "Pulse", "Stuck alert", "Live checks", "Run all and triage", "Roadmap and BigBoy", "Backlog ranking", "Backlog phases", "Watchdog", "Held items",
+            "Weekly digest", "Cloud jobs", "Usage windows", "Pulse", "Stuck alert", "Live checks", "Run all and triage", "Roadmap and BigBoy", "Backlog ranking", "Backlog phases", "Watchdog", "Watcher", "Held items",
             "Vendor replies", "Note taker", "Draft texts", "Timed sends", "Closed chats triage", "Manual checks"])
 
     def test_head_is_covered(self):

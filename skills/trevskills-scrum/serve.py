@@ -1918,6 +1918,59 @@ def queued_holds_claims(root, job_id) -> bool:
     return "net_down" in heads or not (held_over(live.get("play_queued"), WAIT_CLAIM_SECS) or heads == {"heavy_cap"})
 
 
+STALL_FIRST_S = 2 * 3600  # job 3601: a stall held this long gets the first try at the tick's resume room
+STALL_TRIED: set[str] = set()  # "<project>/<job>" stall_first_tick tried this tick, so auto_resume's own pass skips it
+
+
+def held_stalls(now, over):
+    """(seconds held, project, job id, root) of every registered project's stalled job, not paused or running, whose
+    updatedAt is over `over` seconds old, longest held first (ties: project, then id)."""
+    found = []
+    for project, repo in board.projects().items():
+        root = repo / "scrum"
+        try:
+            jobs = cached_board(root)["jobs"]
+        except (SystemExit, OSError, ValueError, KeyError):
+            continue
+        for job in jobs:
+            since = board._epoch(job.get("updatedAt"))
+            held = now - since if since else 0
+            if held > over and board.stalled(job) and not running(project, job["id"]):  # stalled is never paused
+                found.append((held, project, job["id"], root))
+    return sorted(found, key=lambda f: (-f[0], f[1], f[2]))
+
+
+def stall_first_tick() -> set[str]:
+    """watchdog_tick's second launch pass (job 3601), right after hand_queue_tick and before parked_resume_tick and any
+    project's pass: the stall held longest across projects, once over STALL_FIRST_S, gets the first try at the tick's
+    room, and the next longest after it until one resumes or the room is gone, so a late project's stall no longer loses
+    it every tick. Each try is auto_resume's own pass for that one job, so every gate, try budget and refusal is the
+    same. A resume is logged to processes.log as Watcher. Returns the projects whose pass came back busy."""
+    started = set()
+    for held, project, job_id, root in held_stalls(time.time(), STALL_FIRST_S):
+        if RESUME_ROOM == 0 and not CPU_ROOM:
+            break
+        if solo_only(root, job_id):
+            continue
+        try:
+            jobs = board.read_board(root)["jobs"]
+            job = next((j for j in jobs if j["id"] == job_id), None)
+            if job is None or job.get("queued_launch"):
+                continue
+            STALL_TRIED.add(f"{project}/{job_id}")
+            cause, out = str(job.get("reason") or "stalled"), []
+            if auto_resume(project, root, jobs, only=job_id, launched=out):
+                started.add(project)  # the pass named its own claim_cause
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: stall first: {project} {job_id}: {e}", file=sys.stderr, flush=True)
+            continue
+        if out:
+            board.log_process("Watcher", "fixed", cause=f"stall held {held / 3600:.1f} h: {cause}",
+                              fix="resumed it first", project=project, job=job_id)
+            break
+    return started
+
+
 def parked_resume_tick() -> set[str]:
     """watchdog_tick's second launch pass (job 2421), right after hand_queue_tick and before any project's
     play_queue_tick or auto_resume: once cool down is over (not board.cooling_down()), resume every registered
@@ -4808,7 +4861,7 @@ NO_PACE_BYPASS = (board.STALL + E2E_WAIT, board.STALL + CHECK_WAIT, board.STALL 
                   board.STALL + board.LOAD_BLOCK_WAIT, board.STALL + board.LOAD_SOLO_WAIT, board.STALL + board.CPU_PARK)
 
 
-def auto_resume(project, root, jobs):
+def auto_resume(project, root, jobs, only=None, launched=None):
     """Resume a stalled job only when its session died on the account's usage limit: right after the reset time
     that line names, else every 30 min; at most 12 tries per job. A job whose log ends on a network error resumes
     at once and every 5 min, on the same try budget. A stall on an exited session (EXITED) resumes without waiting
@@ -4858,16 +4911,18 @@ def auto_resume(project, root, jobs):
     step=auto_resume (log_slowest, job 3270), as shop_tick does. Behind pace (board.pace_behind, read at most once a pass,
     job 3343) a stalled or limit-held board.pace_light job resumes past CPU load and busy only (resume_refusal,
     take_room, resume_held and resume_job get pace_light=True, so it may spend CPU_ROOM); a needs-human retry, a queue
-    wait and the NO_PACE_BYPASS waits keep every limit."""
+    wait and the NO_PACE_BYPASS waits keep every limit. With only (a job id, stall_first_tick's call, job 3601) the pass
+    looks at that job alone and appends each resume_job log to launched; without it, a pass skips each job in
+    STALL_TRIED, so one tick never tries a job twice."""
     calls: list[tuple[str, str, float]] = []
     started = time.monotonic()
     try:
-        return auto_resume_pass(project, root, jobs, step_timer(calls, project))
+        return auto_resume_pass(project, root, jobs, step_timer(calls, project), only, launched)
     finally:
         log_slowest("auto_resume", calls, started)
 
 
-def auto_resume_pass(project, root, jobs, timed):
+def auto_resume_pass(project, root, jobs, timed, only=None, launched=None):
     """auto_resume's body; timed is its step_timer."""
     global E2E_RESUMED, RESUME_ROOM
     now, busy, e2e_resumed, check_resumed, build_resumed = time.time(), False, bool(E2E_RESUMED), False, False
@@ -4879,6 +4934,8 @@ def auto_resume_pass(project, root, jobs, timed):
         nonlocal launches
         out = base_timed(name, fn, *args, **kw)
         launches += name in ("resume_job", "answer_job", "resume_held")
+        if name == "resume_job" and out and launched is not None:
+            launched.append(out)
         return out
 
     def heavy_cap(job):  # board.heavy_cap_reason with the heavy count read once per pass, again only after a launch
@@ -4958,6 +5015,8 @@ def auto_resume_pass(project, root, jobs, timed):
             caused = True
             claim_cause(prev_id, project)
         prev_id = job.get("id")
+        if (job.get("id") != only) if only else f"{project}/{job.get('id')}" in STALL_TRIED:
+            continue  # job 3601: stall_first_tick's one job, or one it already tried this tick
         if job.get("stage") != "needs-human" and job.get("stage") not in board.WATCHED:  # jobs 3456, 3575: nothing below
             continue  # resumes a finished, waiting or running job (stalled and queue_waiting need these stages): no lane read
         if job.get("paused") or no_pr_job(job):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
@@ -10387,7 +10446,7 @@ TIMED_STEPS = ("claude_migrate", "respawn_exited", "record_outcomes", "board_bus
                "cloud_tick", "project_notes_tick", "prune_worktrees", "prod_errors_tick", "auto_answer_tick", "digest_retry_tick",
                "actions_alert", "idle_cleanup", "stop_leftovers", "report_hogs", "auto_continue_tick", "window_tick",
                "weekly_tick", "e2e_lock_reap", "render_reap_tick", "hot_stop_tick", "e2e_runaway_tick",
-               "draft_text_tick")  # watchdog_tick steps timed_step names when slow
+               "draft_text_tick", "stall_first_tick", "watch_tick")  # watchdog_tick steps timed_step names when slow
 
 
 def time_steps(names=TIMED_STEPS, scope=None):
@@ -10636,6 +10695,8 @@ def watchdog_tick():
        auto_continue_tick. Job 2661: once the claim has been off for CLAIM_OFF_LIMIT_SECS without a break
        (CLAIM_OFF_SINCE), a tick that launched nothing runs auto_continue_tick too, skipping each project whose own
        hand queue or resume pass waited this tick. sweep_parents' respawns, closes and parked marks, cloud_tick and prune_worktrees run every tick
+       Then watch_tick (job 3601) fixes or texts claimable work few sessions take, one gate on every project and a
+       stall held for hours (stall_first_tick, after hand_queue_tick in pass 1, resumes the longest-held one first).
        (cloud_tick on cloud_tick_bg's one thread after the loop, job 2307; offload_tick too, on offload_tick_bg's one
        thread after the loop, beside shop_tick_bg; job 1889; prune_worktrees
        on prune_worktrees_bg's one thread after the loop, job 2115; auto_answer_tick on auto_answer_bg's one thread after
@@ -10763,12 +10824,17 @@ def watchdog_tick():
     waited = set()  # job 2661: projects whose hand queue or resume pass waited this tick without a launch
     RESUME_ROOM, E2E_RESUMED, MACHINE_WHY = resume_budget(), False, None
     CPU_ROOM = None
+    STALL_TRIED.clear()
     try:
         hand = set()
         try:  # job 1454: hand-queued starts across projects, oldest first, before any resume or claim spends the room
             hand = hand_queue_tick()
         except (Exception, SystemExit) as e:
             print(f"watchdog: hand queue: {e}", file=sys.stderr, flush=True)
+        try:  # job 3601: then the longest-held stall across projects, before any project's own pass spends the room
+            hand |= stall_first_tick()
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: stall first: {e}", file=sys.stderr, flush=True)
         try:  # job 2421: then cool-down parks across projects, oldest first, before any project's own pass spends the room
             hand |= parked_resume_tick()
         except (Exception, SystemExit) as e:
@@ -10995,6 +11061,10 @@ def watchdog_tick():
             auto_continue_tick(busy, skip=frozenset() if claim else frozenset(waited))
         except (Exception, SystemExit) as e:
             print(f"watchdog: auto continue: {e}", file=sys.stderr, flush=True)
+    try:  # job 3601: then the watcher, which sees whether this tick already claimed
+        watch_tick(busy, claim or overdue, tick_began, frozenset(waited))
+    except (Exception, SystemExit) as e:
+        print(f"watchdog: watcher: {e}", file=sys.stderr, flush=True)
     try:  # its own guard: a thread start failure must not skip the steps below
         window_tick_bg()  # job 2100: on its own thread; none while the last still runs
     except (Exception, SystemExit) as e:
@@ -11853,7 +11923,7 @@ def stuck_mark(path: Path, now: float, key: str | tuple = "sent", kind: str | No
         clear = "dclear" if key == "dsent" else "clear"  # job 1497: the low-disk episode has its own clear count
         own = (path.name in ("signin-alert.json", "free-reset-alert.json", "account-alert.json", "shop-account-alert.json") or path.name == "claude-missing.json" and board.is_num(cur.get("since"))) if isinstance(cur, dict) else False
         own = own or path.name == "tailnet-down.json" and isinstance(cur, dict) and board.is_num(cur.get("up"))
-        own = own or key.startswith("stvsent:")  # starved_alert: its own episode
+        own = own or key.startswith("stvsent:") or path.name == "watch.json"  # their own episodes
         if key == "dsent" and isinstance(cur, dict):  # job 3256: the last disk text's time and reading outlive the episode and a late send
             extra = {"ldsent": now, **({"ldfree": cur["dfree"]} if board.is_num(cur.get("dfree")) else {})}
             live = board.is_num(cur.get(clear)) and cur[clear] < STUCK_ALERT_CLEAR
@@ -12227,6 +12297,11 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         ldsent = num("ldsent")  # disk_alert_tick's last low disk text: a free disk hold waits STUCK_ALERT_REPEAT_S after it
         if why and why.startswith("free disk") and ldsent is not None and now - ldsent < STUCK_ALERT_REPEAT_S:
             fire = False
+        if fire:
+            watch = board._health_file(path.with_name("watch.json"), dict)
+            if watch.get("gate") == held_gate(why).split("(")[0] and board.is_num(watch.get("owed")) \
+                    and now - watch["owed"] < WATCH_GRACE_S:
+                fire = False  # job 3601: watch_tick just applied its fix: a hold that stays texts on a later pulse
         # job 1498: the idle trigger: 0 sessions, no `why` and nothing holding or running work, STUCK_IDLE_S in a row
         quiet = not why and sessions == 0 and stuck_idle_ok(now)
         idle = (num("idle") if num("idle") is not None else now) if quiet else None
@@ -12284,6 +12359,8 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
         text = f"This Mac stopped starting scrum jobs and none are running. Cause: {why}.{' ' + clause if clause else ''}{left}"
     else:
         text = usage_text if usage_fire else stuck_idle_text(now)
+    if note := spend_note(now):  # job 3601
+        text = text.rstrip(".") + "." + note
     argv = alert_argv(text)
     if background is None:
         background = send is None
@@ -12326,6 +12403,176 @@ def alert_dispatch(path: Path, now: float, why: str, text: str, key: str, send=N
         STUCK_SEND = threading.Thread(target=stuck_deliver, args=(path, now, why, argv, send, key), daemon=True)
         STUCK_SEND.start()
     return None
+
+
+# Job 3601: the watchdog's watcher (watch_tick), code only, so it costs no tokens.
+WATCH_STALL_S = 3 * 3600  # a stall held this long that stall_first_tick could not resume is texted
+WATCH_HOLD_S = 10 * 60  # claimable work with WATCH_FEW_SESSIONS or fewer sessions this long runs auto continue
+WATCH_FEW_SESSIONS = 1
+WATCH_GRACE_S = 10 * 60  # stuck_alert waits at most this long for the fix watch_tick just applied to a gate
+WATCH_LIMITS = ("cool_down", "usage_pace", "finish_first", "session_cap", "sessions")  # gates that are limits doing their job
+
+
+def api_spent_today(now: float) -> float:
+    """Dollars of API credit cloud jobs spent since this Pacific midnight (processes.log `Cloud jobs` spent rows)."""
+    from zoneinfo import ZoneInfo
+    start = datetime.fromtimestamp(now, ZoneInfo("America/Los_Angeles")).replace(hour=0, minute=0, second=0, microsecond=0)
+    total = 0.0
+    try:
+        lines = board.processes_path().read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return total
+    for line in lines:
+        if '"spent"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("process") == "Cloud jobs" and row.get("result") == "spent" \
+                and row.get("credit") == "api" and board.is_num(row.get("t")) and row["t"] >= start.timestamp() \
+                and board.is_num(row.get("cost")):
+            total += row["cost"]
+    return total
+
+
+def spend_note(now: float) -> str:
+    """" API credit spent today: $X.XX." for an alert's end, "" when nothing was spent."""
+    spent = api_spent_today(now)
+    return f" API credit spent today: ${spent:.2f}." if spent > 0 else ""
+
+
+def stall_cause(root, job: dict, since: float) -> str:
+    """What holds a job stalled since `since`: the gate last noted in its stall-gates.json from then on (the file keeps
+    every earlier stall's gates), else its reason."""
+    gates = board._health_file(root / "jobs" / job["id"] / board.STALL_GATES, dict)
+    seen = [(g["at"], head) for head, g in gates.items() if isinstance(g, dict) and board.is_num(g.get("at"))
+            and g["at"] >= since]
+    return max(seen)[1] if seen else str(job.get("reason") or "stalled")
+
+
+def watch_gate(projects: dict) -> str | None:
+    """The machine_ok refusal that holds every registered project (one gate, by its held_gate token), else None. A limit
+    doing its job (WATCH_LIMITS) is no hold."""
+    whys = []
+    for repo in projects.values():
+        whys.append(board.machine_ok(repo / "scrum", claim=False))
+        if not whys[-1]:
+            return None  # one project not held: a healthy tick costs one reading
+    if not whys:
+        return None
+    heads = {held_gate(why).split("(")[0] for why in whys}
+    return whys[0] if len(heads) == 1 and not heads & set(WATCH_LIMITS) else None
+
+
+def watch_fix(gate: str, projects: dict, busy: dict) -> str | None:
+    """Apply the watchdog's own safe fix for the gate token and name it; None when it has none."""
+    if gate == "disk":
+        for repo in projects.values():
+            reclaim_disk(repo, cached_board(repo / "scrum")["jobs"])
+        return "reclaimed finished worktrees"
+    if gate in ("ram", "swap", "vm_pressure"):
+        stop_leftovers()
+        idle_cleanup_bg(busy)
+        return "stopped leftover sessions and idle dev servers"
+    if gate in ("cpu_busy", "cpu_load"):
+        stop_leftovers()
+        return "stopped leftover sessions"
+    return None
+
+
+def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: frozenset = frozenset(),
+               now: float | None = None, send=None, background=None) -> None:
+    """watchdog_tick's watcher (job 3601), for three states. Each safe fix is one the watchdog already has, logged to
+    processes.log as Watcher with its cause; no limit is raised or skipped, and cool down or a usage hold
+    (stuck_usage_hold) turns all three off.
+    One gate on every project (watch_gate) with work waiting: watch_fix once an episode; stuck_alert waits for this
+    pass's next tick (watch.json's owed) and then texts a hold that stayed, so this pass sends no gate text of its own.
+    Claimable work with WATCH_FEW_SESSIONS or fewer sessions for WATCH_HOLD_S, in a tick that neither claimed (claimed)
+    nor launched: auto_continue_tick, skipping the waited projects, once an episode; its texts stay starved_alert's and
+    stuck_alert's.
+    A stall held WATCH_STALL_S (held_stalls; stall_first_tick already tried its resume): texted once per job and stall
+    with its cause and the API credit spent today, every due job in one text; a failed text is tried again.
+    State lives in watch.json beside pulse.log. `send` replaces the imsg-send.sh run (alert_dispatch)."""
+    if "unittest" in sys.modules and board.pulse_path() == Path.home() / ".claude" / "trevskills-scrum" / "pulse.log":
+        return
+    now = time.time() if now is None else now
+    path = board.pulse_path().with_name("watch.json")
+    projects = board.projects()
+    explained = board.cooling_down() or bool(stuck_usage_hold(now))
+    claim = {}
+    for project, repo in projects.items():
+        root = repo / "scrum"
+        try:
+            if auto_continue(root) is not None and (n := claimable_count(root)):
+                claim[project] = n
+        except (Exception, SystemExit):
+            continue
+    gate_why = None if explained or not (claim or held_stalls(now, 0)) else watch_gate(projects)
+    gate = held_gate(gate_why).split("(")[0] if gate_why else None
+    with STUCK_LOCK:
+        old = board._health_file(path, dict)
+    state = dict(old)
+
+    if gate and state.get("gate") != gate:
+        fix = watch_fix(gate, projects, busy)
+        if fix:
+            state["owed"] = now
+        else:
+            state.pop("owed", None)
+        board.log_process("Watcher", "fixed" if fix else "no safe fix", cause=gate_why, **({"fix": fix} if fix else {}))
+        state["gate"] = gate
+    else:
+        state.pop("owed", None)
+        if not gate:
+            state.pop("gate", None)
+
+    sessions = board.live_sessions() if claim and not explained and not gate else None
+    if sessions is not None and sessions <= WATCH_FEW_SESSIONS:
+        since = state.setdefault("claim_since", now)
+        if now - since >= WATCH_HOLD_S and not state.get("claim_fixed") and not claimed \
+                and not any(launched_since(p, began) for p in projects):
+            auto_continue_tick(busy, skip=waited)
+            board.log_process("Watcher", "fixed", fix="ran auto continue",
+                              cause=f"{sum(claim.values())} items claimable with {sessions} session{'' if sessions == 1 else 's'} "
+                                    f"running for {int((now - since) // 60)} min")
+            state["claim_fixed"] = True
+    else:
+        state.pop("claim_since", None)
+        state.pop("claim_fixed", None)
+
+    due, live = [], set()
+    for held, project, job_id, root in held_stalls(now, WATCH_STALL_S):
+        job = next((j for j in cached_board(root)["jobs"] if j["id"] == job_id), None)
+        if job is None:
+            continue
+        key = f"stall:{project}/{job_id}:{job.get('updatedAt')}"
+        live.add(key)
+        if explained or f"sent:{key}" in state or gate and not board.live_sessions():
+            continue  # a gate with nothing running is stuck_alert's text
+        cause = stall_cause(root, job, now - held)
+        if f"noted:{key}" not in state:
+            board.log_process("Watcher", "no safe fix", cause=f"{project} {job_id} held {int(held // 3600)} h: {cause}")
+            state[f"noted:{key}"] = now
+        due.append((project, job_id, int(held // 3600), cause, f"sent:{key}"))
+    for name in [k for k in state if k.startswith(("sent:", "noted:")) and k.split(":", 1)[1] not in live]:
+        del state[name]
+    with STUCK_LOCK:  # keep a text's mark written since the read (the last tick's send finishing)
+        state.update({k: v for k, v in board._health_file(path, dict).items()
+                      if k.startswith("sent:") and k.split(":", 1)[1] in live})
+        stuck_write_to(path, state, old)
+        sending = STUCK_SEND is not None and STUCK_SEND.is_alive()  # its mark may not be written yet: the next tick texts
+    due = [d for d in due if d[-1] not in state]
+    if not due or sending:
+        return
+    if len(due) == 1:
+        project, job_id, hours, cause, _ = due[0]
+        text = f"{project} job {job_id} has been stalled for {hours} hours: {cause}."
+    else:
+        text = f"{len(due)} stalled jobs have been held for hours: " \
+            + "; ".join(f"{p} job {j} {h} hours: {c}" for p, j, h, c, _ in due) + "."
+    text += f" API credit spent today: ${api_spent_today(now):.2f}."
+    alert_dispatch(path, now, "stalled jobs", text, tuple(d[-1] for d in due), send, background)
 
 
 STARVED_S = 2 * 3600  # starved_alert: a project's claimable work sits unstarted this long in a row before it texts (job 2671)
@@ -12391,6 +12638,7 @@ def starved_alert(now: float, projects: dict, began: list, cooling: bool = False
     else:  # one text for every project due in this pulse, never one per project
         text = f"{len(lines)} projects have claimable items and nothing has started: " + " ".join(
             f"{p}: {n} claimable, {h} hours, gates {g}." for p, n, h, g in lines)
+    text += spend_note(now)  # job 3601
     keys = tuple(f"stvsent:{p}" for p in due)
     sent_text = alert_dispatch(path, now, f"{', '.join(due)} starved", text, keys[0] if len(keys) == 1 else keys, send, background)
     return [sent_text] if sent_text else []
