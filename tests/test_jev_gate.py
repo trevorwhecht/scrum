@@ -575,6 +575,27 @@ class JevGateTest(unittest.TestCase):
         self.assertEqual(self.gate("safe-pick", "  \n")[0], "")
         self.assertEqual(self.sent, [])
 
+    # --- design-pick (job 3552) ---
+    DESIGN_Q = ("Are these design options clearly different directions (a new brand look, a whole page layout), or does "
+                "taking one spend money, change a business or pricing rule, or put public words out?")
+    DESIGN_IN = "DESIGN PICK: a) sheet b) drawer c) card\nRecommended: Answer, because b keeps the list in view"
+
+    def test_design_pick_own_only_on_a_clear_no(self):
+        out, f = self.gate("design-pick", self.DESIGN_IN, noul_ask(0.2))
+        self.assertEqual(out, "own")
+        self.assertEqual(f[1:3], ["design-pick", self.DESIGN_Q])
+        self.assertIn("b keeps the list in view", self.sent[0][0])
+        for value in (0.31, 0.5, 0.9):
+            with self.subTest(value=value):
+                self.assertEqual(self.gate("design-pick", self.DESIGN_IN, noul_ask(value))[0], "ask")
+
+    def test_design_pick_error_or_empty_asks(self):
+        out, f = self.gate("design-pick", self.DESIGN_IN, RuntimeError("boom"))
+        self.assertEqual((out, f[2]), ("ask", self.DESIGN_Q))
+        self.sent.clear()
+        self.assertEqual(self.gate("design-pick", "  \n")[0], "ask")
+        self.assertEqual(self.sent, [])
+
     # --- small-tweak ---
     TWEAK_NOTE = "## 2026-12-17\nbuild a new hero\n\n## 2026-12-18\nlooks good, smooth the last frames\n"
 

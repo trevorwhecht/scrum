@@ -14016,17 +14016,71 @@ ARTIFACT_LINK_RE = re.compile(r"https://claude\.ai/(?:code/)?artifact/[A-Za-z0-9
 CHROME_VIEW_RE = re.compile(r"^View: (?:Google Chrome|Chrome|Safari) .+\.html\s*$", re.M | re.I)
 
 
+CLIENT_PICK_RE = re.compile(r"\b(?:client|customer)s?\b", re.I)
+
+
+def is_design_pick(root, job_id: str, question: str) -> bool:
+    """A PICK question that starts DESIGN PICK, or whose job has a jobs/<id>/picks/ folder or a feature.md first line
+    holding "design pick"."""
+    d = Path(root) / "jobs" / job_id
+    try:
+        first = (d / "feature.md").read_text().split("\n", 1)[0]
+    except OSError:
+        first = ""
+    return question.startswith("DESIGN PICK") or (d / "picks").is_dir() or "design pick" in first.lower()
+
+
+def own_design_pick(root, job: dict, question: str, parsed: list, recommend: dict | None) -> bool:
+    """Job 3552: True when the job takes its own recommend on this PICK instead of asking Trevor: a design pick
+    (is_design_pick) with its pictures link, a recommend naming a resume option, no client or customer named in the
+    question or the why, a lane other than edit, and jev-gate.py design-pick answering `own` over the question plus the
+    recommend (logged to the job's jev.log). Unsure, any Jev error or anything else is False. A network call: never
+    under the board lock."""
+    if not recommend or job.get("lane") == "edit" or not is_design_pick(root, job["id"], question) \
+            or not ARTIFACT_LINK_RE.search(question) or CLIENT_PICK_RE.search(f"{question} {recommend['why']}"):
+        return False
+    opt = next(o for o in parsed if o["key"] == recommend["key"])  # cmd_ask already refused a key it does not offer
+    if not opt["command"].startswith("resume "):
+        return False
+    try:
+        gate = jev_gate()
+        text = f"{question}\nRecommended: {opt['label']}, because {recommend['why']}"
+        return gate.run("design-pick", lambda asked: gate.design_pick(text, asked),
+                        Path(root) / "jobs" / job["id"] / "jev.log") == "own"
+    except (Exception, SystemExit):
+        return False
+
+
+def take_own_pick(root, job_id: str, question: str, recommend: dict) -> dict:
+    """Job 3552: record a design pick the job took itself as a Ruling under feature.md's `## Q&A` (the question keeps
+    its pictures link) and an auto questions.log line, and leave the job in its stage. Returns {"picked", "ruling"}."""
+    ruling = (f"Ruling: scrum took its own recommend on this small design pick, {recommend['why']}; send the job back "
+              f"with a note to change it. {question}")
+    with locked_board(root) as board:
+        job = live(board, check_id(job_id))
+        f = Path(root) / "jobs" / job["id"] / "feature.md"
+        text = f.read_text(encoding="utf-8") if f.is_file() else ""
+        pair = f"- Q: {question}\n  A: {ruling}\n"
+        if re.search(r"^## Q&A[ \t]*$", text, re.M):
+            text = text.rstrip("\n") + "\n" + pair
+        else:
+            text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + "## Q&A\n" + pair
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, f)
+        job["updatedAt"] = now()
+        questions_log(root, {"date": now(), "project": Path(root).resolve().parent.name, "job": job["id"],
+                             "kind": "own-pick", "question": question, "recommend": recommend, "auto": True})
+    return {"picked": recommend["key"], "ruling": ruling}
+
+
 def pick_page_missing(root, job_id: str, title: str, question: str) -> str | None:
     """Job 3390: the refusal text when a design pick (a PICK that starts DESIGN PICK, has a jobs/<id>/picks/ folder or whose
     feature.md first line holds "design pick") or an EDIT_APPROVE with a View: <browser> <path>.html line has no private
     Artifact link in its question; else None."""
     d = Path(root) / "jobs" / job_id
     if title == "PICK":
-        try:
-            first = (d / "feature.md").read_text().split("\n", 1)[0]
-        except OSError:
-            first = ""
-        if not (question.startswith("DESIGN PICK") or (d / "picks").is_dir() or "design pick" in first.lower()):
+        if not is_design_pick(root, job_id, question):
             return None
     elif title == "EDIT_APPROVE":
         try:
@@ -14080,6 +14134,9 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
                          "rework.md, merge origin/<default> per Conflicts sub-steps 1-4, go to the Check gate (no `B ask`)")
     if title == "DATABASE_CHANGE" and (why := _owned_dev_drift(root, job_id)):
         raise SystemExit(why)
+    if title == "PICK" and (asker := next((j for j in read_board(root)["jobs"] if j["id"] == job_id), None)) \
+            and own_design_pick(root, asker, question, parsed, recommend):  # job 3552: small design picks are scrum's
+        return take_own_pick(root, job_id, question, recommend)
     with locked_board(root) as board:
         job = live(board, check_id(job_id))
         if (title != "EDIT_APPROVE" or job.get("lane") == "edit") and (why := pick_page_missing(root, job["id"], title, question)):  # job 3390
@@ -18695,7 +18752,7 @@ def main(argv=None):
                              'instead of asking')
         out = cmd_ask(a.dir, a.id, a.question, [o for o in (a.a, a.b, a.c) if o is not None], a.kind,
                       a.recommend, title=a.title)
-        if a.kind is not None:
+        if a.kind is not None or "picked" in out:
             print(json.dumps(out if isinstance(out, dict) else {"unblock": False}))
     elif a.cmd == "main-heal":
         sys.exit(cmd_main_heal(a.dir, a.id))
