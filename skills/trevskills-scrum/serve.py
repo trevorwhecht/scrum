@@ -2287,8 +2287,9 @@ def idle_claim(project, root, jobs) -> bool:
     limit (cpu_hot, re-read just before the claim; a manual queued launch skips it) claims nothing
     and keeps the pick held. Behind pace (board.pace_behind, read once, job 3173) the pick is pace-light work
     (board.pace_light) first, `Complex: yes` first among it, and when only the CPU busy or CPU load gate refuses
-    (machine_ok(pace_light=True) passes) the pace-light held jobs still start, the others noting that gate; a pace-light
-    start past the CPU gates still needs board.ram_room(floor=0) >= 1. Each such run asks board.tag_low_cpu about one
+    (machine_ok(pace_light=True) passes) the pace-light held jobs still start, then (job 3458) heavy waiting children
+    (board.heavy_job, no queued launch: their spec runs ahead, board.cpu_ahead), every other held job and each such one
+    this pass does not start noting that gate; a start past the CPU gates still needs board.ram_room(floor=0) >= 1. Each such run asks board.tag_low_cpu about one
     held job with no answer yet, on its own thread (ask_low_cpu), so the answer counts from a later run. A job tagged Runs on shop (board.stored_runs_on) is never held work here: shop_tick
     sends it. At this Mac's heavy cap (heavy_held, job 1314; its cap read and parent lanes are one pass, job 2227) a heavy waiting child is not held work here either: it waits for
     the shop (a queued heavy start at stage spec is, job 3172: the cap never holds a spec), or for start_ready, whose cmd_ready
@@ -2305,6 +2306,7 @@ def idle_claim(project, root, jobs) -> bool:
     started, timed = time.monotonic(), step_timer(calls, project)
     readings = board.machine_readings()  # job 2926: refused ready jobs in one pass read free RAM, swap and ps once
     readings.__enter__()
+    heavy, refused, started_id = set(), None, None  # job 3458: heavy children let past the CPU, the CPU refusal, the one started
     try:
         behind = timed("pace_behind", board.pace_behind, time.time())
         held = timed("held_work", held_work, project, jobs)
@@ -2336,13 +2338,19 @@ def idle_claim(project, root, jobs) -> bool:
             return False
         if refused := timed("machine_ok", board.machine_ok, root, claim=True):
             # pace_light skips the CPU checks only, so this passes just when CPU alone refused
-            if not light or timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True):
+            if not behind or timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True):
+                IDLE_SINCE.pop(project, None)
+                return False
+            # job 3458: a heavy waiting child (no queued launch) may start past the CPU too, for its spec (board.cpu_ahead)
+            heavy = timed("heavy_job", lambda: {j["id"] for j in held if j["id"] not in light and not j.get("queued_launch")
+                                                 and board.heavy_job(root, j, parent_lane=lane_of(j), items=items)})
+            if not light and not heavy:
                 IDLE_SINCE.pop(project, None)
                 return False
             for j in held:
-                if j["id"] not in light:
+                if j["id"] not in light and j["id"] not in heavy:
                     timed("cpu_hot_note", board.note_queue_gate, root, j["id"], held_gate(refused), reason=refused)
-            held, past_cpu = [j for j in held if j["id"] in light], True
+            held, past_cpu = [j for j in held if j["id"] in light or j["id"] in heavy], True
         now = time.time()
         since = IDLE_SINCE.setdefault(project, now)
         if timed("launched_since", launched_since, project, since):  # something started meanwhile: the slot was not idle
@@ -2372,7 +2380,7 @@ def idle_claim(project, root, jobs) -> bool:
             # behind pace a head that is not pace-light never takes a pace-light pick's place, unless Trevor queued it
             if not behind or lead["id"] in light or pick["id"] not in light or board.hand_queued(root, lead):
                 pick = lead
-        pace = pick["id"] in light
+        pace = pick["id"] in light or pick["id"] in heavy
         if pace and (past_cpu or CPU_ROOM):  # spawn(idle=True) skips its RAM check
             share = board.light_job(root, pick)
             if timed("ram_room", board.ram_room, floor=0, light=share) < 1:
@@ -2382,6 +2390,7 @@ def idle_claim(project, root, jobs) -> bool:
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
         try:
             if claimed := claim_picked(project, root, pick, timed, ok, **({"pace_light": True} if pace else {})):
+                started_id = pick["id"]
                 if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                     memo.clear()  # job 2737: a job started, so who leads may have changed
             return claimed
@@ -2389,6 +2398,8 @@ def idle_claim(project, root, jobs) -> bool:
             if pick.get("queued_launch"):
                 timed("release_launch", release_launch, root, pick["id"])  # job 1932
     finally:
+        for job_id in sorted(heavy - {started_id}):  # job 3458: a heavy child this pass let past the CPU but did not start
+            timed("cpu_hot_note", board.note_queue_gate, root, job_id, held_gate(refused), reason=refused)
         readings.__exit__(None, None, None)
         log_slowest("idle_claim", calls, started)
 
