@@ -774,7 +774,6 @@ def read_backlog(root):
     try:
         st = path.stat()
     except (FileNotFoundError, NotADirectoryError):
-        _BACKLOG_CACHE.pop(str(path), None)
         return ["# Backlog"], []
     key = (st.st_mtime_ns, st.st_size, st.st_ino)
     hit = _BACKLOG_CACHE.get(str(path))
