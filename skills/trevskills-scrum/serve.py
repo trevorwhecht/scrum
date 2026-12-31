@@ -9431,6 +9431,7 @@ def empty_loop_candidates(procs: list[tuple[int, int, str]]) -> list[int]:
     parents = {pp for _, pp, _ in procs}
     return [p for p, pp, cmd in procs if pp == 1 and p not in parents and snapshot.match(cmd) and loop.search(cmd)]
 
+
 SHOP_CLEANUP_EVERY = 600  # seconds between two shop_cleanup calls to one worker
 SHOP_CLEANUP_AT = {}  # worker alias -> time.time() of its last shop_cleanup call; memory only, like SHOP_RETRY_AT
 SHOP_FILE_AGE = 86400  # seconds a finished job's /private/tmp entry must be untouched before the worker script removes it
@@ -9534,8 +9535,8 @@ def shop_cleanup(jobs_by_project: dict[str, list[dict]]) -> dict[str, tuple[int,
     also has. One shop.run call per worker out of backoff (not board.cooling_down(alias)) and not called within
     SHOP_CLEANUP_EVERY (SHOP_CLEANUP_AT), sending SHOP_CLEANUP_SCRIPT on stdin, which also stops empty-loop agent shells
     (empty_loop_candidates); each "loop <pid> <age_min> <cpu_min>" line it prints becomes one board.log_waste "orphan"
-    line with empty_loop=True and worker=<alias>. Returns {alias: (stopped, removed)} for the workers that answered. A failed worker prints one `watchdog:` line and never stops the next; no finished job
-    sends nothing."""
+    line with empty_loop=True and worker=<alias>. Returns {alias: (stopped, removed)} for the workers that answered. A
+    failed worker prints one `watchdog:` line and never stops the next; no finished job sends nothing."""
     done, live, ids = set(), set(), {}
     for jobs in jobs_by_project.values():
         for j in jobs if isinstance(jobs, list) else []:
