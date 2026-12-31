@@ -34688,6 +34688,19 @@ class WatcherTest(unittest.TestCase):
         self.watch()
         self.assertEqual(self.owed(), ("other", None))
 
+    def test_a_next_gate_with_no_fix_drops_the_last_gates_owed_fix(self):
+        self.work()
+        self.refusal = "free RAM 3% (< 10%)"
+        self.watch()
+        self.refusal = "the network is down"
+        self.watch(1)
+        self.assertEqual(self.owed(), ("other", None))
+
+    def test_the_mark_of_a_stall_that_is_gone_is_dropped(self):
+        (self.base / "watch.json").write_text(json.dumps({"sent:stall:billmeez/009-gone:then": self.NOW}))
+        self.watch()
+        self.assertEqual(json.loads((self.base / "watch.json").read_text()), {})
+
     def test_a_mark_written_while_the_tick_runs_is_kept(self):
         self.stall("billmeez", "010-a", 4)
         path = self.base / "watch.json"
@@ -34989,6 +35002,15 @@ class WatcherAlertTest(unittest.TestCase):
         self.alert(11 * 60)
         self.assertEqual(self.texts, ["This Mac stopped starting scrum jobs and none are running. Cause: free RAM 3% (< 10%). "
                                       "API credit spent today: $2.50."])
+
+    def test_stuck_alert_waits_only_for_a_fix_of_its_own_gate(self):
+        for state in ({"gate": "disk", "owed": self.NOW}, {"gate": "ram"}):
+            with self.subTest(state=state):
+                (self.base / "watch.json").write_text(json.dumps(state))
+                (self.base / "stuck-alert.json").unlink(missing_ok=True)
+                self.texts.clear()
+                self.alert(0); self.alert(60)
+                self.assertEqual(len(self.texts), 1)
 
     def test_starved_alert_adds_the_spend(self):
         self.spend()
