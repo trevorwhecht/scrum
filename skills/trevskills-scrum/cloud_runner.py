@@ -489,11 +489,13 @@ class HttpClient:
         return self._create(f"/v1/vaults/{urllib.parse.quote(vault_id, safe='')}/credentials", body)
 
     def can_read(self, slug: str, token: str) -> bool:
-        """True when GitHub's GET /repos/<slug> answers 200 to token (start_api's check before it mounts SKILLS_SLUG);
-        False for an empty token or any error, so a missing grant never stops a session."""
+        """True when GitHub's GET /repos/<slug>/contents/<UI_SKILL> answers 200 to token (start_api's check before it
+        mounts SKILLS_SLUG). It probes the skill folder, not the repo itself (/repos/<slug>), because a metadata-only fine-grained
+        token gets 200 there yet the session's git proxy cannot clone the repo with it (job 3585). False for an empty
+        token or any error (a 403 or 404 for a token without Contents read), so a missing grant never stops a session."""
         if not token:
             return False
-        req = urllib.request.Request(f"https://api.github.com/repos/{slug}", method="GET",
+        req = urllib.request.Request(f"https://api.github.com/repos/{slug}/contents/{UI_SKILL}", method="GET",
                                      headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                                               "User-Agent": "trevskills-scrum"})
         try:
@@ -621,7 +623,7 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
     budget_cents=cap_usd in cents) once) and mark it stage cloud with cloud=<session url>, runner "api",
     apiSession=<id>, apiCap=<the cap in dollars> and apiAccount=account (the credit client bills, which settle books
     its cost to). token (GH_TOKEN) goes only into the resources' authorization_token and client.can_read's check
-    (job 3555: SKILLS_SLUG is mounted only when that is True), never the prompt, feature.md or the board. vault_ids (MANAGED_VAULT_ID: the Jev key credential) is passed to
+    (job 3555: SKILLS_SLUG is mounted only when that is True; job 3585: it probes the UI_SKILL folder's contents), never the prompt, feature.md or the board. vault_ids (MANAGED_VAULT_ID: the Jev key credential) is passed to
     client.start only when non-empty. commands (board.cloud_database, None for every other project) goes to api_prompt. The mark is written as soon as the session exists, before the prompt is
     sent (on_session), so a failed send leaves the job in stage cloud with its apiSession and never requeues it.
     The prompt (not feature.md) also carries with_held's parts: a cloudSpec job's board.held_section (job 2131) and a
