@@ -458,7 +458,16 @@ class ApiRouteTest(Base):
                     TimeoutError("slow")):
             with self.subTest(err=type(err).__name__), mock.patch("urllib.request.urlopen", side_effect=err):
                 self.assertIs(client.can_read("trevorwhecht/trevorhecht-skills", GH), False)
-        self.assertIs(client.can_read("trevorwhecht/trevorhecht-skills", ""), False)
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("no call without a token")):
+            self.assertIs(client.can_read("trevorwhecht/trevorhecht-skills", ""), False)
+
+    def test_failed_skills_check_starts_without_mount(self):
+        job_id, fake = self.claimed(), FakeClient(readable=True)
+        fake.can_read = mock.Mock(side_effect=RuntimeError("boom"))
+        cloud_runner.start_api(fake, self.root, job_id, "Fix it", "trevorwhecht/mm", token=GH, cap_usd=8)
+        self.assertEqual(len(fake.starts[0]["resources"]), 2)
+        self.assertNotIn("trevskills-nextjs-ui", fake.prompts[0])
+        self.assertEqual(self.job(job_id)["stage"], "cloud")
 
     def test_http_start_posts_resources_and_budget(self):
         client = object.__new__(cloud_runner.HttpClient)  # no __init__: it refuses under unittest; _call is stubbed
