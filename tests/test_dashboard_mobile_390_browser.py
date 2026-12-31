@@ -214,6 +214,11 @@ class DashboardMobile390BrowserTest(unittest.TestCase):
         closed = mock.patch.object(serve, "closed_chats_path", return_value=home / "no-closed-chats.json")
         closed.start()
         self.addCleanup(closed.stop)
+        # ... and no real api-credit.json, so row 2 reads "API: type the balance", the width every budget was measured
+        # against: a live credit reading widens it and wraps the buttons (job 3582; credit_dir reads Path.home()).
+        credit = mock.patch.object(serve, "credit_dir", return_value=home / "no-credit")
+        credit.start()
+        self.addCleanup(credit.stop)
         serve.MACHINE_CACHE.clear()
         self.server = serve.make_server(0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

@@ -126,6 +126,57 @@ class WindowRows(unittest.TestCase):
         self.assertIn("tabular-nums", num)
 
 
+class SoFarRows(unittest.TestCase):
+    """Job 3563: the Usage dialog's This window so far rows from GET /api/window-so-far, above the last-window rows."""
+    def rows(self, replies):
+        with mock.patch.dict(os.environ, TZ="UTC"):  # node renders local time; pin it
+            return node_eval("soFarRows", replies)
+
+    def test_split_accounts_and_mac_line(self):
+        reply = {"accounts": [
+            {"account": "main", "start": 100000, "resets_at": 704800, "used_pct": 30, "jobs_done": 2, "points_done": 3,
+             "points_per_pct": 0.1},
+            {"account": "owa", "start": 200000, "resets_at": 804800, "used_pct": 0, "jobs_done": 1, "points_done": 0,
+             "points_per_pct": None}], "all": None, "machine": {"hours": 24, "over_pct": 12.5}}
+        self.assertEqual(self.rows([reply]), [
+            '<tr><th scope="row">Claude main</th><td title="since 1970-01-02 03:46">This window so far: 2 jobs, '
+            '3 points, 30% used, 0.1/%</td></tr>'
+            '<tr><th scope="row">Claude owa</th><td title="since 1970-01-03 07:33">This window so far: 1 job, '
+            '0 points, 0% used, —/%</td></tr>'
+            '<tr><th scope="row">This Mac</th><td>Last 24 h: 12.5% over the CPU load or swap limit</td></tr>'])
+
+    def test_unrecorded_account_one_total_and_missing_readings(self):
+        reply = {"accounts": [
+            {"account": "main", "start": 100000, "resets_at": 704800, "used_pct": 41, "jobs_done": None,
+             "points_done": None, "points_per_pct": None},
+            {"account": "<b>", "start": None, "resets_at": None, "used_pct": None, "jobs_done": None,
+             "points_done": None, "points_per_pct": None}],
+            "all": {"start": 100000, "jobs_done": 4, "points_done": 12}, "machine": {"hours": 24, "over_pct": None}}
+        out = self.rows([reply])[0]
+        self.assertEqual(out,
+            '<tr><th scope="row">Claude main</th><td title="since 1970-01-02 03:46">This window so far: 41% used, '
+            'jobs not split by account</td></tr>'
+            '<tr><th scope="row">Claude &lt;b&gt;</th><td>This window so far: no usage reading</td></tr>'
+            '<tr><th scope="row">All accounts</th><td title="since 1970-01-02 03:46">This window so far: 4 jobs, '
+            '12 points (a job has no recorded account)</td></tr>'
+            '<tr><th scope="row">This Mac</th><td>Last 24 h: no pulse readings</td></tr>')
+        for word in ("undefined", "null", "NaN"):
+            self.assertNotIn(word, out)
+
+    def test_failed_fetch(self):
+        self.assertEqual(self.rows([None]), [
+            '<tr><th scope="row">This window so far</th><td>Couldn&#39;t load</td></tr>'])
+
+    def test_load_windows_puts_so_far_rows_first(self):
+        text = DASHBOARD.read_text()
+        body = text[text.index("async function loadWindows()"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn('getJson("api/window-so-far", null)', body)
+        self.assertIn("soFarRows(soFar) + windowRows(", body)
+        hint = re.search(r'<table class="usage windows" data-agent-hint="[^"]*"', text).group(0)
+        self.assertIn("GET /api/window-so-far", hint)
+
+
 class UsageRows(unittest.TestCase):
     def rows(self, statuses):
         with mock.patch.dict(os.environ, TZ="UTC"):  # node renders local time; pin it
