@@ -188,7 +188,6 @@ class RestartTest(WatchBase):
         self.assertEqual([e["why"] for e in self.events("error")], ["ValueError"] * 3)
         self.assertEqual([len(self.events(e)) for e in ("start", "exit")], [1, 1])
 
-    @unittest.skipUnless(os.path.exists("/bin/ps"), "needs ps")
     def test_hung_listener_killed_after_term(self):
         """A listener that ignores TERM is killed; one that is not serve.py is never touched."""
         code = self.dir / "serve.py"

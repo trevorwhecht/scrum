@@ -11484,13 +11484,13 @@ print("stub err", file=sys.stderr)
                 board.spawn(self.root, "123-some-job", "resume", "/p", model="sonnet")
         self.assertEqual(list((self.root / "runs").iterdir()), [])
 
-    @unittest.skipUnless(os.access("/usr/sbin/taskpolicy", os.X_OK), "no taskpolicy here")
     def test_taskpolicy_keeps_pid(self):
         """Job 3475: the pid Popen returns is the session's own, so liveness checks and kills reach it."""
         out = Path(self.tmp.name) / "pid"
         with mock.patch.dict(os.environ, {"SCRUM_TASKPOLICY": "/usr/sbin/taskpolicy"}):
             prefix = board.spawn_prefix()
-        self.assertEqual(prefix, ["/usr/sbin/taskpolicy", "-c", "utility"])
+        on_mac = os.access("/usr/sbin/taskpolicy", os.X_OK)  # Linux has none, and starts the session with no wrapper
+        self.assertEqual(prefix, ["/usr/sbin/taskpolicy", "-c", "utility"] if on_mac else [])
         proc = subprocess.Popen([*prefix, sys.executable, "-c", f"import os; open({str(out)!r}, 'w').write(str(os.getpid()))"])
         self.assertEqual(proc.wait(timeout=self.WAIT_S), 0)
         self.assertEqual(int(out.read_text()), proc.pid)

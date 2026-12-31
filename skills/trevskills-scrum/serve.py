@@ -14821,7 +14821,7 @@ def set_volume(level, muted) -> tuple[int, dict]:
 SELF_FILES = (HERE / "serve.py", HERE / "board.py", Path(route.__file__).resolve(), HERE / "shop.py",
               *(HERE / f"{n}.py" for n in ("buildlock", "cloud_runner", "drafts", "jev", "limit_reset", "note_queue", "render", "replay",
                                            "shoplimit", "task_size", "mcp_bridge", "note_filing", "notes_backup", "notes", "sanmar_watch", "sessions", "jetsam",
-                                           "botwork_needs", "claude_map", "defect_photo", "ink_label", "note_contradiction", "notes_index",
+                                           "botwork_needs", "claude_map", "connector_watch", "defect_photo", "ink_label", "note_contradiction", "notes_index",
                                            "open_order", "owa_read", "send_timer", "session_send", "sonos", "spotify")))  # job 3486: every repo module serve.py imports, directly or through another module
 
 
