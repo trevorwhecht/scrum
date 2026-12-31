@@ -6499,6 +6499,68 @@ def _scorecard(root, e, t, board, questions, acc=None):
     return result
 
 
+SO_FAR_HOURS = 24  # window_so_far: the machine line covers this many hours of pulse.log
+PULSE_NOT_TICK = ("orphan_killed", "idle_release", "login_session_gone")  # pulse.log lines that are no watchdog tick
+
+
+def window_so_far(now=None):
+    """The Usage dialog's This window so far lines (job 3563). `accounts`: per accounts() entry {account, start,
+    resets_at, used_pct, jobs_done, points_done, points_per_pct}; start is its usage.json seven_day resets_at less
+    7 days, and every figure is None when that reading is missing or its reset has passed. jobs_done and points_done
+    count every registered project's board jobs at stage done whose updatedAt is in [start, now] and whose `account`
+    is this one; a job's points are its claimed backlog items' points (none adds 0). When a done job with no
+    `account` falls in [earliest start, now], no split is guessed: every account's jobs_done, points_done and
+    points_per_pct are None and `all` is {start: the earliest start, jobs_done, points_done} over every job; else `all`
+    is None. `machine`: {hours, over_pct}, the % of the last SO_FAR_HOURS hours that pulse.log ticks over
+    MAX_CPU_LOAD_PCT or MAX_SWAP_PCT cover (a tick lasts to the next, capped at PULSE_TICK_CAP_S, the last
+    PULSE_LAST_S, as write_pulse counts), None when no tick falls in that span."""
+    now = time.time() if now is None else now
+    done = []  # (updatedAt epoch, account or None, points)
+    for repo in projects().values():
+        try:
+            state = read_board(repo / "scrum")
+            _, items = read_backlog(repo / "scrum")
+        except (OSError, SystemExit):
+            continue
+        pts = {}
+        for it in items:
+            if it["job"] and it["points"] is not None:
+                pts[it["job"]] = pts.get(it["job"], 0) + it["points"]
+        for j in state.get("jobs", []) if isinstance(state, dict) else []:
+            if isinstance(j, dict) and j.get("stage") == "done" and (t := _epoch(j.get("updatedAt"))) is not None:
+                done.append((t, j.get("account") or None, pts.get(j.get("id"), 0)))
+    rows = []
+    for a in accounts():
+        limits = (read_usage(a.name) or {}).get("rate_limits")
+        w = limits.get("seven_day") if isinstance(limits, dict) else None
+        reset = w.get("resets_at") if isinstance(w, dict) else None
+        row = {"account": a.name, **dict.fromkeys(("start", "resets_at", "used_pct", "jobs_done", "points_done",
+                                                     "points_per_pct"))}
+        if is_num(reset) and reset > now:
+            used = w.get("used_percentage") if is_num(w.get("used_percentage")) else None
+            mine = [p for t, acc, p in done if acc == a.name and reset - WINDOW_SECS["seven_day"] <= t <= now]
+            row.update(start=reset - WINDOW_SECS["seven_day"], resets_at=reset, used_pct=used, jobs_done=len(mine),
+                       points_done=sum(mine), points_per_pct=round(sum(mine) / used, 2) if used else None)
+        rows.append(row)
+    starts = [r["start"] for r in rows if r["start"] is not None]
+    every = [p for t, _, p in done if starts and min(starts) <= t <= now]
+    unsplit = starts and any(acc is None and min(starts) <= t <= now for t, acc, _ in done)
+    if unsplit:
+        for r in rows:
+            r.update(jobs_done=None, points_done=None, points_per_pct=None)
+    since = now - SO_FAR_HOURS * 3600
+    ticks = sorted((l for l in _json_lines(pulse_path()) if is_num(l.get("t")) and since <= l["t"] <= now
+                    and not any(k in l for k in PULSE_NOT_TICK)), key=lambda l: l["t"])
+    over = lambda l, key, cap: is_num(l.get(key)) and l[key] > cap
+    secs = sum(min(nxt["t"] - l["t"], PULSE_TICK_CAP_S) if nxt else PULSE_LAST_S
+               for l, nxt in zip(ticks, ticks[1:] + [None])
+               if over(l, "cpu_load", MAX_CPU_LOAD_PCT) or over(l, "swap", MAX_SWAP_PCT))
+    return {"accounts": rows,
+            "all": {"start": min(starts), "jobs_done": len(every), "points_done": sum(every)} if unsplit else None,
+            "machine": {"hours": SO_FAR_HOURS,
+                        "over_pct": round(100 * secs / (SO_FAR_HOURS * 3600), 1) if ticks else None}}
+
+
 def _write_text(path, text):
     """Write text to path atomically: a per-call mkstemp name in path.parent (so concurrent writers never share a tmp
     file), then os.replace. On any error the tmp file is removed and it re-raises."""

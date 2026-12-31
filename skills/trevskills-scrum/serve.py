@@ -19355,6 +19355,8 @@ class Handler(BaseHTTPRequestHandler):
             s = route.status()  # only the keys the dashboard shows: route.py may still report its local model server
             return self.send_json(200, {"codex": s.get("codex"), "codex_limits": s.get("codex_limits"),
                                         "claude": claude_usage(t), "jev": jev_usage(board.projects().values(), t)})
+        if path == "/api/window-so-far":  # the Usage dialog's This window so far lines (job 3563): every project, read-only
+            return self.send_json(200, board.window_so_far(time.time()))
         if path == "/api/closed-chats":
             return self.send_json(200, read_closed_chats())
         if path == "/api/closed-chats/dismissed":
