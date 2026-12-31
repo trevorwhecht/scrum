@@ -34695,7 +34695,8 @@ class WatcherTest(unittest.TestCase):
         real = self.serve.board.log_process
 
         def late_send(*a, **k):  # the last tick's send finishing now marks its stall
-            self.serve.stuck_mark(path, self.NOW, key)
+            if a[0] == "Watcher":
+                self.serve.stuck_mark(path, self.NOW, key)
             real(*a, **k)
 
         path.write_text("{}")
