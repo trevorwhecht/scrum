@@ -136,7 +136,8 @@
                                    file the Merge port item in <dir>'s backlog for every merged PR after since that no
                                    Port line or <dir> commit covers, print one line per item filed (--dry-run: writes nothing)
   board.py manual-add "<item>"...  append "- [ ] <item>" lines to manual-checks.md (human-only checks; open duplicates
-                                   and empty items are skipped), print the added texts as JSON
+                                   and empty items are skipped), print the added texts as JSON; a cloud job's dev DB render
+                                   or walkthrough is filed as a backlog item ending `Runs on: main` instead
   board.py item-status <#id>       print a backlog item's state (open or claimed), its → job with that job's stage, PR and
                                    merged (stage done) state; an open item also gets pulse.log's latest `guard` line (read-only)
   board.py backlog-spec <id>       ingest jobs/<id>/followups/*.md: add or match backlog items, store each spec in
@@ -2390,12 +2391,35 @@ def build_claude_edits(root, job_id):
     return body, [p for p in dict.fromkeys(re.findall(r"`([^`\s]+)`", body)) if p.startswith(".claude/")]
 
 
+# job 3602: a check a cloud job brings home that only needs this Mac's dev DB is work a job here can do
+DEV_DB_RE = re.compile(r"\bdev (?:db|database|server|data|walkthrough|render)\b|\bon dev\b|\bnpm run dev\b", re.I)
+DEV_WALK_RE = re.compile(r"\b(?:open|walk|render|tap|press|click|load|reload|visit|browse|submit|check)\b"
+                         r"|\bdev walkthrough\b", re.I)
+TEST_SIGN_IN_RE = re.compile(r"\b(?:sign|log)[ -]?in (?:as|with) (?:the |an? )?(?:seeded )?(?:E2E|test)\b", re.I)
+HUMAN_CHECK_RE = re.compile(
+    r"\blog[ -]?in\b|\bsign[ -]?in\b|\bpassword\b|\bcredentials?\b|\bprod(?:uction)?\b|\blive[ -]site\b"
+    r"|\bafter (?:the )?(?:next )?deploy|https?://(?!localhost|127\.)|\btrevor\b|\bglance\b|\beye\b|\bsafari\b"
+    r"|\biphone\b|\bipad\b|\bprinter\b|\bif (?:it matters|(?:it is )?(?:no longer )?wanted)\b|\bwhen convenient\b"
+    r"|\byourself\b|\bgmail\b|\bapple mail\b|\binbox\b|\bnext real\b|\breal (?:phone|device)\b|\blooks? right\b"
+    r"|\bplatform (?:staff )?session\b|\bfirebase project\b|^closed unwatched", re.I)
+
+
+def dev_db_check(text) -> bool:
+    """True when the manual check `text` is a dev DB render or walkthrough a job can run: not one that needs a login
+    (the project's E2E and test sign-ins aside), prod or Trevor's eye. The trailing
+    `(from <id>)` is not read: its slug can hold any of those words."""
+    body = TEST_SIGN_IN_RE.sub("", FROM_JOB_END_RE.sub("", text))
+    return bool(DEV_DB_RE.search(body) and DEV_WALK_RE.search(body) and not HUMAN_CHECK_RE.search(body))
+
+
 def cmd_manual_add(root, items):
     """Append each non-empty item that isn't already an open check; returns the texts added. An item ending
     `(from <id>)` that names a `.claude/` path goes to that job's Terminal batch (claude_batch, paths from its build.md
-    `## Claude edits`, even under HEADLESS_CLAUDE_DIRS) instead, when the job is on the board and has such paths."""
+    `## Claude edits`, even under HEADLESS_CLAUDE_DIRS) instead, when the job is on the board and has such paths.
+    Off a worker, a dev_db_check ending `(from <id>)` of a cloud job (a `cloud` URL or `runner: api`, never a shop run) is
+    filed as a backlog item ending `Runs on: main` instead (job 3602); the manual check stays when that add refuses."""
     with locked_board(root) as board:
-        rest, sound_due = [], False
+        rest, sound_due, dev = [], False, []
         for t in items:
             m = FROM_JOB_END_RE.search(t or "")
             job = next((j for j in board["jobs"] if m and j["id"] == m[1]), None)
@@ -2406,8 +2430,21 @@ def cmd_manual_add(root, items):
                     continue
                 except SystemExit:
                     pass
+            if (job and (job.get("cloud") or job.get("runner") == "api") and not job.get("shop") and not on_worker()
+                    and dev_db_check(t)):
+                dev.append(t)
+                continue
             rest.append(t)
         added = _append_manual(root, rest)
+    for t in dev:  # outside the lock: cmd_backlog_add takes it
+        check = clean(t, None)
+        try:
+            added += cmd_backlog_add(root, [f"Run this dev DB check and fix what fails: {check} Runs on: main."],
+                                     unless_open=check)
+        except SystemExit as e:
+            print(f"manual-add: {e}; kept as a manual check", file=sys.stderr)
+            with locked_board(root):
+                added += _append_manual(root, [t])
     if sound_due:
         play(sound("needs-human"))
     return added
@@ -6547,6 +6584,7 @@ def _scorecard(root, e, t, board, questions, acc=None):
 
 
 SO_FAR_HOURS = 24  # window_so_far: the machine line covers this many hours of pulse.log
+SO_FAR_TAIL_BYTES = 4_000_000  # window_so_far first reads this much of the end of pulse.log, then 4x as much
 PULSE_NOT_TICK = ("orphan_killed", "idle_release", "login_session_gone")  # pulse.log lines that are no watchdog tick
 
 
@@ -6596,8 +6634,18 @@ def window_so_far(now=None):
         for r in rows:
             r.update(jobs_done=None, points_done=None, points_per_pct=None)
     since = now - SO_FAR_HOURS * 3600
-    ticks = sorted((l for l in _json_lines(pulse_path()) if is_num(l.get("t")) and since <= l["t"] <= now
-                    and not any(k in l for k in PULSE_NOT_TICK)), key=lambda l: l["t"])
+    path, back = pulse_path(), SO_FAR_TAIL_BYTES
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    while True:  # widen the tail until its first tick is older than the span, or it is the whole file
+        lines, _, tail = _json_lines_from(path, max(0, size - back))
+        read = [l for l in lines + tail if is_num(l.get("t")) and not any(k in l for k in PULSE_NOT_TICK)]
+        if back >= size or read and read[0]["t"] < since:
+            break
+        back *= 4
+    ticks = sorted((l for l in read if since <= l["t"] <= now), key=lambda l: l["t"])
     over = lambda l, key, cap: is_num(l.get(key)) and l[key] > cap
     secs = sum(min(nxt["t"] - l["t"], PULSE_TICK_CAP_S) if nxt else PULSE_LAST_S
                for l, nxt in zip(ticks, ticks[1:] + [None])
@@ -7500,13 +7548,15 @@ def _guard_scope(tree, line: int):
     return find(tree, None)
 
 
-def guard_cases(wt, tests: list, name, added: dict) -> list:
+def guard_cases(wt, tests: list, name, added: dict, pytest: bool = False) -> list:
     """The unittest ids (`tests.test_x.Class.test_y`) of the test cases in the .py files `tests` (relative to wt) that
     name the function `name` as a whole word in their own source (decorators included) or hold a line of `added`
     (test file -> added line numbers); with `name` None only the added ones. A test method a
     class inherits from a base class defined in the same module, or imported from another .py file of the repo
     (`from base import Base`, `from tests.base import Base`, found beside the test file or under wt), runs under
-    each class that inherits it, and a class with no base outside its module chain (a mixin) is never run itself."""
+    each class that inherits it, and a class with no base outside its module chain (a mixin) is never run itself.
+    With `pytest` the ids are node ids (`tests/test_x.py::Class::test_y`), module-level `test*` functions and base-less
+    `Test*` classes count too, and a case also names `name` through the same-module fixtures it asks for."""
     import ast
     wt = Path(wt)
     cache = {}
@@ -7540,9 +7590,31 @@ def guard_cases(wt, tests: list, name, added: dict) -> list:
     out = []
     for f in tests:
         scope = load(f)
-        if not scope:
+        if scope is None:
             continue
-        mod = ".".join(Path(f).with_suffix("").parts)
+        mod = f if pytest else ".".join(Path(f).with_suffix("").parts)
+        sep = "::" if pytest else "."
+        funcs, fixtures, mlines = [], {}, []
+        if pytest:  # load() already parsed it, so this cannot fail
+            src = (wt / f).read_text(encoding="utf-8")
+            mlines = src.splitlines()
+            funcs = [n for n in ast.parse(src).body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            fixtures = {n.name: n for n in funcs if any("fixture" in ast.unparse(d) for d in n.decorator_list)}
+
+        def hit(m, lines, rel) -> bool:
+            todo, seen = [(m, lines, rel)], set()
+            while todo:
+                n, ls, r = todo.pop()
+                start = min([d.lineno for d in n.decorator_list] + [n.lineno])
+                seg = "\n".join(ls[start - 1:n.end_lineno])
+                if (name and re.search(rf"\b{re.escape(name)}\b", seg)) or \
+                        not set(added.get(r, ())).isdisjoint(range(start, n.end_lineno + 1)):
+                    return True
+                for a in n.args.args:
+                    if a.arg in fixtures and a.arg not in seen:
+                        seen.add(a.arg)
+                        todo.append((fixtures[a.arg], mlines, f))
+            return False
 
         def methods(e, seen=()):
             c, lines, rel, sc = e
@@ -7565,13 +7637,10 @@ def guard_cases(wt, tests: list, name, added: dict) -> list:
             return False
 
         for cname, e in scope.items():
-            if e[2] != f or not runnable(e):
+            if e[2] != f or not (runnable(e) or (pytest and cname.startswith("Test"))):
                 continue
-            for mname, (m, lines, rel) in methods(e).items():
-                start = min([d.lineno for d in m.decorator_list] + [m.lineno])
-                seg = "\n".join(lines[start - 1:m.end_lineno])
-                if (name and re.search(rf"\b{re.escape(name)}\b", seg)) or not set(added.get(rel, ())).isdisjoint(range(start, m.end_lineno + 1)):
-                    out.append(f"{mod}.{cname}.{mname}")
+            out += [f"{mod}{sep}{cname}{sep}{mname}" for mname, m in methods(e).items() if hit(*m)]
+        out += [f"{mod}{sep}{n.name}" for n in funcs if n.name.startswith("test") and hit(n, mlines, f)]
     return sorted(set(out))
 
 
@@ -7667,7 +7736,7 @@ def _jest_tests(wt, files: list) -> list:
                    for l in r.stdout.splitlines() if l.strip()})
 
 
-def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) -> tuple:
+def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, test_line: str = "") -> tuple:
     """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half or bare call in the diff
     base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in
     its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
@@ -7683,7 +7752,9 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) ->
     module is over GUARD_LONG_TEST_BYTES no module runs whole: a mutant runs only the cases `guard_cases` picks
     (one with no case is listed as missed). The copy is its own git repo with one commit. When the unmutated .py run
     fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
-    SystemExit when none is left, or when the unmutated copy's tests time out."""
+    SystemExit when none is left, or when the unmutated copy's tests time out.
+    A `test_line` (project.md `Test:`) naming pytest runs every .py run with wt's own `.venv/bin/python -m pytest -q`,
+    the copy (then its src/) first on PYTHONPATH (job 3602); SystemExit when that python is missing."""
     start = time.monotonic()
     if base.startswith("-"):
         raise SystemExit(f"base {base!r} starts with '-'")
@@ -7716,13 +7787,20 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) ->
     ts_work = ts_work if ts_tests else []
     if not work and not ts_work:
         return sorted(missed), left_out
+    pytest = bool(re.search(r"\bpytest\b", test_line))
+    py_run = [sys.executable, "-m", "unittest"]
+    if pytest and work:
+        venv = wt.resolve() / ".venv" / "bin" / "python"
+        if not venv.exists():
+            raise SystemExit(f"guard-mutants: the Test line runs pytest but {venv} is missing; run the Install first")
+        py_run = [str(venv), "-m", "pytest", "-q"]
     py_units = list(tests)  # what the unmutated run covers, and what is run alone when it fails
     py_cases = {}  # a .py mutant's index in work -> the cases it runs (long modules only)
     if work and any((wt / t).stat().st_size > GUARD_LONG_TEST_BYTES for t in tests if (wt / t).is_file()):
         tadded = {t: _added_lines(wt, base, t) for t in tests}
         kept, union = [], set()
         for w in work:
-            cases = guard_cases(wt, tests, w[4], tadded)
+            cases = guard_cases(wt, tests, w[4], tadded, pytest)
             if not cases:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
                 continue
@@ -7738,7 +7816,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) ->
         stubs.mkdir()
         log = Path(tmp) / "stub.log"
         shutil.copytree(wt, copy, symlinks=True,
-                        ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__", ".next"))
+                        ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__", ".next",
+                                                      *([".venv"] if pytest else [])))
         # a repo of its own, never a link to the real .git, so tests that run git in the repo work
         for g in (["init", "-q"], ["add", "-A"], ["-c", "user.email=g@g", "-c", "user.name=g", "-c",
                                                  "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
@@ -7750,7 +7829,9 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) ->
         env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
                "PYTHONDONTWRITEBYTECODE": "1",  # a same-size mutant in the same second would reuse a stale .pyc
                # a test module may `import test_serve` by bare name, as CLAUDE.md says
-               "PYTHONPATH": os.pathsep.join(filter(None, [str(copy / "tests"), os.environ.get("PYTHONPATH", "")]))}
+               "PYTHONPATH": os.pathsep.join(filter(None, [
+                   *([str(copy), str(copy / "src") if (copy / "src").is_dir() else ""] if pytest else []),
+                   str(copy / "tests"), os.environ.get("PYTHONPATH", "")]))}
 
         def run(cmd: list, progress: str = "") -> tuple:
             """(exit code, None when it timed out or LIMIT when the whole-command limit cut or barred it, output).
@@ -7782,7 +7863,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) ->
             return bool(re.search(r"error TS\d+:", plain)) and not re.search(r"Tests:[^\n]*\b\d+ failed", plain)
         ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath", *ts_tests]
         good_units = py_units
-        for cmd in ([sys.executable, "-m", "unittest", *py_units] if work else None, ts_cmd if ts_work else None):
+        for cmd in ([*py_run, *py_units] if work else None, ts_cmd if ts_work else None):
             if cmd:
                 rc, _ = run(cmd)
                 if rc is LIMIT:
@@ -7794,12 +7875,12 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) ->
                     # run each module (or picked case) alone and keep the passing ones
                     alone = {}
                     for u in py_units:
-                        alone[u] = run([sys.executable, "-m", "unittest", u])[0]
+                        alone[u] = run([*py_run, u])[0]
                         if alone[u] is LIMIT:
                             return sorted(missed + not_run(work + ts_work)), left_out
                     good_units = [u for u in py_units if alone[u] == 0]
                     if good_units:
-                        rc2, _ = run([sys.executable, "-m", "unittest", *good_units])  # kept modules may clash together
+                        rc2, _ = run([*py_run, *good_units])  # kept modules may clash together
                         if rc2 is LIMIT:
                             return sorted(missed + not_run(work + ts_work)), left_out
                         if rc2 != 0:
@@ -7814,7 +7895,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480) ->
         for i, w in enumerate(work):
             units = [u for u in py_cases.get(i, py_units) if u in good_units]
             if units:
-                runs.append((w[:4], [sys.executable, "-m", "unittest", *units], False))
+                runs.append((w[:4], [*py_run, *units], False))
             else:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
         runs += [(w, ts_cmd, True) for w in ts_work]
@@ -7843,7 +7924,12 @@ def guard_mutants(wt, base: str, timeout: int = 600, limit: int = 480) -> list:
 def cmd_guard_mutants(root, job_id) -> tuple:
     """guard_mutants_report for the job's worktree and base."""
     job = worktree_job(root, job_id)
-    return guard_mutants_report(job["worktree"], job["base"])
+    try:
+        line = project_value((Path(root) / "project.md").read_text(encoding="utf-8", errors="replace"), "Test")
+    except OSError:
+        line = ""
+    return guard_mutants_report(job["worktree"], job["base"],
+                                **({"test_line": line} if re.search(r"\bpytest\b", line) else {}))
 
 
 def simple_tests(wt, base: str) -> list:
@@ -18689,8 +18775,9 @@ def _remove_node_modules(nm: Path) -> None:
 def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> int:
     """Under the project lock: fill `key` once from target's package.json (root `scripts` removed), package-lock.json
     and .npmrc in a `.fill-*` temp dir (Install with --ignore-scripts, then `npm rebuild` for dependency install
-    scripts), renamed to `key` only when both exit 0. A hit refreshes the key's mtime. Returns 0, or the Install step's failing
-    code; a failing `npm rebuild` raises OSError (cmd_install then falls back to the plain Install)."""
+    scripts), renamed to `key` only when both exit 0. When `npm rebuild` fails, the plain Install runs in the same temp dir
+    and its exit 0 keeps the key (job 3602). A hit refreshes the key's mtime. Returns 0, or the Install step's failing
+    code; a failing `npm rebuild` and plain Install raises OSError (cmd_install then falls back to the plain Install)."""
     if (key / "node_modules").is_dir() and not (key / "node_modules").is_symlink():
         os.utime(key)
         return 0
@@ -18706,9 +18793,14 @@ def _fill_node_cache(proj: Path, key: Path, target: Path, install: str, env) -> 
         for cmd, shell in ((f"{install} --ignore-scripts", True), (["npm", "rebuild"], False)):
             rc = subprocess.run(cmd, shell=shell, cwd=tmp, env=env).returncode
             if rc != 0:
-                if cmd == ["npm", "rebuild"]:  # optional native builds can fail; plain Install only warns
+                if cmd != ["npm", "rebuild"]:
+                    return rc
+                # optional native builds can fail; plain Install only warns
+                print(f"install: npm rebuild exited {rc}; running the plain Install in the shared folder")
+                # over the --ignore-scripts tree, `npm install` is up to date and runs no install scripts
+                _remove_node_modules(tmp / "node_modules")
+                if subprocess.run(install, shell=True, cwd=tmp, env=env).returncode != 0:
                     raise OSError(f"npm rebuild exited {rc}")
-                return rc
         (tmp / "node_modules").mkdir(exist_ok=True)  # `npm ci` with no dependencies writes none; empty is still a fill
         if key.exists():  # a key dir with no node_modules is no hit; the whole fill replaces it
             shutil.rmtree(key)

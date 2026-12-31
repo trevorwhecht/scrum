@@ -5517,6 +5517,103 @@ class BoardTest(unittest.TestCase):
                          "- [ ] check Safari login (from 001-x)\n- [ ] check iPhone layout (from 001-x)\n")
         self.assertFalse((self.root / "backlog.md").exists())
 
+    def cloud_job(self, job_id, **fields):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "title": "t", "stage": "done",
+                                                                     **fields}]}))
+
+    def filed_items(self):
+        path = self.root / "backlog.md"
+        return re.sub(r" \{(?:#[a-z0-9]{4}|on:\d{4}-\d{2}-\d{2})\}", "", path.read_text()) if path.exists() else ""
+
+    def test_a_dev_db_walkthrough_from_a_cloud_job_is_a_runs_on_main_item(self):
+        self.cloud_job("3636-quote", runner="api")
+        check = ("With a real dev DB, open a real reorder, change a quantity, then tap Get Quote on a phone "
+                 "(from 3636-quote)")
+        added = board.cmd_manual_add(self.root, [check])
+        want = f"Run this dev DB check and fix what fails: {check} Runs on: main."
+        self.assertEqual(added, [want])
+        self.assertIn(f"- [ ] {want}\n", self.filed_items())
+        self.assertFalse((self.root / "manual-checks.md").exists())
+        self.assertEqual(board.header_in(board.feature_text(want), "Runs on", board.RUNS_ON), "main")
+        self.assertEqual(board.cmd_manual_add(self.root, [check]), [])  # a second sync files nothing twice
+        self.assertEqual(self.filed_items().count("Run this dev DB check"), 1)
+
+    def test_a_signed_in_dev_walkthrough_from_a_cloud_url_job_is_filed(self):
+        self.cloud_job("3662-mockup", cloud="https://claude.ai/code/session_x")
+        for check in ("On dev, signed in, open /admin/dashboard?mockup=1 at 430 px (from 3662-mockup)",
+                      "Sign in as the E2E admin, then on the dev server press Submit order (from 3662-mockup)",
+                      "On dev, open /order/598, check a staff session and a signed-out one both show a layer "
+                      "(from 3662-mockup)"):
+            with self.subTest(check=check):
+                self.assertEqual(board.cmd_manual_add(self.root, [check]),
+                                 [f"Run this dev DB check and fix what fails: {check} Runs on: main."])
+        self.assertFalse((self.root / "manual-checks.md").exists())
+
+    def test_login_prod_and_trevor_checks_from_a_cloud_job_stay_manual(self):
+        self.cloud_job("3639-prod-login-error", runner="api")
+        checks = [f"{c} (from 3639-prod-login-error)" for c in (
+            "With a real dev DB, log in to sanmar.com and open the order page",
+            "On dev, open the login flow",
+            "Open the order page and check the total",
+            "Dev DB has a test jar; delete it",
+            "On dev, open the shop account and enter its password",
+            "On dev, open the order, then compare it on prod",
+            "After the deploy, open the dev server logs",
+            "On dev, open https://onewitharts.com/admin and check it",
+            "Trevor decide: open the dev DB order and pick a layout",
+            "Glance at the dev DB dashboard after you open it",
+            "On dev, open the modal on an iPhone Safari",
+            "On dev, open order #565 and delete it if no longer wanted",
+            "Dev DB has a test jar set to ink 446; revert if it matters.",
+            "Open a film on the printer and check the label",
+            "Closed unwatched, check: on dev, open the page",
+            "Send yourself a real quote (kind 2) and a final payment (kind 5) email from the local dev server; check in "
+            "Gmail and Apple Mail that the money box and CTA button render cleanly",
+            "On the next real SanMar or S&S PO in Order Now, check that the Upcoming orders block lists the small Needs "
+            "Review or Awaiting Payment orders you expect. Tick one, Mark ordered, reopen Order Now and check the PO holds "
+            "it. Reviewers could only render this with mocked data, because the dev database has no upcoming order.",
+            "On a stack with a platform staff session, open /platform, press Enter shop on a shop with support access on, "
+            "and check the new tab lands on that shop's /admin/dashboard with the \"billmeez support session\" bar "
+            "(criterion 7 live walk; reviewers rendered the real row and content in a harness because the dev DB and a "
+            "platform session were unavailable).",
+            "On dev, open the quote page on a real phone and scroll it",
+            "On dev, open the quote page on a real device and scroll it",
+            "On dev, open the order and check it looks right to you",
+            "On dev, submit a quote and send yourself the email",
+            "On dev, submit a quote and check it in Gmail",
+            "On dev, submit a quote and check it in Apple Mail",
+            "On dev, submit a quote and check your inbox",
+            "Firebase Storage returns 402 for the owaShop product photos on dev (billing). Check the Firebase project's "
+            "billing so the shop images load again.")]
+        checks.append("On dev, open the reply thread (from 3639-prod-login-error) {reply: sanmar.com 2026-12-04}")
+        self.assertEqual(len(board.cmd_manual_add(self.root, checks)), len(checks))
+        self.assertEqual(self.filed_items(), "")
+        self.assertEqual((self.root / "manual-checks.md").read_text().count("- [ ] "), len(checks))
+
+    def test_a_dev_db_walkthrough_stays_manual_for_local_shop_and_worker_jobs(self):
+        check = "With a real dev DB, open the order (from 007-x)"
+        for fields in ({}, {"shop": "scrum-work", "cloud": "u"}):
+            with self.subTest(fields=fields):
+                self.cloud_job("007-x", **fields)
+                (self.root / "manual-checks.md").unlink(missing_ok=True)
+                self.assertEqual(board.cmd_manual_add(self.root, [check]), [check])
+                self.assertEqual(self.filed_items(), "")
+        self.cloud_job("007-x", runner="api")
+        (self.root / "manual-checks.md").unlink()
+        with mock.patch.dict(os.environ, {"SCRUM_API_WORKER": "1"}):  # a throwaway board: nothing would come home
+            self.assertEqual(board.cmd_manual_add(self.root, [check]), [check])
+        self.assertEqual(self.filed_items(), "")
+
+    def test_a_dev_db_check_too_long_for_the_backlog_stays_manual(self):
+        self.cloud_job("007-x", runner="api")
+        check = "On dev, open the order " + "x" * 1960 + " (from 007-x)"
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(len(board.cmd_manual_add(self.root, [check])), 1)
+        self.assertIn("; kept as a manual check", err.getvalue())
+        self.assertEqual(self.filed_items(), "")
+        self.assertIn("- [ ] On dev, open the order", (self.root / "manual-checks.md").read_text())
+
     def test_manual_add_skips_empty_and_duplicates(self):
         self.root.mkdir(parents=True)
         (self.root / "manual-checks.md").write_text("# Manual checks\n- [ ] open one\n- [x] ticked one\n")
@@ -15769,6 +15866,141 @@ class GuardMutantsTest(unittest.TestCase):
 
     GUARD = "def ok(a, b):\n    return a and b\n\n\ndef load(x):\n    return int(x)\n"
     HEAD = "import sys, unittest\nsys.path.insert(0, '.')\nimport mod\n\n\nclass T(unittest.TestCase):\n"
+
+    PYTEST_HEAD = "import pytest\nimport mod\n\n\n@pytest.fixture\ndef pair():\n    return (1, 0)\n\n\n"
+    # A stand-in for pytest (the stdlib interpreter running these tests has none): it collects module-level and `Test*`
+    # class `test_*` functions, fills their arguments from `@pytest.fixture` functions, and logs cwd and PYTHONPATH.
+    FAKE_PYTEST = """import importlib.util, inspect, os, sys, types
+assert sys.argv[1:4] == ["-m", "pytest", "-q"], sys.argv
+with open(os.environ["FAKE_PYTEST_LOG"], "a") as log:
+    log.write("|".join([os.getcwd(), os.environ["PYTHONPATH"].split(os.pathsep)[0], " ".join(sys.argv[4:])]) + chr(10))
+sys.path[:0] = os.environ["PYTHONPATH"].split(os.pathsep)
+sys.modules["pytest"] = types.SimpleNamespace(fixture=lambda f: setattr(f, "_fx", True) or f)
+def call(fn, mod, owner=None):
+    names = [n for n in inspect.signature(fn).parameters if n != "self"]
+    args = [call(getattr(mod, n), mod) for n in names]
+    return fn(owner, *args) if owner else fn(*args)
+ran = 0
+for unit in sys.argv[4:]:
+    path, *only = unit.split("::")
+    spec = importlib.util.spec_from_file_location(path.replace("/", ".")[:-3], path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    found = [([n], f, None) for n, f in vars(mod).items() if n.startswith("test") and inspect.isfunction(f)]
+    for cn, c in list(vars(mod).items()):
+        if cn.startswith("Test") and inspect.isclass(c):
+            found += [([cn, n], f, c()) for n, f in vars(c).items() if n.startswith("test")]
+    for names, fn, owner in found:
+        if not only or names[:len(only)] == only:
+            call(fn, mod, owner)
+            ran += 1
+sys.exit(0 if ran else 5)
+"""
+
+    def pytest_change(self, test, on_main=False):
+        """change() to GUARD plus a `.venv/bin/python` running FAKE_PYTEST, git-excluded like a real venv; its log.
+        `on_main` commits the test before the branch, so the diff adds none of its lines."""
+        if on_main:
+            self.git("checkout", "-q", "main")
+            (self.repo / "tests/test_mod.py").write_text(test)
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "test on main")
+            self.git("checkout", "-q", "-B", "work")
+        bin_dir = self.repo / ".venv" / "bin"
+        bin_dir.mkdir(parents=True)
+        fake = Path(self.tmp.name) / "fake_pytest.py"
+        fake.write_text(self.FAKE_PYTEST)
+        log = Path(self.tmp.name) / "pytest.log"
+        (bin_dir / "python").write_text(f'#!/bin/sh\nexport FAKE_PYTEST_LOG="{log}"\n'
+                                        f'exec "{sys.executable}" "{fake}" "$@"\n')
+        (bin_dir / "python").chmod(0o755)
+        (self.repo / ".git" / "info" / "exclude").write_text(".venv\n")
+        self.change(self.GUARD, test)
+        return log
+
+    def test_a_pytest_project_runs_its_venv_pytest_in_the_copy(self):
+        log = self.pytest_change(self.PYTEST_HEAD + "def test_ok(pair):\n    assert mod.ok(*pair) == 0\n")
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", test_line="uv run pytest")[0],
+                         ["mod.py:2 dropped operand 1 of `and`"])
+        rows = [r.split("|") for r in log.read_text().splitlines()]
+        self.assertEqual(len(rows), 3)  # the unmutated run and two mutants
+        for cwd, first, units in rows:
+            self.assertEqual((Path(cwd).name, units), ("copy", "tests/test_mod.py"))
+            self.assertEqual(Path(first).resolve(), Path(cwd).resolve())  # the copy first on PYTHONPATH
+
+    def test_a_long_pytest_module_runs_only_the_picked_functions_and_classes(self):
+        log = self.pytest_change(
+            self.PYTEST_HEAD + "def test_ok(pair):\n    assert mod.ok(*pair) == 0\n\n\n"
+            "def test_other():\n    assert mod.load('1') == 1\n\n\n"
+            "class TestMore:\n    def test_in_class(self, pair):\n        assert mod.ok(*pair) == 0\n", on_main=True)
+        with mock.patch.object(board, "GUARD_LONG_TEST_BYTES", 10):
+            self.assertEqual(board.guard_mutants_report(self.repo, "main", test_line="pytest")[0],
+                             ["mod.py:2 dropped operand 1 of `and`"])
+        self.assertEqual({r.split("|")[2] for r in log.read_text().splitlines()},
+                         {"tests/test_mod.py::TestMore::test_in_class tests/test_mod.py::test_ok"})
+
+    def test_guard_cases_picks_only_runnable_test_cases_that_name_or_add(self):
+        (self.repo / "tests/test_mod.py").write_text(
+            "import unittest\nimport pytest\n\n\n"
+            "def helper():\n    ok()\n\n\n"
+            "def test_fn():\n    ok()\n\n\n"
+            "def test_added():\n    pass\n\n\n"
+            "class Mixin:\n    def test_mixin(self):\n        ok()\n\n\n"
+            "class TestPlain:\n    def test_plain(self):\n        ok()\n\n\n"
+            "@pytest.fixture\ndef one(two):\n    pass\n\n\n"
+            "@pytest.fixture\ndef two(one):\n    pass\n\n\n"
+            "def test_cycle(one):\n    pass\n\n\n"
+            "class T(unittest.TestCase):\n    def test_t(self):\n        ok()\n")
+        f = "tests/test_mod.py"
+        added = {f: [14]}  # the body of test_added
+        self.assertEqual(board.guard_cases(self.repo, [f], "ok", added), ["tests.test_mod.T.test_t"])
+        self.assertEqual(board.guard_cases(self.repo, [f], "ok", added, True),
+                         [f + "::T::test_t", f + "::TestPlain::test_plain", f + "::test_added", f + "::test_fn"])
+        self.assertEqual(board.guard_cases(self.repo, [f], None, added, True), [f + "::test_added"])
+
+    def test_guard_cases_skips_an_unparsable_pytest_module(self):
+        (self.repo / "tests/test_mod.py").write_text("def test_x(:\n")
+        self.assertEqual(board.guard_cases(self.repo, ["tests/test_mod.py"], "ok", {}, True), [])
+
+    def test_a_pytest_project_with_no_python_work_needs_no_venv(self):
+        (self.repo / "a.ts").write_text("export const a = 1\n")
+        (self.repo / "node_modules" / ".bin").mkdir(parents=True)
+        jest = self.repo / "node_modules" / ".bin" / "jest"
+        jest.write_text("#!/bin/sh\nexit 0\n")
+        jest.chmod(0o755)
+        self.git("add", "a.ts")
+        self.git("commit", "-q", "-m", "ts")
+        mutant = ("a.ts", 1, "dropped operand of `&&`", "export const a = 2\n")
+        with mock.patch.object(board, "ts_mutations", return_value=[mutant]), \
+                mock.patch.object(board, "_jest_tests", return_value=["a.test.ts"]):
+            self.assertEqual(board.guard_mutants_report(self.repo, "main", test_line="pytest")[0],
+                             ["a.ts:1 dropped operand of `&&`"])
+
+    def test_a_long_pytest_module_picks_a_case_through_its_fixtures(self):
+        self.pytest_change("import pytest\nimport mod\n\n\n@pytest.fixture\ndef raw():\n    return mod.ok(1, 0)\n\n\n"
+                           "@pytest.fixture\ndef result(raw):\n    return raw\n\n\n"
+                           "def test_ok(result):\n    assert result == 0\n", on_main=True)
+        with mock.patch.object(board, "GUARD_LONG_TEST_BYTES", 10):
+            self.assertEqual(board.guard_mutants_report(self.repo, "main", test_line="pytest")[0],
+                             ["mod.py:2 dropped operand 1 of `and`"])
+
+    def test_cmd_guard_mutants_passes_a_pytest_test_line_on(self):
+        root = Path(self.tmp.name) / "scrum"
+        root.mkdir()
+        (root / "board.json").write_text(json.dumps(
+            {"jobs": [{"id": "007-guard", "title": "t", "worktree": "/job/wt", "base": "origin/main"}]}))
+        for line, extra in (("uv run pytest", {"test_line": "uv run pytest"}), ("python3 tests/run_parallel.py", {})):
+            with self.subTest(line=line):
+                (root / "project.md").write_text(f"# P\n- Test: {line}\n")
+                with mock.patch.object(board, "guard_mutants_report", return_value=([], 0)) as report:
+                    board.cmd_guard_mutants(root, "007-guard")
+                report.assert_called_once_with("/job/wt", "origin/main", **extra)
+
+    def test_a_pytest_project_with_no_venv_says_so(self):
+        self.change(self.GUARD, self.PYTEST_HEAD + "def test_ok(pair):\n    assert mod.ok(*pair) == 0\n")
+        with self.assertRaises(SystemExit) as cm:
+            board.guard_mutants_report(self.repo, "main", test_line="pytest")
+        self.assertIn(".venv/bin/python is missing", str(cm.exception))
 
     def test_lists_an_untested_half_and_not_a_tested_one(self):
         self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
@@ -28649,6 +28881,20 @@ class WindowSoFarTest(unittest.TestCase):
         lines.sort(key=lambda l: l.get("t", 0))
         self.pulse.write_text("".join(json.dumps(l) + "\n" for l in lines))
         self.assertEqual(board.window_so_far(N)["machine"], {"hours": 24, "over_pct": 50.0})
+
+    def test_pulse_read_is_a_tail_widened_past_the_span(self):
+        N, D = self.N, self.DAY
+        over = board.MAX_CPU_LOAD_PCT + 1
+        lines = [{"t": N - 3 * D + k, "cpu_load": over} for k in range(100)]  # old: the tail never needs them
+        lines.append({"t": N - D - 50, "cpu_load": 10})
+        lines += [{"t": N - D + 100 * k, "cpu_load": over if k < 432 else 10} for k in range(864)]
+        self.pulse.write_text("".join(json.dumps(l) + "\n" for l in lines))
+        with mock.patch.object(board, "SO_FAR_TAIL_BYTES", 1000), \
+                mock.patch.object(board, "_json_lines_from", side_effect=board._json_lines_from) as spy:
+            self.assertEqual(board.window_so_far(N)["machine"], {"hours": 24, "over_pct": 50.0})
+        offsets = [c.args[1] for c in spy.call_args_list if c.args[0] == self.pulse]
+        self.assertGreater(len(offsets), 1)  # widened
+        self.assertEqual(offsets, sorted(offsets, reverse=True))
 
     def test_empty_or_missing_pulse_log(self):
         self.assertEqual(board.window_so_far(self.N)["machine"], {"hours": 24, "over_pct": None})

@@ -9189,7 +9189,8 @@ def github_contributions() -> dict:
 
 
 def actions_alert(repo: Path) -> str | None:
-    """One line starting with repo's folder name when GitHub Actions is failing it, else None (also when gh fails).
+    """One line starting with repo's folder name when GitHub Actions is failing it, else None. When a gh read fails, the
+    last alert stands (none: whatever the reads that worked show).
     (a) The newest completed run failed and every job gh run view lists has 0 steps: GitHub refused to start it
     (billing or spending limit). (b) Per workflow, the newest completed `schedule` run failed, started up wrong or
     timed out. gh run list is newest first, so a later success (or a later run that started steps) clears each.
@@ -9200,8 +9201,11 @@ def actions_alert(repo: Path) -> str | None:
     if board.no_git(repo / "scrum"):
         return None
     hit = ACTIONS_ALERT.get(str(repo))
-    alert = actions_alert_check(repo)
-    if alert != (hit[1] if hit else actions_alert_logged(repo)):
+    last = hit[1] if hit else actions_alert_logged(repo)
+    alert, read = actions_alert_check(repo)
+    if not read:
+        alert = last or alert
+    if alert != last:
         board.log_process("Actions alerts", "alert" if alert else "clear", repo=str(repo),
                           **({"alert": alert} if alert else {}))
         path = repo / "scrum" / "actions-alert.json"
@@ -9225,19 +9229,21 @@ def actions_alert_logged(repo: Path) -> str | None:
     return alert if isinstance(alert, str) else None
 
 
-def actions_alert_check(repo: Path) -> str | None:
-    """actions_alert's gh reading, uncached and unlogged."""
+def actions_alert_check(repo: Path) -> tuple[str | None, bool]:
+    """actions_alert's gh reading, uncached and unlogged: (the alert or None, False when a gh read failed)."""
     cols = "databaseId,workflowName,event,conclusion,status,createdAt"
     runs = gh_json(repo, "run", "list", "--limit", "20", "--json", cols)
     if not isinstance(runs, list):
-        return None
+        return None, False
     sched = gh_json(repo, "run", "list", "--event", "schedule", "--limit", "20", "--json", cols)
     done = [r for r in runs if isinstance(r, dict) and r.get("status") == "completed"]
     parts = []
+    read = isinstance(sched, list)
     rid = done[0].get("databaseId") if done else None
     if done and done[0].get("conclusion") == "failure" and isinstance(rid, int) and rid > 0:  # never a "-" argv value
         view = gh_json(repo, "run", "view", str(rid), "--json", "jobs")
         jobs = view.get("jobs") if isinstance(view, dict) else None
+        read = read and isinstance(jobs, list)
         if isinstance(jobs, list) and jobs and all(isinstance(j, dict) and not j.get("steps") for j in jobs):
             parts.append("GitHub Actions refused to start runs because account payments failed or the spending limit "
                          "was reached. Fix it under Billing & plans on GitHub.")
@@ -9248,7 +9254,7 @@ def actions_alert_check(repo: Path) -> str | None:
     failed = [f'"{w}"' for w, c in newest.items() if c in ("failure", "startup_failure", "timed_out")]
     if failed:
         parts.append(f"Last scheduled run failed: {', '.join(failed)}.")
-    return f"{Path(repo).name}: {' '.join(parts)}" if parts else None
+    return (f"{Path(repo).name}: {' '.join(parts)}" if parts else None), read
 
 
 KEEP_PORTS = board.KEEP_PORTS
