@@ -1135,7 +1135,14 @@ class RenderChromeTest(unittest.TestCase):
         self.assertEqual(self.srv.gets, ["/ok-once"] * 4)
 
     def test_retry_with_more_shots_replaces_the_first_result(self):
-        code, pages = self._timeout_render("/ok-third", LOAD_CAP=8)  # only the retry's 430 px load ever ends
+        real_load, loads = render._load, []
+
+        def load(*a, **kw):  # job 3573: the one good load (the third, the retry's 430 px) gets 60 s; the hung ones keep 8 s
+            loads.append(1)
+            with mock.patch.object(render, "LOAD_CAP", 60 if len(loads) == 3 else 8):
+                return real_load(*a, **kw)
+        with mock.patch.object(render, "_load", load):
+            code, pages = self._timeout_render("/ok-third", LOAD_CAP=8)  # only the retry's 430 px load ever ends
         self.assertEqual((pages["/ok-third"]["status"], pages["/ok-third"]["shots"]), ("timeout", ["ok-third-430.png"]))
 
     def test_kept_first_result_keeps_its_own_picture(self):
