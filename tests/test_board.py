@@ -19759,6 +19759,34 @@ class ProcessHealthTest(unittest.TestCase):
         self.assertEqual(got["jobs"], ["301-later", "302-blocked", "303-nofile", "304-nowords", "305-never", "306-not"])
         self.assertEqual(got["value"], 0.67)  # one stop each for those six of the nine: 301-later's first ask is planned
 
+    def test_process_health_planned_ask_request_wordings(self):
+        discuss, pick = "Discuss with Trevor before any build.\n", "list them in needs human for Trevor to pick\n"
+        planned = {"401-discuss": ("PICK", discuss),
+                   "402-upper": ("PRODUCT_QUESTION", "DISCUSS WITH TREVOR BEFORE ANY BUILD\n"),
+                   "403-wrapped": ("PICK", "Please discuss with\nTrevor before any\nbuild.\n"),
+                   "404-pick": ("PRODUCT_QUESTION", pick),
+                   "405-hyphen": ("PICK", "List Them In Needs-Human For Trevor To Pick.\n"),
+                   "406-mixed": ("PICK", "Do not discuss with Trevor before any build of the API. "
+                                         "For the layout, list them in needs human for Trevor to pick.\n"),
+                   "407-later": ("PICK", discuss)}
+        counted = {"501-not": ("PICK", "Do not discuss with Trevor before any build.\n"),
+                   "502-never": ("PRODUCT_QUESTION", "Never list them in needs human for Trevor to pick.\n"),
+                   "503-blocked": ("BUILDER_BLOCKED", discuss), "504-blocked": ("BUILDER_BLOCKED", pick),
+                   "505-nowords": ("PICK", "Discuss with the team before the build.\n"), "506-nofile": ("PICK", None)}
+        ids = (*planned, *counted)
+        self.board(*((i, "done", "fast", "", "merged") for i in ids))
+        self.digest("001", *ids)
+        for job, (_, text) in (planned | counted).items():
+            if text is not None:
+                self.put(f"jobs/{job}/feature.md", text)
+        rows = [{"job": j, "kind": "ask", "question": "Which one?", "stopTitle": t} for j, (t, _) in (planned | counted).items()]
+        self.lines("questions.log", rows + [{"job": "407-later", "pick": "A"},
+                   {"job": "407-later", "kind": "ask", "question": "Which colour?", "stopTitle": "PICK"}])
+        got = self.run_health("001")["metrics"]["stops_per_job"]
+        self.assertEqual(got["jobs"], ["501-not", "502-never", "503-blocked", "504-blocked", "505-nowords", "506-nofile",
+                                       "407-later"])
+        self.assertEqual(got["value"], 0.54)  # seven stops over thirteen jobs: every planned first ask is no stop
+
     def test_process_health_repeated_ask_once(self):
         ids = ("101-a", "102-b", "103-c", "104-d", "105-e")
         self.board(*((i, "done", "fast", "", "merged") for i in ids))
