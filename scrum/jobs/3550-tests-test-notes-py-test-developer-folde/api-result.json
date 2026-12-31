@@ -1,0 +1,1 @@
+{"outcome":"abort","lane":"standard","title":"tests/test_notes.py: two notes tests fail when run as root","reason":"obsolete: both tests already skip when run as root on origin/main, since dfb05f8c (#2341, job 3539)"}
