@@ -9130,23 +9130,25 @@ SHOP_ROOM_TTL = 180  # seconds serve.py's shop-room.json counts as fresh
 SHOP_FIRST_MAX_S = 300  # seconds an `any` waiting child is left to the shop before this Mac claims it anyway
 
 
-_RUNS_ON_CACHE = {}  # {path: (st_mtime_ns, feature.md's header Runs on)}; re-read only when the mtime changes
+_RUNS_ON_CACHE = {}  # {path: ((st_mtime_ns, st_size), feature.md's header Runs on)}; re-read only when either changes
 _RUNS_ON_LOCK = threading.Lock()  # board requests run on threads
 
 
 def _header_runs_on(path: Path) -> str | None:
-    """header_value(path, "Runs on", RUNS_ON), kept per path and st_mtime_ns so an unchanged feature.md is not re-read."""
+    """header_value(path, "Runs on", RUNS_ON), kept per path, st_mtime_ns and st_size so an unchanged feature.md is not
+    re-read."""
     try:
-        mtime = path.stat().st_mtime_ns
+        st = path.stat()
     except OSError:
         return None
+    stamp = (st.st_mtime_ns, st.st_size)
     key = str(path)
     with _RUNS_ON_LOCK:
         hit = _RUNS_ON_CACHE.get(key)
-        if hit and hit[0] == mtime:
+        if hit and hit[0] == stamp:
             return hit[1]
         value = header_value(path, "Runs on", RUNS_ON)
-        _RUNS_ON_CACHE[key] = (mtime, value)
+        _RUNS_ON_CACHE[key] = (stamp, value)
         return value
 
 
