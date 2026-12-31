@@ -1357,10 +1357,20 @@ def wake_waiting(project, root):
     one when finish_first(light=True) does not hold (job 3171). A heavy job
     (board.heavy_job) stays waiting while board.heavy_claim_reason(root, job, claimed) holds (job 1314): at the heavy cap
     it still starts while board.heavy_ahead_count plus the heavy jobs this pass already started is under
-    board.heavy_limit() (job 3368), so its spec runs ahead of the cap."""
+    board.heavy_limit() (job 3368), so its spec runs ahead of the cap.
+    Job 3458: behind pace (board.pace_behind), when machine_ok(claim=True) refuses only on CPU busy or load
+    (machine_ok(pace_light=True) passes) and board.finish_first(root) does not hold, a heavy, not pace-light job is
+    claimed past the CPU and cpu_hot, its start spawned with pace_light=True (board.cpu_ahead parks it after its spec);
+    every other parked job (a `wake` job included) stays waiting, noted with the CPU gate, and the heavy cap still holds."""
     if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return
     why = board.machine_ok(root, claim=True) or board.finish_first(root)
+    # job 3458: behind pace, only the CPU holding and no finish_first hold: a heavy job wakes past the CPU for its spec
+    past_cpu = bool(why) and held_gate(why) in CPU_GATES and board.pace_behind(time.time()) \
+        and not board.machine_ok(root, claim=True, pace_light=True) and not board.finish_first(root)
+    cpu_gate, cpu_why = (cpu_token() if held_gate(why) == "cpu_load" else held_gate(why), why) if past_cpu else (None, None)
+    if past_cpu:
+        why = None
     cooling = why == board.COOLING or bool(why and why.startswith(board.FINISH_FIRST))
     cool_gate, cool_why = (held_gate(why), why) if cooling else (None, None)
     light_ok = cooling and why != board.COOLING and not board.finish_first(root, light=True)  # job 3171
@@ -1381,13 +1391,16 @@ def wake_waiting(project, root):
         room = min(room, max(0, allow - live))
         if room < 1:
             note_held(root, "usage_pace" if "pace 5h" in allow.reason else "usage_allowance", ready_waiting(root), str(allow.reason))
-    if cpu_hot():  # re-read right before the claim
+    if not past_cpu and cpu_hot():  # re-read right before the claim
         note_held(root, cpu_token(), ready_waiting(root), cpu_text())
         return
     held = {}  # job id -> the gate hold() passed it over for, noted below (job 1406: a held job named no cause)
     claimed = [0]  # job 3368: heavy jobs this pass let through, not yet written to board.json
 
     def hold(j):
+        if past_cpu and (j.get("wake") or not board.heavy_job(root, j) or board.pace_light(root, j)):
+            held[j["id"]] = (cpu_gate, cpu_why)  # job 3458: only a heavy, not pace-light job passes the CPU here
+            return True
         if j.get("wake"):
             return board.resume_blocker(root, j["id"], live_ids(project))
         if cooling and not passes(j):
@@ -1402,7 +1415,7 @@ def wake_waiting(project, root):
     for job_id, (gate, text) in held.items():
         note_held(root, gate, [job_id], text)
     for job_id in out["ready"]:
-        spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}")
+        spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", **({"pace_light": True} if past_cpu else {}))
     for job_id in out.get("retry", []):
         approve_job(project, root, job_id)
 

@@ -18972,6 +18972,57 @@ class IdleClaimTest(unittest.TestCase):
                 for k in gated:
                     self.assertTrue(self.gates(k).startswith("cpu_load"), (k, self.gates(k)))
 
+    def test_wake_waiting_behind_pace_claims_heavy_past_cpu(self):
+        """Job 3458: behind pace at CPU load 400% (or 600%, over cpu_hot's launch limit), wake_waiting claims the
+        parentless parked heavy job and spawns its start with pace_light=True; a wake job, a pace-light one (docs, and a
+        fast one) and a non-heavy one (Points: 2) stay waiting with the CPU gate noted. At the heavy cap the heavy job
+        waits on heavy_cap; finish_first, low free RAM or not behind pace wake nothing."""
+        s, b = self.serve, self.board
+        cases = (("control", "400", True, {}, ["002-heavy"]),
+                 ("over the launch limit", "600", True, {}, ["002-heavy"]),
+                 ("heavy cap", "400", True, {"patch": {"heavy_cap_reason": "heavy_cap(2/2)", "heavy_ahead_count": 2}}, []),
+                 ("finish_first", "400", True, {"patch": {"finish_first": b.FINISH_FIRST + ": a solo run"}}, []),
+                 ("free RAM", "400", True, {"env": {"SCRUM_FREE_RAM": "14"}}, []),
+                 ("not behind pace", "400", False, {}, []))
+        rest = ("003-docs", "004-fast", "005-small", "006-wake")
+        for name, cpu, behind, limit, want in cases:
+            with self.subTest(name):
+                dep = {"stage": "waiting", "depends_on": ["001-first"], "reason": "waiting on 001-first"}
+                self.write({"id": "001-first", "stage": "done"}, dict(dep, id="002-heavy", lane="standard"),
+                           dict(dep, id="003-docs", lane="standard"), dict(dep, id="004-fast", lane="fast"),
+                           dict(dep, id="005-small"), dict(dep, id="006-wake", wake="approve 006-wake"), kids={})
+                self.files("002-heavy", ["x.py"]); self.files("003-docs", ["a.md"]); self.files("005-small", ["y.py"])
+                (self.root / "jobs" / "005-small" / "feature.md").write_text("# x\nPoints: 2\n")
+                for k in ("004-fast", "006-wake"):
+                    (self.root / "jobs" / k).mkdir(exist_ok=True)
+                self.pace(behind=behind, cpu=cpu)
+                notes = []
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
+                                                                     "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500",
+                                                                     "SCRUM_CPU_BUSY_PCT": "10", **limit.get("env", {})}))
+                    stack.enter_context(mock.patch.object(b, "live_sessions", return_value=0))
+                    stack.enter_context(mock.patch.object(b, "usage_allowance", return_value=None))
+                    for fn, value in limit.get("patch", {}).items():
+                        stack.enter_context(mock.patch.object(b, fn, return_value=value))
+                    stack.enter_context(mock.patch.object(s, "note_held", side_effect=lambda root, gate, ids, text=None, timed=None:
+                                                          notes.extend((i, gate) for i in ids)))
+                    spawn = stack.enter_context(mock.patch.object(s, "spawn", return_value="runs/x.log"))
+                    approve = stack.enter_context(mock.patch.object(s, "approve_job"))
+                    s.wake_waiting("ic", self.root)
+                self.assertEqual([(c.args[2], c.args[3], c.kwargs.get("pace_light")) for c in spawn.call_args_list],
+                                 [(k, "start", True) for k in want])
+                approve.assert_not_called()
+                self.assertEqual({k: self.stage(k) for k in ("002-heavy",) + rest},
+                                 {k: "spec" if k in want else "waiting" for k in ("002-heavy",) + rest})
+                gates = {i: g for i, g in notes}
+                if want:
+                    self.assertEqual({k: gates.get(k, "")[:8] for k in rest}, {k: "cpu_load" for k in rest})
+                    self.assertNotIn("002-heavy", gates)
+                if name == "heavy cap":
+                    self.assertEqual(gates.get("002-heavy"), "heavy_cap")
+                    self.assertEqual(gates.get("003-docs", "")[:8], "cpu_load")
+
     def test_idle_claim_pace_pass_is_reread_each_run(self):
         self.mixed()
         (self.root / "jobs" / "003-docs" / "queue-gates.txt").write_text("cpu_load(400%)\n")
