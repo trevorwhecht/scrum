@@ -30,7 +30,7 @@ as the redacted content the item view shows (Markdown too: its secret-looking va
 docs and replies with suggested edits. Its log lands in the scrum/runs/ of the registered project serve.py runs from;
 nothing is applied except by hand in the editor.
 """
-import argparse, base64, collections, contextlib, errno, fcntl, functools, hashlib, json, os, pwd, re, shlex, shutil, signal, socket, stat, statistics, subprocess, sys, tempfile, threading, time, traceback
+import argparse, base64, collections, contextlib, errno, fcntl, functools, hashlib, inspect, json, os, pwd, re, shlex, shutil, signal, socket, stat, statistics, subprocess, sys, tempfile, threading, time, traceback
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9294,6 +9294,38 @@ def stop_orphans(idle: dict[str, Path], jobs_by_project: dict[str, list[dict]],
     return killed
 
 
+def stop_empty_loops(procs: list[tuple[int, int, str]], skip=()) -> list[int]:
+    """Job 3516: SIGTERM each empty_loop_candidates pid in procs (never this process or a pid in skip) that has run over
+    LEFTOVER_GRACE_MIN minutes with CPU minutes at least a tenth of its age (proc_times, one ps call, only when there is
+    a candidate; a pid it does not list is spared). One pulse.log line and one board.log_waste "orphan" line
+    (empty_loop=True, the command from "eval " on, at most 120 characters) per kill; a pid that vanished or refuses the
+    signal is not logged. Returns the pids."""
+    cands = [p for p in empty_loop_candidates(procs) if p != os.getpid() and p not in skip]
+    if not cands:
+        return []
+    times, cmds, killed = proc_times(cands), {p: c for p, _, c in procs}, []
+    for pid in cands:
+        if pid not in times:
+            continue
+        age, cpu = times[pid]
+        if age <= LEFTOVER_GRACE_MIN or cpu < age / 10:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            continue
+        killed.append(pid)
+        path = board.pulse_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps({"t": int(time.time()), "orphan_killed": pid, "job": None, "empty_loop": True,
+                                "cpu_min": cpu, "age_min": age}) + "\n")
+        cmd = cmds[pid]
+        board.log_waste("orphan", None, [], [pid], cpu, empty_loop=True, age_min=age,
+                        command=cmd[max(cmd.find("eval "), 0):][:120])
+    return killed
+
+
 HEADLESS_CHROME_MAX_MIN = 60  # minutes a launchd-adopted headless Chrome.app may run before stop_headless_chrome stops it
 HEADLESS_ARG_RE = re.compile(r"(?<!\S)--headless(?:=\S*)?(?!\S)")
 
@@ -9383,6 +9415,24 @@ def docker_tick(idle: dict[str, Path], listening: list[tuple[int, int, str]], no
     return True
 
 
+LEFTOVER_GRACE_MIN = 10  # minutes a finished job's session may keep running before stop_leftovers stops it
+
+
+def empty_loop_candidates(procs: list[tuple[int, int, str]]) -> list[int]:
+    """Job 3516: the pids in procs ((pid, ppid, command)) that look like an orphaned agent shell spinning an empty loop:
+    ppid 1, no process in procs has it as parent, the command is a zsh or bash agent shell snapshot (-c source
+    <...>/shell-snapshots/<name>.sh) and holds while :, while true, until false or for ((;;)) whose body is only : or
+    true, with ;, spaces, newlines or ps's literal \\012 between the words. A forked loop subshell shows its parent's
+    whole command, so the text is the loop. Self-contained (stdlib re only): SHOP_CLEANUP_SCRIPT carries this source."""
+    import re
+    sep = r"(?:[\s;]|\\012)+"
+    gap = r"(?:\s|\\012)+"
+    loop = re.compile(r"(?<![\w-])(?:while" + gap + r"(?::|true)|until" + gap + r"false|for\s*\(\(\s*;\s*;\s*\)\))" + sep
+                      + r"do" + sep + r"(?:(?::|true)" + sep + r")+done(?![\w-])")
+    snapshot = re.compile(r"^(?:\S*/)?(?:zsh|bash) -c source \S*/shell-snapshots/[^\s/]+\.sh(?!\S)")
+    parents = {pp for _, pp, _ in procs}
+    return [p for p, pp, cmd in procs if pp == 1 and p not in parents and snapshot.match(cmd) and loop.search(cmd)]
+
 SHOP_CLEANUP_EVERY = 600  # seconds between two shop_cleanup calls to one worker
 SHOP_CLEANUP_AT = {}  # worker alias -> time.time() of its last shop_cleanup call; memory only, like SHOP_RETRY_AT
 SHOP_FILE_AGE = 86400  # seconds a finished job's /private/tmp entry must be untouched before the worker script removes it
@@ -9391,11 +9441,16 @@ SHOP_FILE_AGE = 86400  # seconds a finished job's /private/tmp entry must be unt
 SHOP_CLEANUP_SCRIPT = r'''
 import os, re, shutil, subprocess, sys, time
 
+GRACE = __GRACE__
 
-def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os.kill):
-    """(processes stopped, files removed) for the finished jobs in nums / ids."""
-    if not nums:
-        return 0, 0
+
+__EMPTY_LOOPS__
+
+
+def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os.kill, times=None):
+    """(processes stopped, files removed): empty-loop agent shells (empty_loop_candidates, run over GRACE minutes,
+    CPU minutes at least a tenth of their age; times is {pid: (age min, CPU min)}, else one ps call), each printed as
+    a "loop <pid> <age_min> <cpu_min>" line, then the processes and old files of the finished jobs in nums / ids."""
     now = time.time() if now is None else now
     if procs is None:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
@@ -9404,6 +9459,31 @@ def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os
             f = line.split(None, 2)
             if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
                 procs.append((int(f[0]), int(f[1]), f[2] if len(f) > 2 else ""))
+    parent = {p: pp for p, pp, _ in procs}
+    safe, pid = set(), os.getpid()
+    while pid and pid not in safe:  # this script and every ancestor (its shell, sshd)
+        safe.add(pid)
+        pid = parent.get(pid, 0)
+    stopped, done = 0, set()
+    loops = [p for p in empty_loop_candidates(procs) if p not in safe]
+    if loops and times is None:
+        out = subprocess.run(["ps", "-o", "pid=,etime=,time=", "-p", ",".join(map(str, loops))], capture_output=True,
+                             text=True).stdout
+        times = {int(f[0]): (cpu_minutes(f[1]), cpu_minutes(f[2])) for f in map(str.split, out.splitlines())
+                 if len(f) == 3 and f[0].isdigit()}
+    for p in loops:
+        age, cpu = times.get(p, (0.0, 0.0))
+        if p not in times or age <= GRACE or cpu < age / 10:
+            continue
+        try:
+            kill(p, 15)
+        except OSError:
+            continue
+        stopped += 1
+        done.add(p)
+        print("loop %d %s %s" % (p, age, cpu))
+    if not nums:
+        return stopped, 0
     if cwds is None:
         cwds, pid = {}, None
         out = subprocess.run(["lsof", "-d", "cwd", "-Fpn"], capture_output=True, text=True).stdout
@@ -9415,14 +9495,8 @@ def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os
     tmp_re = re.compile(r"(?<![\w.-])(?:/private)?/tmp/scrum(?:%s)-" % "|".join(re.escape(n) for n in nums))
     wt_re = re.compile(r"/\.claude/worktrees/scrum-(?:%s)(?![\w.-])" % "|".join(re.escape(i) for i in ids)) if ids else None
     hit = lambda text: bool(text) and (tmp_re.search(text) or (wt_re and wt_re.search(text)))
-    parent = {p: pp for p, pp, _ in procs}
-    safe, pid = set(), os.getpid()
-    while pid and pid not in safe:  # this script and every ancestor (its shell, sshd)
-        safe.add(pid)
-        pid = parent.get(pid, 0)
-    stopped = 0
     for p, _, cmd in procs:
-        if p not in safe and (hit(cmd) or hit(cwds.get(p, ""))):
+        if p not in safe and p not in done and (hit(cmd) or hit(cwds.get(p, ""))):
             try:
                 kill(p, 15)
                 stopped += 1
@@ -9452,15 +9526,17 @@ def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os
 
 if __name__ == "__main__":
     print("%d %d" % main(NUMS, IDS))
-'''.replace("__AGE__", str(SHOP_FILE_AGE))
+'''.replace("__AGE__", str(SHOP_FILE_AGE)).replace("__GRACE__", str(LEFTOVER_GRACE_MIN)).replace(
+    "__EMPTY_LOOPS__", inspect.getsource(cpu_minutes) + "\n\n" + inspect.getsource(empty_loop_candidates))
 
 
 def shop_cleanup(jobs_by_project: dict[str, list[dict]]) -> dict[str, tuple[int, int]]:
     """Stop stray processes and remove old /private/tmp files of finished jobs on each shop worker. Finished = the number
     (leading digits of the id) of every done or aborted job in jobs_by_project, minus any number a job in another stage
     also has. One shop.run call per worker out of backoff (not board.cooling_down(alias)) and not called within
-    SHOP_CLEANUP_EVERY (SHOP_CLEANUP_AT), sending SHOP_CLEANUP_SCRIPT on stdin. Returns {alias: (stopped, removed)} for
-    the workers that answered. A failed worker prints one `watchdog:` line and never stops the next; no finished job
+    SHOP_CLEANUP_EVERY (SHOP_CLEANUP_AT), sending SHOP_CLEANUP_SCRIPT on stdin, which also stops empty-loop agent shells
+    (empty_loop_candidates); each "loop <pid> <age_min> <cpu_min>" line it prints becomes one board.log_waste "orphan"
+    line with empty_loop=True and worker=<alias>. Returns {alias: (stopped, removed)} for the workers that answered. A failed worker prints one `watchdog:` line and never stops the next; no finished job
     sends nothing."""
     done, live, ids = set(), set(), {}
     for jobs in jobs_by_project.values():
@@ -9488,6 +9564,10 @@ def shop_cleanup(jobs_by_project: dict[str, list[dict]]) -> dict[str, tuple[int,
             r = shop.run("python3 -", 60, input=script, alias=w.alias)
             if r.returncode != 0:
                 raise OSError(f"exit {r.returncode}: {(r.stderr or '').strip()[:200]}")
+            for f in (line.split() for line in r.stdout.splitlines()):
+                if len(f) == 4 and f[0] == "loop":  # job 3516: an empty loop the script stopped
+                    board.log_waste("orphan", None, [], [int(f[1])], float(f[3]), empty_loop=True, age_min=float(f[2]),
+                                    worker=w.alias)
             procs, files = (int(x) for x in r.stdout.split()[-2:])
             result[w.alias] = (procs, files)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -9500,7 +9580,8 @@ def idle_cleanup(busy: dict[str, bool]) -> None:
     Stop their leaked dev servers (stop_dev_servers) and the orphans of their done or aborted jobs (stop_orphans), then
     let docker_tick quit Docker Desktop. Every pass also stops leaked headless Chrome.app processes
     (stop_headless_chrome, job 1831), idle project or not; one processes() list feeds both sweeps, and a pid
-    stop_orphans already signalled is left out of the Chrome sweep.
+    stop_orphans already signalled is left out of the Chrome sweep. Every pass also stops orphaned empty-loop agent
+    shells (stop_empty_loops, job 3516) on the same list, skipping pids stop_orphans signalled.
     SCRUM_IDLE_CLEANUP=0 turns it off (the tests set it, so a test tick never signals a real process)."""
     if os.environ.get("SCRUM_IDLE_CLEANUP") == "0":
         return
@@ -9517,6 +9598,7 @@ def idle_cleanup(busy: dict[str, bool]) -> None:
                 jobs[name] = []
         orphans = stop_orphans(idle, jobs, procs, {n: r for n, r in board.projects().items() if n not in idle})
     chrome = stop_headless_chrome([p for p in procs if p[0] not in orphans])
+    loops = stop_empty_loops(procs, skip=set(orphans))
     docker = docker_tick(idle, [entry for entry in listening if entry[0] not in killed])
     boards = {}
     for name, repo in board.projects().items():
@@ -9533,6 +9615,8 @@ def idle_cleanup(busy: dict[str, bool]) -> None:
     extra = {"shop_procs": shop_procs, "shop_files": shop_files} if shop_procs or shop_files else {}
     if chrome:
         extra["headless_chrome"] = len(chrome)
+    if loops:
+        extra["empty_loops"] = len(loops)
     if killed or orphans or docker or extra:
         board.log_process("Idle cleanup", "cleaned", dev_servers=len(killed), orphans=len(orphans), docker=bool(docker),
                           **extra)
@@ -9562,7 +9646,6 @@ def idle_cleanup_bg(busy: dict[str, bool]) -> bool:
             IDLE_CLEANUP_LOCK.release()
     return start_bg(IDLE_CLEANUP_LOCK, IDLE_CLEANUP_THREADS, "idle-cleanup", run)
 
-LEFTOVER_GRACE_MIN = 10  # minutes a finished job's session may keep running before stop_leftovers stops it
 LEFTOVER_SESSION_RE = re.compile(r"/trevskills-scrum \S+ ([\w.-]+)(\s|$)")  # a scrum session's command: group 1 = job id
 # a test run, dev server or build in a session's tree: only a session still running one is a leftover
 LEFTOVER_WORK_RE = re.compile(r"\b(unittest|pytest|run_parallel\.py|vitest|jest|playwright test|next (dev|build|start)"

@@ -70,6 +70,7 @@ class EmptyLoopsTest(unittest.TestCase):
                  (101, 4242, INC),  # its session is alive
                  (102, 1, INC), (103, 102, "npm run build"),  # a real child
                  (104, 1, "npm run build"), (105, 1, "node server.js"),
+                 (112, 1, "/bin/bash -c while :; do :; done"),  # not an agent shell snapshot
                  (106, 1, SNAP + "'while :; do sleep 5; done'"),
                  (107, 1, SNAP + "'while ((SECONDS<300)); do :; done'"),
                  (108, 1, SNAP + "'grep -n \"while :; do :; done\" notes.md'"),  # only mentions it, no CPU
@@ -77,12 +78,12 @@ class EmptyLoopsTest(unittest.TestCase):
                  (110, 1, INC),  # proc_times does not list it
                  (111, 1, INC),  # CPU just under a tenth of its age
                  (me, 1, INC)]
-        times = {p: (600.0, 300.0) for p in (101, 102, 103, 104, 105, 106, 107, me)}
+        times = {p: (600.0, 300.0) for p in (101, 102, 103, 104, 105, 106, 107, 112, me)}
         times.update({108: (600.0, 0.0), 109: (10.0, 10.0), 111: (100.0, 9.9)})
         got, kills, asked = self.sweep(procs, times)
         self.assertEqual((got, kills), ([], []))
         self.assertEqual(asked, [[108, 109, 110, 111]])
-        got, kills, asked = self.sweep(procs[:8], times)  # no candidate: no ps call
+        got, kills, asked = self.sweep(procs[:9], times)  # no candidate: no ps call
         self.assertEqual((got, kills, asked), ([], [], []))
 
     def test_stop_is_logged_as_waste(self):
