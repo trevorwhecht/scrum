@@ -9022,16 +9022,36 @@ def actions_alert(repo: Path) -> str | None:
     (a) The newest completed run failed and every job gh run view lists has 0 steps: GitHub refused to start it
     (billing or spending limit). (b) Per workflow, the newest completed `schedule` run failed, started up wrong or
     timed out. gh run list is newest first, so a later success (or a later run that started steps) clears each.
-    A result that differs from the ACTIONS_ALERT value cached for repo (none cached: None) logs one board.log_process line.
+    A result that differs from the last logged one logs one board.log_process line and records it in repo's
+    scrum/actions-alert.json (job 3506: so a serve.py restart logs no unchanged alert again). The last logged one is the
+    ACTIONS_ALERT value cached for repo, else that record (actions_alert_logged; none: None).
     A no-git project (board.no_git, job 1362) has no GitHub Actions: None, with no gh call."""
     if board.no_git(repo / "scrum"):
         return None
     hit = ACTIONS_ALERT.get(str(repo))
     alert = actions_alert_check(repo)
-    if alert != (hit[1] if hit else None):
+    if alert != (hit[1] if hit else actions_alert_logged(repo)):
         board.log_process("Actions alerts", "alert" if alert else "clear", repo=str(repo),
                           **({"alert": alert} if alert else {}))
+        path = repo / "scrum" / "actions-alert.json"
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(alert), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:  # the line is logged; the next restart may log it once more
+            tmp.unlink(missing_ok=True)
+            print(f"actions alert: {repo}: record not written: {e}", file=sys.stderr)
     return alert
+
+
+def actions_alert_logged(repo: Path) -> str | None:
+    """The alert actions_alert last logged for repo, from scrum/actions-alert.json: a string, else None (a clear, or a
+    missing, unreadable or wrong-shaped record)."""
+    try:
+        alert = json.loads((repo / "scrum" / "actions-alert.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return alert if isinstance(alert, str) else None
 
 
 def actions_alert_check(repo: Path) -> str | None:

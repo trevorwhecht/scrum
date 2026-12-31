@@ -21716,6 +21716,58 @@ class ActionsAlertTest(unittest.TestCase):
         _, lines = processes_logged(lambda: self.alert([self.run_(3, "CI", "push", "success")]))
         self.assertEqual(lines, [])
 
+    def test_restart_does_not_log_the_same_alert_again(self):
+        """Job 3506: the last logged alert is kept per repo in scrum/actions-alert.json, so a restart (a cleared
+        ACTIONS_ALERT) logs no unchanged alert again, and one repo's record never suppresses another's."""
+        refused = [self.run_(2, "CI", "pull_request", "failure")]
+        backup = [self.run_(3, "Backup production database", "schedule", "failure")]
+        green = [self.run_(4, "CI", "push", "success")]
+        logged = lambda runs, steps={3: [2]}: processes_logged(lambda: self.alert(runs, steps))[1]
+        self.assertEqual([x["result"] for x in logged(refused, {2: [0]})], ["alert"])
+        self.assertEqual(json.loads((self.repo / "scrum" / "actions-alert.json").read_text()), self.REFUSED)
+        self.serve.ACTIONS_ALERT.clear()
+        self.assertEqual(logged(refused, {2: [0]}), [], "a restart logs the unchanged alert again")
+        self.serve.ACTIONS_ALERT.clear()
+        self.assertEqual(logged(backup), [{"process": "Actions alerts", "result": "alert", "repo": str(self.repo),
+                                           "alert": "onewitharts: " + self.BACKUP}])
+        self.serve.ACTIONS_ALERT.clear()
+        self.assertEqual([x["result"] for x in logged(green)], ["clear"])
+        self.assertIsNone(json.loads((self.repo / "scrum" / "actions-alert.json").read_text()))
+        self.serve.ACTIONS_ALERT.clear()
+        self.assertEqual(logged(green), [], "a clear stays unlogged after another restart")
+        other = self.repo
+        self.repo = self.tmp / "billmeez"
+        (self.repo / "scrum").mkdir(parents=True)
+        (other / "scrum" / "actions-alert.json").write_text(json.dumps("billmeez: " + self.BACKUP))
+        self.assertEqual([x["result"] for x in logged(backup)], ["alert"], "another repo's record suppressed it")
+
+    def test_bad_record_counts_as_no_last_alert(self):
+        """Job 3506: a missing, corrupt or wrong-shaped record is no last alert; a failed write never raises."""
+        refused, green = [self.run_(2, "CI", "pull_request", "failure")], [self.run_(4, "CI", "push", "success")]
+        record = self.repo / "scrum" / "actions-alert.json"
+        for name, text in (("missing", None), ("corrupt", "{not json"), ("list", '["x"]'), ("number", "3"),
+                           ("object", '{"alert": "x"}')):
+            with self.subTest(name):
+                self.serve.ACTIONS_ALERT.clear()
+                record.unlink(missing_ok=True)
+                if text is not None:
+                    record.write_text(text)
+                self.assertEqual(processes_logged(lambda: self.alert(green))[1], [], "no alert logs nothing")
+                (out, _), lines = processes_logged(lambda: self.alert(refused, {2: [0]}))
+                self.assertEqual((out, [x["result"] for x in lines]), (self.REFUSED, ["alert"]))
+        self.serve.ACTIONS_ALERT.clear()
+        record.unlink()
+        with mock.patch.object(self.serve.os, "replace", side_effect=OSError("read-only")):
+            (out, _), lines = processes_logged(lambda: self.alert(refused, {2: [0]}))
+        self.assertEqual((out, [x["result"] for x in lines]), (self.REFUSED, ["alert"]))
+        self.assertFalse(record.exists())
+        self.assertEqual(list((self.repo / "scrum").iterdir()), [], "no tmp file left behind")
+        (self.repo / "scrum" / "board.json").write_text(json.dumps({"jobs": []}))
+        with mock.patch.object(self.serve.board, "no_git", return_value=True):
+            (out, calls), lines = processes_logged(lambda: self.alert(refused, {2: [0]}))
+        self.assertEqual((out, calls, lines), (None, [], []))
+        self.assertFalse(record.exists())
+
     def test_refused_run_alerts(self):
         out, calls = self.alert([self.run_(3, "CI", "pull_request", None, "in_progress"),
                                  self.run_(2, "CI", "pull_request", "failure"), self.run_(1, "CI", "push", "success")],
