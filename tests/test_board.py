@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
+import contextlib, gc, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest, warnings
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -12203,6 +12203,8 @@ class CloudSyncTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json")})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("CLAUDE_CODE_REMOTE", None)  # a cloud or API worker session's env makes board.on_worker() true
+        os.environ.pop("SCRUM_API_WORKER", None)
         for name, value in (("merge_refusal", None), ("artifacts_pushed", False)):
             p = mock.patch.object(board, name, return_value=value)
             p.start()
@@ -13848,7 +13850,8 @@ class ReviewPlanTest(unittest.TestCase):
         self.commit("src/print/out.ts", "export const o = 2;\n")
         with self.subTest("output-file"):
             out = board.cmd_review_plan(self.root, self.job, incremental=True)
-            self.assertEqual(out, {"spawn": ["ux", "code"], "since": since})
+            self.assertEqual(out, {"spawn": ["ux", "code"], "since": since,
+                                   "ux_scope": ["src/a.py", "src/print/out.test.ts", "src/print/out.ts"]})
             self.assertNotIn("review-ux.md", self.files(2))
         with self.subTest("visual-skip-keeps-ux"):
             (self.root / "jobs" / self.job / "spec.md").write_text("UI surface: no\nComplex: no\n")
@@ -13856,6 +13859,81 @@ class ReviewPlanTest(unittest.TestCase):
             out = board.cmd_review_plan(self.root, self.job, incremental=True)
             self.assertEqual(out["spawn"], ["ux", "code"])
             self.assertNotIn("review-ux.md", self.files(2))
+
+    def test_review_plan_ux_scope_leaves_out_files_only_main_changed(self):  # job 3572
+        self.project("*.html", output="src/print/")
+        self.commit("src/print/out.ts", "export const o = 1;\n")
+        since = self.round_one({"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "CHANGES"})
+        self.main_edit("src/print/main.ts", "export const m = 1;\n")  # main's own output file, merged in
+        self.commit("src/print/out.ts", "export const o = 2;\n")
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ux", "code"], "since": since, "ux_scope": ["src/print/out.ts"]})
+
+    def test_review_plan_ux_scope_only_for_output_hit(self):  # job 3572
+        def plan(verdicts, setup=None, behind=False, ui_file=False):
+            self.tearDown()
+            self.setUp()
+            self.project("*.html", output="src/print/")
+            self.commit("src/print/out.ts", "export const o = 1;\n")
+            if ui_file:
+                self.commit("index.html", "<p>x</p>\n")
+            self.round_one(verdicts)
+            if setup:
+                setup()
+            self.commit("src/print/out.ts", "export const o = 2;\n")
+            return board.cmd_review_plan(self.root, self.job, incremental=not behind, behind_main=behind)
+        ok = {"security": "PASS", "ux": "PASS", "ui": "PASS", "code": "CHANGES"}
+        with self.subTest("ux was CHANGES"):
+            out = plan({**ok, "ux": "CHANGES"})
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("REWORK fix-now names ux"):
+            out = plan(ok, lambda: (self.rdir(1) / "decision.md").write_text("REWORK\n- fix-now: ux must recheck\n"))
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("unrendered ui file in the job diff"):
+            out = plan(ok, ui_file=True)
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("behind main merges a job ui file"):
+            self.tearDown()
+            self.setUp()
+            self.project("*.html", output="src/print/")
+            lines = "".join(f"<p>{i}</p>\n" for i in range(10))
+            code = "".join(f"export const c{i} = {i};\n" for i in range(10))
+            self.main_edit("index.html", lines)
+            self.main_edit("src/print/out.ts", code)
+            board.cmd_set(self.root, self.job, ["base=" + self.git(self.repo, "rev-parse", "main")])
+            self.round_one({**ok, "code": "PASS"})
+            self.commit("index.html", lines.replace("<p>0</p>", "<p>job</p>"))
+            self.commit("src/print/out.ts", code.replace("c0 = 0", "c0 = 5"))
+            (self.rdir(1) / "head.txt").write_text(self.git(self.wt, "rev-parse", "HEAD") + "\n")
+            since = self.git(self.wt, "rev-parse", "HEAD")
+            self.main_edit("index.html", lines.replace("<p>9</p>", "<p>main</p>"))
+            self.main_edit("src/print/out.ts", code.replace("c9 = 9", "c9 = 99"))
+            with mock.patch.object(board, "_unrendered_roles", return_value=set()):
+                out = board.cmd_review_plan(self.root, self.job, behind_main=True)
+            self.assertEqual(out["since"], since)
+            self.assertIn("ui", out["spawn"])
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("ux not spawned"):
+            self.tearDown()
+            self.setUp()
+            self.project("*.html", output="src/print/")
+            self.round_one(ok)
+            self.commit("src/a.py", "a = 3\n")
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+            self.assertEqual(out["spawn"], ["code"])
+            self.assertNotIn("ux_scope", out)
+        with self.subTest("full review"):
+            self.tearDown()
+            self.setUp()
+            self.project("*.html", output="src/print/")
+            self.commit("src/print/out.ts", "export const o = 1;\n")
+            out = board.cmd_review_plan(self.root, self.job)
+            self.assertIn("ux", out["spawn"])
+            self.assertNotIn("ux_scope", out)
 
     # --- job 1907: baseline.json and renames ---
     def test_review_plan_baseline_json_skips_ui_ux(self):
@@ -15860,6 +15938,158 @@ class GuardMutantsTest(unittest.TestCase):
         self.assertEqual(board.guard_mutants(self.repo, "main", timeout=5),
                          ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 5 s)"])
 
+    # job 3572: a limit on the whole command; ok's operand 1 drop is caught fast, its operand 2 drop sleeps
+    LIMITED = GUARD.replace("    return int(x)\n", "    try:\n        return int(x)\n    except ValueError:\n"
+                            "        return 0\n")
+    SLOW_HALF = ("import sys, time, unittest\nsys.path.insert(0, '.')\nimport mod\n\n\n"
+                 "class T(unittest.TestCase):\n    def test_b(self):\n        if mod.ok(1, 0) == 1:\n"
+                 "            time.sleep(120)\n        self.assertEqual(mod.ok(0, 1), 0)\n")
+
+    def test_the_time_limit_returns_finished_and_lists_the_rest(self):
+        self.change(self.LIMITED, self.SLOW_HALF)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            got = board.guard_mutants_report(self.repo, "main", limit=12)
+        self.assertEqual(got, (["mod.py:2 dropped operand 2 of `and` (unknown: not run, time limit)",
+                                "mod.py:8 dropped `except` (unknown: not run, time limit)"], 0))
+        self.assertIn("guard-mutants: 2/3 mod.py:2 dropped operand 2 of `and`", err.getvalue())
+        self.assertNotIn("3/3", err.getvalue())  # no run starts once the limit is reached
+
+    def test_a_run_timeout_with_time_left_still_reads_timed_out(self):
+        self.change(self.LIMITED, self.SLOW_HALF)
+        got = board.guard_mutants(self.repo, "main", timeout=3, limit=60)
+        self.assertEqual(got, ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 3 s)",
+                               "mod.py:8 dropped `except`"])
+
+    def test_a_fast_run_lists_none_as_not_run(self):
+        self.change(self.LIMITED, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main", limit=480),
+                         ["mod.py:2 dropped operand 1 of `and`", "mod.py:8 dropped `except`"])
+
+    def test_the_time_limit_on_the_unmutated_run_lists_all_as_not_run(self):
+        not_run = ["mod.py:2 dropped operand 1 of `and` (unknown: not run, time limit)",
+                   "mod.py:2 dropped operand 2 of `and` (unknown: not run, time limit)"]
+        with self.subTest("the first run"):
+            self.change(self.GUARD, "import time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_b(self):\n"
+                        "        time.sleep(120)\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(board.guard_mutants(self.repo, "main", limit=4), not_run)
+            self.assertNotIn("already fail", err.getvalue())
+        with self.subTest("the one-module-at-a-time rerun"):
+            marker = Path(self.tmp.name) / "failed-once"
+            (self.repo / "tests/test_mod.py").write_text(
+                f"import os, time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_c(self):\n"
+                f"        if os.path.exists({str(marker)!r}):\n            time.sleep(120)\n"
+                f"        open({str(marker)!r}, 'w').close()\n        self.fail('first run fails')\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "slow on rerun")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(board.guard_mutants(self.repo, "main", limit=8), not_run)
+            self.assertTrue(marker.exists())
+            self.assertNotIn("already fail", err.getvalue())
+            self.assertNotIn("left out", err.getvalue())
+        with self.subTest("the rejoined rerun of the passing modules"):
+            count = Path(self.tmp.name) / "runs"
+            (self.repo / "tests/test_mod.py").write_text(
+                self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+            (self.repo / "tests/test_slow.py").write_text(
+                f"import os, time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_c(self):\n"
+                f"        n = len(open({str(count)!r}).read()) if os.path.exists({str(count)!r}) else 0\n"
+                f"        open({str(count)!r}, 'a').write('x')\n        if n >= 2:\n            time.sleep(120)\n"
+                f"        self.assertEqual(n, 1)\n")
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "slow when rejoined")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(board.guard_mutants(self.repo, "main", limit=8), not_run)
+            self.assertEqual(count.read_text(), "xxx")
+            self.assertNotIn("already fail", err.getvalue())
+
+    def test_the_time_limit_on_the_unmutated_jest_run_lists_all_as_not_run(self):
+        jest = self.repo / "node_modules/.bin/jest"
+        jest.parent.mkdir(parents=True)
+        jest.write_text("#!/usr/bin/env node\nconst a = process.argv.slice(2);\n"
+                        "if (a.includes('--listTests')) { console.log(require('path').resolve('mod.test.ts')); process.exit(0); }\n"
+                        "setTimeout(() => {}, 120000);\n")
+        jest.chmod(0o755)
+        (self.repo / "mod.ts").write_text("export const a = 1;\n")
+        (self.repo / "mod.test.ts").write_text("test\n")
+        self.git("add", "-A", "-f")
+        self.git("commit", "-q", "-m", "ts")
+        self.git("checkout", "-q", "-B", "work")
+        (self.repo / "mod.ts").write_text("export const a = 1;\nexport const b = 2;\n")
+        self.git("add", "-A", "-f")
+        self.git("commit", "-q", "-m", "change")
+        muts = [("mod.ts", 2, "dropped A", "A\n"), ("mod.ts", 2, "dropped B", "B\n")]
+        err = io.StringIO()
+        with mock.patch.object(board, "ts_mutations", return_value=muts), contextlib.redirect_stderr(err):
+            self.assertEqual(board.guard_mutants(self.repo, "main", limit=4),
+                             ["mod.ts:2 dropped A (unknown: not run, time limit)",
+                              "mod.ts:2 dropped B (unknown: not run, time limit)"])
+        self.assertNotIn("already fail", err.getvalue())
+
+    def test_a_group_already_gone_at_the_kill_is_still_a_timeout(self):
+        self.change(self.GUARD, self.SLOW_HALF)
+        real = os.killpg
+
+        def gone(pid, sig):  # the group exits between the timeout and the kill
+            real(pid, sig)
+            raise ProcessLookupError
+        with mock.patch.object(board.os, "killpg", gone):
+            got = board.guard_mutants(self.repo, "main", timeout=3)
+        self.assertEqual(got, ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 3 s)"])
+
+    def test_a_spent_limit_starts_no_run(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        real, started = subprocess.Popen, []
+
+        def popen(cmd, *a, **kw):
+            started.append(cmd)
+            return real(cmd, *a, **kw)
+        with mock.patch.object(board.subprocess, "Popen", popen):
+            got = board.guard_mutants(self.repo, "main", limit=0)
+        self.assertEqual(got, ["mod.py:2 dropped operand 1 of `and` (unknown: not run, time limit)",
+                               "mod.py:2 dropped operand 2 of `and` (unknown: not run, time limit)"])
+        self.assertEqual([c for c in started if "unittest" in c], [])
+
+    def test_each_mutant_prints_a_progress_line(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            board.guard_mutants(self.repo, "main")
+        self.assertEqual([l for l in err.getvalue().splitlines() if l.startswith("guard-mutants: ")],
+                         ["guard-mutants: 1/2 mod.py:2 dropped operand 1 of `and`",
+                          "guard-mutants: 2/2 mod.py:2 dropped operand 2 of `and`"])
+        self.assertEqual(out.getvalue(), "")
+
+    def test_a_timed_out_run_kills_its_children(self):
+        # the slow half starts a child that holds the output pipes and outlives a kill of its parent alone
+        pid_file = Path(self.tmp.name) / "child.pid"
+        self.change(self.GUARD, self.SLOW_HALF.replace(
+            "            time.sleep(120)", "            import subprocess\n"
+            "            p = subprocess.Popen(['sleep', '120'])\n"
+            f"            open({str(pid_file)!r}, 'w').write(str(p.pid))\n            time.sleep(120)"))
+        began = time.monotonic()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            got = board.guard_mutants(self.repo, "main", timeout=3)
+            gc.collect()
+        self.assertEqual([str(w.message) for w in caught if "still running" in str(w.message)], [])  # reaped
+        self.assertLess(time.monotonic() - began, 60)  # never waits on the child's 120 s
+        self.assertEqual(got, ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 3 s)"])
+        pid = int(pid_file.read_text())
+
+        def alive():
+            st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            return bool(st) and not st.startswith("Z")
+        self.addCleanup(lambda: alive() and os.kill(pid, signal.SIGKILL))
+        deadline = time.monotonic() + 30
+        while alive() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(alive())
+
     # a stand-in for jest: a mutant holding COMPILE prints a TS diagnostic and exits 1, one holding FAILS a failed test
     TS_JEST = ("#!/usr/bin/env node\nconst fs = require('fs'), path = require('path');\n"
                "const a = process.argv.slice(2);\n"
@@ -16958,6 +17188,39 @@ class RouteCheckTest(unittest.TestCase):
         (self.jd / "round-1" / "check.md").write_text("CHECK: PASS\nLint: pass (eslint on the 3 changed files)\n")
         self.assertEqual(self.simple_lint("npm run lint", "pass (npm run lint)"), "lint narrowed")
 
+    DOCS_SKIP = "skipped, docs and images only"
+
+    def docs_lint(self, files, check_lint):
+        """simple_lint's promote for a diff of exactly `files` ({path: text}) on a fresh job branch."""
+        self.git("reset", "-q", "--hard", "main")
+        (self.root / "project.md").write_text("# Project profile\n- Test: none\n- Lint: npm run lint\n")
+        self.jd.mkdir(parents=True, exist_ok=True)
+        (self.jd / "check.md").write_text(f"CHECK: PASS\nLint: {check_lint}\n")
+        return self.simple(files)
+
+    def test_route_check_simple_docs_only_lint_skip_stays(self):  # job 3572
+        for ext in (".md", ".txt", ".png", ".jpg", ".jpeg", ".webp"):
+            with self.subTest(ext):
+                self.assertIsNone(self.docs_lint({f"docs/a{ext}": "x\n"}, self.DOCS_SKIP))
+        self.assertIsNone(self.docs_lint({"docs/a.md": "x\n", "docs/b.txt": "y\n", "img/c.webp": "z\n"}, self.DOCS_SKIP))
+
+    def test_route_check_simple_docs_lint_skip_with_code_promotes(self):  # job 3572
+        for files in ({"src/a.py": "x\n"}, {"docs/a.mdx": "x\n"}, {"a.json": "{}\n"},
+                      {"docs/a.md": "x\n", "src/b.py": "y\n"}, {"docs/a.md": "x\n", "docs/b.mdx": "y\n"},
+                      {"docs/a.md": "x\n", "c.json": "{}\n"}):
+            with self.subTest(sorted(files)):
+                self.assertEqual(self.docs_lint(files, self.DOCS_SKIP), "lint narrowed")
+        with self.subTest("other line on a docs-only diff"):
+            self.assertEqual(self.docs_lint({"docs/a.md": "x\n"}, "pass (eslint on the 3 changed files)"), "lint narrowed")
+        with self.subTest("no changed file"):
+            self.assertEqual(self.docs_lint({}, self.DOCS_SKIP), "lint narrowed")
+        with self.subTest("no Lint line on a docs-only diff"):
+            self.git("reset", "-q", "--hard", "main")
+            (self.jd / "check.md").write_text("CHECK: PASS\nTest: skipped, simple lane\n")
+            self.assertIsNone(self.simple({"docs/a.md": "x\n"}))
+        with self.subTest("skip line with more text"):
+            self.assertEqual(self.docs_lint({"docs/a.md": "x\n"}, self.DOCS_SKIP + " (and more)"), "lint narrowed")
+
     def test_route_check_simple_narrowed_eslint_dot_stays(self):
         self.assertIsNone(self.simple_lint("eslint .", "pass (eslint on the 3 changed files)"))
         self.assertIsNone(self.simple_lint("npx eslint .", "pass (eslint on the 3 changed files)"))
@@ -17401,6 +17664,8 @@ class SimpleFitTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"SCRUM_USAGE": str(Path(self.tmp.name) / "no-usage.json"), "SCRUM_SPAWN": "1"})
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("CLAUDE_CODE_REMOTE", None)  # a cloud or API worker session's env makes board.on_worker() true
+        os.environ.pop("SCRUM_API_WORKER", None)
         self.job = board.cmd_new(self.root, "Tweak a label")
         self.jd = self.root / "jobs" / self.job
         (self.jd / "feature.md").write_text("Tweak the dashboard label text\n")
@@ -23890,6 +24155,46 @@ class SpecCheckTest(ScratchBoardCase):
     def test_clean_spec_prints_nothing(self):
         text = self.spec("- `a/real.py`\n- `a/fresh.py` (new)", "See section **Setup steps** in `docs/guide.md`.")
         self.assertEqual(self.check(text), [])
+
+    def debug_spec(self, verify, lane="debug", likely="- `a/real.py`", later=""):
+        return (f"# T\nUI surface: no\nLane: {lane}\n\n## Problem\nx\n\n## Acceptance criteria\n"
+                f"1. Blank sends are skipped. (verify: {verify})\n{later}\n## Likely files\n{likely}\n")
+
+    def test_debug_verify_naming_test_file_is_caught(self):
+        line = ("criterion 1 of a Lane: debug spec names the test file tests/core/test_message_helper.py in its verify: "
+                "name only the repro test, the debugger picks its file")
+        self.assertEqual(self.check(self.debug_spec("test_send_skips_blank in `tests/core/test_message_helper.py`")),
+                         [line])
+        self.assertEqual(self.check(self.debug_spec("tests/core/test_message_helper.py::T::test_send_skips_blank")),
+                         [line])
+        self.assertEqual(self.check(self.debug_spec(
+            "python3 -m unittest discover -s tests -p 'test_board.py' -k SpecCheck")),
+            ["criterion 1 of a Lane: debug spec names the test file test_board.py in its verify: "
+             "name only the repro test, the debugger picks its file"])
+        both = self.debug_spec("`tests/core/test_message_helper.py`", likely="- `a/real.py`, `a/ghost.py`")
+        self.assertEqual(self.check(both), ["a/ghost.py is not marked (new) but does not exist on the base", line])
+
+    def test_debug_verify_naming_only_the_test_passes(self):
+        for verify in ("test_send_skips_blank", "`SpecCheckTest.test_x`", "`SpecCheckTest.test_x` in board.py"):
+            with self.subTest(verify=verify):
+                self.assertEqual(self.check(self.debug_spec(verify)), [])
+
+    def test_debug_rule_skips_other_lanes_and_later_criteria(self):
+        named = "test_send_skips_blank in `tests/core/test_message_helper.py`"
+        for lane in ("standard", "fast", "debugger"):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.check(self.debug_spec(named, lane=lane)), [])
+        later = "2. Also. (verify: `tests/test_later.py`)\n"
+        self.assertEqual(self.check(self.debug_spec("test_send_skips_blank", later=later)), [])
+        self.assertEqual(self.check(self.debug_spec("read `skills/trevskills-scrum/board.py`")), [])
+        self.assertEqual(self.check(self.debug_spec("python3 -m unittest discover -s tests -k SpecCheck")), [])
+        self.assertEqual(self.check(self.debug_spec("python3 -m unittest discover -s tests/unit -k SpecCheck")), [])
+        no_verify = "# T\nLane: debug\n\n## Acceptance criteria\n1. Fix `tests/test_x.py` runs.\n"
+        self.assertEqual(self.check(no_verify), [])
+        no_section = "# T\nLane: debug\n\n## Problem\n1. Fix it. (verify: `tests/test_x.py`)\n"
+        self.assertEqual(self.check(no_section), [])
+        body_lane = "# T\n\n## Problem\nLane: debug\n\n## Acceptance criteria\n1. X (verify: `tests/test_x.py`)\n"
+        self.assertEqual(self.check(body_lane), [])
 
     def test_cli_against_a_repo(self):
         repo = self.root / "repo"

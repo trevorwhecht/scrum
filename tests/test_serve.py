@@ -15823,6 +15823,106 @@ class SweepParentsHeldTest(unittest.TestCase):
         self.assertEqual(gates["usage_allowance"]["text"], reason)
         self.assertNotIn("other", gates)
 
+    OLD = "2020-01-01T00:00:00+00:00"
+
+    def wait_parents(self, ids):
+        """001-par plus a runall parent per id in `ids` (a waiting and a building child each), all at REASON, updatedAt OLD."""
+        for pid in ids:
+            n = pid.split("-")[0][0]
+            self.jobs += [{"id": pid, "title": "P", "stage": "running", "lane": "runall", "reason": self.REASON,
+                           "children": [f"{n}02-kid", f"{n}03-kid"]},
+                          {"id": f"{n}02-kid", "title": "K", "stage": "waiting", "parent": pid},
+                          {"id": f"{n}03-kid", "title": "K", "stage": "build", "parent": pid}]
+        for j in self.jobs:
+            j["updatedAt"] = self.OLD
+            (self.root / "jobs" / j["id"]).mkdir(parents=True, exist_ok=True)
+        (self.root / "board.json").write_text(json.dumps({"jobs": self.jobs}))
+
+    def saved(self):
+        return {j["id"]: j for j in json.loads((self.root / "board.json").read_text())["jobs"]}
+
+    def counted_sweep(self, jobs, respawn=None):
+        """One claiming sweep over `jobs` (the pass's snapshot), each board lock taking 40 s on the pass's clock: the
+        number of locked_board writes, the cmd_set mock and the slow step lines."""
+        now, real = [1000.0], self.board.locked_board
+
+        def slow_lock(root):
+            now[0] += 40.0
+            return real(root)
+        with mock.patch.object(self.serve, "start_ready") as ready, \
+                mock.patch.object(self.serve, "respawn_orphans", side_effect=respawn or (lambda *a, **kw: False)), \
+                mock.patch.object(self.board, "locked_board", side_effect=slow_lock) as lock, \
+                mock.patch.object(self.board, "cmd_set") as cmd_set, \
+                mock.patch.object(self.board, "log_process") as log, \
+                mock.patch.object(self.serve.time, "monotonic", side_effect=lambda: now[0]):
+            try:
+                getattr(self.serve.sweep_parents, "__wrapped__", self.serve.sweep_parents)(
+                    "p", self.root, jobs, alive=lambda: (lambda j: True), claim=True)
+            finally:
+                ready.assert_not_called()
+                self.lock_calls, self.cmd_set = lock.call_count, cmd_set
+                self.slow = [c for c in log.call_args_list if c.args[:2] == ("Watchdog", "slow step")]
+
+    def test_new_gate_text_saves_every_parent_in_one_write(self):
+        """Job 3575: three machine-waiting parents whose fresh gate text changed are saved in one board write, not one
+        cmd_set each, and a slow write names save_wait_reasons; a pass with nothing changed writes nothing."""
+        self.wait_parents(["101-par", "201-par"])
+        self.fresh = "free RAM 3% (< 10%)"
+        self.counted_sweep(self.jobs)
+        self.assertEqual(self.lock_calls, 1)
+        self.cmd_set.assert_not_called()
+        saved = self.saved()
+        for pid in ("001-par", "101-par", "201-par"):
+            self.assertEqual(saved[pid]["reason"], "waiting: free RAM 3% (< 10%)")
+            self.assertNotEqual(saved[pid]["updatedAt"], self.OLD)
+        self.assertEqual(saved["002-kid"]["updatedAt"], self.OLD)
+        self.assertEqual(self.slow, [mock.call("Watchdog", "slow step", step="sweep_parents", call="save_wait_reasons",
+                                               project="p", secs=40, n=1, total=40)])
+        self.counted_sweep(list(saved.values()))
+        self.assertEqual(self.lock_calls, 0, "no changed reason: no write")
+        self.cmd_set.assert_not_called()
+
+    def test_wait_reason_write_skips_parents_that_moved_on(self):
+        """Job 3575: under the write's lock a parent gone from the board, no longer running, paused or with another
+        reason than the pass read is left as it is; the others are still saved."""
+        self.wait_parents(["101-par", "201-par", "301-par", "401-par"])
+        snapshot = json.loads(json.dumps(self.jobs))
+        live = [j for j in self.jobs if j["id"] != "101-par"]
+        for j in live:
+            if j["id"] == "201-par":
+                j["stage"] = "needs-human"
+            elif j["id"] == "301-par":
+                j["paused"] = True
+            elif j["id"] == "401-par":
+                j["reason"] = "waiting: Trevor picked another reason"
+        (self.root / "board.json").write_text(json.dumps({"jobs": live}))
+        self.fresh = "free RAM 3% (< 10%)"
+        self.counted_sweep(snapshot)
+        saved = self.saved()
+        self.assertEqual(saved["001-par"]["reason"], "waiting: free RAM 3% (< 10%)")
+        self.assertNotIn("101-par", saved)
+        self.assertEqual([saved[p]["reason"] for p in ("201-par", "301-par", "401-par")],
+                         [self.REASON, self.REASON, "waiting: Trevor picked another reason"])
+        self.assertEqual([saved[p]["updatedAt"] for p in ("201-par", "301-par", "401-par")], [self.OLD] * 3)
+
+    def test_collected_wait_reasons_survive_a_later_failure(self):
+        """Job 3575: a step after a parent's reason was collected raises: that reason is still saved."""
+        self.wait_parents(["101-par"])
+        self.fresh = "free RAM 3% (< 10%)"
+        calls = []
+
+        def respawn(project, root, p, *a, **kw):
+            calls.append(p["id"])
+            if p["id"] == "101-par":
+                raise RuntimeError("boom")
+            return False
+        with self.assertRaises(RuntimeError):
+            self.counted_sweep(self.jobs, respawn=respawn)
+        self.assertEqual(calls, ["001-par", "101-par"])
+        saved = self.saved()
+        self.assertEqual(saved["001-par"]["reason"], "waiting: free RAM 3% (< 10%)")
+        self.assertEqual(saved["101-par"]["reason"], self.REASON)
+
     def test_claim_off_tick_notes_claim_off_when_not_machine_waiting(self):
         """Job 1604: a claim=False tick skips start_ready; the ready waiting child still reads a named gate."""
         self.set_reason(None)
@@ -18045,6 +18145,108 @@ class AutoContinueTest(unittest.TestCase):
                     self.serve.auto_continue_tick({p: False})
                 self.assertEqual((due, spawn.call_count), (starts, 1 if starts else 0))
                 self.assertEqual([c.args[1] for c in hold.call_args_list], [] if starts else ["heavy_cap"])
+
+    def hold_tick(self, busy, skip=frozenset(), side_effects=None, **values):
+        """One auto_continue_tick over self.projects with each board function in `values` returning its value (each in
+        `side_effects` called): (the spawn mock, PULSE_HOLDS, CLAIM_HOLD_TEXT, stderr text)."""
+        s, b = self.serve, self.board
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(s.PULSE_HOLDS, clear=True))
+            stack.enter_context(mock.patch.dict(s.CLAIM_HOLD_TEXT, clear=True))
+            for fn, value in values.items():
+                stack.enter_context(mock.patch.object(b, fn, return_value=value))
+            for fn, effect in (side_effects or {}).items():
+                stack.enter_context(mock.patch.object(b, fn, side_effect=effect))
+            stack.enter_context(mock.patch.object(b, "projects", return_value=self.projects))
+            stack.enter_context(mock.patch.object(s, "running", return_value=False))
+            spawn = stack.enter_context(mock.patch.object(s, "spawn", return_value="runs/x.log"))
+            err = stack.enter_context(mock.patch("sys.stderr", new=__import__("io").StringIO()))
+            s.auto_continue_tick(busy, skip)
+            return spawn, dict(s.PULSE_HOLDS), dict(s.CLAIM_HOLD_TEXT), err.getvalue()
+
+    def holds(self, pulse, name):
+        return set(pulse.get((self.base / name / "scrum").resolve(), {}))
+
+    def test_a_finish_first_hold_is_noted_for_later_projects(self):
+        """Job 3575: the tick stops on project a's finish_first or machine_ok hold; b and c, ranked after it with Auto
+        continue on and a claimable line, get the same hold and text, nothing starts and only a is SWEEP_HELD."""
+        hold = "finishing work in flight first: other/050-queued waits on the E2E queue"
+        for name, values, token, text in (
+                ("finish_first", {"machine_ok": None, "finish_first": hold}, "finish_first", hold),
+                ("machine_ok", {"machine_ok": "free RAM 14% (< 20%)", "finish_first": None}, "ram", "free RAM 14% (< 20%)")):
+            with self.subTest(name):
+                self.projects.clear(); self.serve.SWEEP_HELD.clear()
+                for p in ("a", "b", "c"):
+                    shutil.rmtree(self.base / p, ignore_errors=True)
+                    self.project(p, n=1)
+                spawn, pulse, texts, _ = self.hold_tick({"a": False, "b": False, "c": False}, **values)
+                spawn.assert_not_called()
+                for p in ("a", "b", "c"):
+                    self.assertEqual(self.holds(pulse, p), {token}, p)
+                    self.assertEqual(texts[(self.base / p / "scrum").resolve()][0], text, p)
+                self.assertEqual(self.serve.SWEEP_HELD, {"a"})
+
+    def test_usage_and_behind_pace_holds_are_noted_for_later_projects(self):
+        """Job 3575: the usage allowance return (usage_pace, usage_allowance) and the behind-pace finish_first,
+        heavy_cap and RAM returns give later projects the same hold too."""
+        b = self.board
+        cpu = {"machine_ok": lambda root, claim=True, pace_light=False, **kw: None if pace_light else "CPU load 400% of 8 cores (> 300%)"}
+        usage = {"machine_ok": None, "finish_first": None, "heavy_claim_reason": None, "live_sessions": 1}
+        behind = {"pace_behind": True, "heavy_job": True, "finish_first": None, "heavy_cap_reason": None, "ram_room": 1}
+        fin = "finishing work in flight first: a solo run"
+        cases = (("usage_pace", {}, {**usage, "pick_account": (None, b.Allowance(0, "main pace 5h 90%"))}, "usage_pace", None),
+                 ("usage_allowance", {}, {**usage, "pick_account": (None, b.Allowance(0, "usage 5h 99% used"))},
+                  "usage_allowance", None),
+                 ("behind pace finish_first", cpu, {**behind, "finish_first": fin}, "finish_first", fin),
+                 ("behind pace heavy_cap", cpu, {**behind, "heavy_cap_reason": "heavy_cap(2/2): 2 heavy jobs"}, "heavy_cap",
+                  "heavy_cap(2/2): 2 heavy jobs"),
+                 ("behind pace RAM", cpu, {**behind, "ram_room": 0, "ram_hold_head": "ram_room(free=5%)"},
+                  "ram_room(free=5%)", "ram_room(free=5%)"))
+        for name, effects, values, token, text in cases:
+            with self.subTest(name):
+                self.projects.clear(); self.serve.SWEEP_HELD.clear()
+                for p in ("a", "b", "c"):
+                    shutil.rmtree(self.base / p, ignore_errors=True)
+                    self.project(p, n=1)
+                spawn, pulse, texts, _ = self.hold_tick({"a": False, "b": False, "c": False}, side_effects=effects, **values)
+                spawn.assert_not_called()
+                for p in ("a", "b", "c"):
+                    self.assertEqual(self.holds(pulse, p), {token}, p)
+                    self.assertEqual(texts.get((self.base / p / "scrum").resolve(), (None,))[0], text, p)
+                self.assertEqual(self.serve.SWEEP_HELD, {"a"})
+
+    def test_later_projects_with_nothing_claimable_get_no_hold(self):
+        """Job 3575: a later project with no claimable line, Auto continue off, missing from busy or in skip gets no
+        hold; one whose backlog read raises is named on stderr and the next still gets it. A free disk refusal skips
+        only its own project: the next is still tried, and its hold is not given to the disk-refused project before it."""
+        hold = "finishing work in flight first: a solo run"
+        self.project("a", n=1)
+        self.project("b", n=1, backlog="- [x] Done item\n")
+        self.project("c")
+        self.project("d", n=1); self.project("e", n=1)
+        bad = self.project("f", n=1)
+        (bad / "backlog.md").unlink(); (bad / "backlog.md").mkdir()
+        self.project("g", n=1)
+        busy = {p: False for p in ("a", "b", "c", "e", "f", "g")}
+        spawn, pulse, _, err = self.hold_tick(busy, frozenset({"e"}), machine_ok=None, finish_first=hold)
+        spawn.assert_not_called()
+        self.assertEqual({p: self.holds(pulse, p) for p in "abcdefg"},
+                         {"a": {"finish_first"}, "b": set(), "c": set(), "d": set(), "e": set(), "f": set(),
+                          "g": {"finish_first"}})
+        self.assertTrue(any(line.startswith("watchdog: f: ") for line in err.splitlines()), err)
+        self.assertEqual(self.serve.SWEEP_HELD, {"a"}, "g got its hold from a, not from a tick that went on to it")
+        with self.subTest("free disk"):
+            self.projects.clear(); self.serve.SWEEP_HELD.clear()
+            for p in ("a", "b", "c"):
+                shutil.rmtree(self.base / p, ignore_errors=True)
+                self.project(p, n=1)
+            answers = {"a": "free disk 5.0 GB (< 10 GB)", "b": None, "c": None}
+            spawn, pulse, _, _ = self.hold_tick({"a": False, "b": False, "c": False}, side_effects={
+                "machine_ok": lambda root, **kw: answers[root.parent.name],
+                "finish_first": lambda root, **kw: hold if root.parent.name == "b" else None})
+            spawn.assert_not_called()
+            self.assertEqual([self.holds(pulse, p) for p in "abc"], [{"disk"}, {"finish_first"}, {"finish_first"}])
+            self.assertEqual(self.serve.SWEEP_HELD, {"b"})
 
     def test_auto_continue_starts_each_idle_project(self):
         self.project("a", n=1); self.project("b", n=5)
