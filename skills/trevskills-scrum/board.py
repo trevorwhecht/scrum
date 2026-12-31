@@ -10221,12 +10221,12 @@ def cmd_one_way_doors(root, job_id) -> dict:
 
 # --- skip-markers: the Check gate's block on a test skip or lint/type silencer the job did not ask for (job 2333) ---
 SKIP_MARKERS = ("test.skip", "it.skip", "test.fixme", "@ts-ignore", "@ts-expect-error", "eslint-disable")
-PW_SKIP_RE = re.compile(r"(?<!\w)test\.skip(?!\w)")  # its own word, so Python's unittest skipIf and skipUnless pass
+PW_SKIP_RE = re.compile(r"(?<!unit)test\.skip|unittest\.skip(?!If\b|Unless\b)")  # all but Python's unittest skipIf and skipUnless
 
 
 def cmd_skip_markers(root, job_id) -> dict:
     """{"found": [{"file", "line", "marker"}]}: every SKIP_MARKERS string (a substring, so a next-line form counts;
-    Playwright's test skip only as its own word) on an added line of `git diff base...HEAD` in the job's worktree, test
+    Python's unittest skipIf and skipUnless do not) on an added line of `git diff base...HEAD` in the job's worktree, test
     files included, minus each marker whose exact string jobs/<id>/feature.md or spec.md holds. {"found": [],
     "unreadable": true} when the worktree, base or diff can't be read; SystemExit for a job not on the board."""
     job = find(read_board(root), check_id(job_id))
