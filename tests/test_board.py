@@ -15977,8 +15977,6 @@ class GuardMutantsTest(unittest.TestCase):
         with self.subTest("the one-module-at-a-time rerun"):
             marker = Path(self.tmp.name) / "failed-once"
             (self.repo / "tests/test_mod.py").write_text(
-                self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
-            (self.repo / "tests/test_slow.py").write_text(
                 f"import os, time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_c(self):\n"
                 f"        if os.path.exists({str(marker)!r}):\n            time.sleep(120)\n"
                 f"        open({str(marker)!r}, 'w').close()\n        self.fail('first run fails')\n")
@@ -15992,6 +15990,8 @@ class GuardMutantsTest(unittest.TestCase):
             self.assertNotIn("left out", err.getvalue())
         with self.subTest("the rejoined rerun of the passing modules"):
             count = Path(self.tmp.name) / "runs"
+            (self.repo / "tests/test_mod.py").write_text(
+                self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
             (self.repo / "tests/test_slow.py").write_text(
                 f"import os, time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_c(self):\n"
                 f"        n = len(open({str(count)!r}).read()) if os.path.exists({str(count)!r}) else 0\n"
@@ -16004,6 +16004,29 @@ class GuardMutantsTest(unittest.TestCase):
                 self.assertEqual(board.guard_mutants(self.repo, "main", limit=8), not_run)
             self.assertEqual(count.read_text(), "xxx")
             self.assertNotIn("already fail", err.getvalue())
+
+    def test_the_time_limit_on_the_unmutated_jest_run_lists_all_as_not_run(self):
+        jest = self.repo / "node_modules/.bin/jest"
+        jest.parent.mkdir(parents=True)
+        jest.write_text("#!/usr/bin/env node\nconst a = process.argv.slice(2);\n"
+                        "if (a.includes('--listTests')) { console.log(require('path').resolve('mod.test.ts')); process.exit(0); }\n"
+                        "setTimeout(() => {}, 120000);\n")
+        jest.chmod(0o755)
+        (self.repo / "mod.ts").write_text("export const a = 1;\n")
+        (self.repo / "mod.test.ts").write_text("test\n")
+        self.git("add", "-A", "-f")
+        self.git("commit", "-q", "-m", "ts")
+        self.git("checkout", "-q", "-B", "work")
+        (self.repo / "mod.ts").write_text("export const a = 1;\nexport const b = 2;\n")
+        self.git("add", "-A", "-f")
+        self.git("commit", "-q", "-m", "change")
+        muts = [("mod.ts", 2, "dropped A", "A\n"), ("mod.ts", 2, "dropped B", "B\n")]
+        err = io.StringIO()
+        with mock.patch.object(board, "ts_mutations", return_value=muts), contextlib.redirect_stderr(err):
+            self.assertEqual(board.guard_mutants(self.repo, "main", limit=4),
+                             ["mod.ts:2 dropped A (unknown: not run, time limit)",
+                              "mod.ts:2 dropped B (unknown: not run, time limit)"])
+        self.assertNotIn("already fail", err.getvalue())
 
     def test_a_spent_limit_starts_no_run(self):
         self.change(self.GUARD, self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
@@ -16035,7 +16058,9 @@ class GuardMutantsTest(unittest.TestCase):
             "            time.sleep(120)", "            import subprocess\n"
             "            p = subprocess.Popen(['sleep', '120'])\n"
             f"            open({str(pid_file)!r}, 'w').write(str(p.pid))\n            time.sleep(120)"))
+        began = time.monotonic()
         got = board.guard_mutants(self.repo, "main", timeout=3)
+        self.assertLess(time.monotonic() - began, 60)  # never waits on the child's 120 s
         self.assertEqual(got, ["mod.py:2 dropped operand 2 of `and` (unknown: tests timed out after 3 s)"])
         pid = int(pid_file.read_text())
 
