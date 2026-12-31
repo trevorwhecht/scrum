@@ -5539,7 +5539,10 @@ class ScheduledTextTest(PhoneStateBase):
 
     def test_message_send_at_schedules_and_reads_back(self):
         draft, at = self.draft(), self.sq.later()
-        out = self.reply(self.schedule(draft, at))
+        with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as log:
+            out = self.reply(self.schedule(draft, at))
+        self.assertIn(f"message_send {draft['draft_id']} his yes: 'Yes, send it then', words: 'Draft number 1', at {at!r}",
+                      log.getvalue().splitlines())
         when = self.said(at)
         self.assertEqual({k: out[k] for k in ("status", "id", "person", "channel", "message", "send_at")},
                          {"status": "scheduled", "id": 1, "person": "Nick Poma", "channel": "text",
@@ -5554,11 +5557,12 @@ class ScheduledTextTest(PhoneStateBase):
                                              channel="text", message=now["message"], his_yes="Yes"))["status"], "sent")
         self.assertEqual(len(self.sends()), 1)
         self.assertEqual(len(self.queue_calls), 1)
-        for bad in ({"text": "Other words", "row_status": "pending"}, {"text": "Draft number 3", "row_status": "cancelled"}):
-            with self.subTest(bad=bad):
+        for bad in ({"status": "ok"}, {"text": "Other words"}, {"row_status": "cancelled"}, {"id": "7"}, {"send_at": ""}):
+            with self.subTest(bad=bad):  # each read back field alone
                 later_one = self.draft()
                 self.queue_reply = subprocess.CompletedProcess([], 0, json.dumps(
-                    {"status": "scheduled", "id": 7, "send_ts": 1, "send_at": "x", **bad}), "")
+                    {"status": "scheduled", "id": 7, "text": later_one["message"], "row_status": "pending",
+                     "send_at": "2027-01-04 9:30 am PST", **bad}), "")
                 said = self.error(self.schedule(later_one, at))
                 self.assertNotIn("Scheduled", said)
                 self.assertIn("check message_scheduled before trying again", said)
@@ -5575,8 +5579,13 @@ class ScheduledTextTest(PhoneStateBase):
         self.assertIn("these words were not shown here", self.error(self.schedule(
             {"draft_id": unshown, "person": "Nick Poma", "channel": "text", "message": "Never shown"}, at)))
         self.assertEqual((self.queue_calls, self.sends(), self.sq.queue_rows(self.root)), ([], [], []))
+        self.assertIn("there is no draft with that id", self.error(self.schedule(
+            {"draft_id": "fedcbafedcbafedc", "person": "Nick Poma", "channel": "text", "message": "Never made"}, at)))
         mail = self.draft("gmail")
         self.assertIn("only a text can be scheduled", self.error(self.schedule(mail, at)))
+        with unittest.mock.patch.object(mcp_bridge, "printing_mode", lambda: True), \
+                unittest.mock.patch.object(mcp_bridge, "to_self", lambda *names: True):  # an email to him while he prints
+            self.assertIn("only a text can be scheduled", self.error(self.schedule(mail, at)))
         self.assertEqual((self.sends(), self.sq.queue_rows(self.root)), ([], []))
 
     def test_scheduled_draft_is_queued_once_and_not_sent_now(self):
@@ -5625,6 +5634,8 @@ class ScheduledTextTest(PhoneStateBase):
                       subprocess.CompletedProcess([], 0, "garbage", ""),
                       subprocess.CompletedProcess([], 0, json.dumps({"status": "refused", "reason": "x"}), ""),
                       subprocess.CompletedProcess([], 0, json.dumps({"status": "ok"}), ""),
+                      subprocess.CompletedProcess([], 0, json.dumps({"status": "refused", "rows": []}), ""),
+                      subprocess.CompletedProcess([], 0, json.dumps({"status": "ok", "rows": "none"}), ""),
                       subprocess.TimeoutExpired("uv", 120)):
             with self.subTest(reply=reply):
                 self.queue_reply = reply
@@ -5743,6 +5754,63 @@ class ScheduledTextTest(PhoneStateBase):
                 self.assertIn(want, self.error(self.act("message_cancel", draft_id=draft_id)))
                 self.assertEqual((self.root / "drafts" / f"{draft_id}.json").read_text(), before)
         self.assertEqual(self.queue_calls, [])
+
+    def test_move_and_cancel_inputs_and_read_back(self):
+        new = self.sq.later(days=5)
+        for bad, want in (({"id": None, "send_at": new, "his_yes": "yes"}, "message_move takes id"),
+                          ({"id": 0, "send_at": new, "his_yes": "yes"}, "message_move takes id"),
+                          ({"id": 1, "his_yes": "yes"}, "message_move needs send_at"),
+                          ({"id": 1, "send_at": new}, "message_move needs his_yes")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(mcp_bridge.ToolError, want):
+                mcp_bridge.t_message_move(bad)
+        self.assertEqual(self.queue_calls, [])
+        for reply in ({"status": "refused", "id": 1, "send_at": "x"}, {"status": "ok", "id": 2, "send_at": "x"},
+                      {"status": "ok", "id": 1, "send_at": ""}):
+            with self.subTest(reply=reply):
+                self.queue_reply = subprocess.CompletedProcess([], 0, json.dumps(reply), "")
+                self.assertNotIn("Moved", self.error(self.act("message_move", id=1, send_at=new, his_yes="yes")))
+        for reply in ({"status": "refused", "id": 1, "state": "cancelled"}, {"status": "ok", "id": 2, "state": "cancelled"},
+                      {"status": "ok", "id": 1, "state": "pending"}):
+            with self.subTest(reply=reply):
+                self.queue_reply = subprocess.CompletedProcess([], 0, json.dumps(reply), "")
+                self.assertNotIn("Cancelled", self.error(self.act("message_cancel", id=1)))
+
+    def test_message_cancel_drop_keeps_the_draft_file_whole_and_waits_for_its_lock(self):
+        import fcntl
+        record = self.stale("00000000000000a1")
+        path = self.root / "drafts" / "00000000000000a1.json"
+        path.write_text(json.dumps({**record, "facts": ["x" * 40] * 8}, indent=4))  # message_helper may indent it
+        self.reply(self.act("message_cancel", draft_id="00000000000000a1"))
+        self.assertIs(json.loads(path.read_text())["dropped"], True)
+        self.stale("00000000000000a2", retired="00000000000000a9")
+        self.assertIn("already sent, replaced, retired or dropped", self.error(self.act("message_cancel", draft_id="00000000000000a2")))
+        self.stale("00000000000000a3")
+        done = []
+        with open(self.root / "drafts" / "00000000000000a3.json") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            worker = threading.Thread(target=lambda: done.append(self.act("message_cancel", draft_id="00000000000000a3")))
+            worker.start()
+            worker.join(1)
+            self.assertTrue(worker.is_alive())
+            self.assertIsNone(json.loads((self.root / "drafts" / "00000000000000a3.json").read_text())["sent"])
+        worker.join(60)
+        self.assertEqual(self.reply(done[0])["status"], "dropped")
+
+    def test_stale_drafts_skip_a_missing_file_and_say_when_unreadable(self):
+        mcp_bridge._draft_state(lambda state: state.setdefault("00000000000000f1", {}).update(query="x"))  # no draft file
+        self.stale("00000000000000a1")
+        rows = self.reply(mcp_bridge.call_tool("read", {"action": "scrum_drafts"}))
+        self.assertEqual([r["draft_id"] for r in rows], ["00000000000000a1"])
+        state = Path(os.environ["SCRUM_REGISTRY"]).parent / "message-drafts.json"
+        for bad in ("{not json", "[1]"):
+            with self.subTest(bad=bad):
+                state.write_text(bad)
+                self.assertIn("the connector's own drafts can't be read",
+                              self.error(mcp_bridge.call_tool("read", {"action": "scrum_drafts"})))
+                with unittest.mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    opened = mcp_bridge.opening_left_off(3000)
+                self.assertTrue(opened.endswith("\nDrafted, not sent: could not be read; read scrum_drafts."), opened)
+                self.assertIn("stale drafts: can't read message-drafts.json", err.getvalue())
 
     def test_phone_rules_schedule_a_text(self):
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()

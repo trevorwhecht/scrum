@@ -2475,7 +2475,7 @@ def _send_queue(name, args, after=MAYBE_SCHEDULED):
 
 def _refused(out, not_done):
     if out.get("status") == "refused":
-        raise ToolError(f"{not_done}: {out.get('reason') or 'refused'}")
+        raise ToolError(f"{not_done}: {out.get('reason')}")
 
 
 def _schedule(draft_id, record, send_at):
@@ -2494,7 +2494,7 @@ def t_message_scheduled(_a):
     out = _send_queue("message_scheduled", ["list"], after="the scheduled texts could not be read")
     rows = out.get("rows")
     if out.get("status") != "ok" or not isinstance(rows, list):
-        raise ToolError(f"the scheduled texts could not be read: {out.get('reason') or out.get('status')}")
+        raise ToolError(f"the scheduled texts could not be read: {out.get('reason', out.get('status'))}")
     return [{"id": r["id"], "who": r["who"], "send_at": r["send_at"], "message": r["text"],
              **({"note": "due, not sent yet"} if r.get("due") else {})} for r in rows] or "Nothing is scheduled."
 
@@ -2542,13 +2542,12 @@ def _drop(draft_id):
 
 
 def t_message_cancel(a):
-    draft_id = str(a.get("draft_id") or "").strip()
-    if (a.get("id") is None) == (not draft_id) or (a.get("id") is not None and not (isinstance(a["id"], int) and a["id"] > 0)):
+    draft_id, send_id = str(a.get("draft_id") or "").strip(), a.get("id")  # _typed made id a whole number
+    if (send_id is None) == (not draft_id) or (send_id is not None and send_id < 1):
         raise ToolError("message_cancel takes id (a scheduled text's number) or draft_id (an unsent draft to drop), "
                         "not both")
     if draft_id:
         return _drop(draft_id)
-    send_id = a["id"]
     out = _send_queue("message_cancel", ["cancel", str(send_id)],
                       after="it may be cancelled: check message_scheduled before trying again")
     _refused(out, "not cancelled")

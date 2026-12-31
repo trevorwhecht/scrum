@@ -80,16 +80,13 @@ def _add_row(store, to, text, send_at):
 
 def _as_row(raw):
     d = dict(raw)
-    return {"id": int(d["id"]), "to": d.get("to") or "", "text": d.get("text") or "", "send_at": float(d["send_at"]),
-            "status": d.get("status") or ""}
+    return {"id": int(d["id"]), "to": d["to"], "text": d["text"], "send_at": float(d["send_at"]), "status": d["status"]}
 
 # --- end of the messageManager names
 
 
 def _board():
-    if str(HERE) not in sys.path:
-        sys.path.append(str(HERE))  # after messageManager's own folders
-    import board
+    import board  # beside this file: a script's own folder is on sys.path
     return board
 
 
@@ -102,7 +99,7 @@ def _when(text):
     at = _parse_when(text)
     if at <= time.time():
         raise Refused(f"send_at {text!r} is in the past")
-    policy = _policy() or {}
+    policy = _policy()
 
     def setting(key):
         return str(policy.get(key)).strip().lower()
@@ -112,15 +109,13 @@ def _when(text):
 
 
 def _ok(result):
-    if result is True or (isinstance(result, str) and result.strip().lower() == "ok"):
-        return True
-    return isinstance(result, (tuple, list)) and bool(result) and _ok(result[0])
+    """_order_check's answer is ok: True or "ok"."""
+    return result is True or result == "ok"
 
 
-def _scheduled(row, store, existing=False):
+def _scheduled(row, existing=False):
     return {"status": "scheduled", "id": row["id"], "to": row["to"], "text": row["text"], "send_ts": row["send_at"],
-            "send_at": _say_time(row["send_at"]), "row_status": row["status"], "existing": existing,
-            "who": store.get_flag(NAME.format(row["id"])) or row["to"]}
+            "send_at": _say_time(row["send_at"]), "row_status": row["status"], "existing": existing}
 
 
 def _mark(f, record):
@@ -128,7 +123,6 @@ def _mark(f, record):
     f.seek(0)
     f.truncate()
     json.dump(record, f, ensure_ascii=False)
-    f.flush()
 
 
 def add(draft_id, at):
@@ -148,9 +142,9 @@ def add(draft_id, at):
             if abs(row["send_at"] - _parse_when(at)) >= 60:
                 raise Refused(f"that draft is already scheduled as #{row['id']} for {_say_time(row['send_at'])}: use message_move")
             if record.get("scheduled") is None:  # the mark was lost after the row was made
-                _mark(f, {**record, "sent": record.get("sent") or time.time(), "scheduled": row["id"]})
-            return _scheduled(row, store, existing=True)
-        if record.get("sent") is not None or record.get("superseded") or record.get("retired"):
+                _mark(f, {**record, "sent": time.time(), "scheduled": row["id"]})
+            return _scheduled(row, existing=True)
+        if record.get("sent") is not None or record.get("retired"):  # a replaced draft has sent set
             raise Refused("that draft was already sent, replaced or retired")
         if record.get("channel") != "text":
             raise Refused("only a text can be scheduled")
@@ -161,7 +155,7 @@ def add(draft_id, at):
             raise Refused("an earlier send of this draft may have gone out: check the thread")
         if record.get("order_kind") and not _ok(check := _order_check(record)):
             raise Refused(f"the order check says no: {check}")
-        to, text = record.get("to") or "", record["text"]
+        to, text = record.get("to"), record["text"]
         if not to:
             raise Refused("the draft has no number")
         for row in _pending(store):
@@ -169,7 +163,7 @@ def add(draft_id, at):
                 raise Refused(f"#{row['id']} already holds the same number and words")
         send_id = _add_row(store, to, text, send_at)
         store.set_flag(CLAIM.format(draft_id), str(send_id))
-        store.set_flag(NAME.format(send_id), record.get("person") or "")
+        store.set_flag(NAME.format(send_id), record["person"])
         row = _row(store, send_id)
         if row is None or (row["to"], row["text"], row["status"]) != (to, text, PENDING) or abs(row["send_at"] - send_at) >= 1:
             store.set_scheduled_status(send_id, "cancelled")
@@ -181,7 +175,7 @@ def add(draft_id, at):
             store.set_scheduled_status(send_id, "cancelled")
             store.set_flag(CLAIM.format(draft_id), "")  # the draft is still unsent, so it may be scheduled again
             raise Refused(f"the draft could not be marked ({e.__class__.__name__}: {e}), so row #{send_id} was cancelled")
-    return _scheduled(row, store)
+    return _scheduled(row)
 
 
 def listing():

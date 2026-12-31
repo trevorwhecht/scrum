@@ -165,8 +165,10 @@ class SendQueueTest(unittest.TestCase):
         draft_id, at = write_draft(self.root), later()
         code, out = run_queue("add", draft_id, f"--at={at}")
         self.assertEqual(code, 0)
-        self.assertEqual((out["status"], out["id"], out["text"], out["row_status"], out["who"]),
-                         ("scheduled", 1, "Your screens are ready.", "pending", "Kevin Mclogan"))
+        self.assertEqual((out["status"], out["id"], out["text"], out["row_status"]),
+                         ("scheduled", 1, "Your screens are ready.", "pending"))
+        self.assertEqual(json.loads((self.root / "queue.json").read_text())["flags"],
+                         {"connector_sched:00000000000000aa": "1", "connector_sched_name:1": "Kevin Mclogan"})
         self.assertEqual(queue_rows(self.root), [{"id": 1, "to": "+15555550142", "text": "Your screens are ready.",
                                                   "send_at": epoch(at), "status": "pending", "draft_id": 0}])
         record = read_draft(self.root)
@@ -208,13 +210,20 @@ class SendQueueTest(unittest.TestCase):
                 self.assertIn(want, out["reason"])
                 self.assertEqual(queue_rows(self.root), [])
                 self.assertEqual(read_draft(self.root), before)
-        ok = write_draft(self.root, order_kind="pickup", order_check="ok")
-        self.assertEqual(run_queue("add", ok, f"--at={at}")[1]["status"], "scheduled")  # an ok order check passes
-        dup = write_draft(self.root, "00000000000000cc")
+        for n, over in enumerate(({"order_kind": "pickup", "order_check": "ok"}, {"order_kind": "pickup", "order_check": True},
+                                  {"order_check": "not an order draft, never asked"}), 1):
+            with self.subTest(over=over):  # an ok order check, or none for a draft with no order_kind, passes
+                draft_id = write_draft(self.root, f"00000000000001{n:02d}", text=f"Words {n}", **over)
+                self.assertEqual(run_queue("add", draft_id, f"--at={at}")[1]["status"], "scheduled")
+        dup = write_draft(self.root, "00000000000000cc", text="Words 1")
         out = run_queue("add", dup, f"--at={later(days=4)}")[1]
         self.assertEqual(out, {"status": "refused", "reason": "#1 already holds the same number and words"})
-        self.assertEqual(len(queue_rows(self.root)), 1)
+        self.assertEqual(len(queue_rows(self.root)), 3)
         self.assertIsNone(read_draft(self.root, dup)["sent"])
+        for n, over in enumerate(({"to": "+15555550143", "text": "Words 1"}, {"text": "Words 1, changed"}), 4):
+            with self.subTest(over=over):  # another number, or other words, is no duplicate
+                draft_id = write_draft(self.root, f"00000000000001{n:02d}", **over)
+                self.assertEqual(run_queue("add", draft_id, f"--at={at}")[1]["status"], "scheduled")
 
     def test_add_cancels_row_when_mark_fails(self):
         draft_id, at = write_draft(self.root), later()
@@ -238,11 +247,75 @@ class SendQueueTest(unittest.TestCase):
     def test_add_cancels_a_row_that_does_not_read_back(self):
         draft_id = write_draft(self.root)
         real = send_queue._row
-        with unittest.mock.patch.object(send_queue, "_row", lambda store, i: {**real(store, i), "text": "garbled"}):
-            out = run_queue("add", draft_id, f"--at={later()}")[1]
-        self.assertEqual(out, {"status": "refused", "reason": "row #1 did not read back as written, so it was cancelled"})
-        self.assertEqual([r["status"] for r in queue_rows(self.root)], ["cancelled"])
-        self.assertIsNone(read_draft(self.root)["sent"])
+        for n, bad in enumerate((lambda row: None, lambda row: {**row, "text": "garbled"}, lambda row: {**row, "to": "+1"},
+                                 lambda row: {**row, "status": "failed"}, lambda row: {**row, "send_at": row["send_at"] + 60}), 1):
+            with self.subTest(n=n), unittest.mock.patch.object(send_queue, "_row", lambda store, i: bad(real(store, i))):
+                out = run_queue("add", draft_id, f"--at={later()}")[1]
+                self.assertEqual(out, {"status": "refused", "reason": f"row #{n} did not read back as written, so it was cancelled"})
+                self.assertEqual(queue_rows(self.root)[-1]["status"], "cancelled")
+                self.assertIsNone(read_draft(self.root)["sent"])
+        out = run_queue("add", draft_id, f"--at={later()}")[1]  # the claim was cleared, so it can be scheduled again
+        self.assertEqual((out["status"], out["id"]), ("scheduled", 6))
+
+    def test_add_retry_finds_a_lost_row_or_mark(self):
+        draft_id, at = write_draft(self.root), later()
+        run_queue("add", draft_id, f"--at={at}")
+        write_draft(self.root)  # the mark was lost after the row was made: unsent again, no scheduled
+        out = run_queue("add", draft_id, f"--at={at}")[1]
+        self.assertEqual((out["status"], out["id"], out["existing"]), ("scheduled", 1, True))
+        self.assertEqual((read_draft(self.root)["scheduled"], read_draft(self.root)["sent"] is not None), (1, True))
+        (self.root / "queue.json").write_text(json.dumps({**json.loads((self.root / "queue.json").read_text()), "rows": []}))
+        out = run_queue("add", draft_id, f"--at={at}")[1]
+        self.assertEqual(out, {"status": "refused", "reason": "that draft was scheduled as #1, now gone: draft it again"})
+
+    def test_add_writes_a_whole_draft_file(self):
+        """message_helper may write its draft indented: the mark replaces the file whole, never leaving its tail."""
+        draft_id = "00000000000000aa"
+        record = {"id": draft_id, "person": "Kevin Mclogan", "channel": "text", "to": "+15555550142",
+                  "text": "Your screens are ready.", "created": time.time(), "sent": None, "facts": ["x" * 40] * 8}
+        (self.root / "drafts" / f"{draft_id}.json").write_text(json.dumps(record, indent=4))
+        self.assertEqual(run_queue("add", draft_id, f"--at={later()}")[1]["status"], "scheduled")
+        self.assertEqual(read_draft(self.root)["scheduled"], 1)
+
+    def test_add_waits_for_the_draft_lock(self):
+        """Job 3599: the checks, the row and the mark run under message_helper's flock on the draft file."""
+        import fcntl, threading  # noqa: E401
+        draft_id = write_draft(self.root)
+        done = []
+        with open(self.root / "drafts" / f"{draft_id}.json") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            worker = threading.Thread(target=lambda: done.append(run_queue("add", draft_id, f"--at={later()}")))
+            worker.start()
+            worker.join(1)
+            self.assertTrue(worker.is_alive())
+            self.assertEqual(queue_rows(self.root), [])
+        worker.join(60)
+        self.assertEqual(done[0][1]["status"], "scheduled")
+
+    def test_move_and_cancel_say_so_when_the_row_does_not_read_back(self):
+        draft_id, new = write_draft(self.root), later(days=6)
+        run_queue("add", draft_id, f"--at={later()}")
+        real = send_queue._row
+        for bad in (lambda row: None, lambda row: {**row, "status": "failed"}, lambda row: {**row, "send_at": 5.0}):
+            calls = []
+
+            def row(store, i, bad=bad):
+                calls.append(i)
+                return real(store, i) if len(calls) == 1 else bad(real(store, i))
+            with self.subTest(bad=bad), unittest.mock.patch.object(send_queue, "_row", row):
+                with self.assertRaisesRegex(RuntimeError, "#1 did not read back at the new time: check message_scheduled"):
+                    run_queue("move", "1", f"--at={new}")
+        store = __import__("message_manager.core.store", fromlist=["Store"]).Store()
+        for bad in (lambda row: None, lambda row: {**row, "status": "pending"}):
+            calls = []
+            store.set_scheduled_status(1, "pending")  # the run before did cancel it
+
+            def row(store, i, bad=bad):
+                calls.append(i)
+                return real(store, i) if len(calls) == 1 else bad(real(store, i))
+            with self.subTest(bad=bad), unittest.mock.patch.object(send_queue, "_row", row):
+                with self.assertRaisesRegex(RuntimeError, "#1 did not read back as cancelled: check message_scheduled"):
+                    run_queue("cancel", "1")
 
     def test_list_is_soonest_first_with_due_rows(self):
         self.assertEqual(run_queue("list"), (0, {"status": "ok", "rows": []}))
