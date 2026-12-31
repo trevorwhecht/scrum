@@ -2207,6 +2207,7 @@ class Cross:
             text = (ROOT / "agents" / f"scrum-{name}.md").read_text()
             line = next((l for l in text.splitlines() if "Never start a background load generator" in l), "")
             self.assertIn('`trap "kill $P" EXIT` in the same shell', line, name)
+            self.assertIn("own time limit", line, name)  # job 3516: a load test's limit sits in its own command
 
     def test_debugger_contract(self):
         text = (ROOT / "agents" / "scrum-debugger.md").read_text()
