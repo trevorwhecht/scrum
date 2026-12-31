@@ -14863,7 +14863,6 @@ def spec_check(spec_text, exists, read_doc) -> list:
         first = re.search(r"^\s*\d+\.\s.*$", md_section(spec_text, "Acceptance criteria") or "", re.M)
         verify = first and first.group(0).partition("(verify:")[2]
         for tok in re.split(r"[\s`'\",()]+|::", verify or ""):
-            tok = tok.rstrip(".:;")
             if is_test_path(tok) and tok.rpartition(".")[2] in KNOWN_EXTS:
                 out.append(f"criterion 1 of a Lane: debug spec names the test file {tok} in its verify: "
                            "name only the repro test, the debugger picks its file")
