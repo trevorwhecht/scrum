@@ -67,6 +67,12 @@ message_helper (messageManager, uv run) write the draft and returns its exact wo
 far and retiring the old draft; message_send runs message_helper send with that text, only for words this connector
 showed and a his_yes (his reply after he heard them; "just send it" still gets them read first). The facts and the words shown are kept in message-drafts.json beside
 projects.json. scrum_add's approved_by_trevor is {draft_id, person, channel, message}, a draft he said yes to.
+Job 3599: message_send with send_at (Pacific) sends nothing now: past the same gates, send_queue.py (uv run in
+messageManager) adds a draft_id 0 row to messageManager's scheduled_sends queue, which its daemon sends, and marks the
+draft sent with scheduled: <id>; only a text can be scheduled. message_scheduled lists the pending rows, message_move
+and message_cancel change one still pending, and message_cancel with draft_id drops an unsent draft. A connector draft
+unsent over a day (stale_drafts) is listed by scrum_drafts and named in one line of the whole left off read and the
+opening text.
 Job 3158: every act reply carries `say` (act_say), the one true sentence a voice chat may say, ending with the Pacific
 time. Printing mode (a running Timers line in the left off note, or handoff's printing flag in phone-printing.json
 beside projects.json) parks a send_me_text to do and a gmail draft or send to Trevor himself in the note's "Parked
@@ -116,7 +122,7 @@ confirm (the previewed totals, after Trevor's spoken yes) it saves, and a 409 pr
 save_defect_photo saves the photo of a defective garment that Trevor texted to himself, under its order, garment,
 color, size and defect (one he says is fine is kept apart), through defect_photo.py (imported only when it is called); it takes no file path from a chat.
 scrum_drafts lists the Message Helper drafts that wait for Trevor's OK (drafts.py reads the messageManager board on
-this Mac, not serve.py); while one waits, every other successful reply carries one extra content item naming it.
+this Mac, not serve.py), then this connector's stale drafts; while a board draft waits, every other successful reply carries one extra content item naming it.
 botwork_needs lists each botwork Mac's Needs you jobs (project, title, the ask, how long it has waited) through
 botwork_needs.py (imported only when it is called): one read-only ssh call per Mac over its jobs folder; a Mac
 that is asleep is said so and never hides the others. It answers nothing and changes nothing there.
@@ -1151,13 +1157,16 @@ def opening_rules():
 
 
 def opening_left_off(limit):
-    """The left off note's open part in at most `limit` characters, or a line saying the note could not be read."""
+    """The left off note's open part in at most `limit` characters, or a line saying the note could not be read; then
+    job 3599's stale drafts line (stale_line), when there is one, inside the same limit."""
+    line = stale_line()
+    tail = f"\n{line}" if line else ""
     try:
-        return notes_mod().handoff_open_part(limit)
+        return notes_mod().handoff_open_part(limit - len(tail)) + tail
     except Exception as e:  # noqa: BLE001 - a chat still starts without it
         sys.stderr.write(f"the left off note could not be read for the opening text: {e.__class__.__name__}: {e}\n")
         return ("The left off note could not be read: say so when he asks where you left off, and never guess.\n"
-                "Whole note: act action handoff.")
+                "Whole note: act action handoff." + tail)
 
 
 # The press cheat sheet (job 3242): the shop's own lessons, sent with the opening text so a press question needs no lookup.
@@ -1500,7 +1509,8 @@ def t_handoff(a):
     item = n.park_line(parked) if parked is not None else None
     edit = any(a.get(k) not in (None, "") for k in ("section", "op", "line", "new"))
     if not edit and printing is None and parked is None:
-        return {"note": n.handoff(), "say": "Here is the whole left off note."}
+        line = stale_line()  # job 3599: built at read time, never written to the note
+        return {"note": n.handoff() + (f"\n\n{line}" if line else ""), "say": "Here is the whole left off note."}
     said, stopped = [], False
     if edit:
         said.append(n.handoff(a.get("section"), a.get("op"), a.get("line"), a.get("new")))
@@ -1625,8 +1635,12 @@ def t_drafts(a):
         items = _waiting_drafts()
     except (Exception, SystemExit) as e:
         raise ToolError(f"the drafts can't be read: {e}")
+    try:
+        stale = stale_drafts()  # job 3599: this connector's own drafts left unsent over a day
+    except (OSError, ValueError) as e:
+        raise ToolError(f"the connector's own drafts can't be read: {e}")
     return [{"project": drafts.PROJECT_NAME, **{k: d[k] for k in ("job_id", "to", "channel", "text")}}
-            for d in items] or "No draft is waiting."
+            for d in items] + stale or "No draft is waiting."
 
 
 def sanmar_notice() -> str:
@@ -2224,10 +2238,11 @@ def _tail(text):
     return "\n".join((text or "").strip().splitlines()[-5:])[-600:]
 
 
-def _message_helper(name, args, after="", seconds=HELPER_SECONDS, timed_out=None, group=False):
-    """message_helper's JSON as a string. after ends the error of a run that may have done its work before failing;
-    timed_out, when given, ends the error of a run that ran out of seconds instead."""
-    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.message_helper", *args]
+def _message_helper(name, args, after="", seconds=HELPER_SECONDS, timed_out=None, group=False, script=None):
+    """message_helper's JSON as a string (or, with script, that file's, run the same way in messageManager). after ends
+    the error of a run that may have done its work before failing; timed_out, when given, ends the error of a run that
+    ran out of seconds instead."""
+    argv = [_find_uv(), "run", "python", *([str(script)] if script else ["-m", "message_manager.core.message_helper"]), *args]
     try:
         r = _run_helper(argv, seconds, group)
     except FileNotFoundError:
@@ -2385,13 +2400,15 @@ def t_message_draft(a):
     record, why = board.read_draft(draft_id)
     if record is None:
         raise ToolError(why)
-    replaced = record.get("superseded")
+    replaced, scheduled = record.get("superseded"), record.get("scheduled")
     if not about:
-        note = (f"replaced by draft {replaced}" if replaced else "already sent" if record.get("sent") is not None
-                else "")
+        note = (f"replaced by draft {replaced}" if replaced else f"scheduled as #{scheduled}" if scheduled is not None
+                else "dropped" if record.get("dropped") else "already sent" if record.get("sent") is not None else "")
         return _shown(draft_id, record, note)
     if replaced:
         raise ToolError(f"that draft was already replaced by {replaced}")
+    if scheduled is not None:
+        raise ToolError(f"that draft is scheduled as #{scheduled}: message_cancel it, then draft again")
     if record.get("sent") is not None:
         raise ToolError("that draft was sent, so it is not redrafted; a follow-up is a new draft")
     was = _draft_state().get(draft_id, {})
@@ -2411,19 +2428,30 @@ def t_message_draft(a):
 def t_message_send(a):
     import board  # beside this file
     draft_id, person, channel, message = (str(a.get(k) or "") for k in ("draft_id", "person", "channel", "message"))
-    his_yes = str(a.get("his_yes") or "").strip()
+    his_yes, send_at = (str(a.get(k) or "").strip() for k in ("his_yes", "send_at"))
     if not his_yes:
         raise ToolError("message_send needs his_yes: his own words answering the draft, said after he heard these exact "
                         "words and who they go to")
-    record, why = board.draft_check(draft_id, person, channel, message)
+    held, _why = board.read_draft(draft_id)
+    if held is not None and held.get("scheduled") is not None:  # job 3599: queued once, never also sent now
+        if not send_at:
+            raise ToolError(f"not sent: scheduled as #{held['scheduled']}. message_scheduled lists it; to send it now, "
+                            "message_cancel it, then draft again")
+        same = (person, channel, board._same_words(message)) == (held["person"], held["channel"], board._same_words(held["text"]))
+        record, why = (held, "") if same else (None, "person, channel or message differs from the draft's")
+    else:
+        record, why = board.draft_check(draft_id, person, channel, message)
     if record is None:
-        raise ToolError(f"not sent: {why}. message_draft with that draft_id shows its words")
-    if record.get("channel") == "gmail" and to_self(record.get("person"), record.get("to")) and printing_mode():  # job 3158
+        raise ToolError(f"not {'scheduled' if send_at else 'sent'}: {why}. message_draft with that draft_id shows its words")
+    if not send_at and record.get("channel") == "gmail" and to_self(record.get("person"), record.get("to")) and printing_mode():  # job 3158
         point = f"{record['subject']}: {record['text']}" if record.get("subject") else record["text"]
         return park_reply(f"Email to you: {point}", "Not sent", sent=False, draft_id=draft_id)
     if _draft_state().get(draft_id, {}).get("read") != _words(record):
         raise ToolError("not sent: these words were not shown here. Run message_draft with this draft_id, read them "
                         "to him and get his yes")
+    if send_at:
+        print(f"message_send {draft_id} his yes: {his_yes!r}, words: {record['text']!r}, at {send_at!r}", file=sys.stderr, flush=True)
+        return _schedule(draft_id, record, send_at)
     print(f"message_send {draft_id} his yes: {his_yes!r}, words: {record['text']!r}", file=sys.stderr, flush=True)
     out = _helper_json("message_send", ["send", draft_id, f"--person={record['person']}",
                                         f"--channel={record['channel']}", f"--text={record['text']}",
@@ -2434,6 +2462,137 @@ def t_message_send(a):
     return json.dumps({"status": "sent", "draft_id": draft_id, "person": record["person"], "channel": record["channel"],
                        "message": record["text"], **({"subject": record["subject"]} if record.get("subject") else {}),
                        "note": out.get("reason") or ""}, ensure_ascii=False)
+
+
+SEND_QUEUE = HERE / "send_queue.py"  # job 3599: messageManager's scheduled_sends queue, run like message_helper
+MAYBE_SCHEDULED = "it may be scheduled: check message_scheduled before trying again"
+
+
+def _send_queue(name, args, after=MAYBE_SCHEDULED):
+    """send_queue.py's JSON object; a refusal is a ToolError starting not_done."""
+    return _helper_json(name, args, after, timed_out=after, script=SEND_QUEUE)
+
+
+def _refused(out, not_done):
+    if out.get("status") == "refused":
+        raise ToolError(f"{not_done}: {out.get('reason') or 'refused'}")
+
+
+def _schedule(draft_id, record, send_at):
+    """Queues the shown, approved text draft for send_at and says scheduled only once the row read back."""
+    out = _send_queue("message_send", ["add", draft_id, f"--at={send_at}"])
+    _refused(out, "not scheduled")
+    if out.get("status") != "scheduled" or out.get("text") != record["text"] or out.get("row_status") != "pending" \
+            or not isinstance(out.get("id"), int) or not out.get("send_at"):
+        raise ToolError(f"the scheduled text did not read back as written; {MAYBE_SCHEDULED}")
+    return json.dumps({"status": "scheduled", "id": out["id"], "person": record["person"], "channel": record["channel"],
+                       "message": record["text"], "send_at": out["send_at"],
+                       "say": f"Scheduled #{out['id']} to {record['person']} for {out['send_at']}"}, ensure_ascii=False)
+
+
+def t_message_scheduled(_a):
+    out = _send_queue("message_scheduled", ["list"], after="the scheduled texts could not be read")
+    rows = out.get("rows")
+    if out.get("status") != "ok" or not isinstance(rows, list):
+        raise ToolError(f"the scheduled texts could not be read: {out.get('reason') or out.get('status')}")
+    return [{"id": r["id"], "who": r["who"], "send_at": r["send_at"], "message": r["text"],
+             **({"note": "due, not sent yet"} if r.get("due") else {})} for r in rows] or "Nothing is scheduled."
+
+
+def _send_id(a, action):
+    v = a.get("id")
+    if not isinstance(v, int) or v < 1:
+        raise ToolError(f"{action} takes id, a scheduled text's number from message_scheduled")
+    return v
+
+
+def t_message_move(a):
+    send_id, send_at = _send_id(a, "message_move"), str(a.get("send_at") or "").strip()
+    if not str(a.get("his_yes") or "").strip():
+        raise ToolError("message_move needs his_yes: his own words, said after he heard the new Pacific time")
+    if not send_at:
+        raise ToolError("message_move needs send_at: YYYY-MM-DD HH:MM, 24 h, Pacific")
+    out = _send_queue("message_move", ["move", str(send_id), f"--at={send_at}"],
+                      after="it may have moved: check message_scheduled before trying again")
+    _refused(out, "not moved")
+    if out.get("status") != "ok" or out.get("id") != send_id or not out.get("send_at"):
+        raise ToolError("the move did not read back: check message_scheduled before trying again")
+    return {"status": "moved", "id": send_id, "send_at": out["send_at"], "say": f"Moved #{send_id} to {out['send_at']}"}
+
+
+def _drop(draft_id):
+    """Drops an unsent draft under message_helper's own file lock, as _retire does, so it is never sent or listed."""
+    import board  # beside this file
+    record, why = board.read_draft(draft_id)
+    if record is None:
+        raise ToolError(f"not dropped: {why}")
+    with open(board.drafts_dir() / f"{draft_id}.json", "r+", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        record = json.load(f)
+        if record.get("scheduled") is not None:
+            raise ToolError(f"not dropped: that draft is scheduled as #{record['scheduled']}; message_cancel with that id")
+        if record.get("sent") is not None or record.get("retired"):
+            raise ToolError("not dropped: that draft was already sent, replaced, retired or dropped")
+        record.update(sent=time.time(), dropped=True)
+        f.seek(0)
+        f.truncate()
+        json.dump(record, f, ensure_ascii=False)
+    return {"status": "dropped", "draft_id": draft_id, "person": record["person"],
+            "say": f"Dropped the draft to {record['person']}; nothing was sent"}
+
+
+def t_message_cancel(a):
+    draft_id = str(a.get("draft_id") or "").strip()
+    if (a.get("id") is None) == (not draft_id) or (a.get("id") is not None and not (isinstance(a["id"], int) and a["id"] > 0)):
+        raise ToolError("message_cancel takes id (a scheduled text's number) or draft_id (an unsent draft to drop), "
+                        "not both")
+    if draft_id:
+        return _drop(draft_id)
+    send_id = a["id"]
+    out = _send_queue("message_cancel", ["cancel", str(send_id)],
+                      after="it may be cancelled: check message_scheduled before trying again")
+    _refused(out, "not cancelled")
+    if out.get("status") != "ok" or out.get("id") != send_id or out.get("state") != "cancelled":
+        raise ToolError("the cancel did not read back: check message_scheduled before trying again")
+    return {"status": "cancelled", "id": send_id, "say": f"Cancelled #{send_id}; it will not be sent"}
+
+
+STALE_SECS = 86400  # job 3599: a connector draft unsent this long is named to the next chat
+
+
+def stale_drafts():
+    """The drafts this connector made (message-drafts.json) over STALE_SECS old and still open: unsent, not replaced,
+    retired, dropped or scheduled. Newest first. Raises when message-drafts.json can't be read."""
+    import board  # beside this file
+    try:
+        state = json.loads((state_dir() / "message-drafts.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(state, dict):
+        raise ValueError("message-drafts.json is not an object")
+    found = []
+    for draft_id in state:
+        record, _why = board.read_draft(draft_id)
+        if record is None or record.get("sent") is not None or _now() - record["created"] <= STALE_SECS \
+                or any(record.get(k) for k in ("superseded", "retired", "dropped")) or record.get("scheduled") is not None:
+            continue
+        found.append((record["created"], {"draft_id": draft_id, "who": record["person"], "channel": record["channel"],
+                                          "drafted": board.pacific_time(record["created"]), "message": record["text"],
+                                          "state": "drafted, not sent"}))
+    return [row for _t, row in sorted(found, key=lambda x: -x[0])]
+
+
+def stale_line():
+    """One line naming the stale drafts for the left off read and the opening text; "" with none."""
+    try:
+        rows = stale_drafts()
+    except (OSError, ValueError) as e:
+        print(f"stale drafts: can't read message-drafts.json: {e}", file=sys.stderr, flush=True)
+        return "Drafted, not sent: could not be read; read scrum_drafts."
+    if not rows:
+        return ""
+    newest = ", ".join(f"{r['who']} {r['drafted'][:10]}" for r in rows[:3])
+    return f"Drafted, not sent: {len(rows)} (newest: {newest}); read scrum_drafts."
 
 
 RO = {"readOnlyHint": True, "openWorldHint": False}
@@ -2565,7 +2724,8 @@ TOOLS = {
                       "options. Omit project for every project."
                       " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT}, [], RO),
     "scrum_drafts": (t_drafts, "Message drafts waiting for Trevor's OK, each with who it goes to, the channel and the "
-                     "full text. Read them to him word for word.", {}, [], RO),
+                     "full text, then this connector's drafts left unsent over a day (drafted, not sent). Read them to "
+                     "him word for word.", {}, [], RO),
     "scrum_board": (t_board, "A project's jobs (id, title, stage, reason, PR). Done and aborted jobs are left out "
                     "unless include_done."
                     " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),
@@ -2739,13 +2899,32 @@ TOOLS = {
                      "message_draft showed; a reply to a vendor's email needs no yes. Pass its draft_id, person, channel and exact words, "
                      "and his_yes: his reply after he heard these exact words and who they go to. A request to hear them, or a "
                      "send said before them, is not a yes; just send it still gets the words read first. For a vendor reply "
-                     "pass his_yes as the standing permission. Then tell him what went out.",
+                     "pass his_yes as the standing permission. Then tell him what went out. With send_at (YYYY-MM-DD HH:MM, "
+                     "24 h, Pacific) a text is scheduled for then instead of sent now, never as a job; his yes must come "
+                     "after he heard the words and the time. Say scheduled only as the reply says it; an email or "
+                     "Instagram message cannot be scheduled.",
                      {"draft_id": {"type": "string"}, "person": {"type": "string"},
                       "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
                       "message": {"type": "string", "description": "The draft's exact words"},
                       "his_yes": {"type": "string", "description": "His reply, quoted, said after he heard these exact words "
-                                                                   "and who they go to; not a request to hear them and not a send said before them"}},
+                                                                   "and who they go to; not a request to hear them and not a send said before them"},
+                      "send_at": {"type": "string", "description": "Schedule a text for this Pacific time instead of now: "
+                                                                   "YYYY-MM-DD HH:MM, 24 h"}},
                      ["draft_id", "person", "channel", "message", "his_yes"], RW),
+    "message_scheduled": (t_message_scheduled, "Every text waiting in Message Helper's send queue, soonest first, scheduled "
+                          "here, by a self-text or a script: its id, who, the Pacific send time and the exact words. One "
+                          "past its time says due, not sent yet.", {}, [], RO),
+    "message_move": (t_message_move, "Move a scheduled text (id from message_scheduled) to a new Pacific time, only after "
+                     "he heard the words and said yes to the new time. Say moved only as the reply says it.",
+                     {"id": {"type": "integer", "description": "The scheduled text's number"},
+                      "send_at": {"type": "string", "description": "The new time: YYYY-MM-DD HH:MM, 24 h, Pacific"},
+                      "his_yes": {"type": "string", "description": "His reply, quoted, said after he heard the new time"}},
+                     ["id", "send_at", "his_yes"], RW),
+    "message_cancel": (t_message_cancel, "Stop a scheduled text (id from message_scheduled) before it goes, or drop an "
+                       "unsent draft scrum_drafts lists (draft_id), so it is never sent; sending it later needs a new "
+                       "draft. Say cancelled or dropped only as the reply says it.",
+                       {"id": {"type": "integer", "description": "The scheduled text's number"},
+                        "draft_id": {"type": "string", "description": "An unsent draft to drop instead"}}, [], RW),
     "memory_save": (t_memory_save, "Save a short fact or preference Trevor teaches to a memory note on his Mac, instead "
                     "of claude.ai memory; never a password or key. A new name needs title, description and type; an "
                     "existing name adds the fact at the end, or with replace swaps that text (it must occur once). "
