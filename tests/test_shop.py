@@ -666,7 +666,7 @@ class SetupTest(SetupCase):
         for key in ("curl", "gh auth login", "ln -s", "setup-git", 'mkdir -p "$HOME/.local', "npm install",
                     "--with-access-token"):
             self.assertEqual(self.cmds(key), [], key)
-        self.assertEqual(len(self.cmds("python3 -")), 1)  # the merge script writes only on a change (PermissionsMergeTest)
+        self.assertEqual(len([c for c in self.cmds("python3 -") if c[0].endswith("python3 -")]), 1)  # the merge script (PermissionsMergeTest)
         self.assertNotIn(["gh", "auth", "token"], self.argv)
         self.assertEqual(self.setup_out(cli=True), (0, ALL_OK))
 
@@ -852,35 +852,84 @@ class SetupTest(SetupCase):
         self.shop(("--dry-run webkit", 1, ""), *DONE)
         got, lines = self.setup_out()
         self.assertEqual((lines[-4], got["webkit"]), ("webkit: ok (changed)", "changed"))
-        [(cmd, timeout, _)] = self.cmds("playwright install webkit")
+        [(cmd, timeout, _)] = self.cmds(" install webkit")
         self.assertEqual((cmd, timeout), (shop.WEBKIT_INSTALL, 600))
-        self.assertIn('"$HOME"/scrum-work/*/node_modules/playwright', cmd)
-        self.shop(("--dry-run webkit", 1, ""), ("playwright install webkit", 1, ""), *DONE)
+        self.assertIn('"$HOME"/scrum-work/*/', cmd)
+        self.shop(("--dry-run webkit", 1, ""), ("install webkit", 1, ""), *DONE)
         got, lines = self.setup_out()
         self.assertEqual((lines[-4], got["webkit"]), ("webkit: failed (exit 1)", "failed"))
         self.shop(*DONE)  # every clone has it: no install call
         self.setup_out()
-        self.assertEqual(self.cmds("playwright install webkit"), [])
+        self.assertEqual(self.cmds(" install webkit"), [])
+
+    def lockfile(self, clone, version):
+        """A clone's package-lock.json naming Playwright `version` (None: a lockfile without Playwright)."""
+        clone.mkdir(parents=True, exist_ok=True)
+        packages = {"node_modules/playwright": {"version": version}} if version else {"node_modules/next": {}}
+        (clone / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
 
     def webkit_env(self, names=("a", "b"), npx=""):
-        """A fake HOME holding a clone per name (with playwright) and one without, and a stub npx running `npx`'s shell
-        body; its `--dry-run` prints the install location unless the clone's folder holds a `nodry` file."""
+        """A fake HOME holding a clone per name (lockfile naming playwright 1.64.1, no node_modules) and one without
+        playwright, and a stub npx: `--dry-run` prints webkit-<the version asked for>, or webkit-root for a bare
+        `playwright`, unless the clone's folder holds a `nodry` file; an install runs `npx`'s shell body."""
         home = Path(self.home)
         for name in names:
-            (home / "scrum-work" / name / "node_modules" / "playwright").mkdir(parents=True)
-        (home / "scrum-work" / "c" / "node_modules").mkdir(parents=True, exist_ok=True)  # no playwright
+            self.lockfile(home / "scrum-work" / name, "1.64.1")
+        self.lockfile(home / "scrum-work" / "c", None)
         (home / "bin").mkdir(exist_ok=True)
         loc = home / "cache" / "webkit"
         (home / "bin" / "npx").write_text(
-            '#!/bin/sh\nif [ "$3" = "--dry-run" ]; then [ -e nodry ] && exit 3; '
-            'echo "  Install location:    ' + str(loc) + '"; else ' + npx.replace("LOC", str(loc)) +
-            '; echo "$PWD" >> "' + str(home / "log") + '"; fi\n')
+            '#!/bin/sh\nv=root; [ "$1" = "--yes" ] && { v="${2#playwright@}"; shift 2; }\n'
+            '[ "$1" = "playwright" ] && shift\n'
+            'loc="' + str(loc) + '-$v"\n'
+            'if [ "$2" = "--dry-run" ]; then [ -e nodry ] && exit 3; echo "  Install location:    $loc"; '
+            'else ' + npx.replace("LOC", "$loc") + '; echo "$PWD $v" >> "' + str(home / "log") + '"; fi\n')
         (home / "bin" / "npx").chmod(0o755)
         return home, loc, {"HOME": str(home), "PATH": f"{home / 'bin'}:/usr/bin:/bin"}
 
+    def sh(self, cmd, env, shell="/bin/sh"):
+        return REAL_RUN([shell, "-c", cmd], capture_output=True, env=env).returncode
+
+    def installs(self, home):
+        return sorted((home / "log").read_text().splitlines()) if (home / "log").exists() else []
+
+    def test_webkit_lockfile_clone_without_node_modules_gets_the_install(self):
+        home, loc, env = self.webkit_env(names=("a",), npx='mkdir -p "LOC"')
+        self.assertEqual(self.sh(shop.WEBKIT_CHECK, env), 1)
+        self.assertEqual(self.sh(shop.WEBKIT_INSTALL, env), 0)
+        self.assertEqual(self.installs(home), [f"{home}/scrum-work/a 1.64.1"])
+
+    def test_webkit_root_playwright_older_than_lockfile_gets_the_lockfile_version(self):
+        home, loc, env = self.webkit_env(names=("a",), npx='mkdir -p "LOC"')
+        old = home / "scrum-work" / "a" / "node_modules" / "playwright"
+        old.mkdir(parents=True)
+        (old / "package.json").write_text('{"version": "1.49.1"}')
+        Path(f"{loc}-root").mkdir(parents=True)  # the old root install's WebKit is there
+        self.assertEqual(self.sh(shop.WEBKIT_CHECK, env), 1)
+        self.assertEqual(self.sh(shop.WEBKIT_INSTALL, env), 0)
+        self.assertEqual(self.installs(home), [f"{home}/scrum-work/a 1.64.1"])
+
+    def test_webkit_clone_without_package_lock_uses_its_root_playwright(self):
+        home, loc, env = self.webkit_env(names=(), npx='mkdir -p "LOC"')
+        root = home / "scrum-work" / "pnpm" / "node_modules" / "playwright"
+        root.mkdir(parents=True)
+        (root / "package.json").write_text('{"version": "1.60.0"}')
+        self.assertEqual(self.sh(shop.WEBKIT_CHECK, env), 1)
+        self.assertEqual(self.sh(shop.WEBKIT_INSTALL, env), 0)
+        self.assertEqual(self.installs(home), [f"{home}/scrum-work/pnpm 1.60.0"])
+
+    def test_webkit_unreadable_lockfile_fails_and_the_next_clone_installs(self):
+        home, loc, env = self.webkit_env(names=("b",), npx='mkdir -p "LOC"')
+        (home / "scrum-work" / "a").mkdir()
+        (home / "scrum-work" / "a" / "package-lock.json").write_text("<<<<<<< HEAD")
+        Path(f"{loc}-1.64.1").mkdir(parents=True)
+        self.assertEqual(self.sh(shop.WEBKIT_CHECK, env), 1)
+        self.assertEqual(self.sh(shop.WEBKIT_INSTALL, env), 1)
+        self.assertEqual(self.installs(home), [f"{home}/scrum-work/b 1.64.1"])
+
     def test_webkit_check_and_install_against_real_clones(self):
         """Run the real commands as ssh would, from the login shell, with a stub npx: a missing install location is
-        installed once per clone holding playwright, a clone without it is skipped, a present location is left alone."""
+        installed once per clone naming playwright, a clone without it is skipped, a present location is left alone."""
         home, loc, env = self.webkit_env(npx='mkdir -p "LOC"')
         for shell in ("/bin/sh", "/bin/zsh"):
             if not os.path.exists(shell):
@@ -891,14 +940,14 @@ class SetupTest(SetupCase):
                 sh = lambda c: REAL_RUN([shell, "-c", c], capture_output=True, env=env).returncode
                 self.assertEqual(sh(shop.WEBKIT_CHECK), 1)
                 self.assertEqual(sh(shop.WEBKIT_INSTALL), 0)
-                self.assertEqual(sorted((home / "log").read_text().split()),
-                                 [str(home / "scrum-work" / "a"), str(home / "scrum-work" / "b")])
+                self.assertEqual(self.installs(home),
+                                 [f"{home}/scrum-work/a 1.64.1", f"{home}/scrum-work/b 1.64.1"])
                 self.assertEqual(sh(shop.WEBKIT_CHECK), 0)
 
     def test_webkit_no_playwright_clone_is_ok_under_zsh(self):
-        """No clone holds playwright: the glob matches nothing, which zsh treats as an error unless run in /bin/sh."""
+        """No clone names playwright: the glob matches nothing, which zsh treats as an error unless run in /bin/sh."""
         home = Path(self.home)
-        (home / "scrum-work" / "c" / "node_modules").mkdir(parents=True)
+        self.lockfile(home / "scrum-work" / "c", None)
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
         for shell in [x for x in ("/bin/sh", "/bin/zsh") if os.path.exists(x)]:
             for cmd in (shop.WEBKIT_CHECK, shop.WEBKIT_INSTALL):
@@ -909,12 +958,12 @@ class SetupTest(SetupCase):
         home, loc, env = self.webkit_env(npx='case "$PWD" in */a) exit 1;; esac')
         r = REAL_RUN(["/bin/sh", "-c", shop.WEBKIT_INSTALL], capture_output=True, env=env)
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(len((home / "log").read_text().split()), 1)  # b ran: the loop went on past a's failure
+        self.assertEqual(len(self.installs(home)), 1)  # b ran: the loop went on past a's failure
 
     def test_webkit_check_failed_or_empty_dry_run_is_not_installed(self):
         """A dry-run that exits non-zero (older playwright) or prints no install location makes the check fail."""
         home, loc, env = self.webkit_env(names=("a",), npx='mkdir -p "LOC"')
-        loc.mkdir(parents=True)
+        Path(f"{loc}-1.64.1").mkdir(parents=True)
         run_check = lambda: REAL_RUN(["/bin/sh", "-c", shop.WEBKIT_CHECK], capture_output=True, env=env).returncode
         self.assertEqual(run_check(), 0)
         (home / "scrum-work" / "a" / "nodry").write_text("")
