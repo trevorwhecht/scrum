@@ -2521,6 +2521,18 @@ def t_message_move(a):
     return {"status": "moved", "id": send_id, "send_at": out["send_at"], "say": f"Moved #{send_id} to {out['send_at']}"}
 
 
+# The links messageManager's order_link_parts splits a text at: any http(s) one, or a bare One With Arts order link.
+TEXT_LINK = re.compile(r"https?://[^\s<>\"]|onewitharts\.com/(?:order/|quoteBuilder\?)", re.I)
+
+
+def _may_be_out(record):
+    """send_queue._may_be_out's rule, without messageManager to import: an earlier send may have gone out when its try
+    has a time, or when it was a link text, which goes in parts and keeps no time when only some went."""
+    sending = record.get("sending")
+    return bool(sending) and (sending.get("at") is not None
+                              or record["channel"] == "text" and bool(TEXT_LINK.search(record["text"])))
+
+
 def _drop(draft_id):
     """Drops an unsent draft under message_helper's own file lock, as _retire does, so it is never sent or listed."""
     import board  # beside this file
@@ -2538,8 +2550,9 @@ def _drop(draft_id):
         f.seek(0)
         f.truncate()
         json.dump(record, f, ensure_ascii=False)
+    fate = "an earlier send may have gone out, so check the thread" if _may_be_out(record) else "nothing was sent"
     return {"status": "dropped", "draft_id": draft_id, "person": record["person"],
-            "say": f"Dropped the draft to {record['person']}; nothing was sent"}
+            "say": f"Dropped the draft to {record['person']}; {fate}"}
 
 
 def t_message_cancel(a):
@@ -2578,7 +2591,8 @@ def stale_drafts():
             continue
         found.append((record["created"], {"draft_id": draft_id, "who": record["person"], "channel": record["channel"],
                                           "drafted": board.pacific_time(record["created"]), "message": record["text"],
-                                          "state": "drafted, not sent"}))
+                                          "state": "drafted, a send may have gone out: check the thread"
+                                          if _may_be_out(record) else "drafted, not sent"}))
     return [row for _t, row in sorted(found, key=lambda x: -x[0])]
 
 
@@ -2724,8 +2738,8 @@ TOOLS = {
                       "options. Omit project for every project."
                       " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT}, [], RO),
     "scrum_drafts": (t_drafts, "Message drafts waiting for Trevor's OK, each with who it goes to, the channel and the "
-                     "full text, then this connector's drafts left unsent over a day (drafted, not sent). Read them to "
-                     "him word for word.", {}, [], RO),
+                     "full text, then this connector's drafts left unsent over a day, each with its state (drafted, "
+                     "not sent, or a send may have gone out). Read them to him word for word.", {}, [], RO),
     "scrum_board": (t_board, "A project's jobs (id, title, stage, reason, PR). Done and aborted jobs are left out "
                     "unless include_done."
                     " Times are UTC; updatedAtPacific is the Pacific local time, the one to read aloud.", {"project": PROJECT, "include_done": {"type": "boolean"}}, ["project"], RO),

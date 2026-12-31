@@ -5758,6 +5758,29 @@ class ScheduledTextTest(PhoneStateBase):
                 self.assertEqual((self.root / "drafts" / f"{draft_id}.json").read_text(), before)
         self.assertEqual(self.queue_calls, [])
 
+    def test_a_draft_whose_send_may_have_gone_out_is_never_called_unsent(self):
+        tried, failed = {"at": time.time() - 90000, "floor": 5}, {"at": None, "floor": 5}
+        maybe = "drafted, a send may have gone out: check the thread"
+        cases = (("00000000000000c1", {"sending": tried}, True),
+                 ("00000000000000c2", {"sending": failed, "text": "Pay here: https://example.com/pay thanks"}, True),
+                 ("00000000000000c3", {"sending": failed, "text": "See onewitharts.com/order/12345?t=a"}, True),
+                 ("00000000000000c4", {"sending": tried, "channel": "gmail"}, True),
+                 ("00000000000000c5", {"sending": failed}, False),  # no link: surely not out
+                 ("00000000000000c6", {"sending": failed, "channel": "gmail", "text": "https://example.com/pay"}, False),
+                 ("00000000000000c7", {"text": "https://example.com/pay"}, False))  # never tried
+        for draft_id, over, _out in cases:
+            self.stale(draft_id, **over)
+        rows = self.reply(mcp_bridge.call_tool("read", {"action": "scrum_drafts"}))
+        self.assertEqual({r["draft_id"]: r["state"] for r in rows},
+                         {draft_id: maybe if out else "drafted, not sent" for draft_id, _over, out in cases})
+        for draft_id, _over, out in cases:
+            with self.subTest(draft_id=draft_id):
+                reply = self.reply(self.act("message_cancel", draft_id=draft_id))
+                self.assertEqual(reply["status"], "dropped")
+                want = "an earlier send may have gone out, so check the thread" if out else "nothing was sent"
+                self.assertIn(f"Dropped the draft to Person {draft_id[-2:]}; {want}", reply["say"])
+                self.assertIs(json.loads((self.root / "drafts" / f"{draft_id}.json").read_text())["dropped"], True)
+
     def test_move_and_cancel_inputs_and_read_back(self):
         new = self.sq.later(days=5)
         for bad, want in (({"id": None, "send_at": new, "his_yes": "yes"}, "message_move takes id"),
