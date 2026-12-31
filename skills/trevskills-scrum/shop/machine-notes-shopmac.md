@@ -34,3 +34,4 @@ A One With Arts task may name: .env.prod, prod data, /trevskills-datafix, Datafi
 - Kind: edit-reel, Kind: edit-animation, Kind: edit-vector, Kind: edit-photo, Kind: edit-embroidery
 - Kind: ops-data, Kind: ops-content
 - ~/Developer/claude, md-trim, a file under ~/Developer outside the job's own repo
+- launchd's own python, the live daemon, the test calendar, Calendar.sqlitedb
