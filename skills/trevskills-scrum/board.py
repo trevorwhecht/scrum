@@ -6524,8 +6524,8 @@ def window_so_far(now=None):
             continue
         pts = {}
         for it in items:
-            if it["job"] and it["points"] is not None:
-                pts[it["job"]] = pts.get(it["job"], 0) + it["points"]
+            if it["job"]:
+                pts[it["job"]] = pts.get(it["job"], 0) + (it["points"] or 0)
         for j in state.get("jobs", []) if isinstance(state, dict) else []:
             if isinstance(j, dict) and j.get("stage") == "done" and (t := _epoch(j.get("updatedAt"))) is not None:
                 done.append((t, j.get("account") or None, pts.get(j.get("id"), 0)))

@@ -27936,19 +27936,28 @@ class WindowSoFarTest(unittest.TestCase):
 
     def project(self, repo, jobs, backlog):
         root = repo / "scrum"
-        (root / "board.json").write_text(json.dumps({"jobs": [
-            {"id": i, "stage": stage, "updatedAt": self.at(t), **({"account": acc} if acc else {})}
+        (root / "board.json").write_text(json.dumps({"jobs": ["junk"] + [
+            {**({"id": i} if i else {}), "stage": stage, "updatedAt": self.at(t),
+             **({"account": acc} if acc is not None else {})}
             for i, stage, t, acc in jobs]}))
         (root / "backlog.md").write_text("# Backlog\n" + "".join(f"{l}\n" for l in backlog))
 
-    def jobs(self, unrecorded_at):
+    def jobs(self, unrecorded_at, unrecorded_as=None):
         N, D = self.N, self.DAY
         self.project(self.repos[0], [("101-a", "done", N - 3 * D, "main"), ("102-b", "done", N - 7200, "owa"),
                                      ("103-c", "done", N - 6 * D, "main"), ("104-d", "build", N - 60, "main"),
-                                     ("106-f", "done", unrecorded_at, None)],
+                                     ("106-f", "done", unrecorded_at, unrecorded_as),
+                                     ("107-g", "done", N + 600, "main"), ("108-h", "done", N + 600, None)],
                      ["- [x] [3] Alpha → 101-a", "- [x] [5] Beta → 102-b", "- [x] [8] Gamma → 103-c",
-                      "- [x] [2] Delta → 104-d", "- [x] [4] Foxtrot → 106-f"])
-        self.project(self.repos[1], [("105-e", "done", N - 3600, "main")], ["- [ ] [9] Open item"])
+                      "- [x] [2] Delta → 104-d", "- [x] [4] Foxtrot → 106-f", "- [x] [7] Golf → 107-g"])
+        # 105-e has no points item; a done job with no id never takes the unclaimed item's points
+        self.project(self.repos[1], [("105-e", "done", N - 3600, "main"), (None, "done", N - 1800, "main")],
+                     ["- [ ] [9] Open item"])
+        # a registered project whose board.json is not JSON is skipped
+        (self.repos[1].parent / "broken" / "scrum").mkdir(parents=True, exist_ok=True)
+        (self.repos[1].parent / "broken" / "scrum" / "board.json").write_text("{not json")
+        reg = self.repos[1].parent / "projects.json"
+        reg.write_text(json.dumps([str(r) for r in self.repos] + [str(self.repos[1].parent / "broken")]))
 
     def test_window_start_and_points_per_account(self):
         N, D = self.N, self.DAY
@@ -27957,7 +27966,7 @@ class WindowSoFarTest(unittest.TestCase):
         self.jobs(unrecorded_at=N - 6 * D)  # an unrecorded job before every window splits nothing
         out = board.window_so_far(N)
         self.assertEqual(out["accounts"], [
-            {"account": "main", "start": N - 5 * D, "resets_at": N + 2 * D, "used_pct": 30, "jobs_done": 2,
+            {"account": "main", "start": N - 5 * D, "resets_at": N + 2 * D, "used_pct": 30, "jobs_done": 3,
              "points_done": 3, "points_per_pct": 0.1},
             {"account": "owa", "start": N - D, "resets_at": N + 6 * D, "used_pct": 20, "jobs_done": 1,
              "points_done": 5, "points_per_pct": 0.25}])
@@ -27967,11 +27976,13 @@ class WindowSoFarTest(unittest.TestCase):
         N, D = self.N, self.DAY
         self.usage("main", 30, N + 2 * D)
         self.usage("owa", 20, N + 6 * D)
-        self.jobs(unrecorded_at=N - 4 * D)
-        out = board.window_so_far(N)
-        self.assertEqual([(a["account"], a["used_pct"], a["jobs_done"], a["points_done"], a["points_per_pct"])
-                          for a in out["accounts"]], [("main", 30, None, None, None), ("owa", 20, None, None, None)])
-        self.assertEqual(out["all"], {"start": N - 5 * D, "jobs_done": 4, "points_done": 12})
+        for unrecorded_as in (None, ""):  # no account key, or an empty one
+            with self.subTest(account=unrecorded_as):
+                self.jobs(unrecorded_at=N - 4 * D, unrecorded_as=unrecorded_as)
+                out = board.window_so_far(N)
+                self.assertEqual([(a["account"], a["used_pct"], a["jobs_done"], a["points_done"], a["points_per_pct"])
+                                  for a in out["accounts"]], [("main", 30, None, None, None), ("owa", 20, None, None, None)])
+                self.assertEqual(out["all"], {"start": N - 5 * D, "jobs_done": 5, "points_done": 12})
 
     def test_missing_usage_reading(self):
         N, D = self.N, self.DAY
@@ -27990,8 +28001,12 @@ class WindowSoFarTest(unittest.TestCase):
         for k in range(864):  # one tick every 100 s over the last 24 h: the first quarter over load, the next over swap
             lines.append({"t": N - D + 100 * k, "cpu_load": lim_cpu + 1 if k < 216 else 10,
                           "swap": lim_swap + 1 if 216 <= k < 432 else 1})
-        lines.append({"t": N - 1000 + 30, "orphan_killed": 1, "cpu_load": lim_cpu + 100})  # a kill line is no tick
-        self.pulse.write_text("".join(json.dumps(l) + "\n" for l in sorted(lines, key=lambda l: l["t"])))
+        lines.append({"t": N - 50, "orphan_killed": 1, "cpu_load": lim_cpu + 100})  # a kill line is no tick
+        lines.append({"t": N - 950, "cpu_load": None, "swap": None})  # a tick with no readings is not over
+        lines.append({"t": N + 30, "cpu_load": lim_cpu + 100})  # after now: not counted
+        lines.append({"cpu_load": lim_cpu + 100})  # no t: not counted
+        lines.sort(key=lambda l: l.get("t", 0))
+        self.pulse.write_text("".join(json.dumps(l) + "\n" for l in lines))
         self.assertEqual(board.window_so_far(N)["machine"], {"hours": 24, "over_pct": 50.0})
 
     def test_empty_or_missing_pulse_log(self):
