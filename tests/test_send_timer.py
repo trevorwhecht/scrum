@@ -215,6 +215,13 @@ class SendAtTest(TimedSendBase):
         bigboy = {**by_id[parent], "lane": "bigboy"}
         self.assertTrue(board.parked_bigboy(bigboy, by_id, set(), self.root))  # nothing is about to start
         self.assertFalse(board.parked_bigboy(bigboy, {**by_id, jid: {**by_id[jid], "sendAt": None}}, set(), self.root))
+        human = self.job("Stopped")
+        board.cmd_ask(self.root, human, "Which one?", [f"A=resume {human}", f"B=abort {human}"], title="BUILDER_BLOCKED")
+        with board.locked_board(self.root) as b:
+            board.find(b, parent)["children"].append(human)
+            board.find(b, human)["parent"] = parent
+        board.cmd_ready(self.root, parent, manual=True)
+        self.assertEqual(self.row(parent)["reason"], f"waiting on you in: {human}")  # the child Trevor must answer is named first
         with board.locked_board(self.root) as b:  # without the timer it is an ordinary child and is claimed
             board.find(b, jid).pop("sendAt")
         self.assertEqual(board.cmd_ready(self.root, parent, manual=True)["ready"], [jid])
@@ -265,7 +272,7 @@ class SendAtTest(TimedSendBase):
         jid = self.armed()
         (good,) = self.entries(jid)
         self.assertEqual(board.read_timed_sends(self.root, jid), [good])
-        cases = {"an object": {"a": 1}, "not objects": ["x"], "no recipient": [{**good, "recipient": None}], "no status": [{**good, "status": None}],
+        cases = {"an object": {"a": 1}, "an empty object": {}, "not objects": ["x"], "no recipient": [{**good, "recipient": None}], "no status": [{**good, "status": None}],
                  "bad send_at": [{**good, "send_at": "2027-01-15T07:00:00"}], "no draft": [{**good, "draft_id": None}],
                  "no stale_after": [{**good, "stale_after": None}], "no armed_at": [{**good, "armed_at": None}]}
         for why, data in cases.items():
@@ -428,12 +435,14 @@ class SendTimerTest(TimerBase):
                 move(jid)
                 self.tick(DUE + MIN)
                 self.assertEqual((self.row(jid)["stage"], "Done:" in self.path(jid, "report.md").read_text()), ("waiting", False))
+        self.assertTrue(self.timer.closed(None))  # removed from the board
         self.setUp()  # nothing went out: never done
         jid = self.armed()
+        self.path(jid, "report.md").write_text("Drafted.\n")
         self.sent_entry(jid)
         self.path(jid).write_text(json.dumps([{**self.entries(jid)[0], "status": "failed", "asked": True, "final_told": True}]))
         self.tick(DUE + MIN)
-        self.assertEqual((self.row(jid)["stage"], self.path(jid, "report.md").exists()), ("waiting", False))
+        self.assertEqual((self.row(jid)["stage"], self.path(jid, "report.md").read_text()), ("waiting", "Drafted.\n"))
 
     def test_a_failed_send_handed_back_does_not_keep_the_job_open(self):
         jid = self.armed()
@@ -617,10 +626,12 @@ class SendTimerTest(TimerBase):
                     "check": None, "reason": None, "status": "armed", "armed_at": "2027-01-15T14:30:00+00:00"}
             self.path(jid).write_text(json.dumps([{**base, **e} for e in entries]))
             self.tick(DUE + 5 * MIN)
+            self.assertFalse((self.root / "timed-send.log").exists() and "text:" in (self.root / "timed-send.log").read_text())
             return sum("never put on the send timer" in t for t in self.texts)
         failed = {"status": "failed", "final_told": True, "asked": True}
         self.assertEqual(told([{}]), 0)
         self.assertEqual(told([{}], at=False), 0)
+        self.assertEqual(told([{"draft_id": CALLIE}], at=False), 0)  # an approval with no date: any send to Dylan covers it
         self.assertEqual(told([{"draft_id": CALLIE, "recipient": "Callie"}]), 1)  # someone else's
         self.assertEqual(told([{**failed}]), 0)  # it failed after this yes: its own text said so
         self.assertEqual(told([{**failed, "armed_at": "2027-01-14T14:30:00+00:00"}]), 1)  # an older try; this yes was never armed
@@ -903,7 +914,13 @@ class SendTimerTest(TimerBase):
         self.assertEqual(cli("live-check"), (75, "no timed send has come due yet\n"))
         code, out = cli("send")
         self.assertEqual((code, "usage: send_timer.py live-check" in out), (1, True))
+        r = subprocess.run([sys.executable, "-c", "import sys, send_timer; send_timer.tick(sys.argv[1])", str(self.root)], capture_output=True,
+                           cwd=ROOT / "skills" / "trevskills-scrum", timeout=120, env={**os.environ})
+        self.assertEqual(r.returncode, 0, r.stderr)  # outside a test run the default runner is allowed (no job here: nothing to send)
         (self.root / "board.json").write_text("{nope")
+        with contextlib.redirect_stdout(io.StringIO()) as said:  # listed beside the others, never raised
+            self.assertEqual(self.timer.live_check([self.root, self.tmp]), 1)
+        self.assertIn("board.json is not valid JSON", said.getvalue())
         code, out = cli("live-check")
         self.assertEqual((code, "board.json is not valid JSON" in out), (1, True))
 
@@ -1079,6 +1096,20 @@ class PickArmsTest(TimerBase):
         jid = self.asked(self.entry(send_at="7am"))
         self.assertEqual(self.pick(jid)[0], 409)  # refused as before, and no yes is left behind
         self.assertEqual((self.path(jid, "approval.json").exists(), self.picks(jid)), (False, []))
+
+    def test_a_second_pick_on_an_answered_job_arms_nothing(self):
+        """Two clicks at once: the second still holds the needs-human row while the first already started a session."""
+        jid = self.asked()
+        row = self.row(jid)
+        board.cmd_set(self.root, jid, ["stage=build"])
+        with mock.patch.object(self.serve, "resume_refusal", return_value=None), self.assertRaises(SystemExit):
+            self.serve.answer_job("p", self.root, row, [], "a")
+        self.assertEqual((self.row(jid)["stage"], self.path(jid).exists(), self.path(jid, "approval.json").exists()), ("build", False, False))
+
+    def test_an_unreadable_draft_id_falls_back(self):
+        jid = self.asked(self.entry(["x"]))
+        with mock.patch.object(self.serve, "resume_refusal", return_value=None):
+            self.assertEqual(self.pick(jid)[1]["command"], "resume")
 
     def test_dashboard_never_reads_a_timed_job_as_held(self):
         jid = self.asked()

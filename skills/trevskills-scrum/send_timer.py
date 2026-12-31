@@ -119,7 +119,7 @@ class Entry:
         if closed(job):
             return None
         if clock() >= board.offset_epoch(self.data["stale_after"]):
-            return self.save(status="failed", reason=self.data.get("reason") or NOT_RUNNING)
+            return self.save(status="failed")  # its last reason stands
         if job["stage"] != "waiting" or job.get("paused"):
             return self.save(reason="the job is paused" if job.get("paused") else f"the job is at {job['stage']}, not waiting")
         _, record, why = board.approved_draft(self.root, self.job_id, self.data["draft_id"])

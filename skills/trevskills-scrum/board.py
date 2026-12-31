@@ -15561,7 +15561,7 @@ def approved_draft(root, job_id, draft_id):
         why = "no approved send in approval.json names this draft; ask Trevor"
     else:
         out = cmd_approval_check(root, job_id, record["person"], record["text"])
-        held = [(out["person"], out["message"])] if out["approved"] and out.get("draft_id") == draft_id else []
+        held = [(out["person"], out["message"])] if out.get("draft_id") == draft_id else []  # only a yes carries it
         why = "approval.json names another draft; ask Trevor" if out["approved"] else out["reason"]
     for recipient, message in held:
         out = cmd_approval_check(root, job_id, recipient, record["text"])
@@ -15593,6 +15593,8 @@ def arm_sends(root, job_id, sends, pick=None) -> dict:
         job = live(board, job_id)
         if job["stage"] == "done":
             raise SystemExit(f"job {job_id} is done; nothing can be put on the send timer")
+        if pick is not None and job["stage"] != "needs-human":
+            raise SystemExit(f"job {job_id} has no open question")  # another click answered it first
         try:
             entries = read_timed_sends(root, job_id)
         except (OSError, ValueError) as e:

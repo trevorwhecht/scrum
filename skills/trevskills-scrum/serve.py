@@ -3009,7 +3009,7 @@ def arm_pick(root, job_id, sends, label, approve):
         if (said := approve()) and not said["recorded"]:  # cmd_approve_sends found no yes of Trevor's to record
             raise ValueError(said["reason"])
         out = board.arm_sends(root, job_id, sends, pick=label)
-    except (OSError, ValueError, SystemExit) as e:
+    except (OSError, TypeError, ValueError, SystemExit) as e:
         print(f"timed send: {job_id}: not armed from the pick: {e}", file=sys.stderr, flush=True)
         if before is None:
             path.unlink(missing_ok=True)
