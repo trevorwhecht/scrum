@@ -27438,6 +27438,17 @@ class LightOnlyReadyTest(unittest.TestCase):
             self.assertEqual(board.cmd_ready(self.root, "001-par", **light)["ready"], [])
             self.assertEqual({k: v[0] for k, v in self.stages().items() if k != "001-par"},
                              {"002-code": "spec", "003-docs": "spec", "004-notes": "spec"})
+            with self.subTest("neither heavy nor pace-light"):  # no lane, Points: 2, a code file
+                self.reset(done=("003-docs", "004-notes"))
+                jobs = board.read_board(self.root)["jobs"]
+                board.find({"jobs": jobs}, "002-code").pop("lane")
+                (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+                (self.root / "jobs" / "002-code" / "feature.md").write_text("# x\nPoints: 2\n")
+                self.assertEqual(board.cmd_ready(self.root, "001-par", **light)["ready"], [])
+                (self.root / "jobs" / "002-code" / "feature.md").unlink()
+                jobs = board.read_board(self.root)["jobs"]
+                board.find({"jobs": jobs}, "002-code")["lane"] = "standard"
+                (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
             (self.root.parent / "src").mkdir()  # outside_repo_files: a holder's src/ path is in this repo
             (self.root / "jobs" / "010-out").mkdir()
             (self.root / "jobs" / "010-out" / "spec.md").write_text("# x\n## Likely files\n- `src/c.py`\n")

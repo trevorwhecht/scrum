@@ -17603,6 +17603,7 @@ class AutoContinueTest(unittest.TestCase):
                  ("heavy cap", True, {"heavy_cap_reason": "heavy_cap(2/2): 2 heavy jobs"}, {}, []),
                  ("no RAM room", True, {"ram_room": 0}, {}, []),
                  ("free RAM low", True, {"free_ram_pct": 14}, {}, []),
+                 ("session ceiling behind the CPU", True, {"live_sessions": b.MAX_SESSIONS}, {}, []),
                  ("usage allowance", True, {"pick_account": (None, b.Allowance(0, "usage held"))}, {}, []),
                  ("sweep held, nothing new", True, {}, {"held": True}, []))
         for name, behind, patches, sweep, want in cases:
@@ -18989,10 +18990,16 @@ class IdleClaimTest(unittest.TestCase):
                  ("heavy cap", {"002-code": ["c.py"]}, True, {"patch": {"heavy_cap_reason": "heavy_cap(2/2): 2 heavy jobs",
                                                                         "heavy_count": 2, "heavy_ahead_count": 2}}, None, []),
                  ("finish_first", {"002-code": ["c.py"]}, True, {"patch": {"finish_first": b.FINISH_FIRST + ": a solo run"}}, None, []),
-                 ("not behind pace", {"002-code": ["c.py"]}, False, {}, None, ["002-code"]))
+                 ("not behind pace", {"002-code": ["c.py"]}, False, {}, None, ["002-code"]),
+                 ("a queued heavy start is no waiting child", {}, True, {"queued": True}, None, []))
+        launch = {"action": "start", "prompt": "/trevskills-scrum start 005-q", "stage": "spec"}
         for name, kids, behind, limit, want, gated in cases:
             with self.subTest(name):
-                self.write(kids=kids)
+                self.write(*([{"id": "005-q", "stage": "spec", "lane": "standard", "play_queued": b.now(), "queued_launch": launch}]
+                             if limit.get("queued") else []), kids=kids)
+                if limit.get("queued"):
+                    self.files("005-q", ["q.py"])
+                    (self.root / "jobs" / "005-q" / "queue-gates.txt").unlink(missing_ok=True)
                 s.IDLE_SINCE.clear()
                 self.pace(behind=behind)
                 with contextlib.ExitStack() as stack:
@@ -19023,6 +19030,7 @@ class IdleClaimTest(unittest.TestCase):
                  ("heavy cap", "400", True, {"patch": {"heavy_cap_reason": "heavy_cap(2/2)", "heavy_ahead_count": 2}}, []),
                  ("finish_first", "400", True, {"patch": {"finish_first": b.FINISH_FIRST + ": a solo run"}}, []),
                  ("free RAM", "400", True, {"env": {"SCRUM_FREE_RAM": "14"}}, []),
+                 ("session ceiling behind the CPU", "400", True, {"live": b.MAX_SESSIONS}, []),
                  ("not behind pace", "400", False, {}, []))
         rest = ("003-docs", "004-fast", "005-small", "006-wake")
         for name, cpu, behind, limit, want in cases:
@@ -19041,7 +19049,7 @@ class IdleClaimTest(unittest.TestCase):
                     stack.enter_context(mock.patch.dict(os.environ, {"SCRUM_FREE_RAM": "60", "SCRUM_SWAP_PCT": "0",
                                                                      "SCRUM_VM_PRESSURE": "1", "SCRUM_FREE_DISK_GB": "500",
                                                                      "SCRUM_CPU_BUSY_PCT": "10", **limit.get("env", {})}))
-                    stack.enter_context(mock.patch.object(b, "live_sessions", return_value=0))
+                    stack.enter_context(mock.patch.object(b, "live_sessions", return_value=limit.get("live", 0)))
                     stack.enter_context(mock.patch.object(b, "usage_allowance", return_value=None))
                     for fn, value in limit.get("patch", {}).items():
                         stack.enter_context(mock.patch.object(b, fn, return_value=value))
@@ -29950,6 +29958,22 @@ class ParkedResumeTickTest(unittest.TestCase):
                     if f.exists():
                         got[j["id"]] = f.read_text().splitlines()[-1]
                 self.assertEqual({k: v[:len(noted[k])] if k in noted else v for k, v in got.items()}, noted)
+        with self.subTest("a pace-light CPU_PARK job never spends the CPU-saved session"):
+            self.put("onewitharts", jobs[0])
+            s.AUTO_RESUME.clear()
+            for r in self.roots.values():
+                s.BOARD_CACHE.pop(str(r), None)
+            s.RESUME_ROOM, s.CPU_ROOM, s.CLAIM_OFF_BY = 0, 1, []
+            with mock.patch.dict(os.environ, SCRUM_CPU_LOAD_PCT="100", SCRUM_CPU_BUSY_PCT="10", SCRUM_FREE_RAM="60",
+                                 SCRUM_SWAP_PCT="0", SCRUM_VM_PRESSURE="1", SCRUM_FREE_DISK_GB="500"), \
+                    mock.patch.object(b, "cooling_down", return_value=False), \
+                    mock.patch.object(b, "live_sessions", return_value=0), \
+                    mock.patch.object(b, "heavy_counted", return_value=([], 0)), \
+                    mock.patch.object(b, "pace_behind", return_value=True), \
+                    mock.patch.object(s, "resume_job", return_value="log") as resume:
+                self.assertEqual(s.parked_resume_tick(), set())
+            resume.assert_not_called()
+            self.assertEqual(s.CPU_ROOM, 1)
 
     def test_heavy_count_read_once_per_pass_and_after_a_resume(self):
         """Job 3395: three jobs parked at the cap cost one heavy_counted call and stay held with the note; with one free
