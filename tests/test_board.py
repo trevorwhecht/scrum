@@ -3717,6 +3717,16 @@ class BoardTest(unittest.TestCase):
         (self.root / "board.json").write_text(json.dumps(data))
         self.assertEqual(board.cmd_cloud_claim(self.root, 1), {"claimed": []})
 
+    def test_cloud_claim_unproven_project_reads_no_child_files(self):
+        self.cloud_backlog([("X item", ["x.py"])])
+        self.in_flight("010-writing", "spec", None)
+        data = json.loads((self.root / "board.json").read_text())
+        data["jobs"][0].update(cloudClaim=True, cloudSpec=True)
+        (self.root / "board.json").write_text(json.dumps(data))
+        with mock.patch.object(board, "child_files") as read:
+            board.cmd_cloud_claim(self.root, 1)
+        read.assert_not_called()
+
     def test_cloud_claim_rejects_n_below_one(self):
         self.cloud_backlog([("A", ["a.py"])])
         before = (self.root / "backlog.md").read_bytes()
@@ -17681,6 +17691,14 @@ class SkipMarkersTest(unittest.TestCase):
                                                   {"file": "src/b.ts", "line": 2, "marker": TS_IGNORE},
                                                   {"file": "src/c.js", "line": 1, "marker": ESLINT_OFF}]})
 
+    def test_skip_markers_passes_only_the_two_python_conditional_skips(self):
+        skip = "test" + ".skip"
+        self.commit({"tests/test_a.py": "@unit" + skip + "Unless(x, 'y')\n@unit" + skip + "If(x, 'y')\n@unit" + skip + "('x')\n",
+                     "e2e/a.spec.ts": skip + "('x', () => {})\n" + skip + "If(x)('y', () => {})\n"})
+        self.assertEqual(self.found(), {"found": [{"file": "e2e/a.spec.ts", "line": 1, "marker": skip},
+                                                  {"file": "e2e/a.spec.ts", "line": 2, "marker": skip},
+                                                  {"file": "tests/test_a.py", "line": 3, "marker": skip}]})
+
     def test_skip_markers_ignores_context_and_removed_lines(self):
         self.commit({"src/b.ts": "one\n// " + TS_IGNORE + "\ntwo\n// " + ESLINT_OFF + "-next-line\nthree\n"})
         board.cmd_set(self.root, self.job, [f"base={self.head()}"])
@@ -27315,6 +27333,13 @@ class LegacyLilguyLaneTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}), self.assertRaises(SystemExit) as e:
             board.cmd_set(self.root, self.id, ["lane=fast"])
         self.assertTrue(str(e.exception).startswith(f"simple-fit says fit: true for {self.id}"), str(e.exception))
+
+    def test_shop_set_standard_after_a_promotion_to_fast(self):
+        (self.jd / "simple-fit.json").write_text(json.dumps({"fit": True, "why": "backlog item is 1 point"}))
+        with mock.patch.dict(os.environ, {"SCRUM_SHOP": "1"}):
+            for lane in ("simple", "fast", "standard"):
+                board.cmd_set(self.root, self.id, [f"lane={lane}"])
+        self.assertEqual(board.find(board.read_board(self.root), self.id)["lane"], "standard")
 
 
 class TaskLaneTest(unittest.TestCase):
