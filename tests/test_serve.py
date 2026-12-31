@@ -22054,7 +22054,9 @@ class ActionsAlertTest(unittest.TestCase):
         green = ok([self.run_(4, "CI", "push", "success")])
         record = self.repo / "scrum" / "actions-alert.json"
         record.write_text(json.dumps(self.REFUSED))
-        reads = {"run list": [bad], "schedule list": [green, bad], "run view": [ok(refused), ok(refused), bad]}
+        stepped = ok({"jobs": [{"steps": [{}]}]})
+        reads = {"run list": [bad], "schedule list": [green, bad], "run view": [ok(refused), ok(refused), bad],
+                 "schedule list, run view works": [ok(refused), bad, stepped]}
         for cached in (False, True):
             for name, replies in reads.items():
                 with self.subTest(name, cached=cached):
