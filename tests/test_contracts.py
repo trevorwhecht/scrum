@@ -4885,6 +4885,8 @@ class Cross:
                        "copies into build.md `## Rulings`", "Unsure, a Jev error, a non-design PICK, an edit job"):
             self.assertIn(phrase, pick, phrase)
         self.assertIn("a `PICK` that `B ask` does not take itself", stops)
+        needs = next(l for l in self.lane("cloud").splitlines() if l.lstrip().startswith("- **Needs-human:**"))
+        self.assertIn('or a `"picked"` answer (do what that says)', needs)  # a cloud session posts no needs-human for it
 
     def test_dashboard_stop_box_and_card_use_stop_issue(self):
         text = DASHBOARD.read_text()
@@ -6481,7 +6483,7 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         """Job 1761: a refused ask was posted to GitHub first, so two Macs merged main into diverging copies."""
         needs = next(l for l in self.lane("cloud").splitlines() if l.lstrip().startswith("- **Needs-human:**"))
         for phrase in ("it runs that command first",
-                       'posts nothing after a refusal or an `"unblock": true` answer (do what that says)',
+                       'posts nothing after a refusal, an `"unblock": true` or a `"picked"` answer (do what that says)',
                        "otherwise it reports to GitHub, then stops: "):
             self.assertIn(phrase, needs, phrase)
         self.assertLess(needs.index("it runs that command first"), needs.index("push `scrum/$ID`"))
