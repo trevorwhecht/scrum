@@ -22046,6 +22046,28 @@ class ActionsAlertTest(unittest.TestCase):
         (other / "scrum" / "actions-alert.json").write_text(json.dumps("billmeez: " + self.BACKUP))
         self.assertEqual([x["result"] for x in logged(backup)], ["alert"], "another repo's record suppressed it")
 
+    def test_failed_read_keeps_the_last_alert(self):
+        """Job 3588: a failed gh read is no clear: the cached or recorded alert stands and nothing is logged."""
+        refused = [self.run_(2, "CI", "pull_request", "failure")]
+        ok = lambda runs: subprocess.CompletedProcess(["gh"], 0, json.dumps(runs), "")
+        bad = subprocess.CompletedProcess(["gh"], 1, "", "boom")
+        green = ok([self.run_(4, "CI", "push", "success")])
+        record = self.repo / "scrum" / "actions-alert.json"
+        record.write_text(json.dumps(self.REFUSED))
+        stepped = ok({"jobs": [{"steps": [{}]}]})
+        reads = {"run list": [bad], "schedule list": [green, bad], "run view": [ok(refused), ok(refused), bad],
+                 "schedule list, run view works": [ok(refused), bad, stepped]}
+        for cached in (False, True):
+            for name, replies in reads.items():
+                with self.subTest(name, cached=cached):
+                    self.serve.ACTIONS_ALERT.clear()
+                    if cached:
+                        self.serve.ACTIONS_ALERT[str(self.repo)] = (1.0, self.REFUSED)
+                    with mock.patch.object(self.serve.subprocess, "run", side_effect=replies):
+                        out, lines = processes_logged(lambda: self.serve.actions_alert(self.repo))
+                    self.assertEqual((out, lines), (self.REFUSED, []))
+                    self.assertEqual(json.loads(record.read_text()), self.REFUSED)
+
     def test_bad_record_counts_as_no_last_alert(self):
         """Job 3506: a missing, corrupt or wrong-shaped record is no last alert; a failed write never raises."""
         refused, green = [self.run_(2, "CI", "pull_request", "failure")], [self.run_(4, "CI", "push", "success")]
@@ -22136,7 +22158,7 @@ class ActionsAlertTest(unittest.TestCase):
         with mock.patch.object(self.serve.subprocess, "run", side_effect=[ok(runs), bad, ok(view)]):
             self.assertEqual(self.serve.actions_alert(self.repo), self.REFUSED)
         with mock.patch.object(self.serve.subprocess, "run", side_effect=[bad, ok(runs)]):
-            self.assertIsNone(self.serve.actions_alert(self.repo))
+            self.assertEqual(self.serve.actions_alert(self.repo), self.REFUSED, "a failed gh run list keeps the last alert")
 
     def test_gh_failure_no_alert(self):
         bad = [FileNotFoundError("gh"), subprocess.TimeoutExpired(["gh"], 20),
