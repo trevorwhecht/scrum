@@ -121,7 +121,20 @@ class ServeTest(unittest.TestCase):
         def drain():  # job 2280: a backlog add's estimate thread writes the shared board; none may reach a later test
             live = lambda: [t.name for t in threading.enumerate() if t.name.endswith("(estimate)")]
             self.assertEqual(self.wait_until(live, lambda v: not v), [])
-        self.addCleanup(drain)  # first registered, so it runs last
+        runs_before = set(self.serve.RUNS)
+
+        def unqueue():  # job 3573: a queued launch or recorded run a test leaves must not reach a later test in the shard
+            for key in set(self.serve.RUNS) - runs_before:
+                self.serve.RUNS.pop(key, None)
+            root, fields = type(self).root, ("play_queued", "play_queued_manual", "queued_launch", "ram_hold", "machine_hold")
+            if not any(k in job for job in board.read_board(root)["jobs"] for k in fields):  # the class board, never an own_board one
+                return
+            with board.locked_board(root) as data:
+                for job in data["jobs"]:
+                    for k in fields:
+                        job.pop(k, None)
+        self.addCleanup(unqueue)  # registered before drain, so it runs after it
+        self.addCleanup(drain)  # runs after every cleanup the test registers
         hc = mock.patch.object(board, "HEAVY_PER_MAC", 99)  # job 1314: these fixtures start many default-lane jobs; HeavyCap tests keep the real cap
         hc.start()
         self.addCleanup(hc.stop)
@@ -1324,6 +1337,7 @@ class ServeTest(unittest.TestCase):
         self.assertNotIn("play_queued", self.stage_of(queued))
 
     def test_resume_endpoint_only_for_stalled_jobs(self):
+        self.own_board()
         b = self.serve.board
         stalled, blocked, active = (b.cmd_new(self.root, t) for t in ("Resume me", "Blocked one", "Active one"))
         b.cmd_set(self.root, stalled, ["stage=needs-human",
@@ -1332,6 +1346,16 @@ class ServeTest(unittest.TestCase):
         b.cmd_set(self.root, active, ["stage=check"])
         for job_id in (blocked, active):
             self.assertEqual(self.req("POST", f"/api/p/repo/jobs/{job_id}/resume", {})[0], 409, job_id)
+        hold = Path(self.tmp.name) / f"hold-{self._testMethodName}"  # job 3573: the run lives until the test ends
+        hold.touch()
+
+        def release():
+            hold.unlink(missing_ok=True)
+            self.assertTrue(self.wait_for(lambda: not self.serve.running("repo", stalled), 60))
+        self.addCleanup(release)
+        env = mock.patch.dict(os.environ, STUB_HOLD=str(hold))
+        env.start()
+        self.addCleanup(env.stop)
         code, out = self.req("POST", f"/api/p/repo/jobs/{stalled}/resume", {})
         self.assertEqual((code, out), (202, {"id": stalled, "action": "resume"}))
         self.assertTrue(self.wait_for(lambda: any(f"/trevskills-scrum resume {stalled}" in a for c in self.calls() for a in c)))
@@ -3724,9 +3748,16 @@ class ServeTest(unittest.TestCase):
                     self.assertEqual(self.cpu_tick(job_id, why).call_count, 1)
 
     def test_customer_click_past_cpu_still_waits_on_other_gates(self):
+        swap_log = Path(self.tmp.name) / f"swap-{self._testMethodName}.json"  # job 3573: never the machine's swap log or idle hold
+        env = mock.patch.dict(os.environ, SCRUM_SWAP_LOG=str(swap_log),
+                              SCRUM_IDLE_HOLD=str(Path(self.tmp.name) / f"idle-hold-{self._testMethodName}.json"))
+        env.start()
+        self.addCleanup(env.stop)
         job_id = self.queued_launch_job("Click behind RAM", 0.1)
         self.edit_job(job_id, customer_waiting=True, play_queued_manual=True)
         for name, kw in (("ram", {"ram_room": 0}), ("swap", {"swap_used_pct": 90})):
+            if name == "swap":  # one low recent reading, so swap_grew sees 1 -> 90 whatever ran before
+                swap_log.write_text(json.dumps([[time.time(), 1]]))
             with self.subTest(name):
                 self.assertEqual(self.cpu_tick(job_id, **kw).call_count, 0)
         with self.subTest("solo run"):
