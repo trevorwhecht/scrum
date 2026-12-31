@@ -280,6 +280,10 @@ class CloudClaimPlainTest(unittest.TestCase):
         self.items([("Tidy the board", None), ("Fix the crash in `src/a.py`", None)])
         out = board.cmd_cloud_claim(self.root, 3, plain=True)
         self.assertEqual([c["feature"] for c in out["claimed"]], ["Fix the crash in `src/a.py`"])
+        # once its feature.md names a tracked file, the in-flight job no longer holds the unnamed slot
+        (self.root / "jobs" / "010-writing" / "feature.md").write_text("Fix the crash in `src/b.py`\n")
+        out = board.cmd_cloud_claim(self.root, 3, plain=True)
+        self.assertEqual([c["feature"] for c in out["claimed"]], ["Tidy the board"])
 
     def test_named_items_stay_one_at_a_time_without_proof(self):
         for name, profile in (("not a cloud database project", "- Auto continue: on\n"),
