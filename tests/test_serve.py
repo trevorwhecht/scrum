@@ -18210,15 +18210,15 @@ class AutoContinueTest(unittest.TestCase):
                     self.project(p, n=1)
                 spawn, pulse, texts, _ = self.hold_tick({"a": False, "b": False, "c": False}, side_effects=effects, **values)
                 spawn.assert_not_called()
-                for p in ("b", "c"):
+                for p in ("a", "b", "c"):
                     self.assertEqual(self.holds(pulse, p), {token}, p)
                     self.assertEqual(texts.get((self.base / p / "scrum").resolve(), (None,))[0], text, p)
                 self.assertEqual(self.serve.SWEEP_HELD, {"a"})
 
     def test_later_projects_with_nothing_claimable_get_no_hold(self):
         """Job 3575: a later project with no claimable line, Auto continue off, missing from busy or in skip gets no
-        hold; one whose backlog read raises is named on stderr and the next still gets it. A free disk refusal is
-        no hold for the projects after it."""
+        hold; one whose backlog read raises is named on stderr and the next still gets it. A free disk refusal skips
+        only its own project: the next is still tried, and its hold is not given to the disk-refused project before it."""
         hold = "finishing work in flight first: a solo run"
         self.project("a", n=1)
         self.project("b", n=1, backlog="- [x] Done item\n")
@@ -18234,17 +18234,19 @@ class AutoContinueTest(unittest.TestCase):
                          {"a": {"finish_first"}, "b": set(), "c": set(), "d": set(), "e": set(), "f": set(),
                           "g": {"finish_first"}})
         self.assertTrue(any(line.startswith("watchdog: f: ") for line in err.splitlines()), err)
+        self.assertEqual(self.serve.SWEEP_HELD, {"a"}, "g got its hold from a, not from a tick that went on to it")
         with self.subTest("free disk"):
             self.projects.clear(); self.serve.SWEEP_HELD.clear()
-            for p in ("a", "b"):
+            for p in ("a", "b", "c"):
                 shutil.rmtree(self.base / p, ignore_errors=True)
                 self.project(p, n=1)
-            answers = {"a": "free disk 5.0 GB (< 10 GB)", "b": None}
-            spawn, pulse, _, _ = self.hold_tick({"a": False, "b": False}, side_effects={
-                "machine_ok": lambda root, **kw: answers[root.parent.name]}, finish_first=None, heavy_claim_reason=None,
-                pick_account=(None, None))
-            self.assertEqual([c.args[0] for c in spawn.call_args_list], ["b"])
-            self.assertEqual((self.holds(pulse, "a"), self.holds(pulse, "b")), ({"disk"}, set()))
+            answers = {"a": "free disk 5.0 GB (< 10 GB)", "b": None, "c": None}
+            spawn, pulse, _, _ = self.hold_tick({"a": False, "b": False, "c": False}, side_effects={
+                "machine_ok": lambda root, **kw: answers[root.parent.name],
+                "finish_first": lambda root, **kw: hold if root.parent.name == "b" else None})
+            spawn.assert_not_called()
+            self.assertEqual([self.holds(pulse, p) for p in "abc"], [{"disk"}, {"finish_first"}, {"finish_first"}])
+            self.assertEqual(self.serve.SWEEP_HELD, {"b"})
 
     def test_auto_continue_starts_each_idle_project(self):
         self.project("a", n=1); self.project("b", n=5)
