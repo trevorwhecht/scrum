@@ -1478,6 +1478,16 @@ class ServeTest(unittest.TestCase):
         self.addCleanup(lambda: b.cmd_abort(root, job_id, False))
         return job_id
 
+    def own_board(self):
+        """Give this test a board of its own, the only registered project: a launch an earlier test left queued on the
+        shared board would go first (cpu_first, customer_first) and queue this test's (job 3559)."""
+        repo = Path(self.tmp.name) / f"own-{self._testMethodName}" / "repo"
+        (repo / "scrum" / "jobs").mkdir(parents=True)
+        self.root = repo / "scrum"
+        only = mock.patch.object(self.serve.board, "projects", return_value={"repo": repo})
+        only.start()
+        self.addCleanup(only.stop)
+
     def launch_ps(self, *lines):
         """A SCRUM_PS file holding `lines`, and a board.spawn stub that adds a 0 s old session to it."""
         ps = Path(self.tmp.name) / f"ps-{self._testMethodName}.txt"
@@ -2075,6 +2085,7 @@ class ServeTest(unittest.TestCase):
     def test_spawn_cpu_exempt_skips_cpu_queue(self):
         """Job 1866: a cpu_exempt start (a fast job of docs only) launches while another CPU-held launch is cpu_first;
         a start that is not exempt is queued behind it (cpu_queue), and the RAM gate still holds the exempt one."""
+        self.own_board()
         b = self.serve.board
         cases = (  # (title, Likely files, ram_room, launches, gate)
             ("Docs behind", ["docs/a.md", "docs/b.md"], 1, True, None),
@@ -2309,6 +2320,7 @@ class ServeTest(unittest.TestCase):
         thread.assert_not_called()
 
     def test_queued_claude_missing_launch_starts_when_cli_returns(self):
+        self.own_board()
         s, b = self.serve, self.serve.board
         by_hand = self.gate_job("CLI returns by hand", stage="spec")  # hand_queue_tick's
         queued = self.gate_job("CLI returns queued", stage="spec")  # play_queue_tick's
@@ -7324,6 +7336,7 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-1], f'/trevskills-scrum discuss {job_id} "{note}"')
 
     def test_spawn_silences_notifier(self):
+        self.own_board()
         job_id = self.job("quiet spawn")
         # Headless scrum sessions export CLAUDE_NOTIFIER_DISABLE=1; unset it here so the parent-env check is hermetic.
         with mock.patch.dict(os.environ), mock.patch.object(self.serve.subprocess, "Popen") as popen, \
