@@ -1500,7 +1500,7 @@ class Cross:
                       "task, step 3's click-through and every step unrelated to that output, render a UI-glob file only "
                       "when UX_SCOPE lists it, and never call a skipped step not rendered, not exercised or not compared. "
                       "Still write your Rendered: and Output: lines.`", step3)
-        self.assertIn("That `scrum-review-ux` spawn gets no `Render at this HEAD` line; `scrum-review-ui` still does.",
+        self.assertIn("`scrum-review-ui` and `scrum-review-ux` (never a `ux_scope` ux spawn) also get `Render at this HEAD",
                       step3)
 
     def test_review_step4_respawns_unrendered_once(self):
