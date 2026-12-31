@@ -10677,6 +10677,12 @@ class FinishFirstReadsTest(unittest.TestCase):
         with self.reads() as seen:
             self.assertIsNone(board.finish_first(self.scrums[0], jobs=[{"id": "001-a", "stage": "build"}]))
         self.assertEqual(sorted(seen), ["three", "two"])
+        # another board's queue wait still holds when `jobs` is given: only root's board is the caller's copy
+        self.jobs(self.scrums[2], {"id": "050-q", "stage": "check", "reason": "waiting: E2E queue (lock busy)"})
+        with self.reads() as seen:
+            self.assertEqual(board.finish_first(self.scrums[0], jobs=[{"id": "001-a", "stage": "build"}]),
+                             f"{board.FINISH_FIRST}: three/050-q waits on the E2E queue")
+        self.assertEqual(sorted(seen), ["three", "two"])
 
     def test_failed_board_is_read_once_and_skipped(self):
         queue = {"id": "050-q", "stage": "check", "reason": "waiting: E2E queue (lock busy)"}
