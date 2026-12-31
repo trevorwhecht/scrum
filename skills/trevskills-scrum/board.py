@@ -763,10 +763,29 @@ def loose_item(line):
             ";".join(re.findall(r" \{confirm: ([^{};]*)\}", tail)) or None, phase[1] if phase else None, phase[2] if phase else None)
 
 
+_BACKLOG_CACHE = {}  # job 3571: {path: ((st_mtime_ns, st_size, st_ino), lines, items)}; re-parsed only when one changes
+
+
 def read_backlog(root):
-    """(lines, items). Items remember their line so writes leave headings and notes alone."""
+    """(lines, items). Items remember their line so writes leave headings and notes alone. The parse is kept per path
+    and (st_mtime_ns, st_size, st_ino), statted before the read, so an unchanged backlog.md is not reopened; each call
+    returns its own copies of the lines, the item dicts and their lists."""
     path = Path(root) / "backlog.md"
-    lines = path.read_text().splitlines() if path.exists() else ["# Backlog"]
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        _BACKLOG_CACHE.pop(str(path), None)
+        return ["# Backlog"], []
+    key = (st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = _BACKLOG_CACHE.get(str(path))
+    if hit is None or hit[0] != key:
+        hit = (key, *_parse_backlog(path.read_text().splitlines()))
+        _BACKLOG_CACHE[str(path)] = hit
+    return list(hit[1]), [{k: list(v) if isinstance(v, list) else v for k, v in it.items()} for it in hit[2]]
+
+
+def _parse_backlog(lines):
+    """(lines, items) for read_backlog."""
     items = []
     for n, line in enumerate(lines):
         if g := loose_item(line):
