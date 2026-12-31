@@ -31884,6 +31884,17 @@ class AutoAnswerTest(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertFalse(self.candidate(self.ask(label=label)))
 
+    def test_done_claim_label_is_not_a_candidate(self):
+        """Job 3506: a label that says a manual step is done (added, uploaded, exported, in Downloads) is Trevor's pick."""
+        for label in ("CSVs added, leave Q3 as filed", "It is in Downloads, carry on", "Logo uploaded, carry on",
+                      "CSV EXPORTED to the shared drive", "Carry on, it's in my Downloads", "File is in the downloads folder"):
+            with self.subTest(label=label):
+                self.assertFalse(self.candidate(self.ask(label=label)))
+        for label in ("Try again", "Add the column and retry", "Upload it from the dashboard", "Readded rows, retry",
+                      "Download it again"):
+            with self.subTest(label=label):
+                self.assertTrue(self.candidate(self.ask(label=label)))
+
     def test_unfilled_placeholder_command_is_not_a_candidate(self):
         """Job 3107: an auto pick carries no note, so a rework option still holding `<...>` would run the literal template."""
         for command in ('rework {id} "send back with the <template name> template"', 'rework {id} "set the front width to <width>"',
