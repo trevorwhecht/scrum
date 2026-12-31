@@ -1305,7 +1305,8 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
     each spawn are timed as start_ready.cpu_hot, start_ready.cmd_ready, start_ready.note_held and start_ready.spawn,
     so a slow one names itself in the caller's slow step (job 2248).
     Behind pace (board.pace_behind, job 3343) a non-manual call the CPU holds (cpu_hot, or a cpu_load / cpu_busy `held`)
-    runs light_ready instead: the pace-light waiting children still claim and start, past the CPU gates only."""
+    runs light_ready instead: the pace-light waiting children, then (job 3458) the heavy ones, still claim and start,
+    past the CPU gates only."""
     timed = timed or board.untimed
     if timed("start_ready.cpu_hot", cpu_hot, manual):
         if timed("start_ready.pace_behind", board.pace_behind, time.time()):  # cpu_hot is never True for a manual call
@@ -1329,8 +1330,9 @@ def start_ready(project, root, parent_id, manual=False, timed=None):
 
 def light_ready(project, root, parent_id, token, why, timed):
     """start_ready behind pace once the CPU alone held it (job 3343): board.cmd_ready(pace_light=True, light_only=True)
-    claims the parent's pace-light waiting children under every other cmd_ready rule (overlap, finish_first, usage cap,
-    RAM room), each is spawned with pace_light=True, and the children left waiting get the CPU gate `token` with `why`
+    claims the parent's pace-light waiting children, then its heavy ones (job 3458: board.spawn marks each cpu_ahead, so
+    it parks for CPU room after its spec), under every other cmd_ready rule (overlap, finish_first, usage cap, RAM room,
+    the heavy cap), each is spawned with pace_light=True, and the children left waiting get the CPU gate `token` with `why`
     (or the light call's own hold). Returns that output with `held` naming the CPU hold, so _sweep_parents sees it."""
     out = timed("start_ready.cmd_ready", board.cmd_ready, root, parent_id, live_ids(project), timed=timed,
                 pace_light=True, light_only=True)
@@ -1355,10 +1357,20 @@ def wake_waiting(project, root):
     one when finish_first(light=True) does not hold (job 3171). A heavy job
     (board.heavy_job) stays waiting while board.heavy_claim_reason(root, job, claimed) holds (job 1314): at the heavy cap
     it still starts while board.heavy_ahead_count plus the heavy jobs this pass already started is under
-    board.heavy_limit() (job 3368), so its spec runs ahead of the cap."""
+    board.heavy_limit() (job 3368), so its spec runs ahead of the cap.
+    Job 3458: behind pace (board.pace_behind), when machine_ok(claim=True) refuses only on CPU busy or load
+    (machine_ok(pace_light=True) passes) and board.finish_first(root) does not hold, a heavy, not pace-light job is
+    claimed past the CPU and cpu_hot, its start spawned with pace_light=True (board.cpu_ahead parks it after its spec);
+    every other parked job (a `wake` job included) stays waiting, noted with the CPU gate, and the heavy cap still holds."""
     if not any(map(board.parked_waiting, board.read_board(root)["jobs"])):
         return
     why = board.machine_ok(root, claim=True) or board.finish_first(root)
+    # job 3458: behind pace, only the CPU holding and no finish_first hold: a heavy job wakes past the CPU for its spec
+    past_cpu = bool(why) and held_gate(why) in CPU_GATES and board.pace_behind(time.time()) \
+        and not board.machine_ok(root, claim=True, pace_light=True) and not board.finish_first(root)
+    cpu_gate, cpu_why = (cpu_token() if held_gate(why) == "cpu_load" else held_gate(why), why) if past_cpu else (None, None)
+    if past_cpu:
+        why = None
     cooling = why == board.COOLING or bool(why and why.startswith(board.FINISH_FIRST))
     cool_gate, cool_why = (held_gate(why), why) if cooling else (None, None)
     light_ok = cooling and why != board.COOLING and not board.finish_first(root, light=True)  # job 3171
@@ -1379,13 +1391,16 @@ def wake_waiting(project, root):
         room = min(room, max(0, allow - live))
         if room < 1:
             note_held(root, "usage_pace" if "pace 5h" in allow.reason else "usage_allowance", ready_waiting(root), str(allow.reason))
-    if cpu_hot():  # re-read right before the claim
+    if not past_cpu and cpu_hot():  # re-read right before the claim
         note_held(root, cpu_token(), ready_waiting(root), cpu_text())
         return
     held = {}  # job id -> the gate hold() passed it over for, noted below (job 1406: a held job named no cause)
     claimed = [0]  # job 3368: heavy jobs this pass let through, not yet written to board.json
 
     def hold(j):
+        if past_cpu and (j.get("wake") or not board.heavy_job(root, j) or board.pace_light(root, j)):
+            held[j["id"]] = (cpu_gate, cpu_why)  # job 3458: only a heavy, not pace-light job passes the CPU here
+            return True
         if j.get("wake"):
             return board.resume_blocker(root, j["id"], live_ids(project))
         if cooling and not passes(j):
@@ -1400,7 +1415,7 @@ def wake_waiting(project, root):
     for job_id, (gate, text) in held.items():
         note_held(root, gate, [job_id], text)
     for job_id in out["ready"]:
-        spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}")
+        spawn(project, root, job_id, "start", f"/trevskills-scrum start {job_id}", **({"pace_light": True} if past_cpu else {}))
     for job_id in out.get("retry", []):
         approve_job(project, root, job_id)
 
@@ -1906,7 +1921,10 @@ def parked_resume_tick() -> set[str]:
     only after a job resumes, so one free heavy slot resumes one parked job and three parked jobs cost one read). A
     CPU_PARK job (job 3343) is held the same way, noted with its CPU gate, while board.cpu_refusal() names a limit, and
     then on the heavy cap as a HEAVY_PARK job. A HEAVY_PARK job a shop pass is sending or sent this tick (shop_may_send,
-    job 3368) is skipped, noted shop_sending and spending no try. Returns the projects where it resumed one or a queued one still holds
+    job 3368) is skipped, noted shop_sending and spending no try. Behind pace (board.pace_behind, read at most once a pass,
+    job 3458) a board.pace_light park other than CPU_PARK gets auto_resume_pass's bypass: resume_gate, resume_refusal,
+    take_room (so it may spend CPU_ROOM) and resume_job get pace_light=True, and a CPU busy or load refusal of an
+    earlier job is noted and skipped instead of ending the pass. Returns the projects where it resumed one or a queued one still holds
     claims (queued_holds_claims), so watchdog_tick claims nothing new there this tick."""
     global RESUME_ROOM, MACHINE_WHY
     if board.cooling_down():
@@ -1924,6 +1942,14 @@ def parked_resume_tick() -> set[str]:
                   and not (j.get("limitResetAt") and j["stage"] in board.WATCHED)]
     started = set()
     at_cap = None  # job 3395: None = not read this pass (or a job resumed since); else whether the heavy count is at the cap
+    behind = []  # job 3458: board.pace_behind, read once a pass, at the first job that may take the pace-light bypass
+
+    def light(root, job):  # {"pace_light": True} for a behind-pace pace-light park (never CPU_PARK), as auto_resume_pass gives
+        if str(job.get("reason") or "").startswith(board.STALL + board.CPU_PARK):
+            return {}
+        if not behind:
+            behind.append(board.pace_behind(now))
+        return {"pace_light": True} if behind[0] and board.pace_light(root, job) else {}
     for _, project, job_id, root, job, jobs in sorted(found, key=lambda f: f[:3]):
         key = f"{project}/{job_id}"
         tries = AUTO_RESUME.get(key, [0, 0.0])[0]
@@ -1943,7 +1969,8 @@ def parked_resume_tick() -> set[str]:
             if at_cap:
                 note_stall_hold(root, job_id, "heavy_cap")  # job 3172: the bare token, never the numbered text
                 continue
-        machine = board.resume_gate(root, job)
+        pace = light(root, job)
+        machine = board.resume_gate(root, job, **pace)
         if machine and machine.startswith("free disk"):
             continue  # only this project's volume is full: a later project's park may still resume
         if machine:
@@ -1952,18 +1979,20 @@ def parked_resume_tick() -> set[str]:
                 MACHINE_WHY = machine
             tok = held_gate(machine)
             note_stall_hold(root, job_id, cpu_token() if tok == "cpu_load" else tok)
+            if tok in CPU_GATES and behind and behind[0]:
+                continue  # job 3458: a later pace-light park may still resume past the CPU
             break
-        refusal = resume_refusal(project, root, job)
+        refusal = resume_refusal(project, root, job, **pace)
         if refusal and getattr(refusal, "blocker", None):
             note_stall_hold(root, job_id, "overlap:" + ",".join(refusal.blocker.ids))
             continue
         if refusal:
             break  # a machine or usage wait holds every later park too
-        if not take_room(root, job_id):
+        if not take_room(root, job_id, **pace):
             note_stall_hold(root, job_id, "resume_room")
             break
         AUTO_RESUME[key] = [tries + 1, now]
-        launched = resume_job(project, root, job, jobs)
+        launched = resume_job(project, root, job, jobs, **pace)
         at_cap = None  # a resume may fill a heavy slot: read the count again
         if launched or queued_holds_claims(root, job_id):
             started.add(project)
@@ -2285,8 +2314,9 @@ def idle_claim(project, root, jobs) -> bool:
     limit (cpu_hot, re-read just before the claim; a manual queued launch skips it) claims nothing
     and keeps the pick held. Behind pace (board.pace_behind, read once, job 3173) the pick is pace-light work
     (board.pace_light) first, `Complex: yes` first among it, and when only the CPU busy or CPU load gate refuses
-    (machine_ok(pace_light=True) passes) the pace-light held jobs still start, the others noting that gate; a pace-light
-    start past the CPU gates still needs board.ram_room(floor=0) >= 1. Each such run asks board.tag_low_cpu about one
+    (machine_ok(pace_light=True) passes) the pace-light held jobs still start, then (job 3458) heavy waiting children
+    (board.heavy_job, no queued launch: their spec runs ahead, board.cpu_ahead), every other held job and each such one
+    this pass does not start noting that gate; a start past the CPU gates still needs board.ram_room(floor=0) >= 1. Each such run asks board.tag_low_cpu about one
     held job with no answer yet, on its own thread (ask_low_cpu), so the answer counts from a later run. A job tagged Runs on shop (board.stored_runs_on) is never held work here: shop_tick
     sends it. At this Mac's heavy cap (heavy_held, job 1314; its cap read and parent lanes are one pass, job 2227) a heavy waiting child is not held work here either: it waits for
     the shop (a queued heavy start at stage spec is, job 3172: the cap never holds a spec), or for start_ready, whose cmd_ready
@@ -2303,6 +2333,7 @@ def idle_claim(project, root, jobs) -> bool:
     started, timed = time.monotonic(), step_timer(calls, project)
     readings = board.machine_readings()  # job 2926: refused ready jobs in one pass read free RAM, swap and ps once
     readings.__enter__()
+    heavy, refused, started_id = set(), None, None  # job 3458: heavy children let past the CPU, the CPU refusal, the one started
     try:
         behind = timed("pace_behind", board.pace_behind, time.time())
         held = timed("held_work", held_work, project, jobs)
@@ -2334,13 +2365,19 @@ def idle_claim(project, root, jobs) -> bool:
             return False
         if refused := timed("machine_ok", board.machine_ok, root, claim=True):
             # pace_light skips the CPU checks only, so this passes just when CPU alone refused
-            if not light or timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True):
+            if not behind or timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True):
+                IDLE_SINCE.pop(project, None)
+                return False
+            # job 3458: a heavy waiting child (no queued launch) may start past the CPU too, for its spec (board.cpu_ahead)
+            heavy = timed("heavy_job", lambda: {j["id"] for j in held if j["id"] not in light and not j.get("queued_launch")
+                                                 and board.heavy_job(root, j, parent_lane=lane_of(j), items=items)})
+            if not light and not heavy:
                 IDLE_SINCE.pop(project, None)
                 return False
             for j in held:
-                if j["id"] not in light:
+                if j["id"] not in light and j["id"] not in heavy:
                     timed("cpu_hot_note", board.note_queue_gate, root, j["id"], held_gate(refused), reason=refused)
-            held, past_cpu = [j for j in held if j["id"] in light], True
+            held, past_cpu = [j for j in held if j["id"] in light or j["id"] in heavy], True
         now = time.time()
         since = IDLE_SINCE.setdefault(project, now)
         if timed("launched_since", launched_since, project, since):  # something started meanwhile: the slot was not idle
@@ -2370,7 +2407,7 @@ def idle_claim(project, root, jobs) -> bool:
             # behind pace a head that is not pace-light never takes a pace-light pick's place, unless Trevor queued it
             if not behind or lead["id"] in light or pick["id"] not in light or board.hand_queued(root, lead):
                 pick = lead
-        pace = pick["id"] in light
+        pace = pick["id"] in light or pick["id"] in heavy
         if pace and (past_cpu or CPU_ROOM):  # spawn(idle=True) skips its RAM check
             share = board.light_job(root, pick)
             if timed("ram_room", board.ram_room, floor=0, light=share) < 1:
@@ -2380,6 +2417,7 @@ def idle_claim(project, root, jobs) -> bool:
             return False  # job 1928: offload_take sent it to the API runner after this tick's snapshot
         try:
             if claimed := claim_picked(project, root, pick, timed, ok, **({"pace_light": True} if pace else {})):
+                started_id = pick["id"]
                 if memo := PASS_CPU_FIRST.get(threading.get_ident()):
                     memo.clear()  # job 2737: a job started, so who leads may have changed
             return claimed
@@ -2387,6 +2425,8 @@ def idle_claim(project, root, jobs) -> bool:
             if pick.get("queued_launch"):
                 timed("release_launch", release_launch, root, pick["id"])  # job 1932
     finally:
+        for job_id in sorted(heavy - {started_id}):  # job 3458: a heavy child this pass let past the CPU but did not start
+            timed("cpu_hot_note", board.note_queue_gate, root, job_id, held_gate(refused), reason=refused)
         readings.__exit__(None, None, None)
         log_slowest("idle_claim", calls, started)
 
@@ -7499,7 +7539,7 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     start_ready for (SWEEP_TURN, per project; cleared by a pass that skipped none), so every parent gets a turn.
     Behind pace (board.pace_behind, read once a pass, job 3343) a CPU hold (cpu_load or cpu_busy, the fresh gate's or
     the pass's `held`) that machine_ok(pace_light=True) does not repeat still calls start_ready for a parent with a
-    board.pace_light waiting child, whose light_ready claims it."""
+    board.pace_light or (job 3458) board.heavy_job waiting child, whose light_ready claims it."""
     claim_all = claim
     by_id = {j["id"]: j for j in jobs}
     after = SWEEP_TURN.get(project)
@@ -7518,9 +7558,10 @@ def _sweep_parents(project, root, jobs, alive, claim, cause, timed):
     behind = once(lambda: timed("pace_behind", board.pace_behind, time.time()))
     past_cpu = once(lambda: not timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True))
 
-    def cpu_light(p, held):  # job 3343: only the CPU holds, behind pace, and p has a pace-light waiting child
+    def cpu_light(p, held):  # job 3343: only the CPU holds, behind pace, and p has a pace-light (job 3458: or heavy) waiting child
         return held_gate(held) in CPU_GATES and behind() and past_cpu() and any(
-            by_id[k].get("stage") == "waiting" and timed("pace_light", board.pace_light, root, by_id[k])
+            by_id[k].get("stage") == "waiting" and (timed("pace_light", board.pace_light, root, by_id[k])
+                                                    or timed("heavy_job", board.heavy_job, root, by_id[k], parent_lane=p.get("lane")))
             for k in p["children"] if k in by_id)
 
     def light_waiting(p):  # job 3171: a waiting child a finish_first hold on heavy work may still let through
@@ -7860,12 +7901,23 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
     (board.heavy_job) starts no sweep once the spec-ahead room is full too (board.heavy_claim_reason, job 3368: while
     fewer than board.heavy_limit() heavy jobs stand ahead of the build, the sweep starts and their specs run ahead):
     noted heavy_cap, the shop takes them.
+    Job 3458: behind pace (board.pace_behind, read once a tick), when machine_ok refuses only on CPU busy or load
+    (machine_ok(pace_light=True) passes), a project with an open heavy (board.heavy_job) line, not done, setup or
+    waiting, starts its sweep with pace_light=True once board.finish_first(root) and board.heavy_cap_reason(root) are
+    None and board.ram_room(floor=0) >= 1 (else that hold is noted and stops the tick); the allowance and SWEEP_HELD
+    rules still apply. A project with no such line is noted with the CPU gate and passed over.
     A project missing from busy (its sweep failed this tick) is never a target.
     When the tick runs past SLOW_STEP_S (early returns too), its slowest timed call (claimable, machine_ok,
     finish_first, heavy_claim_reason, backlog_items, live_sessions, pick_account, spawn) is logged as a Watchdog
     `slow step` with its project and seconds (job 2118), so a digest names the cause."""
     calls: list[tuple[str, str, float]] = []  # (project, call, seconds) for each timed call this tick
     started = time.monotonic()
+    behind = []  # job 3458: board.pace_behind, read once a tick, at the first CPU refusal
+
+    def is_behind(timed):
+        if not behind:
+            behind.append(timed("pace_behind", board.pace_behind, time.time()))
+        return behind[0]
 
     try:
         for project, repo in board.projects().items():
@@ -7873,6 +7925,7 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
             if auto_continue(root) is None or project not in busy or project in skip:
                 continue
             timed = step_timer(calls, project)
+            pace = {}
             try:
                 if running(project, "run-all") and timed("claimable", claimable, root):
                     note_hold(root, "run_all_running")  # its children start through start_ready, not a new sweep
@@ -7881,6 +7934,21 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                     if refused and refused.startswith("free disk"):  # only this project's volume is full: try the next
                         note_hold(root, held_gate(refused), refused)
                         continue
+                    if refused and held_gate(refused) in CPU_GATES and is_behind(timed) \
+                            and not timed("machine_ok", board.machine_ok, root, claim=True, pace_light=True):
+                        # job 3458: behind pace, only the CPU holds: a heavy line's spec may run ahead (board.cpu_ahead)
+                        if not any(not i["done"] and not i["setup"] and not i["waits"] and board.heavy_job(root, i)
+                                   for i in timed("backlog_items", board.backlog_items, root)):
+                            note_hold(root, held_gate(refused), refused)
+                            continue  # passed over: a later project's heavy line is still reached
+                        fin = timed("finish_first", board.finish_first, root)
+                        cap = None if fin else timed("heavy_cap_reason", board.heavy_cap_reason, root)
+                        ram = None if fin or cap or timed("ram_room", board.ram_room, floor=0) >= 1 else board.ram_hold_head()
+                        if fin or cap or ram:
+                            note_hold(root, held_gate(fin) if fin else "heavy_cap" if cap else ram, fin or cap or ram)
+                            SWEEP_HELD.add(project)
+                            return
+                        refused, pace = None, {"pace_light": True}
                     # no room on this machine, or work in flight first
                     if refused or (fin := timed("finish_first", board.finish_first, root, light=True)):  # job 3171
                         note_hold(root, held_gate(refused or fin), refused or fin)
@@ -7904,7 +7972,7 @@ def auto_continue_tick(busy: dict[str, bool], skip: frozenset = frozenset()) -> 
                         continue  # a gate held since the last sweep and it has nothing new to claim
                     SWEEP_SEEN[project] = items
                     SWEEP_HELD.discard(project)
-                    timed("spawn", spawn, project, root, "run-all", "run-all", "/trevskills-scrum run-all")
+                    timed("spawn", spawn, project, root, "run-all", "run-all", "/trevskills-scrum run-all", **pace)
             except (Exception, SystemExit) as e:
                 print(f"watchdog: {project}: {e}", file=sys.stderr, flush=True)
     finally:

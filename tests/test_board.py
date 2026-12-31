@@ -27560,6 +27560,90 @@ class LightOnlyReadyTest(unittest.TestCase):
         self.assertEqual(self.stages()["002-code"][0], "waiting")
         self.assertEqual(self.stages()["001-par"][0], "running", "a light pass that claims nothing leaves the parent running")
 
+    def reset(self, done=()):
+        """Every child waiting again (those in `done` done), the parent running with no reason."""
+        jobs = board.read_board(self.root)["jobs"]
+        for j in jobs:
+            j.update(stage="done" if j["id"] in done else "waiting" if j.get("parent") else "running", reason=None)
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+
+    def test_cmd_ready_light_only_claims_heavy_behind_pace(self):
+        """Job 3458: behind pace with only the CPU holding (load 400%), light_only also claims the heavy code child,
+        after the pace-light ones (room 1: a docs child wins); a second call claims nothing twice. RAM, the heavy cap,
+        an overlap, finish_first and the usage cap still hold the heavy child; not behind pace it stays waiting."""
+        light = dict(pace_light=True, light_only=True)
+        with mock.patch.object(board, "pace_behind", return_value=False):
+            out = board.cmd_ready(self.root, "001-par", **light)
+        self.assertEqual(out["ready"], ["003-docs", "004-notes"])
+        self.assertEqual(self.stages()["002-code"][0], "waiting")
+        self.reset()
+        with mock.patch.object(board, "pace_behind", return_value=True):
+            with mock.patch.object(board, "ram_room", return_value=1):
+                one = board.cmd_ready(self.root, "001-par", **light)
+            self.assertEqual(one["ready"], ["003-docs"])
+            rest = board.cmd_ready(self.root, "001-par", **light)
+            self.assertEqual((rest["ready"], rest["held"]), (["004-notes", "002-code"], None))
+            self.assertEqual(board.cmd_ready(self.root, "001-par", **light)["ready"], [])
+            self.assertEqual({k: v[0] for k, v in self.stages().items() if k != "001-par"},
+                             {"002-code": "spec", "003-docs": "spec", "004-notes": "spec"})
+            with self.subTest("neither heavy nor pace-light"):  # no lane, Points: 2, a code file
+                self.reset(done=("003-docs", "004-notes"))
+                jobs = board.read_board(self.root)["jobs"]
+                board.find({"jobs": jobs}, "002-code").pop("lane")
+                (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+                (self.root / "jobs" / "002-code" / "feature.md").write_text("# x\nPoints: 2\n")
+                self.assertEqual(board.cmd_ready(self.root, "001-par", **light)["ready"], [])
+                (self.root / "jobs" / "002-code" / "feature.md").unlink()
+                jobs = board.read_board(self.root)["jobs"]
+                board.find({"jobs": jobs}, "002-code")["lane"] = "standard"
+                (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+            (self.root.parent / "src").mkdir()  # outside_repo_files: a holder's src/ path is in this repo
+            (self.root / "jobs" / "010-out").mkdir()
+            (self.root / "jobs" / "010-out" / "spec.md").write_text("# x\n## Likely files\n- `src/c.py`\n")
+            holds = (("free RAM", {"env": {"SCRUM_FREE_RAM": "14"}}),
+                     ("heavy cap", {"patch": {"heavy_count": 2, "heavy_ahead_count": 2}}),
+                     ("overlap", {"live": ["010-out"]}),
+                     ("finish_first", {"patch": {"finish_first": board.FINISH_FIRST + ": 9 jobs on the Check queue"}}),
+                     ("usage cap", {"patch": {"pick_account": (None, board.Allowance(0, "usage held"))}}))
+            for name, hold in holds:
+                with self.subTest(name):
+                    self.reset(done=("003-docs", "004-notes"))
+                    if name == "overlap":
+                        jobs = board.read_board(self.root)["jobs"] + [{"id": "010-out", "stage": "build", "lane": "standard"}]
+                        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(mock.patch.dict(os.environ, hold.get("env", {})))
+                        for fn, value in hold.get("patch", {}).items():
+                            stack.enter_context(mock.patch.object(board, fn, return_value=value))
+                        out = board.cmd_ready(self.root, "001-par", hold.get("live", ()), **light)
+                    self.assertEqual((out["ready"], self.stages()["002-code"][0]), ([], "waiting"))
+                    if name == "overlap":
+                        jobs = [j for j in board.read_board(self.root)["jobs"] if j["id"] != "010-out"]
+                        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+
+    def test_heavy_claim_past_cpu_spawn_marks_cpu_ahead(self):
+        """Job 3458: the heavy child light_only claims behind pace at CPU load 400%, launched by board.spawn with
+        pace_light=True, is marked cpu_ahead, so cpu_park parks it at its spec exit while the CPU is over the limit."""
+        stub, out = Path(self.tmp.name) / "claude", Path(self.tmp.name) / "calls.txt"
+        stub.write_text(f"#!{sys.executable}\nimport os\nopen(os.environ['STUB_OUT'], 'a').write('ran\\n')\n")
+        stub.chmod(0o755)
+        (Path(self.tmp.name) / "account").mkdir()
+        for p in (mock.patch.object(board, "CLAUDE", str(stub)), mock.patch.object(board, "projects", return_value={}),
+                  mock.patch.dict(os.environ, {"STUB_OUT": str(out), "SCRUM_CLAUDE": str(stub),
+                                               "SCRUM_ACCOUNTS": json.dumps([["main", str(Path(self.tmp.name) / "account"), None]])})):
+            p.start()
+            self.addCleanup(p.stop)
+        no_claude_pid(self)
+        self.reset(done=("003-docs", "004-notes"))
+        with mock.patch.object(board, "pace_behind", return_value=True):
+            got = board.cmd_ready(self.root, "001-par", pace_light=True, light_only=True)["ready"]
+            self.assertEqual(got, ["002-code"])
+            proc, _ = board.spawn(self.root, "002-code", "start", "/p start", model="sonnet", pace_light=True)
+            proc.wait(timeout=60)
+            row = board.find(board.read_board(self.root), "002-code")
+            self.assertIs(row.get("cpu_ahead"), True)
+            self.assertIs(board.cpu_park(self.root, row, "build", row.get("pid")), True)
+
 
 class DbUnrunTest(unittest.TestCase):
     """Job 3445: `board.py db-unrun <id>` flags a passed check.md whose database suites never ran."""
