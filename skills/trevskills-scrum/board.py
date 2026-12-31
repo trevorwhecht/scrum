@@ -1635,8 +1635,8 @@ def cmd_cloud_claim(root, n, skip=None, plain=False) -> dict:
             if job.get("stage") in ("cloud", "build") or (job.get("stage") == "spec" and job.get("cloudClaim")):
                 spec = Path(root) / "jobs" / job.get("id", "") / "spec.md"
                 files = likely_files(spec.read_text(encoding="utf-8")) if spec.is_file() else set()
-                writing |= not files and bool(job.get("cloudSpec")) and not names_file(
-                    child_files(Path(root) / "jobs", job.get("id", "")))
+                writing |= not files and bool(job.get("cloudSpec")) and not (proven and names_file(
+                    child_files(Path(root) / "jobs", job.get("id", ""))))
                 blocked_all |= not files and not job.get("cloudSpec") and not job.get("shop")
                 taken |= files
         if plain:  # job 2172: a job held at home (needs-human with a worktree, a local spec or build) holds its files too
@@ -10221,11 +10221,12 @@ def cmd_one_way_doors(root, job_id) -> dict:
 
 # --- skip-markers: the Check gate's block on a test skip or lint/type silencer the job did not ask for (job 2333) ---
 SKIP_MARKERS = ("test.skip", "it.skip", "test.fixme", "@ts-ignore", "@ts-expect-error", "eslint-disable")
+PW_SKIP_RE = re.compile(r"(?<!\w)test\.skip(?!\w)")  # its own word, so Python's unittest skipIf and skipUnless pass
 
 
 def cmd_skip_markers(root, job_id) -> dict:
-    """{"found": [{"file", "line", "marker"}]}: every SKIP_MARKERS string (a substring, so eslint-disable-next-line counts)
-    on an added line of `git diff base...HEAD` in the job's worktree, test files included, minus each marker whose exact
+    """{"found": [{"file", "line", "marker"}]}: every SKIP_MARKERS string (a substring, so eslint-disable-next-line counts;
+    Playwright's test skip only as its own word) on an added line of `git diff base...HEAD` in the job's worktree, test files included, minus each marker whose exact
     string jobs/<id>/feature.md or spec.md holds. {"found": [], "unreadable": true} when the worktree, base or diff can't
     be read; SystemExit for a job not on the board."""
     job = find(read_board(root), check_id(job_id))
@@ -10253,7 +10254,8 @@ def cmd_skip_markers(root, job_id) -> dict:
         elif m := ONE_WAY_HUNK_RE.match(line):
             header, lineno = False, int(m[1])
         elif not header and line.startswith("+"):
-            found += [{"file": path, "line": lineno, "marker": k} for k in markers if path and k in line[1:]]
+            found += [{"file": path, "line": lineno, "marker": k} for k in markers
+                      if path and (PW_SKIP_RE.search(line[1:]) if k == "test.skip" else k in line[1:])]
             lineno += 1
     return {"found": found}
 
@@ -14077,7 +14079,7 @@ def cmd_set(root, job_id, pairs, unpause=False, expect=None, internal=False, spa
         if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and not fit_file(d).exists() \
                 and (not job.get("parent") or next((j.get("lane") for j in board["jobs"] if j["id"] == job["parent"]), None) == "runall"):
             raise SystemExit(f"run B simple-fit {job_id} first (New job step 3 Simple scrum route)")  # digest 113: shop jobs skipped the route
-        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and job.get("lane") != "simple" \
+        if os.environ.get("SCRUM_SHOP") and given.get("lane") in ("fast", "standard") and job.get("lane") not in ("simple", "fast") \
                 and _health_file(fit_file(d), dict).get("fit") is True:
             raise SystemExit(f"simple-fit says fit: true for {job_id}: run it in the Simple scrum lane "
                              f"(B set {job_id} lane=simple first; a Promotion then sets lane=fast)")  # job 2511 ran fast
