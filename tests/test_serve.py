@@ -12532,7 +12532,9 @@ class AutoResumeTest(unittest.TestCase):
             ("park at 600%", park, "600", "runs/x.log", [True], 1, None),
             ("limit-held at 900%", held, "900", None, [], None, None),
             ("limit-held at 600%", held, "600", "runs/x.log", [True], 1, None),
-            ("approved stall at 900%", dict(park, id="ap", stage="review"), "900", None, [None], 0, None))
+            ("approved stall at 900%", dict(park, id="ap", stage="review"), "900", None, [None], 0, None),
+            ("approved stall launched at 900%", dict(park, id="ap", stage="review"), "900", "runs/x.log", [None], 1, None),
+            ("park not launched at 600%", park, "600", None, [True], 1, None))
         for name, job, cpu, launched, flags, tries, hold in rows:
             with self.subTest(name):
                 s.AUTO_RESUME.clear(); s.STALL_RESUMED.clear()
@@ -19609,6 +19611,20 @@ class IdleClaimTest(unittest.TestCase):
                 if name == "heavy cap":
                     self.assertEqual(gates.get("002-heavy"), "heavy_cap")
                     self.assertEqual(gates.get("003-docs", "")[:8], "cpu_load")
+
+    def test_cpu_flooded_only_above_a_known_load_of_800(self):
+        for load, want in ((None, False), (800, False), (801, True)):
+            with self.subTest(load), mock.patch.object(self.board, "cpu_load_pct", return_value=load):
+                self.assertIs(self.serve.cpu_flooded(), want)
+
+    def test_cpu_only_hold_is_false_for_another_gate(self):
+        """Job 3577: a hold that is not the CPU's is never passed, even when the machine reads clear a moment later."""
+        with mock.patch.object(self.board, "pace_behind", return_value=True), \
+                mock.patch.object(self.board, "machine_ok", return_value=None), \
+                mock.patch.object(self.board, "finish_first", return_value=None):
+            for why, want in ((None, False), ("free RAM 14% (< 20%)", False), ("CPU load 400% of 8 cores (> 300%)", True)):
+                with self.subTest(why):
+                    self.assertIs(self.serve.cpu_only_hold(self.root, why), want)
 
     def test_queue_ready_waiting_behind_pace_queues_heavy_past_cpu(self):
         """Job 3577: while only CPU load or busy holds it and the account is behind pace, queue_ready_waiting queues the
@@ -30759,7 +30775,9 @@ class ParkedResumeTickTest(unittest.TestCase):
         rows = (  # name, jobs, CPU load, ticks, resume_job's result, resumed, AUTO_RESUME tries, holds noted
             ("900%", parks, "900", 14, None, [], {}, {"3001-docs": "cpu_load(900%)", "3002-docs": "cpu_load(900%)"}),
             ("600%", parks, "600", 1, "log", ["3001-docs"], {"onewitharts/3001-docs": 1}, {"3002-docs": "resume_room"}),
-            ("approved stall at 900%", approved, "900", 14, None, ["3003-ok"] * 14, {"onewitharts/3003-ok": 0}, {}))
+            ("approved stall at 900%", approved, "900", 14, None, ["3003-ok"] * 14, {"onewitharts/3003-ok": 0}, {}),
+            ("approved stall launched at 900%", approved, "900", 1, "log", ["3003-ok"], {"onewitharts/3003-ok": 1}, {}),
+            ("not launched at 600%", parks[:1], "600", 1, None, ["3001-docs"], {"onewitharts/3001-docs": 1}, {}))
         for name, jobs, cpu, ticks, launched, resumed, tries, noted in rows:
             with self.subTest(name):
                 self.put("onewitharts", *jobs)
