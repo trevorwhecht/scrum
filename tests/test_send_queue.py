@@ -4,6 +4,7 @@ where messageManager is absent. RealStoreTest runs the same commands against the
 import contextlib, io, json, os, sqlite3, subprocess, sys, tempfile, textwrap, time, unittest, unittest.mock  # noqa: E401
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import skipUnless
 from zoneinfo import ZoneInfo
 
 SKILL = Path(__file__).resolve().parent.parent / "skills" / "trevskills-scrum"
@@ -526,7 +527,7 @@ class SendQueueTest(unittest.TestCase):
         self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"status": "ok", "rows": []}), r.stderr)
 
 
-@unittest.skipUnless((mcp_bridge.CONTACTS_DIR / "message_manager" / "core" / "store.py").is_file(), "messageManager is not here")
+@skipUnless((mcp_bridge.CONTACTS_DIR / "message_manager" / "core" / "store.py").is_file(), "messageManager is not here")
 class RealStoreTest(unittest.TestCase):
     """The same commands on messageManager's own code, with a temp agent.db, drafts folder and policy.md. Nothing here can
     send: only the daemon sends, and it reads the real agent.db, which _guard proves is never opened."""
