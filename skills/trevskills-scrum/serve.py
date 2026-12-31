@@ -1582,7 +1582,8 @@ SOLO_WAIT_HOLD_S = 2 * 3600  # job 3315: a LOAD_SOLO_WAIT job waiting longer tha
 
 def long_solo_waiter():
     """(resolved scrum path, job id) of the first solo waiter whose soloSince is over SOLO_WAIT_HOLD_S old, else None
-    (job 3315). A waiter is stalled on LOAD_SOLO_WAIT with no soloRun, unpaused, and board.resume_waits."""
+    (job 3315). A waiter is stalled on LOAD_SOLO_WAIT with no soloRun, unpaused, board.resume_waits, and no resume_blocker
+    (one that overlaps a running sibling can not start, so it holds nobody)."""
     for repo in board.projects().values():
         scrum = (repo / "scrum").resolve()
         try:
@@ -1594,7 +1595,7 @@ def long_solo_waiter():
             since = board._epoch(j.get("soloSince"))
             if since and time.time() - since > SOLO_WAIT_HOLD_S and not j.get("soloRun") and not j.get("paused") \
                     and board.stalled(j) and str(j.get("reason") or "").startswith(board.STALL + board.LOAD_SOLO_WAIT) \
-                    and board.resume_waits(j, by_id, scrum):
+                    and board.resume_waits(j, by_id, scrum) and not board.resume_blocker(scrum, j["id"], jobs=jobs):
                 return (str(scrum), j["id"])
     return None
 
@@ -4836,7 +4837,7 @@ def auto_resume_pass(project, root, jobs, timed):
         if solo_run:
             note_stall_hold(root, job["id"], "solo_run")
             return False
-        if timed("take_room", take_room, **light(job)):  # a pace-light job may spend CPU_ROOM (job 3343)
+        if timed("take_room", take_room, root, job["id"], **light(job)):  # named: RESUME_ONLY may be this job; a pace-light job may spend CPU_ROOM (job 3343)
             return True
         note_stall_hold(root, job["id"], "resume_room")
         return False
@@ -11923,7 +11924,7 @@ def message_run_ended(project, root) -> None:
 
 def stuck_idle_ok(now: float) -> bool:
     """True when nothing explains zero sessions: cool down off, no usage hold (board.pick_account has an account and its
-    allowance is not 0), no shop or cloud job running on any registered board, and neither this serve.py's own Full E2E
+    allowance is not 0), no shop or cloud job running on any registered board unless this Mac has claimable work too, and neither this serve.py's own Full E2E
     (E2E_FULL) nor a registered project's UI sweep (ui_sweep_record result `running`) in flight. Any raise counts as not ok."""
     try:
         if board.cooling_down() or E2E_FULL["running"]:
@@ -11933,8 +11934,7 @@ def stuck_idle_ok(now: float) -> bool:
         acc, allow = board.pick_account(now, 0)
         if acc is None or allow is not None and allow <= 0:
             return False
-        return not any(j.get("stage") == "cloud" or j.get("shop") or j.get("worker") for r in board.projects().values()
-                       for j in board.read_board(r / "scrum")["jobs"] if j.get("stage") not in ("done", "aborted", "needs-human"))
+        return not stuck_shop_running() or stuck_idle_facts(now)[0] > 0
     except (Exception, SystemExit):
         return False
 
@@ -12032,7 +12032,7 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
     Returns the text it sent inline, else None. A pulse within STUCK_BOOT_GRACE_S of board.boot_time() never counts as held (the
     boot CPU spike; boot_time is read only on a pulse that would count, None means no grace); the idle trigger below is unchanged.
     Job 1498 adds a second trigger in this function: no `why`, 0 sessions, cool down off, no usage hold and no shop or cloud job
-    running (stuck_idle_ok) for STUCK_IDLE_S in a row texts stuck_idle_text once (state keys `idle` = the stretch's start,
+    running unless work is claimable here (stuck_idle_ok) for STUCK_IDLE_S in a row texts stuck_idle_text once (state keys `idle` = the stretch's start,
     `isent` = its last text, repeated after STUCK_IDLE_REPEAT_S at most; a session clears `isent`). It never fires on a pulse where
     the why text fires, and that text gains " Nothing is left to start either." when every auto project has 0 claimable.
     Job 2819 adds a third: 0 sessions, cool down off and a usage hold (stuck_usage_hold) on STUCK_ALERT_PULSES pulses in a row with
