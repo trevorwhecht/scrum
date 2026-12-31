@@ -34568,5 +34568,113 @@ class DraftCardTest(unittest.TestCase):
                 self.assertEqual(len(self.files()), 1 if texts[0] == texts[1] else 2)
 
 
+# Job 3601: every watchdog_tick step that reaches outside the temp dirs (ssh, git, install.sh, a claude process, a Mac
+# reading) or starts work of its own; the tick tests below leave only the resume passes real.
+QUIET_STEPS = ("account_check_tick", "actions_alert", "agent_links_tick", "api_renew_tick_bg", "auto_answer_bg",
+               "auto_continue_tick", "checkout_alert_bg", "claude_migrate", "closed_triage_tick", "cloud_tick_bg",
+               "cooldown_boot_end", "cooldown_chime", "cooldown_eta_tick", "draft_text_bg", "e2e_full_tick",
+               "e2e_lock_reap", "e2e_runaway_tick", "free_reset_scan_tick", "hand_queue_tick", "hard_stop_tick",
+               "hot_stop_tick", "idle_claim", "idle_cleanup_bg", "live_check_tick", "mac_limit_tick", "main_ff_tick",
+               "note_tick_bg", "notes_backup_tick", "offload_tick_bg", "play_queue_tick", "port_sweep_tick",
+               "prod_errors_tick", "prune_worktrees_bg", "record_outcomes", "render_reap_tick", "reply_tick_bg",
+               "report_hogs", "respawn_exited", "restart_when_safe_tick", "shop_reclaim_tick", "shop_stats",
+               "shop_tick_bg", "shop_tunnel_tick", "slow_ticks_bg", "stop_leftovers", "stop_same_tests",
+               "stop_two_sessions", "sweep_parents", "terminal_batch_tick", "ui_sweep_tick", "usage_refresh_tick",
+               "wake_waiting", "weekly_tick", "window_tick_bg", "write_shop_room")
+
+
+def quiet_watchdog(test, keep=()):
+    """Mock QUIET_STEPS (but those in keep) for one test; returns {name: mock}."""
+    empty = {"hand_queue_tick": set(), "restart_when_safe_tick": {}}
+    mocks = {}
+    for name in QUIET_STEPS:
+        if name in keep or not hasattr(serve, name):
+            continue
+        patcher = mock.patch.object(serve, name, return_value=empty.get(name))
+        mocks[name] = patcher.start()
+        test.addCleanup(patcher.stop)
+    return mocks
+
+
+class StallFirstTest(unittest.TestCase):
+    """Job 3601: a stall held over 2 hours, longest across projects, gets the first try at the tick's resume room."""
+
+    def setUp(self):
+        self.serve = serve
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.roots = {}
+        for name in ("billmeez", "onewitharts"):  # billmeez is first in board.projects()
+            root = Path(tmp.name) / name / "scrum"
+            (root / "jobs").mkdir(parents=True)
+            self.roots[name] = root
+        reg = Path(tmp.name) / "projects.json"
+        reg.write_text(json.dumps([str(r.parent) for r in self.roots.values()]))
+        self.machine = None
+        quiet_watchdog(self)
+        for p in (mock.patch.dict(os.environ, SCRUM_REGISTRY=str(reg), SCRUM_PULSE=str(Path(tmp.name) / "pulse.log"),
+                                  HOME=str(Path(tmp.name) / "home")),
+                  mock.patch.object(serve.board, "record_cpu_sample"),
+                  mock.patch.object(serve.board, "free_disk_gb", return_value=1000),
+                  mock.patch.object(serve, "run_terminal", side_effect=AssertionError("no Terminal under test")),
+                  mock.patch.object(serve.board, "pick_account", return_value=("acct", None)),
+                  mock.patch.object(serve.board, "solo_hold", return_value=None),
+                  mock.patch.object(serve.board, "cooling_down", return_value=False),
+                  mock.patch.object(serve.board, "live_sessions", return_value=0),
+                  mock.patch.object(serve.board, "session_alive_fn", return_value=lambda job: False),
+                  mock.patch.object(serve.board, "machine_ok", side_effect=lambda *a, **k: self.machine),
+                  mock.patch.object(serve.board, "cmd_watchdog", return_value=[]),
+                  mock.patch.object(serve, "resume_budget", return_value=1),
+                  mock.patch.object(serve, "watch_tick", create=True),  # its own tests are WatcherTest's
+                  mock.patch.object(serve, "AUTO_RESUME", {})):
+            p.start()
+            self.addCleanup(p.stop)
+        for r in self.roots.values():
+            self.addCleanup(serve.BOARD_CACHE.pop, str(r), None)
+
+    def stall(self, project, job_id, hours):
+        at = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+        job = {"id": job_id, "stage": "check", "stalled": True, "worktree": "/tmp/wt", "runlog": "x.log",
+               "title": job_id, "reason": "stalled: no board or job-dir change", "updatedAt": at}
+        (self.roots[project] / "board.json").write_text(json.dumps({"jobs": [job]}))
+
+    def tick(self):
+        with mock.patch.object(serve, "resume_job", return_value="log") as resume:
+            serve.watchdog_tick()
+            for t in list(serve.WINDOW_TICK_THREADS):
+                t.join(30)
+        return [c.args[2]["id"] for c in resume.call_args_list]
+
+    def test_stall_held_three_hours_in_the_last_project_resumes_before_a_fresh_stall_in_the_first(self):
+        self.stall("billmeez", "010-fresh", 0.1)
+        self.stall("onewitharts", "020-old", 3)
+        self.assertEqual(self.tick(), ["020-old"])
+
+    def test_the_longer_held_of_two_old_stalls_goes_first(self):
+        self.stall("billmeez", "010-three", 3)
+        self.stall("onewitharts", "020-nine", 9)
+        self.assertEqual(self.tick(), ["020-nine"])
+
+    def test_under_two_hours_keeps_project_order(self):
+        self.stall("billmeez", "010-fresh", 0.1)
+        self.stall("onewitharts", "020-hour", 1.5)
+        self.assertEqual(self.tick(), ["010-fresh"])
+
+    def test_a_machine_gate_still_holds_the_long_stall(self):
+        self.stall("billmeez", "010-fresh", 0.1)
+        self.stall("onewitharts", "020-old", 3)
+        self.machine = "CPU load 340% of 8 cores (> 300%)"
+        self.assertEqual(self.tick(), [])
+
+    def test_a_resume_is_logged_with_cause_and_fix(self):
+        self.stall("onewitharts", "020-old", 3)
+        with mock.patch.object(serve.board, "log_process") as log:
+            self.assertEqual(self.tick(), ["020-old"])
+        rows = [c for c in log.call_args_list if c.args[0] == "Watcher"]
+        self.assertEqual([(c.args[1], c.kwargs["job"], c.kwargs["fix"], c.kwargs["cause"]) for c in rows],
+                         [("fixed", "020-old", "resumed it first",
+                           "stall held 3.0 h: stalled: no board or job-dir change")])
+
+
 if __name__ == "__main__":
     unittest.main()

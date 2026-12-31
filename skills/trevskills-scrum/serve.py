@@ -1917,6 +1917,60 @@ def queued_holds_claims(root, job_id) -> bool:
     return "net_down" in heads or not (held_over(live.get("play_queued"), WAIT_CLAIM_SECS) or heads == {"heavy_cap"})
 
 
+STALL_FIRST_S = 2 * 3600  # job 3601: a stall held this long gets the first try at the tick's resume room
+STALL_TRIED: set[str] = set()  # "<project>/<job>" stall_first_tick tried this tick, so auto_resume's own pass skips it
+
+
+def held_stalls(now, over):
+    """(seconds held, project, job id, root) of every registered project's stalled job, not paused or running, whose
+    updatedAt is over `over` seconds old, longest held first (ties: project, then id)."""
+    found = []
+    for project, repo in board.projects().items():
+        root = repo / "scrum"
+        try:
+            jobs = cached_board(root)["jobs"]
+        except (SystemExit, OSError, ValueError, KeyError):
+            continue
+        for job in jobs:
+            since = board._epoch(job.get("updatedAt"))
+            held = now - since if since else 0
+            if held > over and board.stalled(job) and not job.get("paused") and not running(project, job["id"]):
+                found.append((held, project, job["id"], root))
+    return sorted(found, key=lambda f: (-f[0], f[1], f[2]))
+
+
+def stall_first_tick() -> set[str]:
+    """watchdog_tick's second launch pass (job 3601), right after hand_queue_tick and before parked_resume_tick and any
+    project's pass: the stall held longest across projects, once over STALL_FIRST_S, gets the first try at the tick's
+    room, and the next longest after it until one resumes or the room is gone, so a late project's stall no longer loses
+    it every tick. Each try is auto_resume's own pass for that one job, so every gate, try budget and refusal is the
+    same. A resume is logged to processes.log as Watcher. Returns the projects whose pass came back busy."""
+    started = set()
+    for held, project, job_id, root in held_stalls(time.time(), STALL_FIRST_S):
+        if RESUME_ROOM == 0 and not CPU_ROOM:
+            break
+        if solo_only(root, job_id):
+            continue
+        try:
+            jobs = board.read_board(root)["jobs"]
+            job = next((j for j in jobs if j["id"] == job_id), None)
+            if job is None or job.get("queued_launch"):
+                continue
+            STALL_TRIED.add(f"{project}/{job_id}")
+            cause, out = str(job.get("reason") or "stalled"), []
+            if auto_resume(project, root, jobs, only=job_id, launched=out):
+                started.add(project)
+                claim_cause(job_id, project)
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: stall first: {project} {job_id}: {e}", file=sys.stderr, flush=True)
+            continue
+        if out:
+            board.log_process("Watcher", "fixed", cause=f"stall held {held / 3600:.1f} h: {cause}",
+                              fix="resumed it first", project=project, job=job_id)
+            break
+    return started
+
+
 def parked_resume_tick() -> set[str]:
     """watchdog_tick's second launch pass (job 2421), right after hand_queue_tick and before any project's
     play_queue_tick or auto_resume: once cool down is over (not board.cooling_down()), resume every registered
@@ -4747,7 +4801,7 @@ NO_PACE_BYPASS = (board.STALL + E2E_WAIT, board.STALL + CHECK_WAIT, board.STALL 
                   board.STALL + board.LOAD_BLOCK_WAIT, board.STALL + board.LOAD_SOLO_WAIT, board.STALL + board.CPU_PARK)
 
 
-def auto_resume(project, root, jobs):
+def auto_resume(project, root, jobs, only=None, launched=None):
     """Resume a stalled job only when its session died on the account's usage limit: right after the reset time
     that line names, else every 30 min; at most 12 tries per job. A job whose log ends on a network error resumes
     at once and every 5 min, on the same try budget. A stall on an exited session (EXITED) resumes without waiting
@@ -4797,16 +4851,18 @@ def auto_resume(project, root, jobs):
     step=auto_resume (log_slowest, job 3270), as shop_tick does. Behind pace (board.pace_behind, read at most once a pass,
     job 3343) a stalled or limit-held board.pace_light job resumes past CPU load and busy only (resume_refusal,
     take_room, resume_held and resume_job get pace_light=True, so it may spend CPU_ROOM); a needs-human retry, a queue
-    wait and the NO_PACE_BYPASS waits keep every limit."""
+    wait and the NO_PACE_BYPASS waits keep every limit. With only (a job id, stall_first_tick's call, job 3601) the pass
+    looks at that job alone and appends each resume_job log to launched; without it, a pass skips each job in
+    STALL_TRIED, so one tick never tries a job twice."""
     calls: list[tuple[str, str, float]] = []
     started = time.monotonic()
     try:
-        return auto_resume_pass(project, root, jobs, step_timer(calls, project))
+        return auto_resume_pass(project, root, jobs, step_timer(calls, project), only, launched)
     finally:
         log_slowest("auto_resume", calls, started)
 
 
-def auto_resume_pass(project, root, jobs, timed):
+def auto_resume_pass(project, root, jobs, timed, only=None, launched=None):
     """auto_resume's body; timed is its step_timer."""
     global E2E_RESUMED, RESUME_ROOM
     now, busy, e2e_resumed, check_resumed, build_resumed = time.time(), False, bool(E2E_RESUMED), False, False
@@ -4818,6 +4874,8 @@ def auto_resume_pass(project, root, jobs, timed):
         nonlocal launches
         out = base_timed(name, fn, *args, **kw)
         launches += name in ("resume_job", "answer_job", "resume_held")
+        if name == "resume_job" and out and launched is not None:
+            launched.append(out)
         return out
 
     def heavy_cap(job):  # board.heavy_cap_reason with the heavy count read once per pass, again only after a launch
@@ -4897,6 +4955,8 @@ def auto_resume_pass(project, root, jobs, timed):
             caused = True
             claim_cause(prev_id, project)
         prev_id = job.get("id")
+        if (job.get("id") != only) if only else f"{project}/{job.get('id')}" in STALL_TRIED:
+            continue  # job 3601: stall_first_tick's one job, or one it already tried this tick
         if job.get("stage") in ("done", "aborted"):  # job 3456: nothing resumes a finished job: no lane read for it
             continue
         if job.get("paused") or no_pr_job(job):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
@@ -10656,12 +10716,17 @@ def watchdog_tick():
     waited = set()  # job 2661: projects whose hand queue or resume pass waited this tick without a launch
     RESUME_ROOM, E2E_RESUMED, MACHINE_WHY = resume_budget(), False, None
     CPU_ROOM = None
+    STALL_TRIED.clear()
     try:
         hand = set()
         try:  # job 1454: hand-queued starts across projects, oldest first, before any resume or claim spends the room
             hand = hand_queue_tick()
         except (Exception, SystemExit) as e:
             print(f"watchdog: hand queue: {e}", file=sys.stderr, flush=True)
+        try:  # job 3601: then the longest-held stall across projects, before any project's own pass spends the room
+            hand |= stall_first_tick()
+        except (Exception, SystemExit) as e:
+            print(f"watchdog: stall first: {e}", file=sys.stderr, flush=True)
         try:  # job 2421: then cool-down parks across projects, oldest first, before any project's own pass spends the room
             hand |= parked_resume_tick()
         except (Exception, SystemExit) as e:
