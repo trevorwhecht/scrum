@@ -5957,8 +5957,10 @@ class ReceiptTest(PhoneStateBase):
             for reply, want in ((ok, "done"), (subprocess.CompletedProcess([], 1, "", "no"), "not done"),
                                 (subprocess.TimeoutExpired("osascript", 30), "unknown"), (OSError("x"), "not done")):
                 with unittest.mock.patch.object(mcp_bridge.subprocess, "run", side_effect=[reply]):
-                    text()
+                    said = text()
                 self.assertEqual((str(reply), self.states()[0]), (str(reply), want))
+                if want == "unknown":
+                    self.assertIn("run call_status before trying again", self.error(said))
         for state in ("done", "unknown", "not done"):
             told = mcp_bridge.Told("said", state)
             with unittest.mock.patch.object(mcp_bridge, "session_send_mod") as mod:
@@ -5966,6 +5968,11 @@ class ReceiptTest(PhoneStateBase):
                 mcp_bridge.call_tool("act", {"action": "sessions_send",
                                              "params": {"session": "shirt chat", "message": "go ahead"}})
             self.assertEqual(self.states()[0], state)
+        with unittest.mock.patch.object(mcp_bridge, "session_send_mod") as mod:
+            mod.return_value.send.return_value = mcp_bridge.Told("said", "done")
+            mcp_bridge.call_tool("act", {"action": "sessions_send",
+                                         "params": {"session": "aaaa1122-0000-4000", "message": "go ahead"}})
+        self.assertEqual(self.states(id="aaaa1122-0000-4000"), ["done"])
         kept = self.file.read_text()
         for words in ("shirt", "go ahead"):
             self.assertNotIn(words, kept)

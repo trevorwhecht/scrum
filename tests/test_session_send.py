@@ -439,6 +439,18 @@ class SendTest(SendCase):
         box.mode = "absorbed"
         self.assertTrue(self.send("yellow", "absorbed")[1].startswith("Delivered"))
 
+    def test_sessions_send_reply_carries_its_receipt_state(self):
+        box = self.chat(YELLOW, "Yellow")
+        for sid, name in (("aaaa1122-0000-4000", "Sourpuss print"), (INK, "Sourpuss invoice")):
+            self.chat(sid, name)
+        self.assertEqual(session_send.send("sourpuss", "one").state, "not done")
+        self.assertEqual(session_send.send("yellow", "two").state, "done")
+        box.mode = "busy"
+        self.assertEqual(session_send.send("yellow", "three").state, "done")
+        for mode in ("silent", "held", "dropped"):
+            box.mode = mode
+            self.assertEqual((mode, session_send.send("yellow", mode).state), (mode, "unknown"))
+
     def test_sessions_send_busy_chat_is_queued(self):
         box = self.chat(YELLOW, "Yellow", mode="busy", status="busy")
         self.assertIn("delivered, queued as its next message", self.send("yellow", "one")[1])
