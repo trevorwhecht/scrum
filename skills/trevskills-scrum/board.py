@@ -14038,8 +14038,8 @@ def own_design_pick(root, job: dict, question: str, parsed: list, recommend: dic
     if not recommend or job.get("lane") == "edit" or not is_design_pick(root, job["id"], question) \
             or not ARTIFACT_LINK_RE.search(question) or CLIENT_PICK_RE.search(f"{question} {recommend['why']}"):
         return False
-    opt = next((o for o in parsed if o["key"] == recommend["key"]), None)
-    if not opt or not opt["command"].startswith("resume "):
+    opt = next(o for o in parsed if o["key"] == recommend["key"])  # cmd_ask already refused a key it does not offer
+    if not opt["command"].startswith("resume "):
         return False
     try:
         gate = jev_gate()
@@ -18751,7 +18751,7 @@ def main(argv=None):
                              'instead of asking')
         out = cmd_ask(a.dir, a.id, a.question, [o for o in (a.a, a.b, a.c) if o is not None], a.kind,
                       a.recommend, title=a.title)
-        if a.kind is not None or isinstance(out, dict) and "picked" in out:
+        if a.kind is not None or "picked" in out:
             print(json.dumps(out if isinstance(out, dict) else {"unblock": False}))
     elif a.cmd == "main-heal":
         sys.exit(cmd_main_heal(a.dir, a.id))

@@ -590,7 +590,8 @@ class JevGateTest(unittest.TestCase):
                 self.assertEqual(self.gate("design-pick", self.DESIGN_IN, noul_ask(value))[0], "ask")
 
     def test_design_pick_error_or_empty_asks(self):
-        self.assertEqual(self.gate("design-pick", self.DESIGN_IN, RuntimeError("boom"))[0], "ask")
+        out, f = self.gate("design-pick", self.DESIGN_IN, RuntimeError("boom"))
+        self.assertEqual((out, f[2]), ("ask", self.DESIGN_Q))
         self.sent.clear()
         self.assertEqual(self.gate("design-pick", "  \n")[0], "ask")
         self.assertEqual(self.sent, [])

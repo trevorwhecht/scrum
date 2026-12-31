@@ -23256,6 +23256,33 @@ class OwnDesignPickTest(ScratchBoardCase):
         self.setUp()
         self.stops(self.PHONE, 0.0, lane="edit")
 
+    def test_picks_folder_or_feature_line_makes_a_design_pick(self):
+        q = f"PICK: Which look for the phone order modal? a) sheet b) drawer Pictures: {self.LINK}"
+        (self.root / "jobs" / "010-me" / "picks").mkdir()
+        self.assertEqual(self.ask(q, 0.1)["picked"], "a")
+        self.setUp()
+        (self.root / "jobs" / "010-me" / "feature.md").write_text("# Design pick for the phone modal\nbody\n")
+        self.assertEqual(self.ask(q, 0.1)["picked"], "a")
+
+    def test_no_recommend_or_no_jev_gate_stops(self):
+        with mock.patch.object(board, "play"):
+            board.cmd_ask(self.root, "010-me", self.PHONE, self.OPTS, title="PICK")
+        self.assertEqual(self.jobs()[0]["stage"], "needs-human")
+        self.setUp()
+        with mock.patch.object(board, "jev_gate", side_effect=ImportError("gone")), mock.patch.object(board, "play"):
+            board.cmd_ask(self.root, "010-me", self.PHONE, self.OPTS, recommend=("a", self.PHONE_WHY), title="PICK")
+        self.assertEqual(self.jobs()[0]["stage"], "needs-human")
+
+    def test_other_titles_never_take_their_own_pick(self):
+        gate = board.jev_gate()
+        ask = lambda state, qs, timeout=None, key=None: {q: {"type": "noul", "noul": 0.0} for q in qs}
+        with mock.patch.object(board, "jev_gate", return_value=gate), mock.patch.object(gate.jev, "ask", side_effect=ask), \
+                mock.patch.object(board, "play"):
+            board.cmd_ask(self.root, "010-me", self.PHONE, ["Carry on=resume 010-me", 'Send back=rework 010-me "x"'],
+                          recommend=("a", self.PHONE_WHY), title="REVIEW_ESCALATED")
+        job = self.jobs()[0]
+        self.assertEqual((job["stage"], job["stopTitle"]), ("needs-human", "REVIEW_ESCALATED"))
+
     def test_recommending_remove_stops(self):
         gate = board.jev_gate()
         ask = lambda state, qs, timeout=None, key=None: {q: {"type": "noul", "noul": 0.0} for q in qs}
