@@ -19783,8 +19783,8 @@ class ProcessHealthTest(unittest.TestCase):
         self.lines("questions.log", rows + [{"job": "407-later", "pick": "A"},
                    {"job": "407-later", "kind": "ask", "question": "Which colour?", "stopTitle": "PICK"}])
         got = self.run_health("001")["metrics"]["stops_per_job"]
-        self.assertEqual(got["jobs"], ["501-not", "502-never", "503-blocked", "504-blocked", "505-nowords", "506-nofile",
-                                       "407-later"])
+        self.assertEqual(got["jobs"], ["407-later", "501-not", "502-never", "503-blocked", "504-blocked", "505-nowords",
+                                       "506-nofile"])
         self.assertEqual(got["value"], 0.54)  # seven stops over thirteen jobs: every planned first ask is no stop
 
     def test_process_health_repeated_ask_once(self):
