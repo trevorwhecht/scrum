@@ -27950,9 +27950,9 @@ class WindowSoFarTest(unittest.TestCase):
                                      ("107-g", "done", N + 600, "main"), ("108-h", "done", N + 600, None)],
                      ["- [x] [3] Alpha → 101-a", "- [x] [5] Beta → 102-b", "- [x] [8] Gamma → 103-c",
                       "- [x] [2] Delta → 104-d", "- [x] [4] Foxtrot → 106-f", "- [x] [7] Golf → 107-g"])
-        # 105-e has no points item; a done job with no id never takes the unclaimed item's points
+        # 105-e's item has no points; a done job with no id never takes the unclaimed item's points
         self.project(self.repos[1], [("105-e", "done", N - 3600, "main"), (None, "done", N - 1800, "main")],
-                     ["- [ ] [9] Open item"])
+                     ["- [ ] [9] Open item", "- [x] Hotel → 105-e"])
         # a registered project whose board.json is not JSON is skipped
         (self.repos[1].parent / "broken" / "scrum").mkdir(parents=True, exist_ok=True)
         (self.repos[1].parent / "broken" / "scrum" / "board.json").write_text("{not json")
