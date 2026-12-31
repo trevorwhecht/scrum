@@ -2691,8 +2691,8 @@ def _receipts(change=None):
 
 def _safe_id(value, shape=SAFE_ID):
     """value as a receipt keeps it: an id as it is, anything else (it could be message text) as a short hash."""
-    text = str(value).strip()
-    return text if shape.fullmatch(text) else "#" + hashlib.sha256(text.encode()).hexdigest()[:12]
+    text = str("" if value is None else value).strip()
+    return text if not text or shape.fullmatch(text) else "#" + hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def _receipt_of(name, a):
@@ -2720,7 +2720,7 @@ def with_receipt(name, args):
         same = [r for r in rows if _same_call(r, row)]
         if any(r["state"] == "running" and r.get("id") in _ACTIVE for r in same):
             raise ToolError(STILL_RUNNING)
-        sent = next((r for r in reversed(same) if name == "message_send" and r["state"] == "done" and not r.get("later")), None)
+        sent = next((r for r in reversed(same) if row.get("draft") and r["state"] == "done" and not r.get("later")), None)
         if sent:
             raise ToolError(f"that draft was already sent at {_pacific_at(sent.get('end', sent['t']))}; not sent again")
         rows.append(row)

@@ -6002,6 +6002,20 @@ class ReceiptTest(PhoneStateBase):
         self.assertIn("it may have been done: check the backlog or the board before trying again", said)
         self.assertNotIn("call_status", said)
 
+    def test_get_lost_still_asks_for_serve_py(self):
+        """A read changes nothing, so abort's own look at the board never says it may have been done."""
+        with unittest.mock.patch.object(mcp_bridge.urllib.request, "urlopen", side_effect=TimeoutError("slow")):
+            said = self.error(self.approve(job_action="abort"))
+        self.assertIn("is serve.py running on the Mac?", said)
+        self.assertEqual(self.rows()[-1]["state"], "not done")
+
+    def test_readback_mismatch_is_unknown(self):
+        self.helper()
+        d = self.draft()
+        with unittest.mock.patch.object(mcp_bridge, "_send_queue", lambda *a, **k: {"status": "scheduled", "text": "other words"}):
+            self.assertIn("did not read back", self.error(self.send(d, send_at="2027-01-04 09:30")))
+        self.assertEqual(self.rows()[-1]["state"], "unknown")
+
     def test_concurrent_send_refused(self):
         fake = self.helper()
         d, going, go = self.draft(), threading.Event(), threading.Event()
@@ -6057,10 +6071,16 @@ class ReceiptTest(PhoneStateBase):
         said = self.error(self.answer())
         self.assertRegex(said, rf"^said 409; your answer was already recorded at {self.PACIFIC}$")
         self.assertEqual(self.states(id="101-a"), ["done"])
+        self.answer(job="8-n")
+        self.assertEqual(self.error(self.answer(job="8-n")), "said 409")  # its first was refused, never recorded
         for r in (self.answer(key="c"), self.answer(job="7-q"), self.approve(), self.approve()):
             self.assertEqual(self.error(r), "said 409")  # another key, job or call was never recorded
         self.mode = 400
         self.assertEqual(self.error(self.answer()), "said 400")
+        self.mode = 202
+        self.approve(job="6-p")
+        self.mode = 409
+        self.assertEqual(self.error(self.approve(job="6-p")), "said 409")  # an approve is not an answer
         self.mode = 409
         rows = self.rows()
         for r in rows:
@@ -6077,6 +6097,7 @@ class ReceiptTest(PhoneStateBase):
         fake.reply = None
         self.assertEqual(self.reply(self.send(d))["status"], "sent")
         self.assertEqual(self.states(id=d["draft_id"])[0], "done")
+        self.assertNotIn("note", self.reply(mcp_bridge.call_tool("read", {"action": "call_status"}))[0])  # sent, not scheduled
 
     def test_call_status_states(self):
         self.answer()
@@ -6103,7 +6124,7 @@ class ReceiptTest(PhoneStateBase):
         self.assertFalse(self.answer()["isError"])  # a call a dead bridge left never blocks a new one
         for over, want in (({"sent": now}, "done"), ({"sent": None}, "unknown"),
                            ({"sent": now, "superseded": "f" * 16}, "unknown"), ({"sent": now, "dropped": True}, "unknown"),
-                           ({"sent": now, "scheduled": 4}, "unknown")):
+                           ({"sent": now, "retired": True}, "unknown"), ({"sent": now, "scheduled": 4}, "unknown")):
             write_draft(self, **over)
             left(call="message_send", draft=DRAFT_ID)
             self.assertEqual((over, self.states(id=DRAFT_ID)), (over, [want]))
