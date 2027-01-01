@@ -961,6 +961,69 @@ def direct_ask(text):
         return False
 
 
+QUOTE_PROJECT = "onewitharts"  # where a customer's quote is built (lanes/quotes.md)
+QUOTE_WORD = re.compile(r"\bquot(?:e|es|ed|ing)\b", re.I)
+QUOTE_WORK = re.compile(r"\b(?:make|build|create|new|another|second|redo|change|update|add|remove|swap|switch|changed|asked for)\b|"
+                        r"\b(?:wants?|needs?)\b(?!\s+to\s+(?:know|see|check|hear)\b)|"  # asking, not a change
+                        r"^\s*quote\b", re.I)
+QUOTE_COMPARE = re.compile(r"\bto compare\b|\bfor comparison\b|\bcompare versions\b", re.I)
+QUOTE_SEPARATE = re.compile(r"\b(?:separate|different) order\b", re.I)  # another order, so not a second quote
+QUOTE_NUMBER = re.compile(r"(?:#|\b(?:quote|order)\s+(?:number\s+)?)(\d{1,7})\b", re.I)
+# The words that may follow "for Bo" and still mean this Bo; any other word reads as another surname ("for bo lee").
+QUOTE_AFTER_NAME = (r"to|and|or|on|with|in|of|at|by|a|an|the|his|her|their|is|wants|needs|please|today|tonight|tomorrow|"
+                    r"next|this|before|after|instead|now|(?:mon|tues|wednes|thurs|fri|satur|sun)day|xs|s|m|l|xl|xxl|"
+                    r"small|medium|large|size")
+
+
+def names_customer(text, row):
+    """True when text names the row's customer: company, full name, or the first name as "Bo's", "for Bo", "Bo wants",
+    "make Bo a" or "quote Bo 50"."""
+    first, last, company = ((row.get(k) or "").strip() for k in ("firstName", "lastName", "company"))
+    names = [re.escape(n) for n in (company, f"{first} {last}" if first and last else "") if len(n) >= 4]
+    short = re.sub(r"[,\s]+(?:co|company|inc|llc)\.?$", "", company, flags=re.I)
+    if short != company and len(short) >= 4:  # "Banner quote" for Banner Co, capital kept: "a banner quote" is a product
+        names.append(rf"(?-i:{re.escape(short)})(?=['\u2019]s|\s+quote\b)")
+    if first:
+        f = re.escape(first)
+        after = f"{QUOTE_AFTER_NAME}|{re.escape(last)}" if last else QUOTE_AFTER_NAME
+        names += [f"{f}['\u2019]s", rf"for {f}(?=\s*(?:$|[^\w\s])|\s+(?:\d|(?:{after})\b))",
+                  # third person only, so "Ann will need" is not Will; "the art needs" is not Art
+                  rf"(?<!the ){f}(?=\s+(?:(?:just|also|now|actually|still)\s+)?(?:wants|needs|said|says|asked|changed)\b)",
+                  rf"(?:make|build|give|send) {f}(?=\s+(?:a|an|another|the|new)\b)", rf"quote {f}(?=\s+\d)"]
+    return any(re.search(rf"(?<!\w)(?:{n})(?!\w)", text, re.I) for n in names)
+
+
+def second_quote(project, text):
+    """Job 3652: a change goes on the customer's quote, never a second one. The refusal for a quote ask that names a
+    customer with an unpaid quote but not its number, else None; force does not skip it, "to compare" and "separate
+    order" do. A failed database read files the ask: losing a customer's change is worse."""
+    if (project != QUOTE_PROJECT or not QUOTE_WORD.search(text) or not QUOTE_WORK.search(text)
+            or QUOTE_COMPARE.search(text) or QUOTE_SEPARATE.search(text)):
+        return None
+    try:
+        import open_order  # beside this file
+        theirs = [r for r in open_order.open_quotes() if names_customer(text, r)]
+        named = {r["id"]: r.get("company") or f"{r.get('firstName') or ''} {r.get('lastName') or ''}".strip()
+                 for r in theirs}
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write(f"could not check for an existing quote: {e.__class__.__name__}: {e}\n")
+        return None
+    if not named or {int(n) for n in QUOTE_NUMBER.findall(text)} & set(named):
+        return None
+    if len(set(named.values())) > 1:
+        listed = ", ".join(f"#{n} ({who})" for n, who in named.items())
+        say = f"More than one customer with an unpaid quote matches: {listed}."
+        how = "Ask Trevor which customer, then file it again naming that quote number."
+    else:
+        listed = ", ".join(f"#{n}" for n in named)
+        say = f"That customer already has quote {listed} ({next(iter(named.values()))})."
+        how = f"File it again naming the quote, such as 'change quote #{next(iter(named))}'."
+    return {"added": False, "say": f"{say} A change goes on that same quote, never a second.",
+            "reason": f"Nothing was filed. {how} If this is a different order, write 'separate order'. A second quote of "
+                      "the same order is only to compare versions: write 'to compare' only when Trevor said so. "
+                      "force does not skip this."}
+
+
 def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks it
     if not (a.get("text") or "").strip():
         raise ToolError("text is required")
@@ -988,6 +1051,8 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
     if not direct and not send and not a.get("for_later") and repo_note_edit(a["text"]):
         import board  # beside this file
         routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
+    if not (routed or a.get("for_later")) and (second := second_quote(project, a["text"])):
+        return second
     lane = "lilguy" if send or routed or a.get("for_later") or task_like(a["text"]) else "scrum"  # job 3157: unsure is scrum
     if direct:
         lane = "direct"
