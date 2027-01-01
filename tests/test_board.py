@@ -25644,6 +25644,11 @@ class DbPortItemTest(unittest.TestCase):
         self.assertEqual(self.open_texts(),
                          [self.item("src/a.test.ts, src/b.test.ts, src/c.test.ts", 5433, "1458-lost-db")])
 
+    def test_a_file_named_twice_joins_once(self):
+        board.cmd_backlog_add(self.root, [self.item("src/a.test.ts", 5433, "1458-lost-db")])
+        board.cmd_backlog_add(self.root, [self.item("src/b.test.ts, src/b.test.ts", 5433, "1548-lost-db")])
+        self.assertEqual(self.open_texts(), [self.item("src/a.test.ts, src/b.test.ts", 5433, "1458-lost-db")])
+
     def test_an_unheld_second_file_beside_an_in_flight_line_is_added(self):
         self.claimed("build")
         both = self.item("src/a.test.ts, src/b.test.ts", 5433, "1571-lost-db")
@@ -25770,12 +25775,14 @@ class MainRedHeldTest(unittest.TestCase):
         (self.root / "backlog.md").write_text(
             f"# Backlog\n- [x] Unit tests fail on main: {inks}InksView-Stock.test.tsx (brand select) and "
             "InksView-Stock-Card.test.tsx (no brand line) {#aaaa} → 001-a\n"
-            "- [ ] src/services/deliveryStatusService.test.ts fails on main {#bbbb}\n")
+            "- [ ] src/services/deliveryStatusService.test.ts is failing on main {#bbbb}\n"
+            "- [ ] src/a.test.jsx fails on main {#cccc}\n")
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": "001-a", "stage": "build"}]}))
         one = f"{inks}InksView-Stock-Card.test.tsx: fix the failing test (fails on main) (from 009-y)"
         three = ("Fix 8 unit tests failing on main: src/services/deliveryStatusService.test.ts (scan), "
                  f"{inks}InksView-Stock.test.tsx (5 tests), InksView-Stock-Card.test.tsx (no brand line) (from 010-z)")
         self.assertEqual(board.cmd_backlog_add(self.root, [one, three]), [])
+        self.assertEqual(board.cmd_backlog_add(self.root, ["src/a.test.jsx: fix it (fails on main) (from 009-y)"]), [])
         unheld = three.replace("(from 010-z)", "and src/other.test.ts (from 010-z)")
         other_folder = "src/x/Stock.test.tsx fails on main (from 009-y)"
         self.assertEqual(board.cmd_backlog_add(self.root, [unheld, other_folder]), [unheld, other_folder])
