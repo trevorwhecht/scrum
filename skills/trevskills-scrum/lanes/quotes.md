@@ -17,6 +17,16 @@ Read this before any One With Arts quote or mockup is built or changed.
   - Art that matches a print on an earlier order of theirs (same art, size and colors) uses the screen on file: no film or screen charge. A new or changed print keeps its setup.
   - Never use a discount for this (Trevor 2026-12-29: "i dont dig the discount i feel like if we have the screen alreeady we leave that out"). Screens on file means no setup line at all, and a bundle deal is each print's own price category.
   - Until the agent API can set those two, leave the quote unsent, and give Trevor the exact changes to make in the quote builder: the setup to take off and how many categories each print goes down. No total goes in a draft to the customer until the quote shows it.
+- **Pantone when no ink is picked** (Trevor 2027-01-01, order 610: "we should always just Pantone match for them if no ink is selected"). Every screen print color gets an ink: the stock ink when close enough, else the number 1 Pantone match, on every line and location that color prints.
+- **Every supplier before a best fit** (Trevor 2027-01-01, order 610: "did you scan all our other sources?"). A blank search covers AS Colour, S&S, SanMar, Rora Basics, Second Chances, Cotton Collective and Lane Seven before a best fit or "none" is named. The answer lists the suppliers checked, with fabric, country, cost and stock.
+
+## Print placement
+
+Trevor 2027-01-01, order 610: "fix our skill for makeing quotes so that never hapens agin for offf center".
+
+- **Centered on the garment.** Before a quote is shown, open every mockup at full size. The art is centered on the garment itself, never on the photo: on a bag between its two side edges, on a shirt's center print between the body's side seams, on a cap on the center seam (front and back). A left chest or sleeve print follows its own spot. Height follows `trevskills-placement`. Off center is fixed in the quote builder before Trevor sees the quote.
+- **Again after every blank, color or art change** (Trevor 2027-01-01). Changing the blank puts the print back at the default spot, so the check above runs again on that line (order 610: the tote print sat 0.8 in left, then the cap swap put the back text 1/4 in right).
+- **Straight on photo** (Trevor 2027-01-01: "make sure our front print bkacgournd blnak image is the stragiht on not the side"). A front print's mockup uses the blank's straight on front photo and a back print's the straight on back photo, never a side or angled one. A blank whose stored photo is a side view gets its photo fixed first, not worked around.
 
 ## Customer art
 
