@@ -3194,7 +3194,7 @@ TOOLS = {
                        "per person, as JSON (sources the Mac cannot read are named in \"unavailable\"). 1 to 7 days "
                        "answer at once from a list the Mac updates about every 30 seconds (Instagram about every 5 "
                        "minutes); \"as_of\" is when it was read, in UTC. fresh true reads again first, which is slower; "
-                       "8 to 30 days always read live and can take minutes. Sends and "
+                       "8 to 30 days always read live, up to 2 minutes. Sends and "
                        "marks nothing. Use it to run the urgent message check with your own Gmail connector.",
                        {"days": {"type": "integer", "minimum": 1, "maximum": MESSAGES_DAYS_MAX,
                                  "description": "How many days back, default 7"},
