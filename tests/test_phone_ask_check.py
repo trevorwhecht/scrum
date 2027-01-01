@@ -103,6 +103,27 @@ class PhoneAskCheckTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", cmd)
 
+    def test_nothing_of_an_outer_session_reaches_the_chat(self):
+        seen = {}
+
+        def fake(cmd, cwd, env, timeout):
+            seen.update(cmd=cmd, env=env)
+            return _stream("Hi.")
+
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "outer",
+                                          "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0", "ENABLE_TOOL_SEARCH": "true",
+                                          "CLAUDE_CONFIG_DIR": "/made/up", "CLAUDE_CODE_OAUTH_TOKEN": "made-up"}):
+            self.run_asks(["hi"], fake)
+        self.assertEqual({k: v for k, v in seen["env"].items() if k.startswith("CLAUDE")}, {
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_CONFIG_DIR": "/made/up", "CLAUDE_CODE_OAUTH_TOKEN": "made-up"})
+        self.assertEqual(seen["env"]["ENABLE_TOOL_SEARCH"], "false")
+        cmd = seen["cmd"]
+        self.assertIn("--disable-slash-commands", cmd)
+        self.assertIn("--no-session-persistence", cmd)
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(cmd[cmd.index("--allowedTools") + 1], "mcp__scrum__read,mcp__scrum__act")
+
     def test_the_made_up_quote_is_found_and_the_rules_reach_the_chat(self):
         seen = {}
 
@@ -136,6 +157,24 @@ class PhoneAskCheckTest(unittest.TestCase):
         self.assertIn("FAILED: TimeoutExpired", out)
         self.assertIn("claude broke", out)
         self.assertIn('read scrum_waiting', out)
+
+    def test_a_run_that_ended_badly_is_never_an_answer(self):
+        def fake(cmd, cwd, env, timeout):
+            ask = cmd[cmd.index("-p") + 1]
+            code, stdout, err = _stream(f"reply to {ask}")
+            if ask == "exit one":
+                return 1, stdout, err
+            if ask == "error result":
+                return 0, stdout.replace('"is_error": false', '"is_error": true'), err
+            return 0, stdout.splitlines()[0], err  # connected, then no result
+
+        for ask, said in (("exit one", "FAILED: RuntimeError: claude exit 1: reply to exit one"),
+                          ("error result", "FAILED: RuntimeError: claude exit 0: reply to error result"),
+                          ("no result", "FAILED: RuntimeError: claude exit 0: no reply")):
+            with self.subTest(ask):
+                code, out = self.run_asks([ask], fake)
+                self.assertEqual(code, 1)
+                self.assertIn(said, out)
 
     def test_a_chat_that_never_reached_the_connector_is_a_failure(self):
         def fake(cmd, cwd, env, timeout):
