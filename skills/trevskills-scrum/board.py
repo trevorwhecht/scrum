@@ -255,7 +255,8 @@
                                    at 480 s and prints `file:line what (unknown: not run, time limit)` for each change
                                    not finished and stderr their count; a second call at the same HEAD and merge base
                                    continues at the first unrun change (jobs/<id>/guard-mutants.json; commit a new
-                                   test to start over); stderr gets `guard-mutants: <k>/<n> <file>:<line> <what>` before each
+                                   test to start over; a call's first change cut after it had half the limit is
+                                   listed as timed out); stderr gets `guard-mutants: <k>/<n> <file>:<line> <what>` before each
                                    run
   board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
@@ -7856,7 +7857,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     left unrun are counted there. A mutant runs only the cases `guard_cases` picks from the related .py modules; one
     with no case runs the modules whole, or, when a module is over GUARD_LONG_TEST_BYTES, is listed as missed.
     With `state` (a file path) the passed unmutated run and each finished mutant's result are kept there, keyed by HEAD
-    and the merge base, so a second call at the same HEAD continues at the first unrun mutant. The copy is its own git repo with one commit. When the unmutated .py run
+    and the merge base, so a second call at the same HEAD continues at the first unrun mutant. A call's first mutant
+    that the limit cuts after it had half the limit is listed as timed out, so the next call moves past it. The copy is its own git repo with one commit. When the unmutated .py run
     fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
     SystemExit when none is left, or when the unmutated copy's tests time out.
     A `test_line` (project.md `Test:`) naming pytest runs every .py run with wt's own `.venv/bin/python -m pytest -q`,
@@ -8000,7 +8002,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
         for kind, units, cmd in (("py", py_units, [*py_run, *py_units] if work else None),
                                  ("ts", ts_tests, ts_cmd if ts_work else None)):
             passed = saved["unmutated"].get(kind)
-            if cmd and passed and passed["units"] == units:
+            if passed and passed["units"] == units:
                 if kind == "py":
                     good_units = passed["good"]
             elif cmd:
@@ -8040,6 +8042,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             else:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
         runs += [(w, ts_cmd, True) for w in ts_work]
+        first = True  # no mutant has run in this call yet
         for k, ((f, line, what, mutated), cmd, is_ts) in enumerate(runs, 1):
             done = done_key(f, line, what, mutated)
             if done in saved["done"]:
@@ -8047,12 +8050,17 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
             try:
+                room, secs = limit - (time.monotonic() - start), timeout
                 rc, out = run(cmd, f"guard-mutants: {k}/{len(runs)} {f}:{line} {what}")
+                # a hung mutant would be cut again by every later call, so one that had half the limit is finished
+                if rc is LIMIT and first and room >= limit / 2:
+                    rc, secs = None, round(room)
+                first = False
                 if rc is LIMIT:
                     missed += not_run([w for w, _, _ in runs[k - 1:] if done_key(*w) not in saved["done"]])
                     break
                 if rc is None:
-                    saved["done"][done] = f"{f}:{line} {what} (unknown: tests timed out after {timeout} s)"
+                    saved["done"][done] = f"{f}:{line} {what} (unknown: tests timed out after {secs} s)"
                 else:
                     saved["done"][done] = f"{f}:{line} {what}" if rc == 0 or (is_ts and compile_only(out)) else ""
                 save()

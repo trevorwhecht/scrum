@@ -16191,7 +16191,7 @@ sys.exit(0 if ran else 5)
     def test_usage_names_the_command(self):
         usage = board.__doc__[board.__doc__.index("board.py guard-mutants <id>"):board.__doc__.index("board.py simple-tests")]
         for phrase in ("chained comparison", "bare call", "over 1 MB is not run whole", "(unknown: tests timed out",
-                       "string entry", "`|` regex", "continues at the first unrun"):
+                       "string entry", "`|` regex", "continues at the first unrun", "had half the limit"):
             self.assertIn(phrase, usage)
 
     CHAIN = "def rng(x):\n    return 0 <= x < 5\n"
@@ -16239,7 +16239,8 @@ sys.exit(0 if ran else 5)
         for src, want in (('x = ("a", "b")', ["x = ('b',)", "x = ('a',)"]),
                           ('x = ["a", 1, "b"]', ["x = [1, 'b']", "x = ['a', 1]"]),
                           ('x = {"a", "b"}', ["x = {'b'}", "x = {'a'}"]),
-                          ('x = ("a", 1)', []), ('x = (1, 2)', []), ('x = {"a": "b", "c": "d"}', [])):
+                          ('x = ("a", 1)', []), ('x = (1, 2)', []),
+                          ('x = (y, "a", "b")', ["x = (y, 'b')", "x = (y, 'a')"]), ('x = {"a": "b", "c": "d"}', [])):
             with self.subTest(src):
                 self.assertEqual([m for _, _, m in board.guard_mutations(src, {1})], want)
         # only the entry on an added line
@@ -16280,6 +16281,9 @@ sys.exit(0 if ran else 5)
                           (r'x = re.compile("(a|b)")', []),
                           (r'x = other.compile("a|b")', []),
                           (r'x = re.escape("a|b")', []),
+                          (r'x = a.re.search("a|b")', []),
+                          (r'x = re.compile(b"a|b")', []),
+                          (r'x = re.compile("#|c")', ["c", "#"]),
                           (r'x = re.compile(y)', []),
                           (r'x = re.compile(f"a|{y}")', [])):
             with self.subTest(src):
@@ -16380,6 +16384,44 @@ sys.exit(0 if ran else 5)
         self.assertEqual(lines, ["1 finished at this HEAD kept; commit a new test to start over",
                                  "2/3 mod.py:2 dropped operand 2 of `and`", "3/3 mod.py:8 dropped `except`"])
         self.assertEqual(runs.read_text(), "xx")  # the two mutants, no unmutated run
+
+    def test_a_mutant_that_takes_a_whole_call_is_listed_and_the_next_call_moves_on(self):
+        self.change(self.LIMITED, self.SLOW_HALF)
+        self.progress(limit=12)  # operand 1 is caught, operand 2 is cut with only part of the limit
+        missed, lines = self.progress(limit=12)
+        self.assertRegex(missed[0], r"^mod\.py:2 dropped operand 2 of `and` \(unknown: tests timed out after \d+ s\)$")
+        self.assertEqual(missed[1:], ["mod.py:8 dropped `except` (unknown: not run, time limit)"])
+        self.assertEqual(lines[-1], "1 left; run again at this HEAD to continue")
+        missed, lines = self.progress(limit=12)
+        self.assertEqual(missed[1:], ["mod.py:8 dropped `except`"])
+        self.assertIn("3/3 mod.py:8 dropped `except`", lines)
+
+    def test_a_call_killed_during_its_first_mutant_keeps_the_unmutated_run_until_the_cases_change(self):
+        runs = Path(self.tmp.name) / "runs"
+        self.change(self.GUARD, f"open({str(runs)!r}, 'a').write('x')\n" + self.HEAD +
+                    "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        real, started = subprocess.Popen, []
+
+        def killed(cmd, *a, **kw):
+            if "unittest" in cmd:
+                started.append(cmd)
+                if len(started) == 2:
+                    raise KeyboardInterrupt
+            return real(cmd, *a, **kw)
+        with mock.patch.object(board.subprocess, "Popen", killed), self.assertRaises(KeyboardInterrupt):
+            self.progress()
+        runs.unlink()
+        # no time at all for the first mutant: it stays unrun, not timed out
+        self.assertEqual(self.progress(limit=0)[0], ["mod.py:2 dropped operand 1 of `and` (unknown: not run, time limit)",
+                                                     "mod.py:2 dropped operand 2 of `and` (unknown: not run, time limit)"])
+        self.assertEqual(self.progress()[0], ["mod.py:2 dropped operand 1 of `and`"])
+        self.assertEqual(runs.read_text(), "xx")  # the two mutants, no unmutated run
+        # an uncommitted case naming `ok` joins the picked ones: the kept unmutated run no longer covers them
+        runs.unlink()
+        with (self.repo / "tests/test_mod.py").open("a") as f:
+            f.write("\n    def test_new(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.progress()
+        self.assertEqual(runs.read_text(), "x")  # the unmutated run, the finished mutants stay
 
     def test_a_new_head_or_base_starts_over_and_a_moved_base_branch_does_not(self):
         runs = Path(self.tmp.name) / "runs"
