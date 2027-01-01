@@ -1145,32 +1145,37 @@ class RenderChromeTest(unittest.TestCase):
 
     def test_worse_retry_keeps_the_first_result(self):
         with self._good_loads(2):
-            code, pages = self._timeout_render("/ok-once", LOAD_CAP=self.HUNG_CAP)  # only its second load (1920 px) ever ends
+            # only its second load (1920 px) ever ends
+            code, pages = self._timeout_render("/ok-once", LOAD_CAP=self.HUNG_CAP)
         self.assertEqual(code, 1)
         self.assertEqual((pages["/ok-once"]["status"], pages["/ok-once"]["shots"]), ("timeout", ["ok-once-1920.png"]))
         self.assertEqual(self.srv.gets, ["/ok-once"] * 4)
 
     def test_retry_with_more_shots_replaces_the_first_result(self):
         with self._good_loads(3):
-            code, pages = self._timeout_render("/ok-third", LOAD_CAP=self.HUNG_CAP)  # only the retry's 430 px load ever ends
+            # only the retry's 430 px load ever ends
+            code, pages = self._timeout_render("/ok-third", LOAD_CAP=self.HUNG_CAP)
         self.assertEqual((pages["/ok-third"]["status"], pages["/ok-third"]["shots"]), ("timeout", ["ok-third-430.png"]))
 
     def test_kept_first_result_keeps_its_own_picture(self):
         with self._good_loads(1, 3):
-            _, pages = self._timeout_render("/red-tie", LOAD_CAP=self.HUNG_CAP)  # 430 px: red, then blue on the retry; 1920 px hangs
+            # 430 px: red, then blue on the retry; 1920 px hangs
+            _, pages = self._timeout_render("/red-tie", LOAD_CAP=self.HUNG_CAP)
         self.assertEqual((pages["/red-tie"]["status"], pages["/red-tie"]["shots"]), ("timeout", ["red-tie-430.png"]))
         self.assertEqual(self.srv.gets, ["/red-tie"] * 4)
         self.assertEqual(first_pixel((self.out / "red-tie-430.png").read_bytes()), (255, 0, 0))
 
     def test_better_retry_keeps_its_own_picture(self):
         with self._good_loads(1, 3, 4):
-            _, pages = self._timeout_render("/red-flaky", LOAD_CAP=self.HUNG_CAP)  # the first 1920 px load hangs, the retry is blue
+            # the first 1920 px load hangs, the retry is blue
+            _, pages = self._timeout_render("/red-flaky", LOAD_CAP=self.HUNG_CAP)
         self.assertEqual(pages["/red-flaky"]["status"], "ok")
         self.assertEqual(first_pixel((self.out / "red-flaky-430.png").read_bytes()), (0, 0, 255))
 
     def test_layout_fail_found_by_both_loads_is_written_once(self):
         with self._good_loads(1, 3, 4):
-            code, pages = self._timeout_render("/small-flaky", LOAD_CAP=self.HUNG_CAP)  # first pass: the 1920 px load times out
+            # first pass: the 1920 px load times out
+            code, pages = self._timeout_render("/small-flaky", LOAD_CAP=self.HUNG_CAP)
         fail = 'button#save "Save" 30x30 (min 44x44)'
         self.assertEqual((pages["/small-flaky"]["status"], pages["/small-flaky"]["fails"]), ("ok", [fail]))
         self.assertEqual((self.out / "layout-fails.md").read_text().splitlines(), [f"/small-flaky 430: {fail}"])
