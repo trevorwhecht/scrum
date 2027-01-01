@@ -169,6 +169,13 @@ class ShopCleanup(unittest.TestCase):
         self.assertEqual(sent, [(11, 15)])
         self.assertEqual(got, (1, 0, []))  # the process it signalled is gone
 
+    def test_script_survivor_is_kept_but_not_killed_when_the_second_ps_fails(self):
+        sent = []
+        got = load_script(["1894"], [])(["1894"], [], procs=self.STUBBORN[1:], cwds={}, tmp=tempfile.mkdtemp(),
+                                        kill=fake_kill(sent, survivors={11}), sleep=lambda s: None, ps=lambda: [])
+        self.assertEqual(sent, [(11, 15)])  # its command was never confirmed again
+        self.assertEqual(got, (0, 0, ["11 node x.mjs"]))
+
     def test_script_process_ending_during_the_wait_is_counted(self):
         left = [2]  # signal 0 succeeds twice, then the process is gone
 
