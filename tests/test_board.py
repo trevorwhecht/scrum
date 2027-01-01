@@ -2766,6 +2766,15 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(board.child_files(jobs, "j1"), {"e2e/quote-builder.spec.ts"})
         self.assertEqual(board.child_files(jobs, "j2"), {"src/views/OrdersView-Board.tsx"})
 
+    def test_child_files_pytest_id_names(self):
+        jobs = self.root / "jobs"
+        for tok in ("tests/core/test_shop.py::test_x", "`tests/core/test_shop.py::TestShop::test_x[a-1]`",
+                    "(tests/core/test_shop.py::test_x)."):
+            self.write("j1/feature.md", f"Fix {tok} only.\n")
+            self.assertEqual(board.child_files(jobs, "j1"), {"tests/core/test_shop.py"}, tok)
+        self.assertEqual(board.bare_name_paths("See test_shop.py::test_x[a].", ["tests/core/test_shop.py"]),
+                         {"tests/core/test_shop.py"})
+
     def test_prose_paths_strips_unmatched_parens(self):
         self.assertEqual(board.prose_paths("Reword (lanes/cloud.md wording) now"), {"lanes/cloud.md"})
         self.assertEqual(board.prose_paths("see (the lanes/cloud.md)"), {"lanes/cloud.md"})
