@@ -750,6 +750,7 @@ class WatchTest(SendCase):
     def test_connector_main_starts_the_watch(self):
         ran = threading.Event()
         with unittest.mock.patch.object(session_send, "watch_loop", side_effect=ran.set), \
+                unittest.mock.patch.object(mcp_bridge, "messages_refresh_loop", lambda: None), \
                 unittest.mock.patch.object(mcp_bridge, "make_server") as server:
             server.return_value.serve_forever.side_effect = lambda: ran.wait(30)
             mcp_bridge.main(["--port", "1"])

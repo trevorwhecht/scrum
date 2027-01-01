@@ -571,6 +571,7 @@ class InstallTest(WatchBase):
         srv = mock.Mock(serve_forever=lambda: done.wait(WAIT_S))
         with mock.patch.object(mcp_bridge, "make_server", lambda *a: srv), mock.patch.object(connector_watch, "ensure_installed", install), \
                 mock.patch.object(mcp_bridge, "session_send_mod", lambda: mock.Mock(watch_loop=lambda: None)), \
+                mock.patch.object(mcp_bridge, "messages_refresh_loop", lambda: None), \
                 mock.patch.dict(sys.modules, {"notes_index": None}), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             mcp_bridge.main([])
@@ -615,6 +616,7 @@ class InstallTest(WatchBase):
         err = io.StringIO()
         with mock.patch.object(mcp_bridge, "make_server", lambda *a: srv), mock.patch.object(connector_watch, "ensure_installed", install), \
                 mock.patch.object(mcp_bridge, "session_send_mod", lambda: mock.Mock(watch_loop=lambda: None)), \
+                mock.patch.object(mcp_bridge, "messages_refresh_loop", lambda: None), \
                 mock.patch.dict(sys.modules, {"notes_index": None}), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(err):
             mcp_bridge.main([])
