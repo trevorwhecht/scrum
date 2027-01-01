@@ -254,9 +254,10 @@
                                    for a timeout (removed lines are not covered); the whole command stops starting runs
                                    at 480 s and prints `file:line what (unknown: not run, time limit)` for each change
                                    not finished and stderr their count; a second call at the same HEAD and merge base
-                                   continues at the first unrun change (jobs/<id>/guard-mutants.json; commit a new
-                                   test to start over; a call's first change cut after it had half the limit is
-                                   listed as timed out); stderr gets
+                                   continues at the first unrun change (jobs/<id>/guard-mutants.json; an uncommitted edit
+                                   reruns only the unmutated tests, commit it to start
+                                   over; a call's first change cut after it had half the limit is listed as timed
+                                   out); stderr gets
                                    `guard-mutants: <k>/<n> <file>:<line> <what>` before each run
   board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
@@ -7517,8 +7518,8 @@ def _regex_mutants(call) -> list:
     pat = _regex_pattern(call)
     if not (isinstance(pat, ast.Constant) and isinstance(pat.value, str)):
         return []
-    # a leading global flag group applies to every alternative, so it stays
-    prefix = re.match(r"(\(\?[aiLmsux]+\))?", pat.value).group()
+    # the leading global flag groups apply to every alternative, so they all stay (spaces between them need `x`)
+    prefix = re.match(r"(?:\s*\(\?[aiLmsux]+\))*", pat.value).group()
     body = pat.value[len(prefix):]
     others = [*call.args[1:], *(k.value for k in call.keywords if k.arg == "flags")]
     verbose = "x" in prefix or any(re.search(r"\bre\.(X|VERBOSE)\b", ast.unparse(a)) for a in others)
@@ -7839,6 +7840,23 @@ def _jest_tests(wt, files: list) -> list:
                    for l in r.stdout.splitlines() if l.strip()})
 
 
+def guard_once(units: list, tests: list) -> list:
+    """`units` without each case whose whole module (one of `tests`) is also in it: unittest runs such a case twice in
+    one process."""
+    whole = [t for t in tests if t in units]
+    inside = tuple(p for t in whole for p in (f"{t}::", ".".join(Path(t).with_suffix("").parts) + "."))
+    return [u for u in units if u in whole or not u.startswith(inside)]
+
+
+def _tree_digest(wt) -> str:
+    """A hash of what wt's files add to HEAD: its uncommitted changes and its untracked files that git does not ignore."""
+    h = hashlib.sha256(_git(wt, "diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"))
+    for f in sorted(_git(wt, "ls-files", "-z", "--others", "--exclude-standard").decode(errors="surrogateescape").split("\0")):
+        if (Path(wt) / f).is_file():
+            h.update(f"\0{f}\0".encode(errors="surrogateescape") + (Path(wt) / f).read_bytes())
+    return h.hexdigest()
+
+
 def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, test_line: str = "",
                          state=None) -> tuple:
     """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half, bare call, string entry or
@@ -7857,7 +7875,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     left unrun are counted there. A mutant runs only the cases `guard_cases` picks from the related .py modules; one
     with no case runs the modules whole, or, when a module is over GUARD_LONG_TEST_BYTES, is listed as missed.
     With `state` (a file path) the passed unmutated run and each finished mutant's result are kept there, keyed by HEAD
-    and the merge base, so a second call at the same HEAD continues at the first unrun mutant. A call's first mutant
+    and the merge base, so a second call at the same HEAD continues at the first unrun mutant. An uncommitted edit
+    (`_tree_digest`) makes the unmutated run, and the one-at-a-time rerun kept case by case, start over. A call's first mutant
     that the limit cuts after it had half the limit is listed as timed out, so the next call moves past it. The copy is its own git repo with one commit. When the unmutated .py run
     fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
     SystemExit when none is left, or when the unmutated copy's tests time out.
@@ -7925,7 +7944,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
         py_units = sorted(union) + (tests if whole else [])
     if not work and not ts_work:
         return sorted(missed), left_out
-    saved = {"key": None, "unmutated": {}, "done": {}}
+    saved = {"key": None, "unmutated": {}, "alone": {}, "done": {}}
+    tree = ""
     if state:
         state = Path(state)
         # the merge base, not the base ref: another job's merge moves origin/main and leaves this diff as it was
@@ -7934,7 +7954,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             old = json.loads(state.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             old = {}
-        saved = old if old.get("key") == key else {**saved, "key": key}
+        saved = {**saved, **old} if old.get("key") == key else {**saved, "key": key}
+        tree = _tree_digest(wt)
         if saved["done"]:
             print(f"guard-mutants: {len(saved['done'])} finished at this HEAD kept; commit a new test to start over",
                   file=sys.stderr)
@@ -7999,14 +8020,18 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             return bool(re.search(r"error TS\d+:", plain)) and not re.search(r"Tests:[^\n]*\b\d+ failed", plain)
         ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath", *ts_tests]
         good_units = py_units
-        for kind, units, cmd in (("py", py_units, [*py_run, *py_units] if work else None),
+        if saved["alone"].get("tree") != tree:
+            saved["alone"] = {"tree": tree, "rc": {}}
+        alone = saved["alone"]["rc"]  # a unit -> its exit code when run alone, None when it timed out
+        for kind, units, cmd in (("py", py_units, [*py_run, *guard_once(py_units, tests)] if work else None),
                                  ("ts", ts_tests, ts_cmd if ts_work else None)):
             passed = saved["unmutated"].get(kind)
-            if passed and passed["units"] == units:
+            if passed and passed["units"] == units and passed.get("tree") == tree:
                 if kind == "py":
                     good_units = passed["good"]
             elif cmd:
-                rc, _ = run(cmd)
+                # units already run alone mean an earlier call saw this run fail
+                rc = 1 if kind == "py" and alone else run(cmd)[0]
                 if rc is LIMIT:
                     return sorted(missed + not_run(work + ts_work)), left_out
                 if rc is None:
@@ -8014,14 +8039,17 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                                      "unmutated copy")
                 if rc and cmd is not ts_cmd:
                     # run each module (or picked case) alone and keep the passing ones
-                    alone = {}
                     for u in py_units:
-                        alone[u] = run([*py_run, u])[0]
-                        if alone[u] is LIMIT:
+                        if u in alone:
+                            continue
+                        urc, _ = run([*py_run, u])
+                        if urc is LIMIT:
                             return sorted(missed + not_run(work + ts_work)), left_out
+                        alone[u] = urc
+                        save()
                     good_units = [u for u in py_units if alone[u] == 0]
                     if good_units:
-                        rc2, _ = run([*py_run, *good_units])  # kept modules may clash together
+                        rc2, _ = run([*py_run, *guard_once(good_units, tests)])  # kept modules may clash together
                         if rc2 is LIMIT:
                             return sorted(missed + not_run(work + ts_work)), left_out
                         if rc2 != 0:
@@ -8031,8 +8059,11 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 elif rc:
                     raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
                 if rc and cmd is not ts_cmd and not good_units:
+                    alone.clear()  # what broke them all may be outside the repo, so the next call runs them again
+                    save()
                     raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                saved["unmutated"][kind] = {"units": units, "good": good_units if kind == "py" else units}
+                saved["unmutated"][kind] = {"units": units, "tree": tree,
+                                            "good": good_units if kind == "py" else units}
                 save()
         runs = []
         for i, w in enumerate(work):

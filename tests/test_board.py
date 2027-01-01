@@ -16280,6 +16280,8 @@ sys.exit(0 if ran else 5)
                           (r'x = re.compile(r"[\]|]|c")', ["c", r"[\]|]"]),
                           (r'x = re.compile(r"a\|b|c")', ["c", r"a\|b"]),
                           (r'x = re.compile("(?i)a|b")', ["(?i)b", "(?i)a"]),
+                          (r'x = re.compile("(?i)(?m)^a|^b")', ["(?i)(?m)^b", "(?i)(?m)^a"]),
+                          (r'x = re.compile("(?x) (?i)a|b")', ["(?x) (?i)b", "(?x) (?i)a"]),
                           ('x = re.compile("a # (x|y\\n|b", re.X)', ["b", "a # (x|y\n"]),
                           ('x = re.compile("(?x)a # (\\n|b")', ["(?x)b", "(?x)a # (\n"]),
                           (r'x = re.compile(pattern="a|b")', ["b", "a"]),
@@ -16402,20 +16404,123 @@ sys.exit(0 if ran else 5)
         self.assertEqual(missed[1:], ["mod.py:8 dropped `except`"])
         self.assertIn("3/3 mod.py:8 dropped `except`", lines)
 
-    def test_a_call_killed_during_its_first_mutant_keeps_the_unmutated_run_until_the_cases_change(self):
-        runs = Path(self.tmp.name) / "runs"
-        self.change(self.GUARD, f"open({str(runs)!r}, 'a').write('x')\n" + self.HEAD +
-                    "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+    def killed_at(self, n):
+        """A `progress` call killed as it starts its nth test run; the units of the runs before it."""
         real, started = subprocess.Popen, []
 
         def killed(cmd, *a, **kw):
             if "unittest" in cmd:
-                started.append(cmd)
-                if len(started) == 2:
+                if len(started) == n - 1:
                     raise KeyboardInterrupt
+                started.append(cmd[cmd.index("unittest") + 1:])
             return real(cmd, *a, **kw)
         with mock.patch.object(board.subprocess, "Popen", killed), self.assertRaises(KeyboardInterrupt):
             self.progress()
+        return started
+
+    def units_run(self):
+        """(the missed list, the units of each test run) of a `progress` call."""
+        real, started = subprocess.Popen, []
+
+        def spy(cmd, *a, **kw):
+            if "unittest" in cmd:
+                started.append(cmd[cmd.index("unittest") + 1:])
+            return real(cmd, *a, **kw)
+        with mock.patch.object(board.subprocess, "Popen", spy):
+            return self.progress()[0], started
+
+    BOTH_MISSED = ["mod.py:2 dropped operand 1 of `and`", "mod.py:2 dropped operand 2 of `and`"]
+
+    def test_a_case_broken_between_calls_is_left_out_and_never_counts_as_a_catch(self):
+        test = (self.HEAD + "    def test_b(self):\n        self.assertEqual(mod.ok(1, 1), 1)\n"
+                "        self.assertEqual(open('mode').read(), 'good')\n\n"
+                "    def test_c(self):\n        self.assertEqual(mod.ok(1, 1), 1)\n")
+        self.change(self.GUARD, test)
+        b, c = "tests.test_mod.T.test_b", "tests.test_mod.T.test_c"
+        for what, path, good, bad in (("test file", "tests/test_mod.py", test, test.replace("1), 1)", "1), 2)", 1)),
+                                      ("untracked file", "mode", "good", "bad")):
+            with self.subTest(what):
+                shutil.rmtree(Path(self.tmp.name) / "job", ignore_errors=True)
+                (self.repo / "mode").write_text("good")
+                (self.repo / path).write_text(good)
+                self.assertEqual(self.killed_at(2), [[b, c]])
+                (self.repo / path).write_text(bad)
+                self.assertEqual(self.units_run(), (self.BOTH_MISSED, [[b, c], [b], [c], [c], [c], [c]]))
+                (self.repo / path).write_text(good)
+
+    WHOLE = GUARD.replace("return int(x)", "return x is None or int(x)")
+    ONCE = ("import sys, unittest\nsys.path.insert(0, '.')\nimport mod\nRUNS = []\n\n\n"
+            "class T(unittest.TestCase):\n    def test_b(self):\n        RUNS.append(1)\n"
+            "        self.assertEqual(len(RUNS), 1)\n        self.assertEqual(mod.ok(1, 0), 0)\n"
+            "        self.assertEqual(mod.ok(0, 1), 0)\n\n    def test_c(self):\n"
+            "        self.assertTrue(getattr(mod, 'lo' + 'ad')(None))\n")
+
+    def test_a_case_that_cannot_run_twice_in_a_process_runs_once_beside_its_module(self):
+        self.long_base(self.ONCE)
+        self.commit_mod(self.WHOLE)
+        case, module = "tests.test_mod.T.test_b", "tests/test_mod.py"
+        missed = ["mod.py:6 dropped operand 2 of `or`"]
+        self.assertEqual(self.units_run(), (missed, [[module], [case], [case], [module], [module]]))
+        # with a failing module beside it, the rerun of the kept units holds the case once too
+        (self.repo / "tests/test_mod_bad.py").write_text(
+            "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_z(self):\n        self.fail()\n")
+        self.long_base(self.ONCE)
+        self.commit_mod(self.WHOLE)
+        bad = "tests/test_mod_bad.py"
+        self.assertEqual(self.units_run(), (missed, [[module, bad], [case], [module], [bad], [module],
+                                                     [case], [case], [module], [module]]))
+
+    def test_guard_once_drops_only_the_cases_of_a_module_listed_whole(self):
+        for units, want in ((["tests.test_a.T.test_x", "tests.test_ab.T.test_x", "tests/test_a.py"],
+                             ["tests.test_ab.T.test_x", "tests/test_a.py"]),
+                            (["tests/test_a.py::test_x", "tests/test_b.py::test_x", "tests/test_a.py"],
+                             ["tests/test_b.py::test_x", "tests/test_a.py"]),
+                            (["test_a.T.test_x", "test_a.py"], ["test_a.py"]),
+                            (["tests.test_a.T.test_x"], ["tests.test_a.T.test_x"])):
+            with self.subTest(units):
+                self.assertEqual(board.guard_once(units, ["tests/test_a.py", "tests/test_b.py", "test_a.py"]), want)
+
+    def test_a_kept_unmutated_run_of_other_units_is_not_reused(self):
+        self.long_base(self.ONCE)
+        self.commit_mod(self.WHOLE)
+        with mock.patch.object(board, "GUARD_LONG_TEST_BYTES", 10):  # the module is not run whole
+            self.assertEqual(self.progress()[0], ["mod.py:6 dropped operand 1 of `or`", "mod.py:6 dropped operand 2 of `or`"])
+        self.assertEqual(self.progress()[0], ["mod.py:6 dropped operand 2 of `or`"])
+
+    def test_a_call_cut_while_cases_run_alone_continues_with_the_ones_left(self):
+        self.change(self.GUARD, self.HEAD + "    def test_a(self):\n        self.assertEqual(mod.ok(1, 1), 2)\n\n"
+                    "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n\n"
+                    "    def test_c(self):\n        self.assertEqual(mod.ok(0, 1), 0)\n")
+        a, b, c = (f"tests.test_mod.T.test_{x}" for x in "abc")
+        self.assertEqual(self.killed_at(4), [[a, b, c], [a], [b]])
+        self.assertEqual(self.units_run(), ([], [[c], [b, c], [b, c], [b, c]]))
+
+    def test_an_edit_while_cases_run_alone_runs_them_all_again(self):
+        test = (self.HEAD + "    def test_a(self):\n        self.assertEqual(mod.ok(1, 1), 2)\n\n"
+                "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.change(self.GUARD, test)
+        a, b = "tests.test_mod.T.test_a", "tests.test_mod.T.test_b"
+        self.assertEqual(self.killed_at(3), [[a, b], [a]])
+        (self.repo / "tests/test_mod.py").write_text(test.replace("1), 2)", "1), 1)"))
+        self.assertEqual(self.units_run(), (["mod.py:2 dropped operand 1 of `and`"], [[a, b]] * 3))
+
+    def test_cases_that_all_failed_alone_run_again_in_the_next_call(self):
+        broken = Path(self.tmp.name) / "broken"
+        broken.touch()
+        self.change(self.GUARD, self.HEAD.replace("import sys,", "import os, sys,") + "    def test_b(self):\n"
+                    f"        self.assertFalse(os.path.exists({str(broken)!r}))\n"
+                    "        self.assertEqual(mod.ok(1, 0), 0)\n")
+        with self.assertRaises(SystemExit) as cm:
+            self.progress()
+        self.assertEqual(str(cm.exception), "guard-mutants: the job's related tests already fail on the unmutated copy")
+        broken.unlink()
+        self.assertEqual(self.progress()[0], ["mod.py:2 dropped operand 1 of `and`"])
+
+    def test_a_call_killed_during_its_first_mutant_keeps_the_unmutated_run_until_the_cases_change(self):
+        runs = Path(self.tmp.name) / "runs"
+        self.change(self.GUARD, f"open({str(runs)!r}, 'a').write('x')\n" + self.HEAD +
+                    "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        self.killed_at(2)
         runs.unlink()
         # no time at all for the first mutant: it stays unrun, not timed out
         self.assertEqual(self.progress(limit=0)[0], ["mod.py:2 dropped operand 1 of `and` (unknown: not run, time limit)",
