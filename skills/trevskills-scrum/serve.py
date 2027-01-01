@@ -16287,6 +16287,10 @@ def activity_compute(root, job):
             and (t := worktree_mtime(wt)):  # the walk is only for a job a session is editing now
         events.append((t, "files changed"))
     text = STAGE_TEXT.get(job["stage"], job["stage"])
+    if job["stage"] == "cloud" and job.get("shop"):  # stage cloud also holds shop Mac and API runner jobs
+        text = "running on the shop Mac"
+    elif job["stage"] == "cloud" and job.get("runner") == "api":
+        text = "running on the paid cloud runner"
     if job.get("lane") == "edit" and job["stage"] == "spec":  # no spec writer in lanes/edit.md: stage spec is its storyboard
         text = "storyboard being made"
     if job.get("pr") and job["stage"] in ("merging", "needs-human"):

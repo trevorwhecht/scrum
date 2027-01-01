@@ -1,5 +1,5 @@
 """Job 1917: a job the Managed Agents runner took (`runner: "api"`) shows a Cloud runner chip on its card in every
-column, where a shop job shows its Shop chip, and reads "Running on the cloud runner" while in stage cloud. It gets
+column, where a shop job shows its Shop chip, and reads "Running on the paid cloud runner" while in stage cloud. It gets
 the shop card's blue border in every column (Trevor 2026-12-05). A cloud job without a runner and a shop job render as before."""
 import json, sys, unittest
 from pathlib import Path
@@ -22,8 +22,10 @@ class RunnerChip(unittest.TestCase):
         cloud, *later = run(card(runner="api", lane="standard") + "".join(
             card(runner="api", stage=s) for s in ("spec", "check", "needs-human", "done", "aborted")))
         self.assertIn(CHIP, cloud)
-        self.assertIn("Running on the cloud runner, started ", cloud)
+        self.assertIn("Running on the paid cloud runner, started ", cloud)
         self.assertNotIn("Running in cloud", cloud)
+        self.assertIn('<span class="lanechip">paid cloud</span><span class="lanechip">Cloud runner</span>', cloud)
+        self.assertNotIn('<span class="lanechip">cloud</span>', cloud)
         for html in (cloud, *later):
             self.assertIn(CHIP, html)
             self.assertRegex(html, r'class="card[^"]* shop[ "]')
@@ -38,7 +40,7 @@ class RunnerChip(unittest.TestCase):
         self.assertIn('<span class="lanechip">cloud</span><span class="id">', plain)  # its stage chip, then the id
         self.assertIn('class="card shop"', shop)
         self.assertIn('<span class="lanechip">Shop</span>', shop)
-        self.assertIn("Running on shop Mac, ", shop)
+        self.assertIn("Running on the shop Mac, ", shop)
         self.assertIn('<span class="lanechip">Shop · mac2</span>', worker)  # a shop pid wins over a runner
         for html in (plain, shop, worker):
             self.assertNotIn("Cloud runner", html)
