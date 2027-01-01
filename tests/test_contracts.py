@@ -7042,10 +7042,13 @@ def running_out_clocks(source):
             return True
         return any(isinstance(n, ast.Call) and getattr(n.func, "id", None) == "next" for n in ast.walk(value))
 
+    if "monotonic" not in source:  # no such call without the word: skip the parse
+        return []
     return [call.lineno for call in ast.walk(ast.parse(source))
-            if isinstance(call, ast.Call) and ast.unparse(call.func).endswith("patch.object") and len(call.args) >= 2
+            if isinstance(call, ast.Call) and len(call.args) >= 2
             and getattr(call.args[0], "attr", None) == "time" and getattr(call.args[1], "value", None) == "monotonic"
-            and any(runs_out(v) for v in call.args[2:3] + [k.value for k in call.keywords if k.arg in ("side_effect", "new")])]
+            and any(runs_out(v) for v in call.args[2:3] + [k.value for k in call.keywords if k.arg in ("side_effect", "new")])
+            and ast.unparse(call.func).endswith("patch.object")]  # last: unparse is the slow check
 
 
 class SharedClockGuardTest(unittest.TestCase):
@@ -7074,6 +7077,8 @@ def held_write_faults(source):
     "<qualified name>: <why>". (1) The file imports serve, calls one of HELD_CALLS (not board's own of that name) and no
     module-level statement sets SCRUM_HELD_INLINE (importing test_serve sets it). (2) A function calling
     flush_held_writes mocks the write with a function that calls time.sleep."""
+    if not any(name in source for name in HELD_CALLS | {"flush_held_writes"}):  # neither fault can occur
+        return []
     tree = ast.parse(source)
 
     def names(node):  # the modules an import statement names
