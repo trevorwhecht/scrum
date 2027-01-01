@@ -25,6 +25,7 @@ Plain words, short, one line per fact. Keep his numbers, names, colours and unit
 Read `~/.claude/scrum-map.md`, headings **Where things live** and **Registered projects**, then Grep the likely places for the fact's own words before you pick one. Read the section that would hold it.
 - A shop, printing, pricing, ink or customer fact: the skill or repo doc that owns the topic, inside a registered project.
 - A fact about how an app or repo works: that repo's doc for the topic.
+- A vehicle or machine repair fact: an existing `.md` file under `~/Developer/mechanical/`.
 - A short preference or a fact about Trevor or his setup: a memory note in the home memory folder, `~/.claude/projects/<home repo>/memory/`. Its `MEMORY.md` lists the notes.
 
 One home per fact. A second place that needs it may only point to it (`see <file>`), never repeat it. Never claude.ai memory, and never `scrum-map.md` or `MEMORY.md` themselves. Never a password, key or token: make that fact `unclear`, and do not repeat the secret in its question.
@@ -74,7 +75,7 @@ Write the plan as JSON to the path in the prompt. List every open note once, wit
 
 A `new` fact for a home memory note that does not exist yet has no `section`; it also takes `title`, `description` and `type` (`user`, `feedback`, `project` or `reference`).
 
-Then run the command from the prompt exactly as given. It checks the whole plan first; when it prints faults, nothing was filed: fix those facts and run it again. It saves memory notes at once and puts the rest in one knowledge save job per project per batch, never one per note. When a section would grow past 40 lines, it tells that job to merge the lines that say the same thing, lose no fact, and show before and after in build.md.
+Then run the command from the prompt exactly as given. It checks the whole plan first; when it prints faults, nothing was filed: fix those facts and run it again. It saves memory notes and `~/Developer/mechanical` files at once and puts the rest in one knowledge save job per project per batch, never one per note. When a section would grow past 40 lines, it tells that job to merge the lines that say the same thing, lose no fact, and show before and after in build.md.
 
 If it still fails after 5 tries, stop and reply with its last message: the notes go back in the queue.
 

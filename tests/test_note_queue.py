@@ -777,6 +777,73 @@ class NoteTickTest(FilingCase):
         self.assertIn("watchdog: note taker: boom", err.getvalue())
 
 
+class ChatFolderTest(FilingCase):
+    """Job 3647: a file under ~/Developer/mechanical (edited straight from a chat) is saved in place, never by a job."""
+
+    START = ("# Tacoma\n\n## Last done\n| Item | Date |\n|---|---|\n| Transfer case oil | |\n\n"
+             "## History\n- 2026: rack replaced\n\n## Sources\n- manual\n")
+
+    def setUp(self):
+        super().setUp()
+        self.truck = self.tmp / "home" / "Developer" / "mechanical" / "tacoma" / "maintenance.md"
+        self.truck.parent.mkdir(parents=True)
+        self.truck.write_text(self.START)
+        self.batch("transfer case oil was never changed, rear diff done in 2019")
+
+    def row(self, **more):
+        return {"outcome": "detail", "file": str(self.truck), "before": "| Transfer case oil | |",
+                "after": "| Transfer case oil | never |", **more}
+
+    def line(self, after="- 2019: rear diff oil changed", **more):
+        return {"outcome": "new", "file": str(self.truck), "section": "History", "after": after, **more}
+
+    def test_a_chat_folder_fact_is_saved_in_place_and_undone(self):
+        self.apply([self.row(), self.line()])
+        self.assertEqual(self.truck.read_text(), "# Tacoma\n\n## Last done\n| Item | Date |\n|---|---|\n| Transfer case oil | never |\n\n"
+                         "## History\n- 2026: rack replaced\n- 2019: rear diff oil changed\n\n## Sources\n- manual\n")
+        self.assertEqual(([r["action"] for r in self.log()], self.status(), self.jobs()), (["updated", "saved"], ["done"], []))
+        self.assertEqual([c["state"] for c in note_filing.changes()["changes"]], ["can_undo", "can_undo"])
+        for r in self.log():
+            self.assertEqual(note_filing.undo_change(r["id"]), {"job": None})
+        self.assertEqual((self.truck.read_text(), self.jobs()), (self.START, []))
+
+    def test_a_line_for_the_last_section_ends_the_file(self):
+        self.apply([self.line("- dealer sheet", section="Sources")])
+        self.assertEqual(self.truck.read_text(), self.START + "- dealer sheet\n")
+
+    def test_a_row_for_an_empty_table_stays_in_the_table(self):
+        self.truck.write_text("## Parts\n| Part | Got |\n|---|---|\n")
+        self.apply([self.line("| Gasket | no |", section="Parts")])
+        self.assertEqual(self.truck.read_text(), "## Parts\n| Part | Got |\n|---|---|\n| Gasket | no |\n")
+
+    def test_only_an_existing_md_file_in_the_chat_folder_with_no_secret(self):
+        developer = self.tmp / "home" / "Developer"
+        stray = developer / "investing" / "truck.md"
+        stray.parent.mkdir()
+        stray.write_text(self.START)
+        text = self.truck.with_name("codes.txt")
+        text.write_text(self.START)
+        link = self.truck.with_name("link.md")
+        link.symlink_to(stray)
+        bad = {
+            "no registered project": [self.row(file=str(stray)), self.row(file=str(text)), self.row(file=str(link))],
+            "no such file": [self.line(file=str(self.truck.with_name("gone.md")), title="Gone", description="Gone", type="project")],
+            "no section": [self.line(section="Dryer")],
+            "secret": [self.line("- key sk-ant-api03-" + "a" * 40)],
+        }
+        for why, facts in bad.items():
+            for fact in facts:
+                with self.subTest(why, file=fact["file"]), self.assertRaisesRegex(ValueError, why):
+                    self.apply([fact])
+        self.assertEqual((stray.read_text(), self.truck.read_text()), (self.START, self.START))
+        self.assertFalse(self.truck.with_name("gone.md").exists())
+        self.assertEqual((self.jobs(), self.log()), ([], []))
+
+    def test_a_small_clash_in_the_chat_folder_asks(self):
+        self.apply([self.row(outcome="contradiction", clear=False, heavy=True, unsure=True, question="Never, or once?")])
+        self.assertEqual((self.truck.read_text(), self.status(), self.jobs()), (self.START, ["needs question"], []))
+
+
 class SectionTest(unittest.TestCase):
     def test_a_fenced_hash_is_no_heading(self):
         lines = ["## Ink", "- red", "```", "# a comment", "```", "- blue", "", "## Mesh", "- 156"]

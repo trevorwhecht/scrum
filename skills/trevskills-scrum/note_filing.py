@@ -12,7 +12,8 @@ The plan is {"batch": id, "notes": [{"note": id, "facts": [fact, ...]}], "answer
   {"outcome": "unclear", "question"}
 
 The whole plan is checked first, and a bad one changes nothing. Then a fact in the home memory folder is saved at once (a
-new note through notes.save, as memory_save does; a note that exists, line by line); every fact in a repo goes into one
+new note through notes.save, as memory_save does; a note that exists, line by line), and so is a fact in an existing .md
+file under ~/Developer/mechanical, whose new line goes at the end of its section; every fact in a repo goes into one
 knowledge save job for that project and batch; a heavy clash he must settle gets a job of its own; an unclear note stays
 open with its question. What is left to do is stored in the batch before any of it is done, so finish() completes a filing
 that was cut short, and never does a step twice.
@@ -56,15 +57,37 @@ def section_of(lines: list[str], heading: str = "", line: str = "") -> tuple[str
     return "", 0
 
 
+def section_end(lines: list[str], heading: str) -> int:
+    """The index after the last non-blank line of the section named heading, which the lines hold."""
+    inside, end, fenced = False, 0, False
+    for i, text in enumerate(lines):
+        fenced ^= text.lstrip().startswith("```")
+        if text.startswith("#") and not fenced:
+            if inside:
+                break
+            inside = text.lstrip("#").strip() == heading
+        if inside and text.strip():
+            end = i + 1
+    return end
+
+
+def in_memory(path: Path) -> bool:
+    return path.parent == notes.memory_dir().resolve()
+
+
 def home_of(file: str) -> tuple[Path, str | None]:
-    """(real path, project name) of a fact's file; None is the home memory folder. ValueError when it is in neither."""
+    """(real path, project name) of a fact's file; None is a file saved in place, with no job: a home memory note, or one
+    under ~/Developer/mechanical, which scrum-map.md lists as edited straight from a chat. ValueError when it is none."""
     path = Path(file).expanduser().resolve()
-    if path.parent == notes.memory_dir().resolve() and path.suffix == ".md":
+    if path.suffix == ".md" and in_memory(path):
         return path, None
     found = [(len(root.resolve().parts), name) for name, root in board.projects().items() if path.is_relative_to(root.resolve())]
-    if not found:
-        raise ValueError(f"{file} is in no registered project and not in the home memory folder")
-    return path, max(found)[1]
+    if found:
+        return path, max(found)[1]
+    if path.suffix == ".md" and path.is_relative_to((notes.home() / "Developer" / "mechanical").resolve()):
+        return path, None
+    raise ValueError(f"{file} is in no registered project, not in the home memory folder and no .md file under "
+                     "~/Developer/mechanical")
 
 
 def check_fact(fact: dict, note: dict, today: str) -> dict:
@@ -77,7 +100,8 @@ def check_fact(fact: dict, note: dict, today: str) -> dict:
             raise ValueError("an unclear note needs a question")
         return {"do": "ask", "file": "", "before": "", "after": "", "new": note["text"], "question": fact["question"]}
     path, project = home_of(words(fact, "file"))
-    fresh = outcome == "new" and project is None and not path.exists()
+    memory = project is None and in_memory(path)
+    fresh = outcome == "new" and memory and not path.exists()
     if not path.is_file() and not fresh:
         raise ValueError(f"no such file: {path}")
     lines = [] if fresh else path.read_text(encoding="utf-8").split("\n")
@@ -103,7 +127,7 @@ def check_fact(fact: dict, note: dict, today: str) -> dict:
         step["after"] = note_contradiction.dated(step["before"], after, today)
         if verdict["outcome"] != "replace":
             ask = {**step, "do": "ask", "new": after, "question": words(fact, "question")}
-            if verdict["outcome"] == "ask" or project is None:  # a home memory note has no board to hold a pick
+            if verdict["outcome"] == "ask" or project is None:  # a file saved in place has no board to hold a pick
                 if not ask["question"].strip():
                     raise ValueError("an unsure contradiction needs a question")
                 return ask
@@ -112,11 +136,13 @@ def check_fact(fact: dict, note: dict, today: str) -> dict:
                 raise ValueError("a heavy contradiction needs if_old, if_new and recommended (a or b)")
             return {**step, "do": "pick", **note_contradiction.pick_text(step["before"], words(fact, "old_date"), after, **pick),
                     "recommended": pick["recommended"]}
-    if outcome == "new" and project and not section_of(lines, heading=step["section"])[0]:
+    if outcome == "new" and not memory and not section_of(lines, heading=step["section"])[0]:
         raise ValueError(f"the file has no section {step['section']!r}")
     if project:
         name, count = section_of(lines, heading=step["section"] if outcome == "new" else "", line=step["before"])
         return {**step, "do": "job", "section": name, "lines": count}
+    if not memory:
+        return {**step, "do": "memory"}
     about = {k: words(fact, k) for k in ("title", "description", "type")}
     if fresh:
         step["after"] = after.strip()
@@ -186,18 +212,21 @@ def save_note(step: dict, dry: bool = False) -> None:
 
 
 def save_memory(batch: dict, step: dict) -> None:
-    """Save one fact in its home memory note and log it. notes.save makes a new note; a note that exists is changed by
-    whole lines, since notes.save's replace also matches inside a longer line."""
+    """Save one fact in its file, a home memory note or a chat folder's, and log it. notes.save makes a new note; a file
+    that exists is changed by whole lines, since notes.save's replace also matches inside a longer line."""
     path, line = Path(step["file"]), step["after"]
     if not path.exists():
         save_note(step)
     else:
         with notes.locked(path.parent):
             if not step["before"]:
-                text = path.read_text(encoding="utf-8").rstrip("\n")
+                lines = path.read_text(encoding="utf-8").split("\n")
+                end = len(lines) if in_memory(path) else section_end(lines, step["section"])
+                text, rest = "\n".join(lines[:end]).rstrip("\n"), "\n".join(lines[end:]).rstrip("\n")
                 mark = note_contradiction.split_line(line)[0]
-                joins = mark and note_contradiction.split_line(text.split("\n")[-1])[0] == mark  # the list goes on
-                note_queue.write(path, text + ("\n" if joins else "\n\n") + line + "\n")
+                last = note_contradiction.split_line(text.split("\n")[-1])[0]
+                joins = mark and (last == mark or mark.strip() == last.strip() == "|")  # the list or table goes on
+                note_queue.write(path, text + ("\n" if joins else "\n\n") + line + "\n" + (rest + "\n" if rest else ""))
             elif (found := note_queue.swap_line(path, step["before"], line)) != 1:
                 raise ValueError(f"note {step['note']}: the line {step['before']!r} is now in the file {found} times")
     log(batch, step, "updated" if step["before"] else "saved")
@@ -377,8 +406,9 @@ def changes(limit: int = CHANGES_MAX) -> dict:
 
 
 def undo_change(change_id: str) -> dict:
-    """Take one logged change back and return {"job": the job id, or None}. A home memory note is put back at once; a
-    line in a registered project is changed by a knowledge save job, never in place. ValueError with a one-line reason,
+    """Take one logged change back and return {"job": the job id, or None}. A file saved in place (a home memory note,
+    or one in a chat folder) is put back at once; a line in a registered project is changed by a knowledge save job,
+    never in place. ValueError with a one-line reason,
     and nothing changed, when the change can't be undone."""
     row = next((r for r in _log_rows() if r.get("id") == change_id and "undo" not in r), None) if isinstance(change_id, str) else None
     if row is None:
