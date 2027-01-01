@@ -16230,6 +16230,12 @@ sys.exit(0 if ran else 5)
 
     NAMES = '''\n\nNAMES = ("aa", "bb", "cc")\n\n\ndef has(x):\n    return x in NAMES\n'''
 
+    def test_a_python_failure_that_quotes_a_ts_compile_error_is_a_catch(self):
+        self.change(self.GUARD, self.HEAD + "    def test_b(self):\n"
+                    "        self.assertEqual(mod.ok(1, 0), 0, 'error TS2322:')\n"
+                    "        self.assertEqual(mod.ok(0, 1), 0, 'error TS2322:')\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+
     def test_lists_an_untested_string_entry_and_not_a_tested_one(self):
         self.change((self.repo / "mod.py").read_text() + self.NAMES, self.HEAD + "    def test_b(self):\n"
                     "        self.assertTrue(mod.has('aa'))\n        self.assertTrue(mod.has('bb'))\n")
