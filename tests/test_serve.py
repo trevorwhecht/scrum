@@ -7776,6 +7776,24 @@ class ServeTest(unittest.TestCase):
         self.serve.board.cmd_set(self.root, job_id, ["waiting="])
         self.assertEqual(self.activity_of(job_id)["text"], "reviewers 1/4 done")
 
+    def test_activity_line_shop_mac_cloud_job(self):
+        job_id = self.job("shop run", "stage=cloud")
+        self.edit_job(job_id, shop="4242", runner="api")  # a shop pid wins over a runner
+        self.assertEqual(self.activity_of(job_id)["text"], "running on the shop Mac")
+
+    def test_activity_line_paid_cloud_job(self):
+        job_id = self.job("api run", "stage=cloud")
+        self.edit_job(job_id, runner="api")
+        self.assertEqual(self.activity_of(job_id)["text"], "running on the paid cloud runner")
+
+    def test_activity_line_place_follows_only_a_cloud_stage(self):
+        job_id = self.job("moved on", "stage=build")
+        for field in ({"shop": "4242"}, {"shop": None, "runner": "api"}):
+            self.edit_job(job_id, **field)
+            self.assertEqual(self.activity_of(job_id)["text"], "builder working")
+        plain = self.job("claude cloud", "stage=cloud")
+        self.assertEqual(self.activity_of(plain)["text"], "running in a cloud session")
+
     def test_activity_line_pr_only_in_pr_stages(self):
         job_id = self.job("rework", "stage=build", "pr=https://x/1")  # sent back to rework after its PR opened
         self.assertEqual(self.activity_of(job_id)["text"], "builder working")
