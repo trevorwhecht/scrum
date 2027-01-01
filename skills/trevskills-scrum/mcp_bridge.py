@@ -958,7 +958,8 @@ def direct_ask(text):
 
 QUOTE_PROJECT = "onewitharts"  # where a customer's quote is built (lanes/quotes.md)
 QUOTE_WORD = re.compile(r"\bquot(?:e|es|ed|ing)\b", re.I)
-QUOTE_WORK = re.compile(r"\b(?:make|build|create|new|another|second|redo|change|update|add|remove|swap|switch|wants?|needs?|changed|asked for)\b|"
+QUOTE_WORK = re.compile(r"\b(?:make|build|create|new|another|second|redo|change|update|add|remove|swap|switch|changed|asked for)\b|"
+                        r"\b(?:wants?|needs?)\b(?!\s+to\s+(?:know|see|check|hear)\b)|"  # asking, not a change
                         r"^\s*quote\b", re.I)
 QUOTE_COMPARE = re.compile(r"\bto compare\b|\bfor comparison\b|\bcompare versions\b", re.I)
 QUOTE_SEPARATE = re.compile(r"\b(?:separate|different) order\b", re.I)  # another order, so not a second quote
@@ -970,7 +971,8 @@ QUOTE_AFTER_NAME = (r"to|and|or|on|with|in|of|at|by|a|an|the|his|her|their|is|wa
 
 
 def names_customer(text, row):
-    """True when text names the row's customer: company, full name, or the first name as "Bo's", "for Bo" or "Bo wants"."""
+    """True when text names the row's customer: company, full name, or the first name as "Bo's", "for Bo", "Bo wants",
+    "make Bo a" or "quote Bo 50"."""
     first, last, company = ((row.get(k) or "").strip() for k in ("firstName", "lastName", "company"))
     names = [re.escape(n) for n in (company, f"{first} {last}" if first and last else "") if len(n) >= 4]
     short = re.sub(r"[,\s]+(?:co|company|inc|llc)\.?$", "", company, flags=re.I)
@@ -981,7 +983,8 @@ def names_customer(text, row):
         after = f"{QUOTE_AFTER_NAME}|{re.escape(last)}" if last else QUOTE_AFTER_NAME
         names += [f"{f}['\u2019]s", rf"for {f}(?=\s*(?:$|[^\w\s])|\s+(?:\d|(?:{after})\b))",
                   # third person only, so "Ann will need" is not Will; "the art needs" is not Art
-                  rf"(?<!the ){f}(?=\s+(?:wants|needs|said|says|asked|changed)\b)"]
+                  rf"(?<!the ){f}(?=\s+(?:(?:just|also|now|actually|still)\s+)?(?:wants|needs|said|says|asked|changed)\b)",
+                  rf"(?:make|build|give|send) {f}(?=\s+(?:a|an|another|the|new)\b)", rf"quote {f}(?=\s+\d)"]
     return any(re.search(rf"(?<!\w)(?:{n})(?!\w)", text, re.I) for n in names)
 
 

@@ -2155,9 +2155,11 @@ class BridgeTest(unittest.TestCase):
             self.assertEqual(self.posts(), [])
             for text in ("change quote #13 for Bo Ray to navy", "make a second quote for Bo Ray to compare",
                          "make a quote for Bo Lee", "make a quote for Ann", "what is the total on Bo's quote",
-                         "change Bo's order to navy"):
+                         "change Bo's order to navy", "Bo wants to know the total on his quote"):
                 self.assertIsNone(mcp_bridge.second_quote("onewitharts", text), text)
             self.assertIsNone(mcp_bridge.second_quote("vanguard", "change Bo's quote to navy"))
+            for text in ("Bo wants to know if we can change his quote to navy", "Bo wants the quote in navy"):
+                self.assertIsNotNone(mcp_bridge.second_quote("onewitharts", text), text)
 
     def second_quote_rows(self, *rows):
         """mcp_bridge.second_quote read over these (id, first, last, company) unpaid quotes."""
@@ -2174,9 +2176,13 @@ class BridgeTest(unittest.TestCase):
                      "bo said change the quote to navy", "Bo asked for navy on the quote", "Bo changed the quote to 60",
                      "Bo says make the quote navy", "change Banner quote to navy", "make a quote for bo",
                      "Change the quote for Bo Friday to navy", "change the quote for bo to navy",
-                     "change the quote for Bo, navy", "add to the quote for Bo XL tees"):
+                     "change the quote for Bo, navy", "add to the quote for Bo XL tees",
+                     "make Bo a quote for 50 tees", "make Bo another quote", "quote Bo 50 tees",
+                     "Bo also wants hats on the quote", "Bo just said he wants the quote in navy",
+                     "give Bo a new quote with 60 shirts"):
             self.assertIsNotNone(check(text), text)
-        for text in ("make a quote for bo lee", "make a quote for Bo Lee", "make a banner quote for Ann"):
+        for text in ("make a quote for bo lee", "make a quote for Bo Lee", "make a banner quote for Ann",
+                     "make Bo Lee a quote"):
             self.assertIsNone(check(text), text)
 
     def test_add_second_quote_ordinary_word_first_names(self):
