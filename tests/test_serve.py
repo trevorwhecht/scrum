@@ -13916,7 +13916,10 @@ class AutoResumeTest(unittest.TestCase):
             self.jobs = parked(31)
             with mock.patch.object(s, "resume_refusal", return_value=s.Refusal(s.board.MACHINE_WAIT + " free RAM")):
                 self.assertEqual(self.sweep(), [], "a machine gate still holds it")
-            self.assertEqual(self.sweep(), ["c0"])
+            self.jobs = [{k: v for k, v in parked(31)[0].items() if k != "updatedAt"}]
+            self.assertEqual(self.sweep(), [], "no updatedAt: age unknown, so held")
+            self.jobs = parked(31) + [{**parked(31)[0], "id": "c1"}]
+            self.assertEqual(self.sweep(), ["c0"], "one per call")
 
     def test_queue_free_checks_every_check_lock_slot(self):
         import fcntl
