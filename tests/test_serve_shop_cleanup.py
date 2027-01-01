@@ -158,6 +158,20 @@ class ShopCleanup(unittest.TestCase):
                                         kill=kill, sleep=lambda s: None)
         self.assertEqual(got, (1, 0, []))
 
+    def run_raising(self, errors):
+        """main() over one matched process whose kill raises errors[signal]."""
+        def kill(pid, sig):
+            raise errors[sig](pid)
+
+        return load_script(["1894"], [])(["1894"], [], procs=self.STUBBORN[1:], cwds={}, tmp=tempfile.mkdtemp(),
+                                         kill=kill, sleep=lambda s: None)
+
+    def test_script_process_gone_before_sigterm_is_not_counted(self):
+        self.assertEqual(self.run_raising({15: ProcessLookupError, 0: ProcessLookupError}), (0, 0, []))
+
+    def test_script_process_refusing_the_signal_is_logged_as_running(self):
+        self.assertEqual(self.run_raising({15: PermissionError, 0: PermissionError}), (0, 0, ["11 node x.mjs"]))
+
     def test_surviving_command_is_logged_without_arguments(self):
         ns = load_namespace(["1894"], ["1894-x"])
         out = ns["report"](*self.run_stubborn([], []))
@@ -186,6 +200,11 @@ class ShopCleanup(unittest.TestCase):
         self.assertEqual(short("env API_KEY=sk-live-1 node a.js"), "env")
         self.assertEqual(short("sshpass -p hunter2 ssh host"), "sshpass")
         self.assertEqual(short("/usr/local/bin/node /w/server.js --key sk-live-1"), "node server.js")
+        # one input per exclusion, each with a "/" and matching only that one
+        self.assertEqual(short("env TOKEN=ab/cd node x.js"), "env")
+        self.assertEqual(short("tool -k/ab/cd"), "tool")
+        self.assertEqual(short("tool s3://bucket/key"), "tool")
+        self.assertEqual(short("tool me@host:/p/secret"), "tool")
         self.assertEqual(short(""), "")
 
     def test_script_removes_only_old_finished_files(self):
