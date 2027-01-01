@@ -30,7 +30,6 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
 OPENING_SEEN = 4078  # claude.ai cut the opening text at this character (mcp_bridge.OPENING_KEEP's note)
 ASK_SECONDS = 600
 UNAVAILABLE = "Not available in this test run."
@@ -146,19 +145,16 @@ def connector(root):
     env["SCRUM_DASHBOARD_URL"] = f"http://127.0.0.1:{board.server_address[1]}"
     log = root / "connector.log"
     try:
-        with log.open("w") as errors:
-            child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--connector"], env=env, cwd=root,
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True)
-        try:
-            port = child.stdout.readline().strip()
-            if not port:
-                raise RuntimeError(f"the temp connector did not start: {log.read_text()[-2000:]}")
-            yield f"http://127.0.0.1:{port}/mcp/{secret}", Path(env["SCRUM_PHONE_ASK_OPENING"]).read_text()
-        finally:
-            child.terminate()
-            child.wait()
-            child.stdin.close()
-            child.stdout.close()
+        with log.open("w") as errors, subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--connector"], env=env, cwd=root,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True) as child:
+            try:
+                port = child.stdout.readline().strip()
+                if not port:
+                    raise RuntimeError(f"the temp connector did not start: {log.read_text()[-2000:]}")
+                yield f"http://127.0.0.1:{port}/mcp/{secret}", Path(env["SCRUM_PHONE_ASK_OPENING"]).read_text()
+            finally:
+                child.terminate()
     finally:
         board.shutdown()
         board.server_close()
@@ -174,8 +170,7 @@ def serve_connector():
     """The child process: mcp_bridge with only the read actions and scrum_add, and none of main()'s background threads.
     It writes its opening text to a file for the parent, prints its port and stops when its parent's end of stdin
     closes."""
-    sys.path.insert(0, str(HERE))
-    import mcp_bridge
+    import mcp_bridge  # beside this file
     for name, tool in list(mcp_bridge.TOOLS.items()):
         if name == "scrum_add":
             continue
@@ -218,28 +213,28 @@ def read_stream(code, out, err):
             event = json.loads(line)
         except ValueError:
             continue
-        if event.get("type") == "system" and event.get("subtype") == "init":
-            connected = any(s.get("status") == "connected" for s in event.get("mcp_servers") or [])
+        if event.get("subtype") == "init":
+            connected = any(s.get("status") == "connected" for s in event.get("mcp_servers", []))
         elif event.get("type") == "result":
             result = event
         content = (event.get("message") or {}).get("content")
         for block in content if isinstance(content, list) else []:
             if block.get("type") == "tool_use":
                 calls.append((block.get("id"), block.get("name"), block.get("input")))
-            elif block.get("type") == "tool_result" and block.get("is_error"):
+            elif block.get("is_error"):  # a refused tool_result
                 refused.add(block.get("tool_use_id"))
     if code or not result or result.get("is_error"):
         said = (result or {}).get("result") or err.strip()[-500:] or "no reply"
         raise RuntimeError(f"claude exit {code}: {said}")
     if not connected:
         raise RuntimeError("the chat never connected to the temp connector, so it had no rules")
-    return result.get("result") or "", [(name, given, i in refused) for i, name, given in calls]
+    return result.get("result", ""), [(name, given, i in refused) for i, name, given in calls]
 
 
 def _call_line(name, given, refused):
     given = given if isinstance(given, dict) else {}
     params = given.get("params")
-    return " ".join([name.removeprefix("mcp__scrum__"), str(given.get("action") or ""),
+    return " ".join([name.removeprefix("mcp__scrum__"), str(given.get("action", "")),
                      json.dumps(params) if params else ""]).rstrip() + (" (refused)" if refused else "")
 
 
@@ -259,9 +254,9 @@ def ask_once(ask, claude, run, model=None):
             return read_stream(*run(cmd, str(empty), claude_env(), ASK_SECONDS))
 
 
-def run_all(asks, run=run_claude, claude=None, model=None):
+def run_all(asks, run=run_claude, model=None):
     """Print each ask's reply and connector calls. 1 when any ask failed, and the rest still run."""
-    claude = claude or os.environ.get("SCRUM_CLAUDE") or shutil.which("claude") or "claude"
+    claude = os.environ.get("SCRUM_CLAUDE") or shutil.which("claude") or "claude"
     failed = 0
     for number, ask in enumerate(asks, 1):
         print(f"\n=== Ask {number} of {len(asks)}: {ask}", flush=True)

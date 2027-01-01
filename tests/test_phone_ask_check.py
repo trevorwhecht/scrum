@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -56,7 +57,7 @@ class PhoneAskCheckTest(unittest.TestCase):
     def run_asks(self, asks, fake):
         out = io.StringIO()
         with redirect_stdout(out):
-            code = phone_ask_check.run_all(asks, run=fake, claude="claude")
+            code = phone_ask_check.run_all(asks, run=fake)
         return code, out.getvalue()
 
     def test_the_real_state_folder_is_never_used(self):
@@ -120,6 +121,7 @@ class PhoneAskCheckTest(unittest.TestCase):
             "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
             "CLAUDE_CONFIG_DIR": "/made/up", "CLAUDE_CODE_OAUTH_TOKEN": "made-up"})
         self.assertEqual(seen["env"]["ENABLE_TOOL_SEARCH"], "false")
+        self.assertEqual(seen["env"]["HOME"], str(self.real))  # claude's sign in is found through it
         cmd = seen["cmd"]
         self.assertIn("--disable-slash-commands", cmd)
         self.assertIn("--no-session-persistence", cmd)
@@ -234,6 +236,7 @@ class PhoneAskCheckTest(unittest.TestCase):
             code, out = self.run_asks(["look"], fake)
         self.assertEqual(code, 0, out)
         self.assertEqual(servers[0].fileno(), -1)  # closed again after the ask
+        self.assertEqual([t.name for t in threading.enumerate() if "serve_forever" in t.name], [])
 
     def test_the_temp_connector_stops_after_its_ask(self):
         urls = []
@@ -269,12 +272,16 @@ class PhoneAskCheckTest(unittest.TestCase):
             ran.append(cmd)
             return subprocess.CompletedProcess(cmd, *_stream("Hi."))
 
-        with mock.patch.object(phone_ask_check.subprocess, "run", claude), redirect_stdout(io.StringIO()):
+        with mock.patch.object(phone_ask_check.subprocess, "run", claude), redirect_stdout(io.StringIO()), \
+                mock.patch.object(phone_ask_check.shutil, "which", side_effect=["/found/claude", None]):
             self.assertEqual(phone_ask_check.main([]), 0)
             self.assertEqual(phone_ask_check.main(["only this", "--model", "sonnet"]), 0)
+            with mock.patch.dict(os.environ, {"SCRUM_CLAUDE": "/set/claude"}):
+                self.assertEqual(phone_ask_check.main(["a third"]), 0)
+        self.assertEqual([ran[0][0], ran[5][0], ran[6][0]], ["/found/claude", "claude", "/set/claude"])
         asks = [cmd[cmd.index("-p") + 1] for cmd in ran]
         self.assertEqual(len(set(asks[:5])), 5)
-        self.assertEqual(asks[5:], ["only this"])
+        self.assertEqual(asks[5:], ["only this", "a third"])
         self.assertNotIn("--model", ran[0])
         self.assertEqual(ran[5][-2:], ["--model", "sonnet"])
 
