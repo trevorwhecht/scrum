@@ -170,6 +170,11 @@ class ShopCleanup(unittest.TestCase):
             "dev_servers": 0, "orphans": 0, "docker": False, "shop_procs": 1, "shop_files": 0,
             "shop_alive": ["a 10 bash stubborn-chrome"]})])
 
+    def test_one_count_alone_is_still_logged(self):
+        for procs, files in ((2, 0), (0, 3)):
+            self.assertEqual(self.idle({"a": (procs, files, [])}), [(("Idle cleanup", "cleaned"), {
+                "dev_servers": 0, "orphans": 0, "docker": False, "shop_procs": procs, "shop_files": files})])
+
     def test_survivor_alone_is_still_logged(self):
         self.assertEqual(self.idle({"a": (0, 0, ["10 bash stubborn-chrome"])}), [(("Idle cleanup", "cleaned"), {
             "dev_servers": 0, "orphans": 0, "docker": False, "shop_procs": 0, "shop_files": 0,
