@@ -11766,8 +11766,9 @@ def holder_files(jobs_dir, job):
 
 
 def strip_line_ref(token):
-    """token without one trailing `:<line>`, `:<line>-<line>` or `:<line>:<col>` (`a.py:12-40` -> `a.py`)."""
-    return re.sub(r":\d+(?:-\d+|:\d+)?$", "", token)
+    """token without a trailing pytest id (`a.py::TestX::test_y[p]` -> `a.py`), then without one trailing `:<line>`,
+    `:<line>-<line>` or `:<line>:<col>` (`a.py:12-40` -> `a.py`)."""
+    return re.sub(r":\d+(?:-\d+|:\d+)?$", "", re.sub(r"::[A-Za-z_].*$", "", token))
 
 
 def prose_paths(text):
