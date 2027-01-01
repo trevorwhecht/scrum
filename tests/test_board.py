@@ -8224,7 +8224,17 @@ class BoardTest(unittest.TestCase):
         os.utime(approval, (t0 + 1801, t0 + 1801))  # the next second on is work
         self.assertEqual(cells(), unchanged)
         approval.unlink()
-        os.utime(self.write("j/queue-gates.txt", "cpu_load(90%)\n"), (t0 + 20000, t0 + 20000))  # a hold note is not work
+        for hold in ({}, {"name": "stall-holds.txt"}):  # a held launch's own files, its lock file too, are not work
+            before = set((self.root / "jobs/j").iterdir())
+            board.note_queue_gate(self.root, "j", "cpu_load(90%)", **hold)
+            made = set((self.root / "jobs/j").iterdir()) - before
+            self.assertTrue(made)
+            for q in made:
+                os.utime(q, (t0 + 20000, t0 + 20000))
+            with self.subTest(hold=hold):
+                self.assertEqual(cells(), ("11h10m", "40m", "10m"))
+            for q in made:
+                q.unlink()
         self.write("j/dep-waits.txt", f"{t0 + 3000} 354\n")  # a dep wait and a queue wait inside the gap count once
         self.assertEqual(cells([t0 + 5000]), ("11h10m", "40m", "10m"))
         (self.root / "jobs/j/dep-waits.txt").unlink()

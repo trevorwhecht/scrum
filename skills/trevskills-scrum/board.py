@@ -5584,7 +5584,7 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     then `limit <min>` (`limit open`) for each limit-holds.txt line (serve.py hold_limited: `<epoch> <account>`, job 1561)
     to the next run log, lines before the same run log counted once from the earliest, its span subtracted from the
     round like `waits`, then ` (held: <tokens>)` from stall-holds.txt (serve.py note_stall_hold: what auto_resume passed it over for).
-    A needs-human span's end inside a round, with the next run log later and no job file (HOLD_NOTES aside) written
+    A needs-human span's end inside a round, with the next run log later and no job file (HOLD_NOTES and .lock files aside) written
     in between, is a gap that counts as Queue and comes off that round, like a dep wait.
     Each `queued` epoch (a questions.log queue-wait line) runs to the job's next run log, else the round's end, is
     subtracted like `waits` and adds one to E2E lock waits. An autoPlayed job's Round times start `paused `, a job with a Cloud span's `cloud `, and a job
@@ -5663,7 +5663,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
             dspans.append((a, b))
     # an answered ask whose next run log comes later, with no job file written in between, sat idle: Queue, not build time
     asks = _merge_spans(human)
-    wrote = [t for q in folder.rglob("*") if q.name not in HOLD_NOTES and q.is_file() and (t := _mtime(q))] if asks else []
+    wrote = [t for q in folder.rglob("*") if q.name not in HOLD_NOTES and q.suffix != ".lock"
+             and q.is_file() and (t := _mtime(q))] if asks else []  # .lock: note_current_gate makes one per hold file
     for i, (_, b) in enumerate(asks):
         r = next((x for x in runs if x >= b), None)  # >=: a launch in the answer's own second leaves no gap
         if r and shop_at and b < shop_at:
