@@ -1236,13 +1236,13 @@ class BridgeTest(unittest.TestCase):
                 ("When a reply carries a SanMar notice, say it first", "It adds no new yes"),
                 ("A text for later is `message_draft`",),
                 ("run `call_status`",),
+                ("Before you file an idea, ask about its few likeliest edge cases, one question at a time",
+                 "put the answers in the ticket", "later today"),
                 (VENDOR_BULLET,),
                 ("Whenever you make an artifact, say only to open it, then wait: never read out or explain the options or the page.",
                  "This beats reading a job's question and options aloud.",
                  "A design pick whose question has no artifact link: first make the artifact, every option drawn side by side under its letter, show it, then ask",
-                 "Please don't explain it line by line."),
-                ("Before you file an idea, ask about its few likeliest edge cases, one question at a time",
-                 "put the answers in the ticket", "later today")), strict=True):
+                 "Please don't explain it line by line.")), strict=True):
             for phrase in phrases:
                 self.assertIn(phrase, bullet)
 
