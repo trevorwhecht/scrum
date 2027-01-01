@@ -136,14 +136,38 @@ class ShopCleanup(unittest.TestCase):
     def run_stubborn(self, sent, waits):
         return load_script(["1894"], ["1894-x"])(
             ["1894"], ["1894-x"], procs=self.STUBBORN, cwds=self.STUBBORN_CWDS, tmp=tempfile.mkdtemp(),
-            kill=fake_kill(sent, survivors={10}), sleep=waits.append)
+            kill=fake_kill(sent, survivors={10}), sleep=waits.append, ps=lambda: self.STUBBORN)
 
     def test_script_process_surviving_sigterm_is_not_counted_stopped(self):
         sent, waits = [], []
         stopped, removed, _ = self.run_stubborn(sent, waits)
-        self.assertEqual(sent, [(10, 15), (11, 15)])
-        self.assertEqual((stopped, removed), (1, 0))
-        self.assertEqual(sum(waits), 5.0)  # it had a few seconds to end
+        self.assertEqual(sent, [(10, 15), (11, 15), (10, 9)])
+        self.assertEqual((stopped, removed), (1, 0))  # it outlived SIGKILL too
+        self.assertEqual(sum(waits), 10.0)  # a few seconds to end after each signal
+
+    def test_script_survivor_gets_sigkill_and_is_counted_stopped(self):
+        sent, up = [], {11}
+
+        def kill(pid, sig):
+            if sig:
+                sent.append((pid, sig))
+                if sig == 9:
+                    up.discard(pid)
+            elif pid not in up:
+                raise ProcessLookupError(pid)
+
+        got = load_script(["1894"], [])(["1894"], [], procs=self.STUBBORN[1:], cwds={}, tmp=tempfile.mkdtemp(),
+                                        kill=kill, sleep=lambda s: None, ps=lambda: self.STUBBORN[1:])
+        self.assertEqual(sent, [(11, 15), (11, 9)])
+        self.assertEqual(got, (1, 0, []))
+
+    def test_script_pid_now_running_another_command_is_left_alone(self):
+        sent = []
+        got = load_script(["1894"], [])(["1894"], [], procs=self.STUBBORN[1:], cwds={}, tmp=tempfile.mkdtemp(),
+                                        kill=fake_kill(sent, survivors={11}), sleep=lambda s: None,
+                                        ps=lambda: [(11, 1, "vim notes")])
+        self.assertEqual(sent, [(11, 15)])
+        self.assertEqual(got, (1, 0, []))  # the process it signalled is gone
 
     def test_script_process_ending_during_the_wait_is_counted(self):
         left = [2]  # signal 0 succeeds twice, then the process is gone
@@ -164,13 +188,13 @@ class ShopCleanup(unittest.TestCase):
             raise errors[sig](pid)
 
         return load_script(["1894"], [])(["1894"], [], procs=self.STUBBORN[1:], cwds={}, tmp=tempfile.mkdtemp(),
-                                         kill=kill, sleep=lambda s: None)
+                                         kill=kill, sleep=lambda s: None, ps=lambda: self.STUBBORN[1:])
 
     def test_script_process_gone_before_sigterm_is_not_counted(self):
         self.assertEqual(self.run_raising({15: ProcessLookupError, 0: ProcessLookupError}), (0, 0, []))
 
     def test_script_process_refusing_the_signal_is_logged_as_running(self):
-        self.assertEqual(self.run_raising({15: PermissionError, 0: PermissionError}), (0, 0, ["11 node x.mjs"]))
+        self.assertEqual(self.run_raising({15: PermissionError, 9: PermissionError, 0: PermissionError}), (0, 0, ["11 node x.mjs"]))
 
     def test_surviving_command_is_logged_without_arguments(self):
         ns = load_namespace(["1894"], ["1894-x"])

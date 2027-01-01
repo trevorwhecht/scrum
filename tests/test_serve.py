@@ -13904,6 +13904,20 @@ class AutoResumeTest(unittest.TestCase):
             self.assertEqual(self.sweep(), ["c0"], "again next call, not once per stage")
         self.assertEqual(s.AUTO_RESUME["p/c0"][0], 2)
 
+    def test_auto_resume_long_parked_check_queue_stall_joins_the_line(self):
+        s = self.serve
+        parked = lambda minutes: [{"id": "c0", "stage": "check", "stalled": True, "parent": "bb",
+                                   "reason": "stalled: waiting on the Check queue",
+                                   "updatedAt": datetime.fromtimestamp(time.time() - minutes * 60, timezone.utc)
+                                   .strftime("%Y-%m-%dT%H:%M:%SZ")}]
+        with mock.patch.object(s, "queue_free", return_value=False):  # somebody is always waiting
+            self.jobs = parked(29)
+            self.assertEqual(self.sweep(), [])
+            self.jobs = parked(31)
+            with mock.patch.object(s, "resume_refusal", return_value=s.Refusal(s.board.MACHINE_WAIT + " free RAM")):
+                self.assertEqual(self.sweep(), [], "a machine gate still holds it")
+            self.assertEqual(self.sweep(), ["c0"])
+
     def test_queue_free_checks_every_check_lock_slot(self):
         import fcntl
         s = self.serve
