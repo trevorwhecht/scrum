@@ -2133,6 +2133,30 @@ class BridgeTest(unittest.TestCase):
         self.add_json("add a csv export of the shirt list", urgency="next")
         self.assertEqual(FakeDashboard.seen[-1][3]["urgency"], "next")
 
+    def test_add_refuses_a_second_quote(self):
+        """Job 3652: a change names the customer's quote or nothing is filed; force does not skip it, "to compare" does."""
+        import owa_read
+        rows = [{"order": 13, "first": "Bo", "last": "Ray", "company": "Banner Co"}]
+        FakeDashboard.projects = [{"name": "onewitharts"}]
+        with unittest.mock.patch.object(owa_read, "open_quotes", return_value=rows):
+            for text in ("make a quote for Bo Ray, 50 tees", "change Bo's quote to navy", "Banner Co wants 60 on the quote"):
+                out = mcp_bridge.second_quote("onewitharts", text)
+                self.assertIn("#13", out["say"], text)
+            r = self.call("scrum_add", {"project": "onewitharts", "text": "change Bo's quote to navy", "force": True})
+            self.assertFalse(json.loads(r["content"][0]["text"])["added"])
+            self.assertEqual(self.posts(), [])
+            for text in ("change quote #13 for Bo Ray to navy", "make a second quote for Bo Ray to compare",
+                         "make a quote for Bo Lee", "make a quote for Ann", "what is the total on Bo's quote",
+                         "change Bo's order to navy"):
+                self.assertIsNone(mcp_bridge.second_quote("onewitharts", text), text)
+            self.assertIsNone(mcp_bridge.second_quote("vanguard", "change Bo's quote to navy"))
+
+    def test_add_second_quote_check_failing_files_the_ask(self):
+        import owa_read
+        with unittest.mock.patch.object(owa_read, "open_quotes", side_effect=owa_read.OwaReadError("down")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(mcp_bridge.second_quote("onewitharts", "change Bo's quote to navy"))
+
     def test_add_owa_bug_stays(self):
         self.owa_world("bug")
         self.add_json("the quote total is wrong")

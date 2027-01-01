@@ -956,6 +956,45 @@ def direct_ask(text):
         return False
 
 
+QUOTE_PROJECT = "onewitharts"  # where a customer's quote is built (lanes/quotes.md)
+QUOTE_WORD = re.compile(r"\bquot(?:e|es|ed|ing)\b", re.I)
+QUOTE_WORK = re.compile(r"\b(?:make|build|create|new|another|second|redo|change|update|add|remove|swap|switch|wants?|needs?)\b|"
+                        r"^\s*quote\b", re.I)
+QUOTE_COMPARE = re.compile(r"\bto compare\b|\bfor comparison\b|\bcompare versions\b", re.I)
+QUOTE_NUMBER = re.compile(r"(?:#|\b(?:quote|order)\s+(?:number\s+)?)(\d{1,7})\b", re.I)
+
+
+def names_customer(text, row):
+    """True when text names the row's customer: company, full name, or the first name as "Bo's" or "for Bo"."""
+    first, last, company = ((row.get(k) or "").strip() for k in ("first", "last", "company"))
+    names = [re.escape(n) for n in (company, f"{first} {last}" if first and last else "") if len(n) >= 4]
+    if first:
+        f = re.escape(first)
+        names += [f"{f}['\u2019]s", f"for {f}(?!\\s+(?-i:[A-Z]))"]  # "for Bo Lee" is another Bo
+    return any(re.search(rf"(?<!\w){n}(?!\w)", text, re.I) for n in names)
+
+
+def second_quote(project, text):
+    """Job 3652: a change goes on the customer's quote, never a second one. The refusal for a quote ask that names a
+    customer with an unpaid quote but not its number, else None; force does not skip it, "to compare" does. A failed
+    database read files the ask: losing a customer's change is worse."""
+    if project != QUOTE_PROJECT or not QUOTE_WORD.search(text) or not QUOTE_WORK.search(text) or QUOTE_COMPARE.search(text):
+        return None
+    try:
+        import owa_read  # beside this file
+        theirs = [r for r in owa_read.open_quotes() if names_customer(text, r)]
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write(f"could not check for an existing quote: {e.__class__.__name__}: {e}\n")
+        return None
+    numbers = [r["order"] for r in theirs]
+    if not numbers or {int(n) for n in QUOTE_NUMBER.findall(text)} & set(numbers):
+        return None
+    listed = ", ".join(f"#{n}" for n in numbers)
+    return {"added": False, "say": f"That customer already has quote {listed}. A change goes on that same quote, never a second.",
+            "reason": f"Nothing was filed. File it again naming the quote, such as 'change quote #{numbers[0]}'. A second quote "
+                      "is only to compare versions: write 'to compare' only when Trevor said so. force does not skip this."}
+
+
 def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks it
     if not (a.get("text") or "").strip():
         raise ToolError("text is required")
@@ -983,6 +1022,8 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
     if not direct and not send and not a.get("for_later") and repo_note_edit(a["text"]):
         import board  # beside this file
         routed = board.chat_only_reason(f"Lane: task. {a['text']}") is None
+    if not (send or routed or a.get("for_later")) and (second := second_quote(project, a["text"])):
+        return second
     lane = "lilguy" if send or routed or a.get("for_later") or task_like(a["text"]) else "scrum"  # job 3157: unsure is scrum
     if direct:
         lane = "direct"
