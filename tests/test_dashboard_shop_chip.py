@@ -1,5 +1,5 @@
 """A job with a `shop` pid ran on the shop Mac: its card stays highlighted (class shop) with a Shop chip in every column,
-and reads "Running on shop Mac" only while it is in stage cloud. Cloud without `shop` looks as before."""
+and reads "Running on the shop Mac" only while it is in stage cloud. Cloud without `shop` looks as before."""
 import json, sys, unittest
 from pathlib import Path
 
@@ -19,14 +19,16 @@ class ShopChip(unittest.TestCase):
         html, plain, left, none = run(card(shop="4242") + card() + card(shop="4242", stage="check") + card(shop=""))
         self.assertIn('class="card shop"', html)
         self.assertIn('<span class="lanechip">Shop</span>', html)
-        self.assertIn("Running on shop Mac, ", html)
+        self.assertIn("Running on the shop Mac, ", html)
+        self.assertIn('<span class="lanechip">shop Mac</span>', html)  # the stage chip
+        self.assertNotIn('<span class="lanechip">cloud</span>', html)
         self.assertIn('<span class="lanechip">Shop · mac2</span>', run(card(shop="4242", worker="mac2"))[0])
         for other in (plain, none):
             self.assertNotIn("shop", other.lower())
         self.assertIn("Running in cloud, ", plain)
         self.assertIn('class="card shop"', left, "a shop job past cloud keeps its blue border")
         self.assertIn("Checking, ", left)
-        self.assertNotIn("Running on shop Mac", left)
+        self.assertNotIn("Running on the shop Mac", left)
 
     def test_finished_shop_job_stays_blue(self):
         done, aborted = run(card(shop="4242", stage="done", worker="mac2") + card(shop="4242", stage="aborted"))
@@ -34,7 +36,7 @@ class ShopChip(unittest.TestCase):
         self.assertIn('<span class="lanechip">Shop · mac2</span>', done)
         self.assertIn('class="card aborted shop"', aborted)
         for html in (done, aborted):
-            self.assertNotIn("Running on shop Mac", html)
+            self.assertNotIn("Running on the shop Mac", html)
 
     def test_runs_on_chip(self):
         """Job 1155: serve.py's runsOn shows as a Runs on chip right before the Shop chip; none untagged, and none for

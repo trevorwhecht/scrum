@@ -1,7 +1,7 @@
 """mcp_bridge.py: the secret gate, the MCP handshake, and that tool calls reach serve.py's JSON API as the dashboard
 buttons send them (localhost Host, JSON body, no Origin). A fake dashboard stands in for serve.py."""
 import contextlib, http.client, io, json, os, re, shutil, signal, time, subprocess, sys, tempfile, threading, unittest, unittest.mock, urllib.error, urllib.request  # noqa: E401
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -42,6 +42,11 @@ STATUS_BOARDS = {"alpha": {"jobs": [{"id": "1", "title": "A", "stage": "build", 
                                     {"id": "4", "title": "I", "stage": "backlog"}], "claimHold": "cooling down"},
                  "beta": {"jobs": [], "claimHold": None}}
 
+
+
+def utc(at):
+    """at as recent_activity writes a time."""
+    return at.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 DRAFT_ID = "0123456789abcdef"
@@ -3459,8 +3464,10 @@ class BridgeTest(unittest.TestCase):
     def test_notes_error_is_a_tool_error_when_run_as_a_script(self):
         """The LaunchAgent runs mcp_bridge.py as __main__; notes.py's ToolError must still be the one call_tool catches."""
         skill = Path(mcp_bridge.__file__).resolve().parent
-        code = ("import http.server, json, runpy, sys\n"
+        code = ("import http.server, json, runpy, sys, threading\n"
                 "http.server.ThreadingHTTPServer.serve_forever = lambda self: None\n"
+                "start = threading.Thread.start\n"
+                "threading.Thread.start = lambda t: None if t.name == 'messages-refresh' else start(t)\n"
                 f"sys.argv = ['mcp_bridge.py', '--port', '0']; sys.path.insert(0, {str(skill)!r})  # as a script run\n"
                 f"g = runpy.run_path({str(skill / 'mcp_bridge.py')!r}, run_name='__main__')\n"
                 "print(json.dumps(g['call_tool']('notes_search', {'query': 'the a'})))\n")
@@ -3475,6 +3482,8 @@ class BridgeTest(unittest.TestCase):
         skill = Path(mcp_bridge.__file__).resolve().parent
         code = ("import http.server, json, runpy, sys, threading\n"
                 "http.server.ThreadingHTTPServer.serve_forever = lambda self: None\n"
+                "start = threading.Thread.start\n"
+                "threading.Thread.start = lambda t: None if t.name == 'messages-refresh' else start(t)\n"
                 f"sys.argv = ['mcp_bridge.py', '--port', '0']; sys.path.insert(0, {str(skill)!r})  # as a script run\n"
                 "BROKEN\n"
                 f"g = runpy.run_path({str(skill / 'mcp_bridge.py')!r}, run_name='__main__')\n"
@@ -3556,62 +3565,296 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(tool["name"], "read")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
 
+    def save_list(self, age=30, people=(), unavailable=(), raw=None):
+        """The saved message list, its as_of age seconds ago (or raw as the whole file); returns as_of."""
+        as_of = datetime.now(timezone.utc) - timedelta(seconds=age)
+        path = mcp_bridge.messages_list_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw if raw is not None else json.dumps({
+            "version": 1, "sources": {"text": "SAVED STATE"}, "names": {}, "as_of": utc(as_of),
+            "since": utc(as_of - timedelta(days=7)), "people": list(people), "unavailable": list(unavailable)}))
+        return as_of
+
+    def no_subprocess(self):
+        """Patches until the test ends: starting any process fails it."""
+        for name in ("run", "Popen"):
+            patch = unittest.mock.patch.object(subprocess, name, side_effect=AssertionError(f"subprocess.{name} was called"))
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_scrum_messages_answers_from_saved_list(self):
+        self.no_subprocess()
+        for days in ({}, {"days": 7}, {"days": 1}, {"fresh": False}, {"days": "5", "fresh": "false"}):
+            as_of = self.save_list(590)
+            hour_old = utc(as_of - timedelta(hours=1))
+            ann = {"key": "6195550142", "name": "Ann \u00c9", "last_from": "them", "last_at": hour_old,
+                   "messages": [{"channel": "text", "from": "them", "at": hour_old, "text": "hi \U0001f455"}], "calls": []}
+            self.save_list(590, [ann])
+            r = self.call("scrum_messages", days)
+            self.assertEqual((r["isError"], len(r["content"])), (False, 1), r)
+            got = json.loads(r["content"][0]["text"])
+            self.assertEqual(sorted(got), ["as_of", "people", "since", "unavailable"])
+            self.assertEqual((got["people"], got["unavailable"]), ([ann], []))
+            self.assertRegex(got["as_of"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$")
+            span = datetime.fromisoformat(got["as_of"]) - datetime.fromisoformat(got["since"])
+            self.assertEqual(span, timedelta(days=int(days.get("days", 7))))
+
+        for age, minutes in ((620, "10 minutes old"), (3 * 86400 + 30, "4320 minutes old")):
+            self.save_list(age, [])
+            r = self.call("scrum_messages", {})
+            self.assertEqual((r["isError"], len(r["content"])), (False, 2), r)
+            self.assertEqual(sorted(json.loads(r["content"][0]["text"])), ["as_of", "people", "since", "unavailable"])
+            self.assertIn(minutes, r["content"][1]["text"])
+            self.assertIn("fresh: true", r["content"][1]["text"])
+
+    def test_scrum_messages_narrows_the_saved_list_by_days(self):
+        self.no_subprocess()
+        as_of = datetime.now(timezone.utc) - timedelta(seconds=30)
+
+        def ago(**k):
+            return utc(as_of - timedelta(**k))
+
+        def text(at, who="them"):
+            return {"channel": "text", "from": who, "at": at, "text": "x"}
+
+        def phone(at, direction):
+            return {"at": at, "direction": direction, "answered": True}
+        edge = ago(days=2)
+        people = [
+            {"key": "1", "name": "Newest text, older call", "last_from": "me", "last_at": ago(hours=1),
+             "messages": [text(ago(days=5)), text(ago(hours=1), "me")], "calls": [phone(ago(days=3), "in")]},
+            {"key": "2", "name": "Tie", "last_from": "them", "last_at": ago(hours=2),
+             "messages": [text(ago(hours=2))], "calls": [phone(ago(hours=2), "out")]},
+            {"key": "3", "name": None, "last_from": "them", "last_at": ago(days=3), "messages": [text(ago(days=3))], "calls": []},
+            {"key": "4", "name": "Called in", "last_from": "them", "last_at": ago(hours=9),
+             "messages": [text(ago(days=6), "me")], "calls": [phone(edge, "out"), phone(ago(hours=9), "in")]},
+            {"key": "5", "name": "On the edge", "last_from": "me", "last_at": edge,
+             "messages": [text(ago(days=2, microseconds=1))], "calls": [phone(edge, "out")]},
+            # the saved last_at is never trusted: a narrowed answer works it out from what is left
+            {"key": "6", "name": "Recomputed", "last_from": "me", "last_at": ago(days=6), "messages": [text(ago(hours=3))], "calls": []}]
+        path = mcp_bridge.messages_list_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"as_of": utc(as_of), "since": ago(days=7), "people": people, "unavailable": []}))
+        got = json.loads(self.call("scrum_messages", {"days": 2})["content"][0]["text"])
+        self.assertEqual((got["as_of"], got["since"]), (utc(as_of), edge))
+        self.assertEqual([(p["key"], p["name"], p["last_from"], p["last_at"], len(p["messages"]), len(p["calls"]))
+                          for p in got["people"]],
+                         [("1", "Newest text, older call", "me", ago(hours=1), 1, 0), ("2", "Tie", "them", ago(hours=2), 1, 1),
+                          ("6", "Recomputed", "them", ago(hours=3), 1, 0), ("4", "Called in", "them", ago(hours=9), 0, 2),
+                          ("5", "On the edge", "me", edge, 0, 1)])
+        self.assertEqual(json.loads(path.read_text())["people"], people)  # the saved list is only read
+
     def test_scrum_messages_explains_unavailable(self):
         """Job 3109: texts or calls in `unavailable` also get plain words: which setting, for which program."""
-        def reply(out, code=0):
+        def saved(names):
+            self.save_list(unavailable=names)
+            return self.call("scrum_messages", {})
+
+        def live(out):
             class R:
-                returncode, stdout, stderr = code, out, ""
+                returncode, stdout, stderr = 0, out, ""
             with unittest.mock.patch.object(mcp_bridge.subprocess, "run", return_value=R()), \
                     unittest.mock.patch.object(mcp_bridge, "_find_uv", return_value="/x/uv"), \
                     unittest.mock.patch.object(mcp_bridge, "draft_notice", return_value=""):
-                return self.call("scrum_messages", {})
+                return self.call("scrum_messages", {"days": 8})
 
         for names in (["text"], ["calls"], ["gmail", "text", "calls"]):
-            out = json.dumps({"people": [], "unavailable": names})
-            r = reply(out)
-            self.assertFalse(r["isError"])
-            self.assertEqual(r["content"][0]["text"], out)
-            self.assertEqual(len(r["content"]), 2, names)
-            words = r["content"][1]["text"]
-            self.assertIn("the connector has no Full Disk Access", words)
-            self.assertIn("System Settings, Privacy & Security, Full Disk Access", words)
-            self.assertIn(sys.executable, words)
-        for out in ('{"people": [], "unavailable": ["gmail"]}', '{"people": [], "unavailable": []}',
-                    '{"people": []}', "not json text calls", '["text"]', '{"unavailable": "text"}'):
-            self.assertEqual(reply(out)["content"], [{"type": "text", "text": out}], out)
+            for r in (saved(names), live(json.dumps({"people": [], "unavailable": names}))):
+                self.assertFalse(r["isError"])
+                self.assertEqual(json.loads(r["content"][0]["text"])["unavailable"], names)
+                self.assertEqual(len(r["content"]), 2, names)
+                words = r["content"][1]["text"]
+                self.assertIn("the connector has no Full Disk Access", words)
+                self.assertIn("System Settings, Privacy & Security, Full Disk Access", words)
+                self.assertIn(sys.executable, words)
+        for names in (["gmail"], []):
+            self.assertEqual(len(saved(names)["content"]), 1, names)
+        for out in ('{"people": [], "unavailable": ["gmail"]}', '{"people": [], "unavailable": []}', '{"people": []}',
+                    '{"unavailable": "text"}'):
+            content = live(out)["content"]
+            self.assertEqual(len(content), 1, out)
+            self.assertEqual({**json.loads(out), "as_of": None}, {**json.loads(content[0]["text"]), "as_of": None}, out)
+        for out in ("not json text calls", '["text"]'):
+            self.assertEqual(live(out)["content"], [{"type": "text", "text": out}], out)
 
     def test_scrum_messages_runs_recent_activity_read_only(self):
+        """8 to 30 days still read live, as every call did before job 3566."""
         calls = []
 
         class R:
             returncode, stdout, stderr = 0, '{"people": []}', ""
         orig, orig_uv = mcp_bridge.subprocess.run, mcp_bridge._find_uv
         mcp_bridge.subprocess.run = lambda argv, **kw: calls.append((argv, kw)) or R()
-        mcp_bridge._find_uv = lambda: "/x/uv"
+        mcp_bridge._find_uv = lambda *_: "/x/uv"
         try:
-            r = self.call("scrum_messages", {})
+            before = datetime.now(timezone.utc)
+            r = self.call("scrum_messages", {"days": 8})
             self.assertFalse(r["isError"])
-            self.assertEqual(r["content"][0]["text"], '{"people": []}')
+            got = json.loads(r["content"][0]["text"])
+            self.assertEqual((sorted(got), got["people"]), (["as_of", "people"], []))
+            self.assertTrue(before <= datetime.fromisoformat(got["as_of"]) <= datetime.now(timezone.utc))
             argv, kw = calls[-1]
             self.assertEqual(argv[0], "/x/uv")
             self.assertIn("message_manager.core.recent_activity", argv)
-            self.assertEqual(argv[-2:], ["--days", "7"])
+            self.assertEqual(argv[-2:], ["--days", "8"])
             self.assertEqual(kw["cwd"], mcp_bridge.CONTACTS_DIR)
-            self.call("scrum_messages", {"days": 2})
-            self.assertEqual(calls[-1][0][-2:], ["--days", "2"])
-            self.call("scrum_messages", {"days": "3"})  # digits as text: params carries no types (job 3144)
-            self.assertEqual(calls[-1][0][-2:], ["--days", "3"])
+            self.call("scrum_messages", {"days": 30, "fresh": True})
+            self.assertEqual(calls[-1][0][-2:], ["--days", "30"])
+            self.call("scrum_messages", {"days": "9"})  # digits as text: params carries no types (job 3144)
+            self.assertEqual(calls[-1][0][-2:], ["--days", "9"])
+            self.assertFalse(mcp_bridge.messages_list_path().exists())  # a long read saves nothing
             for bad in (0, 31, "31", "-1", "three", True, 1.5):
-                self.assertTrue(self.call("scrum_messages", {"days": bad})["isError"])
+                for more in ({}, {"fresh": True}):
+                    r = self.call("scrum_messages", {"days": bad, **more})
+                    self.assertTrue(r["isError"])
+                    self.assertIn("days must be", r["content"][0]["text"])
             self.assertEqual(len(calls), 3)
             R.returncode, R.stdout = 1, '{"error": "denied"}'
-            self.assertIn("denied", self.call("scrum_messages", {})["content"][0]["text"])
+            self.assertIn("denied", self.call("scrum_messages", {"days": 8})["content"][0]["text"])
         finally:
             mcp_bridge.subprocess.run = orig
             mcp_bridge._find_uv = orig_uv
         tool = next(t for t in mcp_bridge.tool_list() if t["name"] == mcp_bridge.group_of("scrum_messages"))
         self.assertEqual(tool["name"], "read")
         self.assertTrue(tool["annotations"]["readOnlyHint"])
+
+    def fake_uv(self, body):
+        """An executable shell script standing in for uv, and a messageManager folder to run it in."""
+        folder = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        uv = folder / "uv"
+        uv.write_text("#!/bin/sh\n" + body)
+        uv.chmod(0o755)
+        for name, value in (("_find_uv", lambda *_: str(uv)), ("CONTACTS_DIR", folder)):
+            patch = unittest.mock.patch.object(mcp_bridge, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return folder
+
+    def test_scrum_messages_fresh_long_and_unbuilt(self):
+        building = "the message list is still being built"
+        with unittest.mock.patch.object(mcp_bridge, "_run_helper", side_effect=AssertionError("a pass was run")):
+            as_of = utc(datetime.now(timezone.utc))
+            for raw in (None, "", "{", "[]", '{"people": []}', json.dumps({"as_of": "soon", "since": as_of, "people": [], "unavailable": []}),
+                        json.dumps({"as_of": as_of, "since": as_of, "people": [3], "unavailable": []}),
+                        json.dumps({"as_of": as_of, "since": as_of, "people": [{"messages": [{}], "calls": []}], "unavailable": []}),
+                        json.dumps({"as_of": as_of, "since": as_of, "people": [], "unavailable": "text"})):
+                if raw is not None:
+                    self.save_list(raw=raw)
+                for days in (1, 7):
+                    r = self.call("scrum_messages", {"days": days})
+                    self.assertTrue(r["isError"], raw)
+                    self.assertIn(building, r["content"][0]["text"])
+                    self.assertIn("try again in a minute", r["content"][0]["text"])
+
+        # fresh: one pass now, and the answer is what it saved
+        as_of = self.save_list(7200)
+        new = mcp_bridge.messages_list_path().read_text().replace(utc(as_of), "2026-12-30T10:00:00.000000Z")
+        folder = self.fake_uv('echo "$@" >> argv.txt\ncp next.json "$5"\n')
+        (folder / "next.json").write_text(new)
+        runs = 0
+        for fresh in (True, "true", "True"):
+            r = self.call("scrum_messages", {"days": 3, "fresh": fresh})
+            runs += 1
+            self.assertFalse(r["isError"], r)
+            self.assertEqual(json.loads(r["content"][0]["text"])["as_of"], "2026-12-30T10:00:00.000000Z")
+            argv = (folder / "argv.txt").read_text().splitlines()
+            self.assertEqual(argv, [f"run python {mcp_bridge.MESSAGES_FEED} --store {mcp_bridge.messages_list_path()} --fresh"] * runs)
+        self.assertTrue(self.call("scrum_messages", {"fresh": "maybe"})["isError"])
+        self.assertEqual(len((folder / "argv.txt").read_text().splitlines()), runs)
+
+        # a failed pass is an error, never the old list, and never the pass's own output
+        for said, shown in (("messages_feed: OSError", "OSError"), ("SECRET WORDS", "exit 1")):
+            self.fake_uv(f'echo "{said}" >&2\necho "SECRET WORDS"\nexit 1\n')
+            r = self.call("scrum_messages", {"fresh": True})
+            self.assertTrue(r["isError"])
+            self.assertIn(shown, r["content"][0]["text"])
+            self.assertNotIn("SECRET", r["content"][0]["text"])
+        for raised, shown in ((FileNotFoundError("SECRET"), "was not found"), (PermissionError("SECRET"), "PermissionError")):
+            with unittest.mock.patch.object(mcp_bridge, "_run_helper", side_effect=raised):
+                r = self.call("scrum_messages", {"fresh": True})
+            self.assertTrue(r["isError"])
+            self.assertIn(shown, r["content"][0]["text"])
+            self.assertIn("could not run scrum_messages", r["content"][0]["text"])
+            self.assertNotIn("SECRET", r["content"][0]["text"])
+        limits = []
+        with unittest.mock.patch.object(mcp_bridge, "_run_helper", lambda argv, timeout, group=False: limits.append((timeout, group))
+                                        or subprocess.CompletedProcess(argv, 0, "", "")):
+            self.assertFalse(self.call("scrum_messages", {"fresh": True})["isError"])
+        self.assertEqual(limits, [(120, True)])
+
+        text = json.loads(self.call("actions", {"name": "scrum_messages"})["content"][0]["text"])[0]
+        self.assertIn("as_of", text["description"])
+        self.assertIn("fresh", text["description"])
+        self.assertEqual((text["params"]["fresh"]["type"], text["required"]), ("boolean", []))
+
+    def test_messages_refresh_schedule(self):
+        class Done(BaseException):
+            """Ends the loop under test."""
+        steps, passes = [], iter([None, mcp_bridge.ToolError("the message list pass failed (OSError)"),
+                                  ValueError("SECRET\nWORDS"), SystemExit("SECRET"), None, Done()])
+
+        def one_pass(*a, **k):
+            steps.append(("pass", a, k))
+            if (e := next(passes)) is not None:
+                raise e
+        err = io.StringIO()
+        with unittest.mock.patch.object(mcp_bridge, "refresh_messages", one_pass), \
+                unittest.mock.patch.object(mcp_bridge.time, "sleep", lambda s: steps.append(("sleep", s))), \
+                contextlib.redirect_stderr(err), self.assertRaises(Done):
+            mcp_bridge.messages_refresh_loop()
+        self.assertEqual(steps, [("pass", (), {}), ("sleep", 30)] * 5 + [("pass", (), {})])
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 3, lines)
+        self.assertIn("OSError", lines[0])
+        self.assertIn("ValueError", lines[1])
+        self.assertNotIn("SECRET", err.getvalue())
+
+        limits = []
+        with unittest.mock.patch.object(mcp_bridge, "_run_helper", lambda argv, timeout, group=False: limits.append((argv[-1], timeout))
+                                        or subprocess.CompletedProcess(argv, 0, "", "")), \
+                unittest.mock.patch.object(mcp_bridge, "_find_uv", lambda *_: "/x/uv"):
+            mcp_bridge.refresh_messages()
+        self.assertEqual(limits, [(str(mcp_bridge.messages_list_path()), 600)])  # no --fresh in the background
+
+    def test_messages_refresh_kills_the_whole_group_at_its_limit(self):
+        folder, limit = self.fake_uv("sleep 600 &\necho $! > child\nwait\n"), 2
+        while True:
+            with self.assertRaises(mcp_bridge.ToolError) as e:
+                mcp_bridge.refresh_messages(timeout=limit)
+            if (folder / "child").exists() and (folder / "child").read_text().strip() or limit > 60:
+                break
+            limit *= 2  # a loaded Mac had not started the script yet
+        self.assertIn(f"{limit} s", str(e.exception))
+        child, deadline = int((folder / "child").read_text()), time.monotonic() + RETRY_DEADLINE
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(child, signal.SIGKILL)
+        self.fail("the pass's child outlived it")
+
+    def test_messages_refresh_starts_only_when_serving(self):
+        started, threads = threading.Event(), []
+
+        def loop():
+            threads.append(threading.current_thread())
+            started.set()
+        srv = unittest.mock.Mock(serve_forever=lambda: started.wait(RETRY_DEADLINE))
+        with unittest.mock.patch.object(mcp_bridge, "messages_refresh_loop", loop), \
+                unittest.mock.patch.object(mcp_bridge, "make_server", lambda *a: srv), \
+                unittest.mock.patch.object(mcp_bridge, "install_watch", lambda port: None), \
+                unittest.mock.patch.object(mcp_bridge, "install_launchagent", lambda port: None), \
+                unittest.mock.patch.object(mcp_bridge, "connector_url", lambda: "url"), \
+                unittest.mock.patch.object(mcp_bridge, "session_send_mod", lambda: unittest.mock.Mock(watch_loop=lambda: None)), \
+                unittest.mock.patch.dict(sys.modules, {"notes_index": None}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with unittest.mock.patch.object(threading.Thread, "start", side_effect=AssertionError("a thread was started")):
+                mcp_bridge.main(["--print-url"])
+                mcp_bridge.main(["--launchagent"])
+            mcp_bridge.main([])
+        self.assertEqual([t.daemon for t in threads], [True])
 
     def test_scrum_message_find_and_read_run_message_helper(self):
         calls = []

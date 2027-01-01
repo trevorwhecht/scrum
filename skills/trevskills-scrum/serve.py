@@ -9599,10 +9599,30 @@ SHOP_CLEANUP_SCRIPT = r'''
 import os, re, shutil, subprocess, sys, time
 
 
-def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os.kill):
-    """(processes stopped, files removed) for the finished jobs in nums / ids."""
+def short_cmd(cmd):
+    """The program and its script's name only, never an argument: this goes to a log, so it must hold no secret."""
+    f = cmd.split()
+    out = [os.path.basename(f[0])] if f else []
+    if len(f) > 1 and "/" in f[1] and not re.search(r"^-|=|://|@", f[1]):
+        out.append(os.path.basename(f[1]))
+    return " ".join(out)[:60]
+
+
+def running(pid, kill):
+    try:
+        kill(pid, 0)  # ponytail: an unreaped zombie answers too; read ps state if one ever shows up in the log
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass  # exists, not ours to signal
+    return True
+
+
+def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os.kill, sleep=time.sleep):
+    """(processes stopped, files removed, ["pid command" still running 5 s after SIGTERM]) for the finished jobs in
+    nums / ids."""
     if not nums:
-        return 0, 0
+        return 0, 0, []
     now = time.time() if now is None else now
     if procs is None:
         out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
@@ -9627,14 +9647,23 @@ def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os
     while pid and pid not in safe:  # this script and every ancestor (its shell, sshd)
         safe.add(pid)
         pid = parent.get(pid, 0)
-    stopped = 0
+    sent = []
     for p, _, cmd in procs:
         if p not in safe and (hit(cmd) or hit(cwds.get(p, ""))):
             try:
                 kill(p, 15)
-                stopped += 1
+            except ProcessLookupError:
+                continue
             except OSError:
-                pass
+                pass  # refused: it shows below as still running
+            sent.append((p, cmd))
+    alive = sent
+    for attempt in range(11):  # up to 10 waits of 0.5 s
+        alive = [(p, cmd) for p, cmd in alive if running(p, kill)]
+        if not alive or attempt == 10:
+            break
+        sleep(0.5)
+    stopped = len(sent) - len(alive)
     removed = 0
     try:
         names = os.listdir(tmp)
@@ -9654,21 +9683,26 @@ def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os
             removed += 1
         except OSError:
             pass
-    return stopped, removed
+    return stopped, removed, ["%d %s" % (p, short_cmd(cmd)) for p, cmd in alive]
+
+
+def report(stopped, removed, alive):
+    """The stdout shop_cleanup parses: one `alive <pid> <command>` line each, the two counts last."""
+    return "\n".join(["alive " + line for line in alive] + ["%d %d" % (stopped, removed)])
 
 
 if __name__ == "__main__":
-    print("%d %d" % main(NUMS, IDS))
+    print(report(*main(NUMS, IDS)))
 '''.replace("__AGE__", str(SHOP_FILE_AGE))
 
 
-def shop_cleanup(jobs_by_project: dict[str, list[dict]]) -> dict[str, tuple[int, int]]:
+def shop_cleanup(jobs_by_project: dict[str, list[dict]]) -> dict[str, tuple[int, int, list[str]]]:
     """Stop stray processes and remove old /private/tmp files of finished jobs on each shop worker. Finished = the number
     (leading digits of the id) of every done or aborted job in jobs_by_project, minus any number a job in another stage
     also has. One shop.run call per worker out of backoff (not board.cooling_down(alias)) and not called within
-    SHOP_CLEANUP_EVERY (SHOP_CLEANUP_AT), sending SHOP_CLEANUP_SCRIPT on stdin. Returns {alias: (stopped, removed)} for
-    the workers that answered. A failed worker prints one `watchdog:` line and never stops the next; no finished job
-    sends nothing."""
+    SHOP_CLEANUP_EVERY (SHOP_CLEANUP_AT), sending SHOP_CLEANUP_SCRIPT on stdin. Returns {alias: (stopped, removed, still
+    running "pid command" lines)} for the workers that answered. A failed worker prints one
+    `watchdog:` line and never stops the next; no finished job sends nothing."""
     done, live, ids = set(), set(), {}
     for jobs in jobs_by_project.values():
         for j in jobs if isinstance(jobs, list) else []:
@@ -9696,7 +9730,8 @@ def shop_cleanup(jobs_by_project: dict[str, list[dict]]) -> dict[str, tuple[int,
             if r.returncode != 0:
                 raise OSError(f"exit {r.returncode}: {(r.stderr or '').strip()[:200]}")
             procs, files = (int(x) for x in r.stdout.split()[-2:])
-            result[w.alias] = (procs, files)
+            alive = [line[6:] for line in r.stdout.splitlines() if line.startswith("alive ")]
+            result[w.alias] = (procs, files, alive)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             print(f"watchdog: shop cleanup {w.alias}: {e}", file=sys.stderr, flush=True)
     return result
@@ -9736,8 +9771,11 @@ def idle_cleanup(busy: dict[str, bool]) -> None:
     except Exception as e:  # never stops the rest of the watchdog pass
         print(f"watchdog: shop cleanup: {e}", file=sys.stderr, flush=True)
         shop_done = {}
-    shop_procs, shop_files = sum(a for a, _ in shop_done.values()), sum(b for _, b in shop_done.values())
-    extra = {"shop_procs": shop_procs, "shop_files": shop_files} if shop_procs or shop_files else {}
+    shop_procs, shop_files = sum(r[0] for r in shop_done.values()), sum(r[1] for r in shop_done.values())
+    shop_alive = [f"{alias} {line}" for alias, r in shop_done.items() for line in r[2]]
+    extra = {"shop_procs": shop_procs, "shop_files": shop_files} if shop_procs or shop_files or shop_alive else {}
+    if shop_alive:
+        extra["shop_alive"] = shop_alive
     if chrome:
         extra["headless_chrome"] = len(chrome)
     if killed or orphans or docker or extra:
@@ -16287,6 +16325,10 @@ def activity_compute(root, job):
             and (t := worktree_mtime(wt)):  # the walk is only for a job a session is editing now
         events.append((t, "files changed"))
     text = STAGE_TEXT.get(job["stage"], job["stage"])
+    if job["stage"] == "cloud" and job.get("shop"):  # stage cloud also holds shop Mac and API runner jobs
+        text = "running on the shop Mac"
+    elif job["stage"] == "cloud" and job.get("runner") == "api":
+        text = "running on the paid cloud runner"
     if job.get("lane") == "edit" and job["stage"] == "spec":  # no spec writer in lanes/edit.md: stage spec is its storyboard
         text = "storyboard being made"
     if job.get("pr") and job["stage"] in ("merging", "needs-human"):
