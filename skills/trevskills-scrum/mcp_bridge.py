@@ -87,6 +87,11 @@ while printing" section; the handoff call that stops the last running timer, or 
 (flush_parked). scrum_add's customer_waiting files the work urgent and raises the item or job already open.
 contacts_search fuzzy-searches Contacts read-only through messageManager's contacts_search module (uv run, in
 ~/Developer/repos/python/messageManager) and returns its JSON; it never edits Contacts.
+scrum_messages answers 1 to 7 days from a ready list (job 3566): messages_refresh_loop, a thread main() starts, runs
+messages_feed.py in messageManager MESSAGES_REFRESH_SECONDS after the last pass ended, and each pass adds what is new
+to messages-list.json beside projects.json (0600; it holds message text, so nothing of it is ever logged). The reply's
+as_of is when that list was read; fresh runs a pass first. 8 to 30 days run recent_activity live and save nothing.
+messages_check.py times one call through the public address.
 photos_search and photos_view let a chat look at Trevor's iPhone photos, read-only, through phone_photos.py (uv run,
 with pymobiledevice3 and pillow): the iPhone over USB when it is plugged into this Mac, else this Mac's Photos library.
 photos_search returns at most 20 photos by date, place, words or a point, never hidden or deleted ones; photos_view
@@ -146,7 +151,7 @@ file moves to mcp-actions.log.1. board.write_phone reads it for the digest's pho
 Stdlib only. SCRUM_MCP_SECRET_FILE and SCRUM_DASHBOARD_URL override the secret path and the dashboard URL (tests).
 """
 import argparse, concurrent.futures, contextlib, fcntl, hashlib, hmac, http.client, json, os, plistlib, re, secrets, shutil, signal, socket, subprocess, sys, tempfile, threading, time, traceback, urllib.error, urllib.request  # noqa: E401
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -2232,30 +2237,122 @@ def t_contacts_search(a):
     return out or "[]"
 
 
+MESSAGES_FEED = HERE / "messages_feed.py"  # job 3566: run in messageManager, like message_helper
+MESSAGES_LIST_DAYS = 7  # the saved list's own length (messages_feed.DAYS)
+MESSAGES_REFRESH_SECONDS = 30  # from the end of one background pass to the start of the next
+MESSAGES_FRESH_SECONDS = 120  # a pass a chat waits for
+MESSAGES_STALE_SECONDS = 600  # an older list is said to be old
+MESSAGES_BUILDING = "the message list is still being built: try again in a minute"
+
+
+def messages_list_path() -> Path:
+    return state_dir() / "messages-list.json"
+
+
+def refresh_messages(timeout: int = 600, fresh: bool = False) -> None:
+    """One pass of messages_feed.py over the saved list, its whole process group killed at timeout. A ToolError when it
+    fails, naming the kind of error only: the pass's output is never shown or logged."""
+    argv = [_find_uv("scrum_messages"), "run", "python", str(MESSAGES_FEED), "--store", str(messages_list_path()),
+            *(["--fresh"] if fresh else [])]
+    try:
+        r = _run_helper(argv, timeout, group=True)
+    except FileNotFoundError:
+        raise ToolError(f"could not run scrum_messages: uv or {CONTACTS_DIR} was not found")
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"reading the messages took over {timeout} s and was stopped")
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"could not run scrum_messages ({e.__class__.__name__}); this tool only works on the Mac")
+    if r.returncode != 0:
+        said = re.search(r"^messages_feed: (\w+)$", r.stderr or "", re.M)
+        raise ToolError(f"reading the messages failed ({said[1] if said else f'exit {r.returncode}'})")
+
+
+def messages_refresh_loop() -> None:
+    """refresh_messages again and again, one at a time, on the connector's own thread; a failed pass is one stderr line."""
+    while True:
+        try:
+            refresh_messages()
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - only a ToolError's words are known to hold no message text
+            sys.stderr.write(f"messages refresh: {e if isinstance(e, ToolError) else e.__class__.__name__}\n")
+        time.sleep(MESSAGES_REFRESH_SECONDS)
+
+
+def _utc(at) -> str:
+    """at as recent_activity writes a time, so the two compare as text."""
+    return at.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _newer_than(since, people):
+    """The saved people with only what is at or after since, as a read from there would give them."""
+    out = []
+    for p in people:
+        messages, calls = ([i for i in p[k] if i["at"] >= since] for k in ("messages", "calls"))
+        events = [(m["at"], m["from"]) for m in messages] + [(c["at"], "them" if c["direction"] == "in" else "me") for c in calls]
+        if events:
+            last_at, last_from = max(events, key=lambda e: e[0])
+            out.append({**p, "last_from": last_from, "last_at": last_at, "messages": messages, "calls": calls})
+    return sorted(out, key=lambda p: p["last_at"], reverse=True)
+
+
+def _saved_messages(days):
+    """(the saved list's answer for that many days, its age in seconds); a ToolError when there is no usable list."""
+    try:
+        saved = json.loads(messages_list_path().read_bytes())
+        as_of = datetime.fromisoformat(saved["as_of"])
+        since = saved["since"] if days == MESSAGES_LIST_DAYS else _utc(as_of - timedelta(days=days))
+        digest = {"since": since, "people": _newer_than(since, saved["people"]), "unavailable": saved["unavailable"],
+                  "as_of": saved["as_of"]}
+        if not isinstance(saved["unavailable"], list):
+            raise TypeError("unavailable")
+        return digest, (datetime.now(timezone.utc) - as_of).total_seconds()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ToolError(MESSAGES_BUILDING)
+
+
+def _messages_reply(out, digest, notes=()):
+    """out as the first block, then why texts or calls are missing (job 3109), then notes."""
+    names = digest.get("unavailable") if isinstance(digest, dict) else None
+    if isinstance(names, list) and ("text" in names or "calls" in names):  # job 3109: say why, and what to switch on
+        why = ("Texts or calls could not be read because the connector has no Full Disk Access. Turn it on for "
+               f"{sys.executable} in System Settings, Privacy & Security, Full Disk Access, then restart the connector.")
+        notes = [why, *notes]
+    return Blocks({"type": "text", "text": t} for t in (out, *notes))
+
+
 def t_scrum_messages(a):
     days = a.get("days", 7)
     if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MESSAGES_DAYS_MAX:
         raise ToolError(f"days must be a whole number from 1 to {MESSAGES_DAYS_MAX}")
-    argv = [_find_uv(), "run", "python", "-m", "message_manager.core.recent_activity", "--days", str(days)]
+    if days > MESSAGES_LIST_DAYS:
+        return _live_messages(days)
+    if a.get("fresh"):
+        refresh_messages(MESSAGES_FRESH_SECONDS, fresh=True)
+    digest, age = _saved_messages(days)
+    old = [f"This list is {int(age // 60)} minutes old, so newer messages are not in it. fresh: true reads again first."]
+    return _messages_reply(json.dumps(digest, ensure_ascii=False), digest, old if age > MESSAGES_STALE_SECONDS else ())
+
+
+def _live_messages(days):
+    """recent_activity run now, for more days than the saved list holds; nothing is saved."""
+    as_of = _utc(datetime.now(timezone.utc))
+    argv = [_find_uv("scrum_messages"), "run", "python", "-m", "message_manager.core.recent_activity", "--days", str(days)]
     try:
         r = subprocess.run(argv, cwd=CONTACTS_DIR, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         raise ToolError(f"could not run scrum_messages: uv or {CONTACTS_DIR} was not found")
     except (OSError, subprocess.SubprocessError) as e:
         raise ToolError(f"could not run scrum_messages ({e.__class__.__name__}); this tool only works on the Mac")
-    out = (r.stdout or "").strip()
+    out = (r.stdout or "").strip() or "{}"
     if r.returncode != 0:
-        raise ToolError("message digest failed: " + ((out or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
+        raise ToolError("message digest failed: " + (((r.stdout or "").strip() or (r.stderr or "").strip())[:300] or f"exit {r.returncode}"))
     try:
         digest = json.loads(out)
     except ValueError:
         digest = None
-    names = digest.get("unavailable") if isinstance(digest, dict) else None
-    if isinstance(names, list) and ("text" in names or "calls" in names):  # job 3109: say why, and what to switch on
-        why = ("Texts or calls could not be read because the connector has no Full Disk Access. Turn it on for "
-               f"{sys.executable} in System Settings, Privacy & Security, Full Disk Access, then restart the connector.")
-        return Blocks([{"type": "text", "text": out}, {"type": "text", "text": why}])
-    return out or "{}"
+    if isinstance(digest, dict):
+        digest["as_of"] = as_of
+        out = json.dumps(digest, ensure_ascii=False)
+    return _messages_reply(out, digest)
 
 
 SEND_SECONDS = 600  # message_helper send: several parts at messageManager's own limits (30 s a text, 90 s a link)
@@ -3094,10 +3191,15 @@ TOOLS = {
     "photos_view": (t_photos_view, "Look at one of Trevor's photos: its date, place and the picture itself.",
                     {"id": {"type": "string", "description": "A photo id from photos_search"}}, ["id"], RO),
     "scrum_messages": (t_scrum_messages, "Read-only digest of Trevor's recent texts, WhatsApp, OWA Instagram DMs and calls, "
-                       "per person, as JSON (sources the Mac cannot read are named in \"unavailable\"). Sends and "
+                       "per person, as JSON (sources the Mac cannot read are named in \"unavailable\"). 1 to 7 days "
+                       "answer at once from a list the Mac updates about every 30 seconds (Instagram about every 5 "
+                       "minutes); \"as_of\" is when it was read, in UTC. fresh true reads again first, which is slower; "
+                       "8 to 30 days always read live and can take minutes. Sends and "
                        "marks nothing. Use it to run the urgent message check with your own Gmail connector.",
                        {"days": {"type": "integer", "minimum": 1, "maximum": MESSAGES_DAYS_MAX,
-                                 "description": "How many days back, default 7"}},
+                                 "description": "How many days back, default 7"},
+                        "fresh": {"type": "boolean", "description": "true reads new messages now instead of answering "
+                                  "from the saved list (1 to 7 days)"}},
                        [], RO),
     "scrum_message_find": (t_message_find, "Find who Trevor means across his texts, WhatsApp, OWA Instagram DMs and Gmail "
                            "(the message_helper find command, run on his Mac), read-only, as JSON. Sends nothing.",
@@ -3818,6 +3920,7 @@ def main(argv=None):
     print(f"trevskills-scrum MCP on 127.0.0.1:{a.port} → {dashboard()}  (--print-url for the connector URL)", flush=True)
     threading.Thread(target=session_send_mod().watch_loop, name="sessions-watch", daemon=True).start()
     threading.Thread(target=install_watch, args=(a.port,), daemon=True).start()
+    threading.Thread(target=messages_refresh_loop, name="messages-refresh", daemon=True).start()
     try:
         import notes_index  # beside this file; it imports notes.py, which imports this module
         notes_index.start()
