@@ -8190,6 +8190,76 @@ class BoardTest(unittest.TestCase):
         cells = board._timing_row(self.root, "j", {}, {})[0]
         self.assertEqual((cells[3], cells[6]), ("5h10m", "40m"))  # 10m to the start plus the 5h wait; the round keeps 40m
 
+    def run_log(self, at, action):
+        """A run log of job j spawned at epoch `at`."""
+        (self.root / "runs").mkdir(exist_ok=True)
+        stamp = datetime.fromtimestamp(at, timezone.utc).strftime("%Y%m%d-%H%M%S")
+        (self.root / "runs" / f"{stamp}-{action}-j.log").write_text("x")
+
+    def test_timing_answered_ask_to_next_run_is_queue(self):
+        """Jobs 424, 429: an ask answered inside a round, the resume 11h later and no job file written in between, is
+        Queue and comes off the round; with no later run log, or a file written in the gap, nothing changes."""
+        t0 = 1_700_000_000
+        for at, rel in ((0, "spec.md"), (43200, "round-1/head.txt")):
+            os.utime(self.write(f"j/{rel}", "x\n"), (t0 + at, t0 + at))
+        def cells(queued=(), asks=((1200, 1800),)):
+            c = board._timing_row(self.root, "j", {}, {}, (), [(t0 + a, t0 + b) for a, b in asks], queued)[0]
+            return c[3], c[6], c[7]
+        self.run_log(t0 + 600, "start")
+        unchanged = ("10m", "11h40m", "10m")
+        self.assertEqual(cells(), unchanged)  # no later run log
+        self.run_log(t0 + 41400, "resume")
+        self.assertEqual(cells(), ("11h10m", "40m", "10m"))
+        # asked again before the next run log: the session was live, so only the wait after the last answer is Queue
+        self.assertEqual(cells(asks=((1200, 1800), (19800, 20400))), ("6h00m", "5h40m", "20m"))
+        # an ask after that run log leaves the first answer's gap alone
+        self.assertEqual(cells(asks=((1200, 1800), (42000, 42600))), ("11h10m", "30m", "20m"))
+        empty = self.root / "jobs/j/shots"
+        empty.mkdir()
+        os.utime(empty, (t0 + 20000, t0 + 20000))  # a folder is no file written
+        self.assertEqual(cells(), ("11h10m", "40m", "10m"))
+        approval = self.write("j/approval.json", "{}\n")  # Send writes it just before the pick, whose date is cut to the second
+        os.utime(approval, (t0 + 1800.4, t0 + 1800.4))
+        self.assertEqual(cells(), ("11h10m", "40m", "10m"))
+        os.utime(approval, (t0 + 1801, t0 + 1801))  # the next second on is work
+        self.assertEqual(cells(), unchanged)
+        approval.unlink()
+        for hold in ({}, {"name": "stall-holds.txt"}):  # a held launch's own files, its lock file too, are not work
+            before = set((self.root / "jobs/j").iterdir())
+            board.note_queue_gate(self.root, "j", "cpu_load(90%)", **hold)
+            made = set((self.root / "jobs/j").iterdir()) - before
+            self.assertTrue(made)
+            for q in made:
+                os.utime(q, (t0 + 20000, t0 + 20000))
+            with self.subTest(hold=hold):
+                self.assertEqual(cells(), ("11h10m", "40m", "10m"))
+            for q in made:
+                q.unlink()
+        self.write("j/dep-waits.txt", f"{t0 + 3000} 354\n")  # a dep wait and a queue wait inside the gap count once
+        self.assertEqual(cells([t0 + 5000]), ("11h10m", "40m", "10m"))
+        (self.root / "jobs/j/dep-waits.txt").unlink()
+        build = self.write("j/build.md", "x\n")
+        os.utime(build, (t0 + 20000, t0 + 20000))  # a live session went on working
+        self.assertEqual(cells(), unchanged)
+        build.unlink()
+        self.run_log(t0 + 1800, "resume")  # launched in the answer's own second: the later run log ends no gap
+        self.assertEqual(cells(), unchanged)
+
+    def test_timing_answered_ask_gap_and_shop_dispatch(self):
+        """A shop job's answer before shop-at.txt never counts the cloud run as Queue; one after it still counts."""
+        t0 = 1_700_000_000
+        for at, rel in ((0, "feature.md"), (3600, "spec.md"), (43200, "round-1/head.txt")):
+            os.utime(self.write(f"j/{rel}", "x\n"), (t0 + at, t0 + at))
+        # dispatched in the answer's own second, so shop-at.txt's own stamp is no work in the gap: only its time ends the gap
+        os.utime(self.write("j/shop-at.txt", f"{t0 + 9000.6}\n"), (t0 + 9000.6, t0 + 9000.6))
+        def cells(a, b):
+            c = board._timing_row(self.root, "j", {"shop": "m"}, {}, (), [(t0 + a, t0 + b)])[0]
+            return c[3], c[6], c[7]
+        self.assertEqual(cells(8400, 9000), ("2h30m", "9h30m", "0m"))  # no later run log
+        self.run_log(t0 + 41400, "resume")
+        self.assertEqual(cells(8400, 9000), ("2h30m", "9h30m", "0m"))  # Queue ends at the dispatch
+        self.assertEqual(cells(12000, 12600), ("10h30m", "1h20m", "10m"))  # answered after it: 8h to the run log is Queue
+
     def test_timing_dep_wait_ends_at_shop_dispatch(self):
         """A shop job's dep-waits.txt span ends at shop-at.txt, never at the next run log: the cloud run is not Queue."""
         t0 = 1_700_000_000

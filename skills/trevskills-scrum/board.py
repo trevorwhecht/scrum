@@ -5566,6 +5566,11 @@ def _unnamed_clue(pieces, covered):
     return f" (longest {hm(best[0])}-{hm(best[1])})" if best else ""
 
 
+# job-folder files a held or opened launch writes on its own: no sign that a session is working
+HOLD_NOTES = ("queue-gates.txt", "current-gates.json", "stall-holds.txt", "stall-gates.json", "limit-holds.txt",
+              "ram-holds.txt", "terminal-opens.txt")
+
+
 def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=None, asleep=(), autooff=(), heldgates=None, secs: dict | None = None):
     """(row cells, wall secs, rounds, no-change rounds, E2E lock waits, stall secs to resume) for one claimed job. The no-change cell is the count and the later round of each
     equal pair, e.g. `2 (rounds 2,3)`. Created is feature.md's
@@ -5579,6 +5584,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
     then `limit <min>` (`limit open`) for each limit-holds.txt line (serve.py hold_limited: `<epoch> <account>`, job 1561)
     to the next run log, lines before the same run log counted once from the earliest, its span subtracted from the
     round like `waits`, then ` (held: <tokens>)` from stall-holds.txt (serve.py note_stall_hold: what auto_resume passed it over for).
+    A needs-human span's end inside a round, with the next run log later and no job file (HOLD_NOTES and .lock files aside) written
+    in between, is a gap that counts as Queue and comes off that round, like a dep wait.
     Each `queued` epoch (a questions.log queue-wait line) runs to the job's next run log, else the round's end, is
     subtracted like `waits` and adds one to E2E lock waits. An autoPlayed job's Round times start `paused `, a job with a Cloud span's `cloud `, and a job
     whose board entry lists depends_on gets each `depends_on:<id>` added to queue-gates.txt's gates (job 1587). Every
@@ -5654,6 +5661,18 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
             b = min(b, shop_at) if b is not None else shop_at
         if a is not None and b > a:
             dspans.append((a, b))
+    # an answered ask whose next run log comes later, with no job file written in between, sat idle: Queue, not build time
+    asks = _merge_spans(human)
+    wrote = [t for q in folder.rglob("*") if q.name not in HOLD_NOTES and q.suffix != ".lock"
+             and q.is_file() and (t := _mtime(q))] if asks else []  # .lock: note_current_gate makes one per hold file
+    for i, (_, b) in enumerate(asks):
+        r = next((x for x in runs if x >= b), None)  # >=: a launch in the answer's own second leaves no gap
+        if r and shop_at and b < shop_at:
+            r = min(r, shop_at)  # as a dep wait: the run after the dispatch is Cloud
+        asked_again = i + 1 < len(asks) and r and asks[i + 1][0] < r  # a live session asked: it was not idle
+        # b + 1: the pick's date is cut to the second, so approval.json, written just before it, can be stamped after b
+        if r and not asked_again and not any(b + 1 <= t < r for t in wrote):
+            dspans.append((b, r))
     qspans += dspans
     dep_in = []  # each such span clipped to the round it falls in
     for n in rounds:
