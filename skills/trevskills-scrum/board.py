@@ -5669,7 +5669,8 @@ def _timing_row(root, job_id, job, stalls, waits=(), human=(), queued=(), by_id=
         if r and shop_at and b < shop_at:
             r = min(r, shop_at)  # as a dep wait: the run after the dispatch is Cloud
         asked_again = i + 1 < len(asks) and r and asks[i + 1][0] < r  # a live session asked: it was not idle
-        if r and r > b and not asked_again and not any(b < t < r for t in wrote):
+        # b + 1: the pick's date is cut to the second, so approval.json, written just before it, can be stamped after b
+        if r and not asked_again and not any(b + 1 <= t < r for t in wrote):
             dspans.append((b, r))
     qspans += dspans
     dep_in = []  # each such span clipped to the round it falls in
