@@ -1218,7 +1218,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("Read a job's question and options to him and confirm before scrum_answer, approve or run. "
                       "A design pick with an artifact link: say only to open it, then wait.", mcp_bridge.TOOL_HINTS)
         newer = PHONE_RULES_FILE.read_text().split("\n## Newer than the 27\n", 1)[1].splitlines()
-        self.assertEqual([ln[:2] for ln in newer], ["- "] * 18)
+        self.assertEqual([ln[:2] for ln in newer], ["- "] * 19)
         for bullet, phrases in zip(newer, (
                 ("Exception to rules 1 and 27: a discount or credit with owa_order_discount.",
                  "save only after his spoken yes to them"),
@@ -1243,6 +1243,11 @@ class BridgeTest(unittest.TestCase):
                 ("When a reply carries a SanMar notice, say it first", "It adds no new yes"),
                 ("A text for later is `message_draft`",),
                 ("run `call_status`",),
+                ("Before you file an idea, ask about its few likeliest edge cases, one question at a time",
+                 "put the answers in the ticket", "later today",
+                 "While a timer runs or he prints, do not ask (rule 14): file it as he said it.",
+                 "If he says just file it or does not answer, file it anyway.",
+                 "I really always want you to try to find those edge cases"),
                 (VENDOR_BULLET,),
                 ("Whenever you make an artifact, say only to open it, then wait: never read out or explain the options or the page.",
                  "This beats reading a job's question and options aloud.",

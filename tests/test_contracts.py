@@ -3487,8 +3487,9 @@ class Cross:
 
     def test_spec_writer_digest_001_p3_p4(self):
         text = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
-        for phrase in ("(empty, zero, not allowed, malformed, or state left over from an earlier run, re-run, "
-                       "rework or abort) and turn each into a criterion.",
+        for phrase in ("(empty, zero, not allowed, malformed, state left by a re-run, rework or abort, or everyday: "
+                       "time passes, a fact changes, the other person acts first, already done) "
+                       "and turn each into a criterion.",
                        "this is the early warning. Flag `money`, `auth` or `secrets` only when the change edits "
                        "that handling itself; reading, scanning or displaying config files that may hold secrets, "
                        "or restyling or swapping a component on a payment or auth screen, is not a hard stop."):
