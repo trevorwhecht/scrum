@@ -6802,7 +6802,7 @@ def shop_tick(project, repo, root) -> bool:
     full worker, else `shop_no_tunnel:<port>`.
     This Mac's cool-down does not stop the shop; a worker's own does (shop_worker).
     Order: quick jobs (board.quick_job) first, oldest play_queued then lowest id (job 3106), and shop_tick_bg gives the
-    project with the oldest one its pass first. Then (job 1314) while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
+    project with the oldest one its pass first. Next, jobs whose feature.md starts `Red main` (job 3610). Then (job 1314) while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
     first, then fast, then lowest id. A worker runs at most shoplimit.heavy_slots(its shop limit) heavy jobs (job 3098:
     half the limit, never under board.SHOP_HEAVY_PER_WORKER; board.shop_heavy_by_worker): with that many on it, heavy
     jobs in the pool are skipped (`shop_heavy:<alias>` when none is sent), the first light one is sent, and new work
