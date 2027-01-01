@@ -1219,25 +1219,27 @@ def held_same_work(items, text, board):
     return False
 
 
-MAIN_RED_RE = re.compile(r"\bfails? on (?:main|master|origin/main|the default branch)\b", re.I)
-FAILS_ON_RE = re.compile(r"\bfails? on\b", re.I)
+MAIN_RED_RE = re.compile(r"\b(?:fails?|failing) on (?:main|master|origin/main|the default branch)\b", re.I)
+FAILS_ON_RE = re.compile(r"\b(?:fails?|failing) on\b", re.I)
 
 
 def held_main_red(items, text, board):
-    """True when text says `fails on main` (or `fail on` the default branch) and its first repo path (SIMPLE_PATH_RE
-    stops before any `:<line>`) is named beside `fails on` by an open item or by a claimed item whose `-> <job>` is on
-    the board and not done or aborted (job 2965: a main-red test filed again while its first item's job was in flight)."""
+    """True when text says `fails on main` (or `fail on`, `failing on` the default branch) and every test file it names
+    (with none, its first repo path; SIMPLE_PATH_RE stops before any `:<line>`) is named by an open item, or by a claimed
+    item whose `-> <job>` is on the board and not done or aborted, that says `fails on` (job 2965: a main-red test filed
+    again while its first item's job was in flight). A bare file name in such an item holds any path with that name."""
     t = clean(text or "", ITEM_MAX)
-    paths = SIMPLE_PATH_RE.findall(t)
+    paths = TEST_FILE_RE.findall(t) or SIMPLE_PATH_RE.findall(t)[:1]
     if not MAIN_RED_RE.search(t) or not paths:
         return False
     stage = {j.get("id"): j.get("stage") for j in board.get("jobs") or []}
+    held = set()
     for i in items:
         if i["done"] and not (i["job"] in stage and stage[i["job"]] not in ("done", "aborted")):
             continue
-        if FAILS_ON_RE.search(i["text"]) and paths[0] in SIMPLE_PATH_RE.findall(i["text"]):
-            return True
-    return False
+        if FAILS_ON_RE.search(i["text"]):
+            held.update(SIMPLE_PATH_RE.findall(i["text"]), TEST_FILE_RE.findall(i["text"]))
+    return all(p in held or p.rsplit("/", 1)[-1] in held for p in paths)
 
 
 def check_item_length(text):
@@ -1254,7 +1256,7 @@ def backlog_op(root, op, index=None, text=None, points=KEEP, delta=0, setup=None
     add with unless_open writes nothing and returns None when an open item's text contains it.
     add with unless_any does the same when any item's text contains it, open, claimed or ticked.
     add also writes nothing and returns None when an open or claimed item holds its text up to ` (from <job id>)`.
-    add of a `fails on main` item writes nothing and returns None when an open or in-flight claimed item names its first repo path beside `fails on` (held_main_red).
+    add of a `fails on main` item writes nothing and returns None when open or in-flight claimed `fails on` items name every test file it names (held_main_red).
     add's setup ("step; step") parks the new item behind a Human setup checklist; setup-done removes that marker.
     add with top inserts the item above the first item line with {p:5}, so next claims it first (newest top wins).
     add's by ("t", "back" or None = agent; top implies "t") and critical set the priority through source_priority.
@@ -2190,21 +2192,23 @@ def db_port_shape(text):
 
 def db_port_merge(root, text):
     """Job 3558: one backlog item per lost test database port, not per test file. For a db_port_shape text: when an
-    open item of that shape names the same port, its first test file joins that item's leading list (returns [new
-    text]; [] when the item names it already); else when a `→ <id>` line of that shape on the port, whose job is on
-    the board and not done or aborted, names the test file, returns [] (nothing to add). None: add the text as today."""
+    open item of that shape names the same port, each test file it lacks joins that item's leading list (returns [new
+    text]; [] when the item names them all); else when `→ <id>` lines of that shape on the port, whose jobs are on
+    the board and not done or aborted, name every test file, returns [] (nothing to add). None: add the text as today."""
     if not (shape := db_port_shape(text)):
         return None
-    name, ports = shape[0][0], shape[1]
-    named = re.compile(r"(?<![\w./-])" + re.escape(name) + r"(?![\w.-])")
+    names, ports = list(dict.fromkeys(shape[0])), shape[1]
+
+    def named(name, item):
+        return re.search(r"(?<![\w./-])" + re.escape(name) + r"(?![\w.-])", item["text"])
     with locked_board(root) as board:
         lines, items = read_backlog(root)
         same = [i for i in items if (s := db_port_shape(i["text"])) and s[1] & ports]
         if host := next((i for i in same if not i["done"]), None):
-            if named.search(host["text"]):
+            if not (missing := [n for n in names if not named(n, host)]):
                 return []
             old = host["text"]
-            new = DB_HEAD_RE.sub(lambda m: f"{m[1]}, {name}: ", old, count=1)
+            new = DB_HEAD_RE.sub(lambda m: f"{m[1]}, {', '.join(missing)}: ", old, count=1)
             if len(new) > ITEM_MAX:
                 return None
             host["text"] = new
@@ -2213,7 +2217,8 @@ def db_port_merge(root, text):
             drop_spec(root, old, items)
             return [new]
         stage = {j.get("id"): j.get("stage") for j in board["jobs"]}
-        if any(i["job"] in stage and stage[i["job"]] not in ("done", "aborted") and named.search(i["text"]) for i in same):
+        live = [i for i in same if i["job"] in stage and stage[i["job"]] not in ("done", "aborted")]
+        if all(any(named(n, i) for i in live) for n in names):
             return []
     return None
 
