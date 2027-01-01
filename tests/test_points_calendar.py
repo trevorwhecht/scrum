@@ -118,11 +118,12 @@ class PointsCalendarTest(unittest.TestCase):
 
     def test_days_across_a_daylight_saving_change(self):
         """America/Denver falls back on 2026-11-01 (25 h) and springs forward on 2027-03-14 (23 h)."""
-        self.addCleanup(time.tzset)  # runs after the env is restored
+        tzset = getattr(time, "tzset", lambda: None)  # this Python build may lack tzset
+        self.addCleanup(tzset)  # runs after the env is restored
         env = mock.patch.dict(os.environ, TZ="America/Denver")
         env.start()
         self.addCleanup(env.stop)
-        time.tzset()
+        tzset()
         self.project("shop", [("101-a", "done", "2026-10-31", None), ("102-b", "done", "2026-11-02", None)],
                      ["- [x] [3] Alpha → 101-a", "- [x] [5] Beta → 102-b"])
         for end in ("2026-11-03T00:30:00", "2027-03-15T00:30:00"):
