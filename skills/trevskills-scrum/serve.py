@@ -3479,6 +3479,7 @@ def limit_in(tail: str, written: datetime) -> tuple[bool, float | None, bool]:
 
 E2E_WAIT = board.E2E_WAIT_REASON  # newjob.md Check gate step 2 parks a job on it after two lock-wait timeouts
 CHECK_WAIT = board.CHECK_WAIT_REASON  # the same park for a Test/Typecheck/Lint wait on check.lock
+CHECK_WAIT_MAX_S = 30 * 60  # parked this long, it resumes with no free slot: on a busy Mac somebody always waits
 
 
 # TODO[4]: per-slot dev DBs (parallel E2E slots) if the E2E queue is still long
@@ -4921,7 +4922,8 @@ def auto_resume(project, root, jobs, only=None, launched=None):
     one a shop pass is sending or sent this tick (shop_may_send, job 3368) is skipped, noted shop_sending, with no try spent.
     A job parked for CPU room (board.CPU_PARK, job 3343) is held the same way while board.cpu_refusal() names a limit
     (noted with its CPU gate) or the heavy cap holds it, and never gets the pace-light bypass below. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
-    per call, once a check.lock slot is free and nobody waits on it. A spec stall with no spec.md (a claim whose
+    per call, once a check.lock slot is free and nobody waits on it, or once its updatedAt is CHECK_WAIT_MAX_S old
+    (its own Check then joins the line). A spec stall with no spec.md (a claim whose
     launch never started) is resumed whatever its parent, with no per-stage limit, once board.ram_room(floor=0) >= 1;
     it waits, spending no try and not busy, until then. A GitHub billing stall (board.CI_BILLING_WAIT) is resumed
     60 s after it is first seen, then each time an ACTIONS_ALERT check newer than its last resume shows no refusal;
@@ -5056,7 +5058,8 @@ def auto_resume_pass(project, root, jobs, timed, only=None, launched=None):
         if job.get("paused") or no_pr_job(job):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
             continue
         if job.get("limitResetAt") and job["stage"] in board.WATCHED:
-            busy = timed("resume_held", resume_held, project, root, job, jobs, now, **light(job)) or busy
+            kw = {**light(job), **({} if launched is None else {"launched": launched})}  # stall_first_tick counts it
+            busy = timed("resume_held", resume_held, project, root, job, jobs, now, **kw) or busy
             continue
         if job.get("stage") == "needs-human" and not board.stalled(job) \
                 and str(job.get("reason") or "").startswith(BUILD_CHECK_STOP) \
@@ -5191,7 +5194,8 @@ def auto_resume_pass(project, root, jobs, timed, only=None, launched=None):
                 relaunch(job, **light(job))
             continue
         if str(job.get("reason") or "").startswith(board.STALL + CHECK_WAIT):  # like E2E_WAIT, on check.lock
-            if check_resumed or not timed("queue_free", queue_free, "check.lock"):
+            waited = now - (board._epoch(job.get("updatedAt")) or now) >= CHECK_WAIT_MAX_S  # job 3664: it joins the line
+            if check_resumed or not (waited or timed("queue_free", queue_free, "check.lock")):
                 busy = True
                 note_stall_hold(root, job["id"], "check_queue")
             elif refused(job) is None and room(job):
@@ -5365,7 +5369,7 @@ def port_sweep_tick(project, repo, root) -> list[str]:
     return filed
 
 
-def resume_held(project, root, job, jobs, now, pace_light=False):
+def resume_held(project, root, job, jobs, now, pace_light=False, launched=None):
     """auto_resume for a limit-held job: wait for reset + 120 s and a free slot, then resume it in its stage; at AUTO_RESUME_MAX
     tries it is parked for Trevor (park_spent). Before the reset it resumes at once when board.pick_account offers an
     account other than the one the job ran on (board.spawn records the new one). True when it resumed the job
@@ -5373,7 +5377,8 @@ def resume_held(project, root, job, jobs, now, pace_light=False):
     or a queued launch past queued_holds_claims' limits (job 3176). A billingHold job while BILLING holds (job 1541)
     is the probe instead: one job resumes once BILLING's probe_at and its own reset pass and no probe is out, spending no
     try, and the next probe is due BILLING_RETRY_EVERY later; with no BILLING (a serve.py restart) it is an ordinary hold.
-    pace_light (auto_resume's behind-pace pace-light job, job 3343) goes to resume_refusal, take_room and resume_job."""
+    pace_light (auto_resume's behind-pace pace-light job, job 3343) goes to resume_refusal, take_room and resume_job.
+    A resume it started (never a slot wait or a queued launch) appends the job id to launched, when given."""
     light = {"pace_light": True} if pace_light else {}
     key = f"{project}/{job['id']}"
     tries = AUTO_RESUME.get(key, [0, 0.0])[0]
@@ -5389,6 +5394,8 @@ def resume_held(project, root, job, jobs, now, pace_light=False):
         if not resume_job(project, root, job, jobs, **light):  # a queued launch is no probe
             return queued_holds_claims(root, job["id"])
         BILLING.update(probe=(project, root, job["id"], now), probe_at=now + BILLING_RETRY_EVERY)
+        if launched is not None:
+            launched.append(job["id"])
         return True
     if now < job["limitResetAt"] + 120:
         other = board.pick_account(now)[0]  # job 1184: no prefer, so a backup job resumes early on the primary
@@ -5410,6 +5417,8 @@ def resume_held(project, root, job, jobs, now, pace_light=False):
     if not resume_job(project, root, job, jobs, **light):  # a queued launch spends no try
         return queued_holds_claims(root, job["id"])
     AUTO_RESUME[key] = [tries + 1, now + AUTO_RESUME_EVERY]
+    if launched is not None:
+        launched.append(job["id"])
     return True
 
 
@@ -6796,7 +6805,7 @@ def shop_tick(project, repo, root) -> bool:
     full worker, else `shop_no_tunnel:<port>`.
     This Mac's cool-down does not stop the shop; a worker's own does (shop_worker).
     Order: quick jobs (board.quick_job) first, oldest play_queued then lowest id (job 3106), and shop_tick_bg gives the
-    project with the oldest one its pass first. Then (job 1314) while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
+    project with the oldest one its pass first. Next, jobs whose feature.md starts `Red main` (job 3610). Then (job 1314) while this Mac is at its heavy cap (board.heavy_cap_reason) heavy held jobs (board.heavy_job) come
     first, then fast, then lowest id. A worker runs at most shoplimit.heavy_slots(its shop limit) heavy jobs (job 3098:
     half the limit, never under board.SHOP_HEAVY_PER_WORKER; board.shop_heavy_by_worker): with that many on it, heavy
     jobs in the pool are skipped (`shop_heavy:<alias>` when none is sent), the first light one is sent, and new work
@@ -6884,8 +6893,16 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
             items = None
         return {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None, items=items) for j in pool}
     heavy = tm("heavy", heavy_flags)
+    def red_main(job):  # job 3610: every other job waives main's failing tests until this one lands
+        try:
+            text = (jobs_dir / job["id"] / "feature.md").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return text.lstrip().lower().startswith("red main")
+
     pool.sort(key=lambda j: (-1, *quick_order(j)) if j.get("customer_waiting") else  # job 3398: customer work before all else
               (0, *quick_order(j)) if board.quick_job(root, j) else  # job 3106: then quick jobs
+              (0.5, int(j["id"].split("-")[0]), j["id"]) if red_main(j) else  # job 3610: then red main fixes
               (1, not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
     # new work, under auto_continue_tick's own rules (opted in, its run-all not running, a claimable line), without finish_first: it holds claims for work starved by this Mac's load,
     # and the shop has its own CPU and e2e.lock
@@ -9618,19 +9635,35 @@ def running(pid, kill):
     return True
 
 
-def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os.kill, sleep=time.sleep):
-    """(processes stopped, files removed, ["pid command" still running 5 s after SIGTERM]) for the finished jobs in
-    nums / ids."""
+def read_procs():
+    """[(pid, ppid, command)] for every process; empty when ps fails."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    procs = []
+    for line in out.splitlines():
+        f = line.split(None, 2)
+        if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
+            procs.append((int(f[0]), int(f[1]), f[2] if len(f) > 2 else ""))
+    return procs
+
+
+def wait_gone(alive, kill, sleep):
+    """The (pid, command) pairs still running after up to 10 waits of 0.5 s."""
+    for attempt in range(11):
+        alive = [(p, cmd) for p, cmd in alive if running(p, kill)]
+        if not alive or attempt == 10:
+            break
+        sleep(0.5)
+    return alive
+
+
+def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os.kill, sleep=time.sleep, ps=read_procs):
+    """(processes stopped, files removed, ["pid command" still running 5 s after SIGKILL]) for the finished jobs in
+    nums / ids. SIGKILL goes only to a SIGTERM survivor whose pid ps still shows with the same command."""
     if not nums:
         return 0, 0, []
     now = time.time() if now is None else now
     if procs is None:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
-        procs = []
-        for line in out.splitlines():
-            f = line.split(None, 2)
-            if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
-                procs.append((int(f[0]), int(f[1]), f[2] if len(f) > 2 else ""))
+        procs = read_procs()
     if cwds is None:
         cwds, pid = {}, None
         out = subprocess.run(["lsof", "-d", "cwd", "-Fpn"], capture_output=True, text=True).stdout
@@ -9657,12 +9690,17 @@ def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os
             except OSError:
                 pass  # refused: it shows below as still running
             sent.append((p, cmd))
-    alive = sent
-    for attempt in range(11):  # up to 10 waits of 0.5 s
-        alive = [(p, cmd) for p, cmd in alive if running(p, kill)]
-        if not alive or attempt == 10:
-            break
-        sleep(0.5)
+    alive = wait_gone(sent, kill, sleep)
+    if alive:
+        current = {p: cmd for p, _, cmd in ps()}  # read again: a pid running another command now is not ours
+        alive = [(p, cmd) for p, cmd in alive if current.get(p, cmd) == cmd]
+        for p, _ in alive:
+            if p in current:
+                try:
+                    kill(p, 9)
+                except OSError:
+                    pass  # gone or refused: the wait below tells which
+        alive = wait_gone(alive, kill, sleep)
     stopped = len(sent) - len(alive)
     removed = 0
     try:

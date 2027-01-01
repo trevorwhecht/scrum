@@ -583,6 +583,8 @@ const tickAgo = () => {
 const paused = job => !!job.waiting && WATCHED.includes(job.stage);
 // A BigBoy child that can't start until Trevor clicks Setup done.
 const setupWait = job => job.stage === "waiting" && job.setup === "pending";
+// The stage word: a cloud job says which runner took it.
+const stageWord = job => job.stage === "cloud" && job.shop ? "shop Mac" : job.stage === "cloud" && job.runner === "api" ? "paid cloud" : job.stage;
 // A job Trevor paused (board.py cmd_pause): it keeps its stage column until he clicks Play in its panel.
 const heldByTrevor = job => !!job.paused;
 // board.py WATCHED and stalled(): stalled and not paused, legacy (needs-human, reason "stalled in <stage>: ") or new
@@ -623,7 +625,7 @@ const waitingNote = (job, cls) => {
 const childLinks = job => !job.children?.length ? "" : `<div class="kids">${kidRows(job).ids.map(id => {
   const k = kidOf(job, id);
   return !k ? `<p class="note kid"><span class="id">${esc(id)}</span> —</p>`
-    : `<form data-act="goto" data-key="${esc(k.key)}"><button class="btn tall kid${needsYou(k) ? " human" : ""}" type="submit">${esc(k.ticket || "Child")} <span class="id">${esc(k.id)}</span> ${esc(k.stage)}</button></form>`;
+    : `<form data-act="goto" data-key="${esc(k.key)}"><button class="btn tall kid${needsYou(k) ? " human" : ""}" type="submit">${esc(k.ticket || "Child")} <span class="id">${esc(k.id)}</span> ${esc(stageWord(k))}</button></form>`;
 }).join("")}${kidsMore(job)}</div>`;
 const jobTitle = job => `<span class="id">${esc(job.id)}</span> ${esc(job.title || job.id)}`;
 // "4:21 PM", built by hand so every engine gives the same text (serve.py writes outcome times the same way).
@@ -668,7 +670,7 @@ function bigboyLines(job) {
     const kids = job.children.map(id => kidOf(job, id) || {id, stage: "—"});
     const ticketOf = id => kids.find(k => k.id === id)?.ticket || id;
     return (rm ? `<span class="meta">${rm}</span>` : "") + `<span class="meta">T${kids.filter(k => k.stage === "done").length}/${kids.length} merged</span>`
-      + kidRows(job).ids.map(id => kids.find(k => k.id === id)).map(k => `<span class="meta kid">${esc(k.ticket || k.id)} ${esc(k.stage)}${k.depends_on?.length ? ` ← ${esc(k.depends_on.map(ticketOf).join(", "))}` : ""}</span>`).join("");
+      + kidRows(job).ids.map(id => kids.find(k => k.id === id)).map(k => `<span class="meta kid">${esc(k.ticket || k.id)} ${esc(stageWord(k))}${k.depends_on?.length ? ` ← ${esc(k.depends_on.map(ticketOf).join(", "))}` : ""}</span>`).join("");
   }
   return job.parent ? `<span class="meta">${rm ? `${rm} · ` : ""}${esc(job.ticket || "Child")} of ${esc(job.parent)}</span>`
     : rm ? `<span class="meta">${rm}</span>` : "";
@@ -719,7 +721,7 @@ function card(job) {
   const stale = !human && !hold && !held && !stall && !job.play_queued && !["done", "needs-human", "aborted", "waiting", "plan", "running", "cloud"].includes(job.stage) && Date.now() - staleAt(job) > STALE_MS;
   const staleText = `<span class="stale">stale since ${esc(new Date(staleAt(job)).toLocaleString())}</span>`;
   return `<button class="card${job.stage === "needs-human" ? " human approve" : human || setup ? " human" : ""}${hold ? " paused" : ""}${job.stage === "aborted" ? " aborted" : ""}${shop || runner ? " shop" : ""}" data-key="${esc(job.key)}">
-    ${tag(job.project, job.kind)}<span class="lanechip">${esc(laneLabel(job))}</span>${job.account ? `<span class="lanechip">${esc(job.account)}</span>` : ""}${GROUPED[job.stage] && colOf(job) === GROUPED[job.stage] ? `<span class="lanechip">${job.stage === "cloud" && shop ? "shop Mac" : job.stage === "cloud" && runner ? "paid cloud" : esc(job.stage)}</span>` : ""}${job.fable ? '<span class="lanechip">Fable</span>' : ""}${runsOn ? `<span class="lanechip" title="Runs on">${runsOn}</span>` : ""}${shop ? `<span class="lanechip">${job.worker ? `Shop · ${esc(job.worker)}` : "Shop"}</span>` : runner ? '<span class="lanechip">Cloud runner</span>' : ""}${job.diverged ? '<span class="badge">diverged</span>' : ""}<span class="id">${esc(job.id)}</span><span class="title">${esc(job.title)}</span>${titled ? `<span class="badge">${esc(titled)}</span>` : ""}${hold ? '<span class="badge">paused</span>' : ""}${stall || held ? `<span class="badge" data-agent-hint="The session stopped (usage limit, RAM guard, crash or the 30-minute watchdog). serve.py resumes it by itself at the retry time; Resume in its panel starts it now.">${job.nextRetryAt ? `stalled · retry ${esc(when(job.nextRetryAt))}` : "stalled"}</span>` : ""}
+    ${tag(job.project, job.kind)}<span class="lanechip">${esc(laneLabel(job))}</span>${job.account ? `<span class="lanechip">${esc(job.account)}</span>` : ""}${GROUPED[job.stage] && colOf(job) === GROUPED[job.stage] ? `<span class="lanechip">${esc(stageWord(job))}</span>` : ""}${job.fable ? '<span class="lanechip">Fable</span>' : ""}${runsOn ? `<span class="lanechip" title="Runs on">${runsOn}</span>` : ""}${shop ? `<span class="lanechip">${job.worker ? `Shop · ${esc(job.worker)}` : "Shop"}</span>` : runner ? '<span class="lanechip">Cloud runner</span>' : ""}${job.diverged ? '<span class="badge">diverged</span>' : ""}<span class="id">${esc(job.id)}</span><span class="title">${esc(job.title)}</span>${titled ? `<span class="badge">${esc(titled)}</span>` : ""}${hold ? '<span class="badge">paused</span>' : ""}${stall || held ? `<span class="badge" data-agent-hint="The session stopped (usage limit, RAM guard, crash or the 30-minute watchdog). serve.py resumes it by itself at the retry time; Resume in its panel starts it now.">${job.nextRetryAt ? `stalled · retry ${esc(when(job.nextRetryAt))}` : "stalled"}</span>` : ""}
     ${bigboyLines(job)}
     ${waitingNote(job, "meta")}
     ${(job.rounds || []).map(roundRow).join("")}

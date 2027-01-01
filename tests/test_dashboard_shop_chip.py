@@ -69,5 +69,36 @@ class ShopChip(unittest.TestCase):
         self.assertIn("Queued, ", plain)
 
 
+def family(*kids):
+    """A BigBoy parent's card child rows and modal child buttons, with these children on the board."""
+    rows = [{"key": f"p/{i}", "project": "p", "id": str(i), "ticket": f"T{i}", "title": "Kid", **kw}
+            for i, kw in enumerate(kids, 1)]
+    parent = {**JOB, "stage": "running", "lane": "bigboy", "children": [k["id"] for k in rows] + ["gone"]}
+    return run(f"jobs = {json.dumps(rows)}; out(bigboyLines({json.dumps(parent)})); out(childLinks({json.dumps(parent)}));")
+
+
+class ChildStageWord(unittest.TestCase):
+    KIDS = ({"stage": "cloud", "shop": "4242"}, {"stage": "cloud", "runner": "api", "depends_on": ["1"]})
+
+    def test_child_rows_name_shop_mac_and_paid_cloud(self):
+        rows, _ = family(*self.KIDS)
+        self.assertIn('<span class="meta kid">T1 shop Mac</span>', rows)
+        self.assertIn('<span class="meta kid">T2 paid cloud ← T1</span>', rows)
+
+    def test_child_buttons_name_shop_mac_and_paid_cloud(self):
+        _, buttons = family(*self.KIDS)
+        self.assertIn('data-key="p/1"><button class="btn tall kid" type="submit">T1 <span class="id">1</span> shop Mac<', buttons)
+        self.assertIn('data-key="p/2"><button class="btn tall kid" type="submit">T2 <span class="id">2</span> paid cloud<', buttons)
+
+    def test_other_children_keep_their_stage_word(self):
+        rows, buttons = family({"stage": "cloud"}, {"stage": "check", "shop": "4242"}, {"stage": "check", "runner": "api"},
+                               {"stage": "cloud", "shop": "4242", "runner": "api"})
+        for i, word in enumerate(("cloud", "check", "check", "shop Mac"), 1):
+            self.assertIn(f'<span class="meta kid">T{i} {word}</span>', rows)
+            self.assertIn(f'<span class="id">{i}</span> {word}</button>', buttons)
+        self.assertIn('<span class="meta kid">gone —</span>', rows)
+        self.assertIn('<span class="id">gone</span> —</p>', buttons)
+
+
 if __name__ == "__main__":
     unittest.main()
