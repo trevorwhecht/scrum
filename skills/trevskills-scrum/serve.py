@@ -12451,6 +12451,8 @@ WATCH_STALL_S = 3 * 3600  # a stall held this long that stall_first_tick could n
 WATCH_HOLD_S = 10 * 60  # claimable work with WATCH_FEW_SESSIONS or fewer sessions this long runs auto continue
 WATCH_FEW_SESSIONS = 1
 WATCH_GRACE_S = 10 * 60  # stuck_alert waits at most this long for the fix watch_tick just applied to a gate
+WATCH_SETTLE_S = 10 * 60  # a fixed gate is `still held` this long after its fix, `fixed` once clear this long (job 3635)
+WATCH_EPISODE = ("ram", "swap", "vm_pressure", "cpu_busy", "cpu_load")  # a hold moving among these is one episode
 WATCH_LIMITS = ("cool_down", "usage_pace", "finish_first", "session_cap", "sessions")  # gates that are limits doing their job
 
 
@@ -12493,17 +12495,16 @@ def stall_cause(root, job: dict, since: float) -> str:
 
 
 def watch_gate(projects: dict) -> str | None:
-    """The machine_ok refusal that holds every registered project (one gate, by its held_gate token), else None. A limit
-    doing its job (WATCH_LIMITS) is no hold."""
+    """The machine_ok refusal that holds every registered project (one gate, by its held_gate token); "" when one reads no
+    machine gate (a limit doing its job, WATCH_LIMITS, is none); None when the gates differ or there is no project."""
     whys = []
     for repo in projects.values():
-        whys.append(board.machine_ok(repo / "scrum", claim=False))
-        if not whys[-1]:
-            return None  # one project not held: a healthy tick costs one reading
-    if not whys:
-        return None
+        why = board.machine_ok(repo / "scrum", claim=False)
+        if not why or held_gate(why).split("(")[0] in WATCH_LIMITS:
+            return ""  # one project not held: a healthy tick costs one reading
+        whys.append(why)
     heads = {held_gate(why).split("(")[0] for why in whys}
-    return whys[0] if len(heads) == 1 and not heads & set(WATCH_LIMITS) else None
+    return whys[0] if len(heads) == 1 else None
 
 
 def watch_fix(gate: str, projects: dict, busy: dict) -> str | None:
@@ -12522,13 +12523,49 @@ def watch_fix(gate: str, projects: dict, busy: dict) -> str | None:
     return None
 
 
+def watch_episode(state: dict, gate_why: str | None, explained: bool, waiting: bool, projects: dict, busy: dict,
+                  now: float) -> None:
+    """watch_tick's gate episode in `state` (job 3635). A gate with work waiting runs watch_fix once, logs `tried` and sets
+    owed. The same gate, or any of WATCH_EPISODE, stays that episode, as does a clear shorter than WATCH_SETTLE_S. A
+    fixed episode (`since`) then logs one of `still held` (a gate read WATCH_SETTLE_S after the fix) or `fixed` (clear
+    that long). Cool down or a usage hold ends it with nothing logged."""
+    gate = held_gate(gate_why).split("(")[0] if gate_why else None
+    last = state.get("gate")
+    state.pop("owed", None)
+    if gate and last and (gate == last or gate in WATCH_EPISODE and last in WATCH_EPISODE):
+        state["gate"] = gate
+        state.pop("clear", None)
+        if "since" in state and not state.get("reported") and now - state["since"] >= WATCH_SETTLE_S:
+            board.log_process("Watcher", "still held", cause=f"{gate} held {int((now - state['since']) // 60)} min",
+                              fix=state["fix"])
+            state["reported"] = True
+        return
+    if not explained and not gate and "since" in state:
+        if gate_why is None:  # held, by a different gate on each project
+            state.pop("clear", None)
+            return
+        if now - state.setdefault("clear", now) < WATCH_SETTLE_S:
+            return
+        if not state.get("reported"):
+            board.log_process("Watcher", "fixed", cause=state["why"], fix=state["fix"])
+    for key in ("gate", "since", "why", "fix", "clear", "reported"):
+        state.pop(key, None)
+    if not (gate and waiting):
+        return
+    fix = watch_fix(gate, projects, busy)
+    board.log_process("Watcher", "tried" if fix else "no safe fix", cause=gate_why, **({"fix": fix} if fix else {}))
+    state["gate"] = gate
+    if fix:
+        state.update(owed=now, since=now, why=gate_why, fix=fix)
+
+
 def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: frozenset = frozenset(),
                now: float | None = None, send=None, background=None) -> None:
     """watchdog_tick's watcher (job 3601), for three states. Each safe fix is one the watchdog already has, logged to
     processes.log as Watcher with its cause; no limit is raised or skipped, and cool down or a usage hold
     (stuck_usage_hold) turns all three off.
-    One gate on every project (watch_gate) with work waiting: watch_fix once an episode; stuck_alert waits for this
-    pass's next tick (watch.json's owed) and then texts a hold that stayed, so this pass sends no gate text of its own.
+    One gate on every project (watch_gate) with work waiting: watch_fix once an episode (watch_episode); stuck_alert
+    waits for this pass's next tick (watch.json's owed) and then texts a hold that stayed, so this pass sends no gate text of its own.
     Claimable work with WATCH_FEW_SESSIONS or fewer sessions for WATCH_HOLD_S, in a tick that neither claimed (claimed)
     nor launched: auto_continue_tick, skipping the waited projects, once an episode; its texts stay starved_alert's and
     stuck_alert's.
@@ -12549,24 +12586,13 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
                 claim[project] = n
         except (Exception, SystemExit):
             continue
-    gate_why = None if explained or not (claim or held_stalls(now, 0)) else watch_gate(projects)
-    gate = held_gate(gate_why).split("(")[0] if gate_why else None
     with STUCK_LOCK:
         old = board._health_file(path, dict)
     state = dict(old)
-
-    if gate and state.get("gate") != gate:
-        fix = watch_fix(gate, projects, busy)
-        if fix:
-            state["owed"] = now
-        else:
-            state.pop("owed", None)
-        board.log_process("Watcher", "fixed" if fix else "no safe fix", cause=gate_why, **({"fix": fix} if fix else {}))
-        state["gate"] = gate
-    else:
-        state.pop("owed", None)
-        if not gate:
-            state.pop("gate", None)
+    waiting = bool(claim or held_stalls(now, 0))
+    gate_why = None if explained or not (waiting or "since" in state) else watch_gate(projects)
+    gate = held_gate(gate_why).split("(")[0] if gate_why else None
+    watch_episode(state, gate_why, explained, waiting, projects, busy, now)
 
     sessions = board.live_sessions() if claim and not explained and not gate else None
     if sessions is not None and sessions <= WATCH_FEW_SESSIONS:
@@ -16131,6 +16157,7 @@ RUNS_ON_CACHE = {}  # (root, job id) -> (file_key of feature.md, its `Runs on:` 
 ACTIVITY_REUSE_SECS = 30
 MAIN_ONLY_CACHE = {}  # (root, job id) -> (computed_at, updatedAt, runs_on, answer); no lock, a race only computes twice (job 3395)
 RUNS_ON_BUDGET_SECS = 1  # one board.json build's time in cached_runs_on; past it, no feature.md is stat-ed or read: a hit of any age is reused (job 3066: 3 to 4 s of a 633-job build), and a job with none shows its board `runs_on` (job 3363: the cache is empty after a reload)
+MAIN_ONLY_BUDGET_SECS = 1  # one board.json build's time in cached_main_only; past it, stale_ok (job 3635)
 
 
 def cached_runs_on(root, job, stale_ok=False):
@@ -16152,11 +16179,14 @@ def cached_runs_on(root, job, stale_ok=False):
     return (hit and hit[1]) or (job.get("runs_on") if job.get("runs_on") in board.RUNS_ON else None)
 
 
-def cached_main_only(root, job, jobs):
+def cached_main_only(root, job, jobs, stale_ok=False):
     """board.main_only_reason for the board build, reused for ACTIVITY_REUSE_SECS per (root, job id) while the job's
-    updatedAt and runs_on are unchanged (job 3395); the add-now POST calls board.main_only_reason directly."""
+    updatedAt and runs_on are unchanged (job 3395); the add-now POST calls board.main_only_reason directly. `stale_ok`
+    (board_with_activity's build has spent MAIN_ONLY_BUDGET_SECS) reuses a hit of any age; a job with none gets None."""
     ck, now = (str(root), job.get("id")), time.time()
     hit = MAIN_ONLY_CACHE.get(ck)
+    if stale_ok:
+        return hit[3] if hit else None
     if hit and now - hit[0] < ACTIVITY_REUSE_SECS and hit[1:3] == (job.get("updatedAt"), job.get("runs_on")):
         return hit[3]
     answer = board.main_only_reason(root, job.get("id"), jobs)
@@ -17169,8 +17199,8 @@ def board_machine_store(root, gate_memo):
 
 def board_with_activity(root, project):
     """board.json plus a computed `activity` on every job that isn't done or aborted, and `routed` on every job
-    (its jobs/<id>/routing.log exists, so the dashboard knows to fetch it; routed_flag, cached_runs_on and
-    held_by_cached each have a per-build time budget and read the oldest saved answer first). A job whose Play/Resume could show (the
+    (its jobs/<id>/routing.log exists, so the dashboard knows to fetch it; routed_flag, cached_runs_on, cached_main_only
+    and held_by_cached each have a per-build time budget and read the oldest saved answer first). A job whose Play/Resume could show (the
     Resume POST's gate) also gets `resumeRefusal` (what a click would be refused with, or null) and `waitingOn`; so does a
     waiting job with a dependency not yet done or aborted ("not merged yet"), else one cmd_ready held on an overlap
     (its `overlap_hold`, live holders only). A job not done or aborted whose
@@ -17202,6 +17232,7 @@ def board_with_activity(root, project):
     runs_on_secs = 0.0  # this build's time in cached_runs_on, against RUNS_ON_BUDGET_SECS
     held_by_secs = 0.0  # this build's time in held_by_cached, against HELD_BY_BUDGET_SECS
     routed_secs = 0.0  # this build's time in routed_flag, against ROUTED_BUDGET_SECS
+    main_only_secs = 0.0  # this build's time in cached_main_only, against MAIN_ONLY_BUDGET_SECS
     stale_queued = False  # past the budget, one stale job is queued per build so later builds reach the next
     try:  # read once per build: orchestrator_model reads it again per job, so skip that when no model line names fable
         model_lines = "\n".join(re.findall(r"^- (?:Orchestrator|Big ticket) model:.*$", (root / "project.md").read_text(), re.M))
@@ -17227,6 +17258,13 @@ def board_with_activity(root, project):
             began = time.monotonic()
             runs_on[job.get("id")] = timed("stored_runs_on", cached_runs_on, root, job, runs_on_secs >= RUNS_ON_BUDGET_SECS)
             runs_on_secs += time.monotonic() - began
+        main_only = {}  # {job id: cached_main_only}, the same order by MAIN_ONLY_CACHE's computed time
+        for job in sorted((j for j in unfinished if j.get("urgent") and j.get("play_queued")),
+                          key=lambda j: MAIN_ONLY_CACHE.get((str(root), j.get("id")), (0,))[0]):
+            began = time.monotonic()
+            main_only[job.get("id")] = timed("main_only", cached_main_only, root, job, cached.get("jobs", []),
+                                             main_only_secs >= MAIN_ONLY_BUDGET_SECS)
+            main_only_secs += time.monotonic() - began
         for job in data["jobs"]:
             if (cost := costs.get(job.get("id"))) is not None:  # the card's "$1.24 · 3.2M tokens" line
                 job["costTokens"], job["costUsd"] = cost
@@ -17255,8 +17293,7 @@ def board_with_activity(root, project):
                     job["shopWait"] = True  # the dashboard's "Waiting for a shop Mac slot" line
                     if hold := [t for g, t in sorted(gate_entries(root, job).items()) if g.startswith("shop_")]:
                         job["shopHold"] = "; ".join(hold)  # job 3235: the phone's "Queued for <machine>" reason
-                if job.get("urgent") and job.get("play_queued") and (only := timed("main_only", cached_main_only,
-                                                                                  root, job, cached.get("jobs", []))):
+                if only := main_only.get(job.get("id")):
                     job["mainOnly"] = only  # job 3106: the card's "Main Mac only" line
                     if act and act["text"] == PLAY_QUEUED:
                         job["activity"] = None  # no second line promising "starts next"

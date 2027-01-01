@@ -792,6 +792,35 @@ class ServeTest(unittest.TestCase):
             self.assertEqual(build().get("mainOnly"), "why two")
             self.assertEqual(only.call_count, 2)
 
+    def test_board_past_its_main_only_budget_reuses_answers(self):
+        """Job 3635: once one build has spent MAIN_ONLY_BUDGET_SECS in cached_main_only, a later job reuses its cached answer
+        of any age and one with none shows no mainOnly; board.main_only_reason is not called again in that build."""
+        queued = {"stage": "spec", "urgent": True, "play_queued": "2026-01-01T00:00:00Z", "updatedAt": "t1"}
+        jobs = [{"id": i, **queued} for i in ("908-u", "909-u")]
+        (self.root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        for job in jobs:
+            folder = self.root / "jobs" / job["id"]
+            folder.mkdir(parents=True, exist_ok=True)
+            folder.joinpath("feature.md").write_text("Fix it\nLane: fast\n")
+        called = []
+
+        def slow(root, job_id, jobs=None):
+            called.append(job_id)
+            time.sleep(1.1)
+            return "why " + job_id
+
+        def build():
+            with mock.patch.object(self.serve, "activity", return_value={"text": "x", "at": 1}):
+                return {j["id"]: j.get("mainOnly") for j in self.serve.board_with_activity(self.root, "repo")["jobs"]}
+
+        with mock.patch.object(self.serve.board, "main_only_reason", side_effect=slow):
+            self.assertEqual(build(), {"908-u": "why 908-u", "909-u": None})
+            self.assertEqual(called, ["908-u"])
+            ck = (str(self.root), "908-u")
+            self.serve.MAIN_ONLY_CACHE[ck] = (1, "older", None, "old why")  # any age, any updatedAt
+            self.assertEqual(build(), {"908-u": "old why", "909-u": "why 909-u"})
+            self.assertEqual(called, ["908-u", "909-u"])
+
     def test_board_names_a_term_only_once_tagged_main(self):
         """Job 3106: an untagged job that names a main-only term may still go to the shop (Jev decides), so its card
         says nothing; stored as main, it names the term."""
@@ -35070,6 +35099,134 @@ class WatcherTest(unittest.TestCase):
         self.watch()
         self.assertEqual(serve.board.machine_ok.call_count, 1)
 
+    RAM, VM = "free RAM 3% (< 10%)", "memory pressure warn"
+    SWAP, CPU = "swap used 90% (> 80%)", "CPU busy 99% (> 90%)"
+
+    def held(self, minutes, refusal):
+        self.refusal = refusal
+        self.watch(minutes)
+
+    def results(self):
+        return [r[0] for r in self.logged()]
+
+    def test_a_gate_that_never_clears_is_still_held_once_and_never_fixed(self):
+        self.work()
+        self.sessions = 3
+        for minute in (0, 9):
+            self.held(minute, self.RAM)
+        self.assertEqual(self.results(), ["tried"])
+        for minute in (10, 11, 30):
+            self.held(minute, self.RAM)
+        fix = "stopped leftover sessions and idle dev servers"
+        self.assertEqual(self.logged(), [("tried", self.RAM, fix), ("still held", "ram held 10 min", fix)])
+
+    def test_a_hold_moving_between_memory_swap_and_cpu_is_one_episode(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.VM)
+        self.assertEqual(self.owed(), ("vm_pressure", self.NOW))
+        for minute, why, gate in ((2, self.SWAP, "swap"), (3, None, "swap"), (8, self.VM, "vm_pressure"),
+                                  (9, self.CPU, "cpu_busy")):
+            self.held(minute, why)
+            self.assertEqual(self.owed(), (gate, None))
+        self.assertEqual(self.results(), ["tried"])
+        self.assertEqual([c[0] for c in self.calls], ["leftovers", "idle_cleanup"])
+
+    def test_a_gate_clear_for_ten_minutes_is_fixed_and_the_next_hold_is_new(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        self.held(1, None)
+        self.held(10, None)
+        self.assertEqual(self.results(), ["tried"])
+        self.held(11, None)
+        self.assertEqual(self.logged()[1:], [("fixed", self.RAM, "stopped leftover sessions and idle dev servers")])
+        self.held(12, self.RAM)
+        self.assertEqual(self.results(), ["tried", "fixed", "tried"])
+
+    def test_a_clear_is_timed_from_its_last_start(self):
+        self.work()
+        self.sessions = 3
+        for minute, why in ((0, self.RAM), (1, None), (5, self.RAM), (6, None), (12, None)):
+            self.held(minute, why)
+        self.assertEqual(self.results(), ["tried"])
+
+    def test_a_clear_is_read_after_the_waiting_work_is_gone(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        self.work(0)
+        self.held(1, self.RAM)
+        self.held(2, None)
+        self.held(12, None)
+        self.assertEqual(self.results(), ["tried", "fixed"])
+
+    def test_a_still_held_episode_that_clears_is_not_called_fixed(self):
+        self.work()
+        self.sessions = 3
+        for minute, why in ((0, self.RAM), (10, self.RAM), (11, None), (21, None), (22, self.RAM)):
+            self.held(minute, why)
+        self.assertEqual(self.results(), ["tried", "still held", "tried"])
+
+    def test_gates_that_differ_by_project_are_not_a_clear(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        for minute in (1, 11):
+            self.held(minute, {"billmeez": self.RAM, "onewitharts": self.SWAP})
+        self.assertNotIn("fixed", self.results())
+
+    def test_a_session_ceiling_reads_as_no_machine_gate(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        self.held(1, "8 sessions running (ceiling 8)")
+        self.held(11, "8 sessions running (ceiling 8)")
+        self.assertEqual(self.results(), ["tried", "fixed"])
+
+    def test_cool_down_ends_the_episode_without_calling_it_fixed(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        self.cooling = True
+        self.held(1, None)
+        self.cooling = False
+        self.held(2, self.RAM)
+        self.assertEqual(self.results(), ["tried", "tried"])
+
+    def test_a_disk_hold_after_a_memory_hold_is_a_new_episode(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        self.held(1, "free disk 1 GB (< 5 GB)")
+        self.assertEqual(self.results(), ["tried", "tried"])
+        self.assertEqual(self.owed(), ("disk", self.NOW + 60))
+
+    def test_a_memory_hold_after_a_disk_hold_is_a_new_episode(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, "free disk 1 GB (< 5 GB)")
+        self.held(1, self.RAM)
+        self.assertEqual(self.results(), ["tried", "tried"])
+
+    def test_gates_that_differ_by_project_restart_the_clear(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        self.held(1, None)
+        self.held(5, {"billmeez": self.RAM, "onewitharts": self.SWAP})
+        self.held(12, None)
+        self.assertEqual(self.results(), ["tried"])
+
+    def test_a_new_gate_with_no_work_waiting_starts_no_episode(self):
+        self.work()
+        self.sessions = 3
+        self.held(0, self.RAM)
+        self.work(0)
+        self.held(1, "free disk 1 GB (< 5 GB)")
+        self.assertEqual(self.results(), ["tried"])
+        self.assertEqual([c[0] for c in self.calls], ["leftovers", "idle_cleanup"])
+
     def test_two_different_gates_are_not_one_gate(self):
         self.work()
         self.refusal = {"billmeez": "free RAM 3% (< 10%)", "onewitharts": "the network is down"}
@@ -35320,21 +35477,21 @@ class WatcherTest(unittest.TestCase):
         self.refusal = "free disk 3 GB (< 10 GB)"
         self.watch(); self.watch(1)
         self.assertEqual(self.calls, [("reclaim", "billmeez"), ("reclaim", "onewitharts")])
-        self.assertEqual(self.logged(), [("fixed", "free disk 3 GB (< 10 GB)", "reclaimed finished worktrees")])
+        self.assertEqual(self.logged(), [("tried", "free disk 3 GB (< 10 GB)", "reclaimed finished worktrees")])
 
     def test_ram_gate_stops_leftovers_and_idle_servers(self):
         self.work()
         self.refusal = "free RAM 3% (< 10%)"
         self.watch()
         self.assertEqual(self.calls, [("leftovers",), ("idle_cleanup",)])
-        self.assertEqual(self.logged(), [("fixed", "free RAM 3% (< 10%)", "stopped leftover sessions and idle dev servers")])
+        self.assertEqual(self.logged(), [("tried", "free RAM 3% (< 10%)", "stopped leftover sessions and idle dev servers")])
 
     def test_cpu_gate_stops_leftovers(self):
         self.work()
         self.refusal = "CPU load 400% of 8 cores (> 300%)"
         self.watch()
         self.assertEqual(self.calls, [("leftovers",)])
-        self.assertEqual(self.logged(), [("fixed", "CPU load 400% of 8 cores (> 300%)", "stopped leftover sessions")])
+        self.assertEqual(self.logged(), [("tried", "CPU load 400% of 8 cores (> 300%)", "stopped leftover sessions")])
 
     def test_a_gate_with_no_fix_is_logged_once(self):
         self.work()
@@ -35356,14 +35513,16 @@ class WatcherTest(unittest.TestCase):
 
     def test_a_cleared_gate_that_comes_back_is_fixed_again(self):
         self.work()
+        self.sessions = 3
         self.refusal = "CPU load 400% of 8 cores (> 300%)"
         self.watch()
         self.refusal = None
         self.watch(1)
+        self.watch(11)
         self.refusal = "CPU load 500% of 8 cores (> 300%)"
-        self.watch(2)
+        self.watch(12)
         self.assertEqual(self.calls, [("leftovers",), ("leftovers",)])
-        self.assertEqual([r[0] for r in self.logged()], ["fixed", "fixed"])
+        self.assertEqual([r[0] for r in self.logged()], ["tried", "fixed", "tried"])
 
     def test_a_stall_held_hours_texts_once_with_cause_and_todays_api_spend(self):
         self.sessions = 3
