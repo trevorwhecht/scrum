@@ -256,8 +256,8 @@
                                    not finished and stderr their count; a second call at the same HEAD and merge base
                                    continues at the first unrun change (jobs/<id>/guard-mutants.json; commit a new
                                    test to start over; a call's first change cut after it had half the limit is
-                                   listed as timed out); stderr gets `guard-mutants: <k>/<n> <file>:<line> <what>` before each
-                                   run
+                                   listed as timed out); stderr gets
+                                   `guard-mutants: <k>/<n> <file>:<line> <what>` before each run
   board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
                                    nothing printed for an .md-only diff (lanes/simple.md step 3)
@@ -7566,8 +7566,8 @@ def guard_mutations(source: str, added: set) -> list:
     replaced by `pass`), per added string entry of a tuple, list or set literal holding 2 or more strings (dropped,
     job 3580) and per top-level `|` alternative of a string literal passed as a `re` call's pattern (dropped, job 3641;
     one that no longer compiles is skipped), in source, an operand, handler, statement or entry counting as added when
-    its first line is in `added` and a pattern when any of its lines is. A try left with no handler and no `finally` is replaced by its body. Removed lines are not covered
-    (job 3269)."""
+    its first line is in `added` and a pattern when any of its lines is. A try left with no handler and no `finally` is
+    replaced by its body. Removed lines are not covered (job 3269)."""
     import ast
     tree = ast.parse(source)
     sites = []
