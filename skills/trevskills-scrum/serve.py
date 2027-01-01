@@ -19862,6 +19862,8 @@ class Handler(BaseHTTPRequestHandler):
             stamp = dashboard_stamp()
             note_stale_tab(stamp, (parse_qs(urlparse(self.path).query).get("stamp") or [""])[0])
             return self.send_json(200, {**cached_machine_status(), "dashboard_stamp": stamp})
+        if path == "/api/points-calendar":  # job 3642: fetched on GitHub dialog open only: every project, read-only
+            return self.send_json(200, board.points_calendar(time.time()))
         if path == "/api/github":  # job 2167: fetched on load and on dialog open, never on the 2 s poll
             return self.send_json(200, github_contributions())
         if path == "/api/runs":

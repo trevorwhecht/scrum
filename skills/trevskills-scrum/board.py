@@ -362,7 +362,7 @@ Verdicts are never typed in by hand: sync derives them from the first line of ea
 from the files. --dir points at the project's scrum/ folder (default ./scrum; for guard-mutants
 in a linked worktree, the main checkout's scrum/).
 """
-import argparse, fcntl, fnmatch, functools, glob, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
+import argparse, bisect, fcntl, fnmatch, functools, glob, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import ExitStack, contextmanager
@@ -4538,6 +4538,12 @@ def _promoted_on_purpose(folder) -> bool:
                for l in text.splitlines())
 
 
+def _round_numbers(folder):
+    """The numbers of a job folder's round-N folders, in order."""
+    return sorted(int(p.name[6:]) for p in folder.glob("round-*")
+                  if re.fullmatch(r"round-\d+", p.name) and p.is_dir())
+
+
 def _fit_job(root, job_id: str, job: dict, globs, fresh: list | None = None) -> dict:
     """One pipeline-fit row for job_id (its board entry `job`, {} when gone): lane, agents spawned, diff size,
     verdicts per round, fix rounds, over_routed and the cheapest lane that would have done; `excluded`
@@ -4545,8 +4551,7 @@ def _fit_job(root, job_id: str, job: dict, globs, fresh: list | None = None) -> 
     non-UI diff that _promote_trigger passes. `fresh` goes to _fit_diff."""
     folder = Path(root) / "jobs" / job_id
     lane = job.get("lane") or "standard"
-    rounds = sorted(int(p.name[6:]) for p in folder.glob("round-*")
-                    if re.fullmatch(r"round-\d+", p.name) and p.is_dir())
+    rounds = _round_numbers(folder)
     agents = [a for a, f in (("spec", "spec.md"), ("builder", "build.md")) if (folder / f).is_file()]
     agents += [f"review-{r}" for r in REVIEWERS if any(_real_review(folder / f"round-{n}" / f"review-{r}.md")
                                                        for n in rounds)]
@@ -6612,6 +6617,70 @@ SO_FAR_TAIL_BYTES = 4_000_000  # window_so_far first reads this much of the end 
 PULSE_NOT_TICK = ("orphan_killed", "idle_release", "login_session_gone")  # pulse.log lines that are no watchdog tick
 
 
+def _done_jobs_with_points():
+    """(repo, updatedAt epoch, board job, points or None) for every registered project's done job with a readable
+    updatedAt. Points are the sum of the sized backlog items the job claimed, None when it has none. A project whose
+    board or backlog cannot be read is left out, with a line on stderr."""
+    for repo in projects().values():
+        try:
+            state = read_board(repo / "scrum")
+            _, items = read_backlog(repo / "scrum")
+        except (OSError, SystemExit) as e:
+            print(f"points: skipped {repo}: {e}", file=sys.stderr)
+            continue
+        pts = {}
+        for it in items:
+            if it["job"] and it["points"] is not None:
+                pts[it["job"]] = pts.get(it["job"], 0) + it["points"]
+        for j in state.get("jobs", []) if isinstance(state, dict) else []:
+            if isinstance(j, dict) and j.get("stage") == "done" and (t := _epoch(j.get("updatedAt"))) is not None:
+                yield repo, t, j, pts.get(j.get("id"))
+
+
+OWN_POINTS_REPOS = ("trevskills-scrum", "trevorhecht-skills")  # scrum's own work: shown apart, never in the headline
+POINT_LEVELS = ("NONE", "FIRST_QUARTILE", "SECOND_QUARTILE", "THIRD_QUARTILE", "FOURTH_QUARTILE")  # GitHub's names
+
+
+def points_calendar(now=None):
+    """GET /api/points-calendar (job 3642): points finished per local day, in the shape the dashboard's GitHub
+    graph draws: {"weeks": [[{"date", "count", "level", "jobs", "unsized", "own"}, ...], ...], "total",
+    "first_pass_rate"}. Weeks run Sunday to Saturday, from the week of the first done job to today. count, jobs and
+    unsized (done jobs with no points) leave out OWN_POINTS_REPOS, whose points are own. level ranks a day's count
+    among the days that have points. first_pass_rate is the share of the last 7 days' done jobs outside
+    OWN_POINTS_REPOS with no second round (bigboy left out, as the scorecard does), None without one. A job's day is
+    its updatedAt: the board keeps no other done time. Run-all parents are left out and a job counts once."""
+    today = date.fromtimestamp(time.time() if now is None else now)
+    days, seen, first_pass = {}, set(), []
+    for repo, t, job, points in _done_jobs_with_points():
+        folder = repo.resolve()
+        if job.get("lane") == "runall" or (folder, job.get("id")) in seen:
+            continue
+        seen.add((folder, job.get("id")))
+        when = date.fromtimestamp(t)
+        day = days.setdefault(when, dict.fromkeys(("count", "jobs", "unsized", "own"), 0))
+        if folder.name in OWN_POINTS_REPOS:
+            day["own"] += points or 0
+            continue
+        day["count"] += points or 0
+        day["jobs"] += 1
+        day["unsized"] += points is None
+        if 0 <= (today - when).days < 7 and job.get("lane") != "bigboy" and job.get("id"):
+            first_pass.append(max(_round_numbers(repo / "scrum" / "jobs" / job["id"]), default=1) <= 1)
+    sized = sorted(d["count"] for d in days.values() if d["count"])
+    calendar = []
+    if days:
+        start = min(days)
+        start -= timedelta((start.weekday() + 1) % 7)  # back to that week's Sunday
+        for n in range((today - start).days + 1):
+            when = start + timedelta(n)
+            day = days.get(when) or dict.fromkeys(("count", "jobs", "unsized", "own"), 0)
+            level = -(-4 * bisect.bisect_right(sized, day["count"]) // len(sized)) if day["count"] else 0
+            calendar.append({"date": when.isoformat(), **day, "level": POINT_LEVELS[level]})
+    return {"weeks": [calendar[i:i + 7] for i in range(0, len(calendar), 7)],
+            "total": sum(d["count"] for d in calendar),
+            "first_pass_rate": round(sum(first_pass) / len(first_pass), 3) if first_pass else None}
+
+
 def window_so_far(now=None):
     """The Usage dialog's This window so far lines (job 3563). `accounts`: per accounts() entry {account, start,
     resets_at, used_pct, jobs_done, points_done, points_per_pct}; start is its usage.json seven_day resets_at less
@@ -6624,20 +6693,8 @@ def window_so_far(now=None):
     MAX_CPU_LOAD_PCT or MAX_SWAP_PCT cover (a tick lasts to the next, capped at PULSE_TICK_CAP_S, the last
     PULSE_LAST_S, as write_pulse counts), None when no tick falls in that span."""
     now = time.time() if now is None else now
-    done = []  # (updatedAt epoch, account or None, points)
-    for repo in projects().values():
-        try:
-            state = read_board(repo / "scrum")
-            _, items = read_backlog(repo / "scrum")
-        except (OSError, SystemExit):
-            continue
-        pts = {}
-        for it in items:
-            if it["job"]:
-                pts[it["job"]] = pts.get(it["job"], 0) + (it["points"] or 0)
-        for j in state.get("jobs", []) if isinstance(state, dict) else []:
-            if isinstance(j, dict) and j.get("stage") == "done" and (t := _epoch(j.get("updatedAt"))) is not None:
-                done.append((t, j.get("account") or None, pts.get(j.get("id"), 0)))
+    done = [(t, j.get("account") or None, points or 0)  # (updatedAt epoch, account or None, points)
+            for _, t, j, points in _done_jobs_with_points()]
     rows = []
     for a in accounts():
         limits = (read_usage(a.name) or {}).get("rate_limits")
