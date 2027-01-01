@@ -8212,6 +8212,12 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(cells(), ("11h10m", "40m", "10m"))
         # asked again before the next run log: the session was live, so only the wait after the last answer is Queue
         self.assertEqual(cells(asks=((1200, 1800), (19800, 20400))), ("6h00m", "5h40m", "20m"))
+        # an ask after that run log leaves the first answer's gap alone
+        self.assertEqual(cells(asks=((1200, 1800), (42000, 42600))), ("11h10m", "30m", "20m"))
+        empty = self.root / "jobs/j/shots"
+        empty.mkdir()
+        os.utime(empty, (t0 + 20000, t0 + 20000))  # a folder is no file written
+        self.assertEqual(cells(), ("11h10m", "40m", "10m"))
         approval = self.write("j/approval.json", "{}\n")  # Send writes it just before the pick, whose date is cut to the second
         os.utime(approval, (t0 + 1800.4, t0 + 1800.4))
         self.assertEqual(cells(), ("11h10m", "40m", "10m"))
@@ -8234,13 +8240,14 @@ class BoardTest(unittest.TestCase):
         t0 = 1_700_000_000
         for at, rel in ((0, "feature.md"), (3600, "spec.md"), (43200, "round-1/head.txt")):
             os.utime(self.write(f"j/{rel}", "x\n"), (t0 + at, t0 + at))
-        self.write("j/shop-at.txt", f"{t0 + 9000}\n")
-        os.utime(self.root / "jobs/j/shop-at.txt", (t0 + 9000, t0 + 9000))
-        self.run_log(t0 + 41400, "resume")
+        # dispatched in the answer's own second, so shop-at.txt's own stamp is no work in the gap: only its time ends the gap
+        os.utime(self.write("j/shop-at.txt", f"{t0 + 9000.6}\n"), (t0 + 9000.6, t0 + 9000.6))
         def cells(a, b):
             c = board._timing_row(self.root, "j", {"shop": "m"}, {}, (), [(t0 + a, t0 + b)])[0]
             return c[3], c[6], c[7]
-        self.assertEqual(cells(4200, 4800), ("2h30m", "9h30m", "0m"))  # Queue ends at the dispatch
+        self.assertEqual(cells(8400, 9000), ("2h30m", "9h30m", "0m"))  # no later run log
+        self.run_log(t0 + 41400, "resume")
+        self.assertEqual(cells(8400, 9000), ("2h30m", "9h30m", "0m"))  # Queue ends at the dispatch
         self.assertEqual(cells(12000, 12600), ("10h30m", "1h20m", "10m"))  # answered after it: 8h to the run log is Queue
 
     def test_timing_dep_wait_ends_at_shop_dispatch(self):
