@@ -11,7 +11,8 @@ measured to cut it. There is no press cheat sheet, and the left off note starts 
     python3 phone_ask_check.py "ask one" --model sonnet
 
 Each ask gets its own temp home, state folder and made up scrum board, and its own connector from mcp_bridge.py on a
-free local port. The connector offers the read actions and scrum_add; a read that would leave the temp folders answers
+free local port. The connector offers the read actions and scrum_add, so any other action the rules name (handoff,
+message_draft) is refused and a reply may call that broken. A read that would leave the temp folders answers
 "Not available in this test run." The board is a stand in for serve.py that only records what is added, so nothing is
 ever started or sent. Each ask costs Claude usage."""
 import argparse
