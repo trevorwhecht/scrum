@@ -2,9 +2,11 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -185,8 +187,96 @@ class PhoneAskCheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("FAILED", out)
 
-    def test_five_asks_ship_by_default(self):
-        self.assertEqual(len(phone_ask_check.ASKS), 5)
+    def test_the_chat_reads_the_made_up_board_map_and_orders(self):
+        seen = {}
+
+        def fake(cmd, cwd, env, timeout):
+            url = _url(cmd)
+            for action, params in (("scrum_map", {}), ("owa_orders", {}), ("scrum_projects", {}),
+                                   ("notes_search", {"query": "zebra"}), ("scrum_board", {"project": "billmeez"})):
+                seen[action] = _act(url, "read", action, **params)
+            for text, urgency in (("Show zebra totals", "later"), ("Goes at the front", "next"),
+                                  ("Goes at the front of everything", "next")):
+                _act(url, "act", "scrum_add", project="onewitharts", text=text, urgency=urgency)
+            seen["backlog"] = json.loads(_act(url, "read", "scrum_backlog", project="onewitharts")[1])
+            return _stream("Done.")
+
+        self.run_asks(["look"], fake)
+        self.assertEqual([a for a, got in seen.items() if a != "backlog" and got[0]], [])
+        self.assertIn("# Scrum map (test)", seen["scrum_map"][1])
+        self.assertIn("#9102 Juniper Bakery, Ines Paloma: Print Ready, due Mar 4, 2027, 60 pieces", seen["owa_orders"][1])
+        self.assertEqual(json.loads(seen["scrum_projects"][1]), ["onewitharts", "billmeez", "messageManager"])
+        self.assertIn("41-invoice-pdf", seen["scrum_board"][1])
+        texts = [i["text"] for i in seen["backlog"]]
+        self.assertEqual([t.split(" [")[0].split(" Also:")[0] for t in texts],
+                         ["Goes at the front", "Fix the due date on the pick up email", "Show zebra totals"])
+        self.assertIn("Also: Goes at the front of everything", texts[0])  # a near repeat edits the first item
+
+    def test_the_test_board_refuses_every_other_route(self):
+        servers = []
+        real = phone_ask_check.ThreadingHTTPServer
+
+        def keep(*args):
+            servers.append(real(*args))
+            return servers[-1]
+
+        def fake(cmd, cwd, env, timeout):
+            base = f"http://127.0.0.1:{servers[0].server_address[1]}"
+            for path, data in (("/api/p/billmeez/start", b"{}"), ("/api/p/other/backlog", b'{"op": "add"}'),
+                               ("/api/p/other/backlog", None), ("/p/other/board.json", None)):
+                with self.assertRaises(urllib.error.HTTPError) as refused:
+                    urllib.request.urlopen(urllib.request.Request(base + path, data=data), timeout=60)
+                self.assertEqual(refused.exception.code, 404)
+                refused.exception.close()
+            return _stream("Done.")
+
+        with mock.patch.object(phone_ask_check, "ThreadingHTTPServer", keep):
+            code, out = self.run_asks(["look"], fake)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(servers[0].fileno(), -1)  # closed again after the ask
+
+    def test_the_temp_connector_stops_after_its_ask(self):
+        urls = []
+
+        def fake(cmd, cwd, env, timeout):
+            urls.append(_url(cmd))
+            raise RuntimeError("claude broke")
+
+        self.run_asks(["look"], fake)
+        with self.assertRaises(urllib.error.URLError):
+            _rpc(urls[0], "tools/list")
+
+    def test_the_printout_marks_refused_calls_and_skips_noise(self):
+        tool = {"type": "tool_use", "id": "t1", "name": "mcp__scrum__act", "input": {"action": "handoff", "params": {"a": 1}}}
+        events = [{"type": "system", "subtype": "init", "mcp_servers": [{"name": "scrum", "status": "connected"}]},
+                  {"type": "system", "subtype": "status"},
+                  {"type": "user", "message": {"content": "plain words"}},
+                  {"type": "assistant", "message": {"content": [{"type": "text", "text": "hm"}, tool, tool | {"id": "t2"}]}},
+                  {"type": "user", "message": {"content": [
+                      {"type": "tool_result", "tool_use_id": "t1", "is_error": True},
+                      {"type": "tool_result", "tool_use_id": "t2", "is_error": False}]}},
+                  {"type": "result", "is_error": False, "result": "No handoff."}]
+        stream = "not json\n" + "".join(json.dumps(e) + "\n" for e in events)
+        code, out = self.run_asks(["hand off"], lambda *a: (0, stream, ""))
+        self.assertEqual(code, 0)
+        self.assertEqual(out, '\n=== Ask 1 of 1: hand off\nCalls:\n  act handoff {"a": 1} (refused)\n'
+                              '  act handoff {"a": 1}\nReply:\nNo handoff.\n\n1 of 1 asks answered.\n')
+
+    def test_the_command_line_runs_the_five_asks_or_the_ones_given(self):
+        ran = []
+
+        def claude(cmd, **kwargs):
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, *_stream("Hi."))
+
+        with mock.patch.object(phone_ask_check.subprocess, "run", claude), redirect_stdout(io.StringIO()):
+            self.assertEqual(phone_ask_check.main([]), 0)
+            self.assertEqual(phone_ask_check.main(["only this", "--model", "sonnet"]), 0)
+        asks = [cmd[cmd.index("-p") + 1] for cmd in ran]
+        self.assertEqual(len(set(asks[:5])), 5)
+        self.assertEqual(asks[5:], ["only this"])
+        self.assertNotIn("--model", ran[0])
+        self.assertEqual(ran[5][-2:], ["--model", "sonnet"])
 
 
 if __name__ == "__main__":

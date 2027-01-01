@@ -83,29 +83,26 @@ class _Dashboard(BaseHTTPRequestHandler):
     def reply(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
-        board, parts = self.server.board, self.path.split("?")[0].strip("/").split("/")
-        if parts == ["api", "projects"]:
-            return self.reply([{"name": name} for name in PROJECTS])
-        if parts == ["api", "machine"]:
-            return self.reply({})
-        if len(parts) == 3 and parts[0] == "p" and parts[2] == "board.json" and parts[1] in PROJECTS:
-            return self.reply({"jobs": board["jobs"][parts[1]]})
-        if len(parts) == 4 and parts[:2] == ["api", "p"] and parts[3] == "backlog" and parts[2] in PROJECTS:
-            return self.reply(board["backlog"][parts[2]])
+        board = self.server.board
+        routes = {"/api/projects": [{"name": name} for name in PROJECTS], "/api/machine": {}}
+        for name in PROJECTS:
+            routes[f"/p/{name}/board.json"] = {"jobs": board["jobs"][name]}
+            routes[f"/api/p/{name}/backlog"] = board["backlog"][name]
+        path = self.path.split("?")[0]
+        if path in routes:
+            return self.reply(routes[path])
         return self.reply({"error": "not in the test board"}, 404)
 
     def do_POST(self):
-        parts = self.path.strip("/").split("/")
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-        if not (len(parts) == 4 and parts[:2] == ["api", "p"] and parts[3] == "backlog" and parts[2] in PROJECTS):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        project = {f"/api/p/{name}/backlog": name for name in PROJECTS}.get(self.path)
+        if not project:
             return self.reply({"error": "not in the test board"}, 404)
-        items = self.server.board["backlog"][parts[2]]
+        items = self.server.board["backlog"][project]
         if body.get("op") == "add":
             item = {"id": f"t{secrets.token_hex(2)}", "text": body.get("text"), "points": 1, "done": False}
             items.insert(0 if body.get("urgency") == "next" else len(items), item)
@@ -121,14 +118,10 @@ class _Dashboard(BaseHTTPRequestHandler):
 
 
 def _write_state(root):
-    """The temp home, state folder, project repos, map and order cache, and the connector's whole environment."""
+    """The temp home, state folder, map and order cache, and the connector's whole environment."""
     home, state, owa = root / "home", root / "state", root / "owa"
     for folder in (home / ".claude", state, owa / "node_modules", root / "tmp"):
         folder.mkdir(parents=True)
-    repos = [root / "repos" / name for name in PROJECTS]
-    for repo in repos:
-        (repo / "scrum" / "jobs").mkdir(parents=True)
-    (state / "projects.json").write_text(json.dumps([str(r) for r in repos]))
     (home / ".claude" / "scrum-map.md").write_text(
         "# Scrum map (test)\n\n- onewitharts: the shop's orders and quotes app.\n- billmeez: the new app; new features "
         "go here.\n- messageManager: drafts and sends messages.\n")
