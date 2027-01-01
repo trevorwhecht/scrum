@@ -16495,6 +16495,18 @@ sys.exit(0 if ran else 5)
         self.assertEqual(self.killed_at(4), [[a, b, c], [a], [b]])
         self.assertEqual(self.units_run(), ([], [[c], [b, c], [b, c], [b, c]]))
 
+    def test_a_failing_python_case_does_not_fail_the_jest_run(self):
+        jest = self.repo / "node_modules/.bin/jest"
+        jest.parent.mkdir(parents=True)
+        jest.write_text("#!/bin/sh\nexit 0\n")
+        jest.chmod(0o755)
+        (self.repo / "mod.ts").write_text("export const b = 2;\n")
+        self.change(self.GUARD, self.HEAD + "    def test_a(self):\n        self.assertEqual(mod.ok(1, 1), 2)\n\n"
+                    "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
+        with mock.patch.object(board, "ts_mutations", return_value=[("mod.ts", 1, "dropped A", "A\n")]), \
+                mock.patch.object(board, "_jest_tests", return_value=["mod.test.ts"]):
+            self.assertEqual(self.progress()[0], ["mod.py:2 dropped operand 1 of `and`", "mod.ts:1 dropped A"])
+
     def test_an_edit_while_cases_run_alone_runs_them_all_again(self):
         test = (self.HEAD + "    def test_a(self):\n        self.assertEqual(mod.ok(1, 1), 2)\n\n"
                 "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
