@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -99,6 +100,8 @@ class MessagesCheckTest(unittest.TestCase):
         self.secret.unlink()
         code, out, sent = self.check(reply())
         self.assertEqual((code, sent, self.secret.exists()), (1, [], False), out)
+        r = subprocess.run([sys.executable, str(SKILL / "messages_check.py")], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (1, "no connector secret on this Mac\n"), r.stderr)  # as a command
 
 
 if __name__ == "__main__":

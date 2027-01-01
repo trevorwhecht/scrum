@@ -46,7 +46,7 @@ def _empty():
 def _source_ok(name, source) -> bool:
     keys = CALL_KEYS if name == "calls" else MESSAGE_KEYS
     _when(source["read_at"]), _when(source["tried_at"])
-    return isinstance(source["failed"], bool) and isinstance(source["items"], list) and all(
+    return isinstance(source["failed"], bool) and all(
         isinstance(handle, str) and keys <= item.keys() and isinstance(item["at"], str) for handle, item in source["items"])
 
 
@@ -116,7 +116,8 @@ class _Names:
                 self.out[args] = self.contacts(args) or None  # nobody's Contacts are empty: no output is a failed run
             except Exception:  # noqa: BLE001
                 self.out[args] = None
-            self.failed = self.failed or self.out[args] is None
+            if self.out[args] is None:
+                self.failed = True
         return self.out[args]
 
     def name(self, handle):

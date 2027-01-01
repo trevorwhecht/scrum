@@ -2263,7 +2263,7 @@ def refresh_messages(timeout: int = 600, fresh: bool = False) -> None:
     except (OSError, subprocess.SubprocessError) as e:
         raise ToolError(f"could not run scrum_messages ({e.__class__.__name__}); this tool only works on the Mac")
     if r.returncode != 0:
-        said = re.search(r"^messages_feed: (\w+)$", r.stderr or "", re.M)
+        said = re.search(r"^messages_feed: (\w+)$", r.stderr, re.M)
         raise ToolError(f"reading the messages failed ({said[1] if said else f'exit {r.returncode}'})")
 
 

@@ -22,7 +22,7 @@ STUB = {
     "message_manager/__init__.py": "",
     "message_manager/core/__init__.py": "",
     "message_manager/core/imessage.py": '''
-        import json, os
+        import json, logging, os
 
         def last10(handle):
             return "".join(c for c in handle if c.isdigit())[-10:]
@@ -37,6 +37,10 @@ STUB = {
 
         def _contacts_stdout(args=()):
             note("contacts")
+            if data().get("logs"):
+                logging.getLogger(__name__).error("SECRET WORDS")
+            if data()["contacts"] == "raise":
+                raise OSError("SECRET WORDS")
             return data()["contacts"]
 
         def lookup_contact(handle):
@@ -191,7 +195,11 @@ class StubFeedTest(unittest.TestCase):
                     broken(lambda b: b["sources"]["text"]["items"][0][1].pop("from")),
                     broken(lambda b: b["sources"]["text"].update(read_at="soon")),
                     broken(lambda b: b["sources"]["text"].update(items=[3])), broken(lambda b: b.update(names=[])),
-                    broken(lambda b: b.update(version=0))):
+                    broken(lambda b: b.update(version=0)),
+                    broken(lambda b: b.update(names_at="soon")),
+                    broken(lambda b: b["sources"]["instagram"].pop("failed")),
+                    broken(lambda b: b["sources"]["text"]["items"][0].__setitem__(0, 3)),
+                    broken(lambda b: b["sources"]["text"]["items"][0][1].update(at=3))):
             self.store.write_text(bad)
             saved, log = self.run_at(30)
             self.assertIn("text 2026-12-13T12:00:30.000000Z", log, bad)
@@ -236,7 +244,7 @@ class StubFeedTest(unittest.TestCase):
         self.assertEqual((log.count("contacts"), names(saved)["142"]), (1, "Ann Lim"))
 
         self.data["text"].append(msg(CAT, NOW, "c"))
-        for bad, at in ((None, 3630), ("", 3660)):  # a failed run, and one that printed nothing
+        for bad, at in ((None, 3630), ("", 3660), ("raise", 3690)):  # a failed run, one that printed nothing, no binary
             self.data["contacts"] = bad
             saved, log = self.run_at(at)
             self.assertEqual((log.count("contacts"), names(saved)),
@@ -324,7 +332,7 @@ class StubFeedTest(unittest.TestCase):
     def test_cli_loads_message_manager_from_its_cwd_and_says_nothing(self):
         now = datetime.now(timezone.utc)
         self.data["text"] = [msg(ANN, now - timedelta(hours=1), "SECRET WORDS")]
-        self.data["fail"] = ["calls"]
+        self.data["fail"], self.data["logs"] = ["calls"], True
         self.stub.write_text(json.dumps(self.data))
         r = subprocess.run([sys.executable, str(SKILL / "messages_feed.py"), "--store", str(self.store), "--fresh"],
                            cwd=self.root, capture_output=True, text=True, timeout=WAIT_S)

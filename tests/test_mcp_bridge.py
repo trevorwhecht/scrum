@@ -3671,6 +3671,13 @@ class BridgeTest(unittest.TestCase):
             self.assertTrue(r["isError"])
             self.assertIn(shown, r["content"][0]["text"])
             self.assertNotIn("SECRET", r["content"][0]["text"])
+        for raised, shown in ((FileNotFoundError("SECRET"), "was not found"), (PermissionError("SECRET"), "PermissionError")):
+            with unittest.mock.patch.object(mcp_bridge, "_run_helper", side_effect=raised):
+                r = self.call("scrum_messages", {"fresh": True})
+            self.assertTrue(r["isError"])
+            self.assertIn(shown, r["content"][0]["text"])
+            self.assertIn("could not run scrum_messages", r["content"][0]["text"])
+            self.assertNotIn("SECRET", r["content"][0]["text"])
         limits = []
         with unittest.mock.patch.object(mcp_bridge, "_run_helper", lambda argv, timeout, group=False: limits.append((timeout, group))
                                         or subprocess.CompletedProcess(argv, 0, "", "")):

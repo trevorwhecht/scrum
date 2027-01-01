@@ -6,10 +6,8 @@ list is still being built, and 1 otherwise. Prints the seconds taken, the age of
 for a failure, never the URL, the secret, a name or message text."""
 import json, sys, time, urllib.error, urllib.request  # noqa: E401
 from datetime import datetime, timezone
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import mcp_bridge  # noqa: E402
+import mcp_bridge
 
 ANSWER_S = 5
 AGE_S = 300
