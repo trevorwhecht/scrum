@@ -6617,16 +6617,18 @@ SO_FAR_TAIL_BYTES = 4_000_000  # window_so_far first reads this much of the end 
 PULSE_NOT_TICK = ("orphan_killed", "idle_release", "login_session_gone")  # pulse.log lines that are no watchdog tick
 
 
-def _done_jobs_with_points():
+def _done_jobs_with_points(skipped=None):
     """(repo, updatedAt epoch, board job, points or None) for every registered project's done job with a readable
     updatedAt. Points are the sum of the sized backlog items the job claimed, None when it has none. A project whose
-    board or backlog cannot be read is left out, with a line on stderr."""
+    board or backlog cannot be read is left out, with a line on stderr and its folder name added to `skipped`."""
     for repo in projects().values():
         try:
             state = read_board(repo / "scrum")
             _, items = read_backlog(repo / "scrum")
         except (OSError, SystemExit) as e:
             print(f"points: skipped {repo}: {e}", file=sys.stderr)
+            if skipped is not None:
+                skipped.append(repo.name)
             continue
         pts = {}
         for it in items:
@@ -6644,15 +6646,16 @@ POINT_LEVELS = ("NONE", "FIRST_QUARTILE", "SECOND_QUARTILE", "THIRD_QUARTILE", "
 def points_calendar(now=None):
     """GET /api/points-calendar (job 3642): points finished per local day, in the shape the dashboard's GitHub
     graph draws: {"weeks": [[{"date", "count", "level", "jobs", "unsized", "own"}, ...], ...], "total",
-    "first_pass_rate"}. Weeks run Sunday to Saturday, from the week of the first done job to today. count, jobs and
+    "first_pass_rate", "skipped" (projects that could not be read)}. Weeks run Sunday to Saturday, from the week of the first done job to today. count, jobs and
     unsized (done jobs with no points) leave out OWN_POINTS_REPOS, whose points are own. level ranks a day's count
     among the days that have points. first_pass_rate is the share of the last 7 days' done jobs outside
     OWN_POINTS_REPOS with no second round (bigboy left out, as the scorecard does), None without one. A job's day is
     its updatedAt: the board keeps no other done time. Run-all parents are left out and a job counts once."""
     today = date.fromtimestamp(time.time() if now is None else now)
-    days, seen, first_pass = {}, set(), []
-    for repo, t, job, points in _done_jobs_with_points():
-        folder = repo.resolve()
+    days, seen, first_pass, skipped = {}, set(), [], []
+    resolved = functools.cache(Path.resolve)  # once per repo: resolving per job is thousands of lstats
+    for repo, t, job, points in _done_jobs_with_points(skipped):
+        folder = resolved(repo)
         if job.get("lane") == "runall" or (folder, job.get("id")) in seen:
             continue
         seen.add((folder, job.get("id")))
@@ -6678,7 +6681,8 @@ def points_calendar(now=None):
             calendar.append({"date": when.isoformat(), **day, "level": POINT_LEVELS[level]})
     return {"weeks": [calendar[i:i + 7] for i in range(0, len(calendar), 7)],
             "total": sum(d["count"] for d in calendar),
-            "first_pass_rate": round(sum(first_pass) / len(first_pass), 3) if first_pass else None}
+            "first_pass_rate": round(sum(first_pass) / len(first_pass), 3) if first_pass else None,
+            "skipped": skipped}
 
 
 def window_so_far(now=None):

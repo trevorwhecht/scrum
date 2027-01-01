@@ -1,6 +1,6 @@
 """Job 3642: board.points_calendar, the points graph above the GitHub dialog's contributions, and GET
 /api/points-calendar. Every board here is a temp project named by SCRUM_REGISTRY."""
-import json, os, tempfile, unittest
+import contextlib, io, json, os, tempfile, time, unittest
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
@@ -87,7 +87,52 @@ class PointsCalendarTest(unittest.TestCase):
 
     def test_no_done_jobs(self):
         self.project("shop", [("101-a", "build", "2026-11-12", None)], [])
-        self.assertEqual(board.points_calendar(NOW), {"weeks": [], "total": 0, "first_pass_rate": None})
+        self.assertEqual(board.points_calendar(NOW), {"weeks": [], "total": 0, "first_pass_rate": None, "skipped": []})
+
+    def test_unreadable_project_is_named_and_the_rest_still_counts(self):
+        self.project("shop", [("101-a", "done", "2026-11-12", None)], ["- [x] [3] Alpha → 101-a"])
+        self.project("torn", [], [])
+        (self.base / "torn" / "scrum" / "board.json").write_text("{not json")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            out = board.points_calendar(NOW)
+        self.assertEqual((out["total"], out["skipped"]), (3, ["torn"]))
+        self.assertIn("points: skipped", err.getvalue())
+
+    def test_jobs_with_no_id_junk_rows_and_future_stamps(self):
+        self.project("shop", [("101-a", "done", "2026-11-18", None), ("102-b", "done", "2026-11-19", None)],
+                     ["- [ ] [9] Open item"], rounds=[("102-b", 2)])
+        path = self.base / "shop" / "scrum" / "board.json"
+        jobs = json.loads(path.read_text())["jobs"]
+        path.write_text(json.dumps({"jobs": ["junk", {"stage": "done", "updatedAt": noon("2026-11-17")}, *jobs]}))
+        out = board.points_calendar(NOW)
+        self.assertEqual(out["total"], 0)  # the unclaimed item's points belong to no job
+        self.assertEqual(self.days(out)["2026-11-17"]["unsized"], 1)
+        self.assertEqual(out["first_pass_rate"], 1.0)  # the job dated tomorrow is not in the last 7 days
+
+    def test_only_round_number_folders_are_rounds(self):
+        self.project("shop", [("101-a", "done", "2026-11-18", None)], [], rounds=[("101-a", 1)])
+        job = self.base / "shop" / "scrum" / "jobs" / "101-a"
+        (job / "round-old").mkdir()
+        (job / "round-2").write_text("a file, not a round")
+        self.assertEqual(board.points_calendar(NOW)["first_pass_rate"], 1.0)
+
+    def test_days_across_a_daylight_saving_change(self):
+        """America/Denver falls back on 2026-11-01 (25 h) and springs forward on 2027-03-14 (23 h)."""
+        self.addCleanup(time.tzset)  # runs after the env is restored
+        env = mock.patch.dict(os.environ, TZ="America/Denver")
+        env.start()
+        self.addCleanup(env.stop)
+        time.tzset()
+        self.project("shop", [("101-a", "done", "2026-10-31", None), ("102-b", "done", "2026-11-02", None)],
+                     ["- [x] [3] Alpha → 101-a", "- [x] [5] Beta → 102-b"])
+        for end in ("2026-11-03T00:30:00", "2027-03-15T00:30:00"):
+            out = board.points_calendar(datetime.fromisoformat(end).timestamp())
+            dates = [d["date"] for w in out["weeks"] for d in w]
+            self.assertEqual(len(dates), len(set(dates)))
+            self.assertEqual(dates[-1], end[:10])
+            self.assertEqual([len(w) for w in out["weeks"][:-1]], [7] * (len(out["weeks"]) - 1))
+            self.assertEqual(self.days(out)["2026-10-31"]["count"], 3)
+            self.assertEqual(self.days(out)["2026-11-02"]["count"], 5)
 
     def test_endpoint(self):
         with mock.patch.object(serve.board, "points_calendar", return_value={"weeks": [], "total": 7}):
