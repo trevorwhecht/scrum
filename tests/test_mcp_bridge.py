@@ -186,6 +186,13 @@ class FakeDashboard(BaseHTTPRequestHandler):
         self.send_json(202, {"ok": True})
 
 
+def setUpModule():
+    """Job 3652: no test reads the real database. With no onewitharts checkout the order lookup fails before it runs."""
+    patch = unittest.mock.patch.dict(os.environ, {"SCRUM_OWA_DIR": os.path.join(os.sep, "nonexistent", "onewitharts")})
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
+
+
 class BridgeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -2139,6 +2146,97 @@ class BridgeTest(unittest.TestCase):
         self.forget_adds()
         self.add_json("add a csv export of the shirt list", urgency="next")
         self.assertEqual(FakeDashboard.seen[-1][3]["urgency"], "next")
+
+    def test_add_refuses_a_second_quote(self):
+        """Job 3652: a change names the customer's quote or nothing is filed; force does not skip it, "to compare" does."""
+        import open_order
+        bo = {"firstName": "Bo", "lastName": "Ray", "company": "Banner Co"}
+        rows = [{**bo, "id": 13, "stateId": 2}, {**bo, "id": 9, "stateId": 3}]  # 9 is paid, so not a quote
+        FakeDashboard.projects = [{"name": "onewitharts"}]
+        with unittest.mock.patch.object(open_order, "_lookup", return_value=rows):
+            for text in ("make a quote for Bo Ray, 50 tees", "change Bo's quote to navy", "Banner Co wants 60 on the quote"):
+                out = mcp_bridge.second_quote("onewitharts", text)
+                self.assertIn("quote #13 (Banner Co).", out["say"], text)
+            r = self.call("scrum_add", {"project": "onewitharts", "text": "change Bo's quote to navy", "force": True})
+            self.assertFalse(json.loads(r["content"][0]["text"])["added"])
+            self.assertEqual(self.posts(), [])
+            for text in ("change quote #13 for Bo Ray to navy", "make a second quote for Bo Ray to compare",
+                         "make a quote for Bo Lee", "make a quote for Ann", "what is the total on Bo's quote",
+                         "change Bo's order to navy", "Bo wants to know the total on his quote"):
+                self.assertIsNone(mcp_bridge.second_quote("onewitharts", text), text)
+            self.assertIsNone(mcp_bridge.second_quote("vanguard", "change Bo's quote to navy"))
+            for text in ("Bo wants to know if we can change his quote to navy", "Bo wants the quote in navy"):
+                self.assertIsNotNone(mcp_bridge.second_quote("onewitharts", text), text)
+
+    def second_quote_rows(self, *rows):
+        """mcp_bridge.second_quote read over these (id, first, last, company) unpaid quotes."""
+        import open_order
+        found = [{"id": i, "firstName": f, "lastName": l, "company": c, "stateId": 2} for i, f, l, c in rows]
+        patch = unittest.mock.patch.object(open_order, "_lookup", return_value=found)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return lambda text: mcp_bridge.second_quote("onewitharts", text)
+
+    def test_add_second_quote_reads_how_a_change_is_said(self):
+        check = self.second_quote_rows((13, "Bo", "Ray", "Banner Co"))
+        for text in ("Bo wants 60 shirts instead on his quote", "Bo needs the quote changed to navy",
+                     "bo said change the quote to navy", "Bo asked for navy on the quote", "Bo changed the quote to 60",
+                     "Bo says make the quote navy", "change Banner quote to navy", "make a quote for bo",
+                     "Change the quote for Bo Friday to navy", "change the quote for bo to navy",
+                     "change the quote for Bo, navy", "add to the quote for Bo XL tees",
+                     "make Bo a quote for 50 tees", "make Bo another quote", "quote Bo 50 tees",
+                     "Bo also wants hats on the quote", "Bo just said he wants the quote in navy",
+                     "give Bo a new quote with 60 shirts"):
+            self.assertIsNotNone(check(text), text)
+        for text in ("make a quote for bo lee", "make a quote for Bo Lee", "make a banner quote for Ann",
+                     "make Bo Lee a quote"):
+            self.assertIsNone(check(text), text)
+
+    def test_add_second_quote_ordinary_word_first_names(self):
+        check = self.second_quote_rows((13, "Will", "Ray", ""), (20, "Art", "Fox", ""))
+        for text in ("make a quote for Ann, she will need 50", "make a quote for Ann, the art needs a redo",
+                     "make an art quote for Ann"):
+            self.assertIsNone(check(text), text)
+        self.assertIsNotNone(check("Will wants the quote in navy"))
+
+    def test_add_second_quote_lets_a_separate_order_through(self):
+        check = self.second_quote_rows((13, "Bo", "Ray", ""))
+        for text in ("make a new quote for Bo Ray, separate order of hoodies for a different event",
+                     "quote Bo Ray 20 hats, a different order"):
+            self.assertIsNone(check(text), text)
+        out = check("make another quote for Bo Ray")
+        self.assertIn("quote #13 (Bo Ray).", out["say"])
+        self.assertIn("write 'separate order'", out["reason"])
+
+    def test_add_second_quote_asks_which_of_two_customers(self):
+        check = self.second_quote_rows((13, "Bo", "Ray", "Banner Co"), (20, "Bo", "Smith", ""))
+        out = check("change Bo's quote to navy")
+        self.assertIn("#13 (Banner Co), #20 (Bo Smith)", out["say"])
+        self.assertIn("Ask Trevor which", out["reason"])
+        self.assertNotIn("#", out["reason"])
+
+    def test_add_second_quote_skips_asks_that_build_no_quote(self):
+        self.second_quote_rows((13, "Bo", "Ray", ""))
+        FakeDashboard.projects = [{"name": "onewitharts"}, {"name": "messageManager"}]
+        for text, extra in (("text Bo Ray his new quote link", {}),
+                            ("add a line to docs/b.md saying Bo's quote wants navy", {}),
+                            ("make a quote for Bo Ray", {"for_later": True})):
+            before = len(self.posts())
+            self.add_json(text, project="onewitharts", force=True, **extra)
+            self.assertEqual(len(self.posts()), before + 1, text)
+
+    def test_add_second_quote_blank_name_parts_match_nothing(self):
+        """A missing or too short part of a name is never matched on its own."""
+        check = self.second_quote_rows((13, "Anna", None, None), (20, None, "Smith", None), (30, None, None, "Jo Co"))
+        for text in ("make a quote like Anna (navy)", "make a quote for Ann, Smith style", "make a Jo quote for Ann"):
+            self.assertIsNone(check(text), text)
+        self.assertIsNotNone(check("make a quote for Anna"))
+
+    def test_add_second_quote_check_failing_files_the_ask(self):
+        import open_order
+        with unittest.mock.patch.object(open_order, "_lookup", side_effect=open_order.OrderError("down")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(mcp_bridge.second_quote("onewitharts", "change Bo's quote to navy"))
 
     def test_add_owa_bug_stays(self):
         self.owa_world("bug")

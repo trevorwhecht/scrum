@@ -148,6 +148,11 @@ def _lookup(*args):
         raise OrderError(f"The order lookup gave no answer. {NOTHING}") from None
 
 
+def open_quotes():
+    """The open orders not yet paid (1 Needs Review, 2 Awaiting Payment)."""
+    return [o for o in _lookup("--open") if o["stateId"] in (1, 2)]
+
+
 DIGEST_REFRESH = 300  # s: the cache is refilled in the background once it is older than this
 DIGEST_STALE = 900  # s: a cache older than this is labeled as possibly out of date
 PRINTING_STATES = (3, 4)  # in queue and ready for pickup: the orders on the press or the shelf, listed first

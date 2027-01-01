@@ -7682,8 +7682,8 @@ class ServeTest(unittest.TestCase):
         checked, is_file = [], s.Path.is_file
 
         def spy(path):
-            if path.name == "routing.log":
-                checked.append(path.parent.name)
+            if path.name == "routing.log" and path.parent.name == job_id:  # cached_board checks other tests' final jobs
+                checked.append(job_id)
             return is_file(path)
 
         def routed():
