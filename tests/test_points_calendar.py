@@ -42,6 +42,12 @@ class PointsCalendarTest(unittest.TestCase):
         self.repos.append(str(self.base / name))
         (self.base / "projects.json").write_text(json.dumps(self.repos))
 
+    def alias(self, name, target):
+        """Register a symlink `name` to the project `target`."""
+        os.symlink(self.base / target, self.base / name)
+        self.repos.append(str(self.base / name))
+        (self.base / "projects.json").write_text(json.dumps(self.repos))
+
     def days(self, out):
         return {d["date"]: d for w in out["weeks"] for d in w}
 
@@ -58,6 +64,22 @@ class PointsCalendarTest(unittest.TestCase):
                          {"date": "2026-11-03", "count": 8, "level": "FOURTH_QUARTILE", "jobs": 3, "unsized": 2,
                           "own": 15})
         self.assertEqual(out["total"], 8)
+
+    def test_repo_registered_by_two_paths_counts_once(self):
+        self.project("shop", [("101-a", "done", "2026-11-03", "fast")], ["- [x] [3] Alpha → 101-a"])
+        self.alias("shop-link", "shop")
+        self.assertEqual(len(board.projects()), 2)
+        out = board.points_calendar(NOW)
+        day = self.days(out)["2026-11-03"]
+        self.assertEqual((day["count"], day["jobs"], out["total"]), (3, 1, 3))
+
+    def test_scrum_repo_under_another_name_is_own(self):
+        self.project("trevskills-scrum", [("201-a", "done", "2026-11-03", "fast")], ["- [x] [13] Own → 201-a"])
+        self.repos.clear()  # registered by the symlink alone
+        self.alias("tools", "trevskills-scrum")
+        out = board.points_calendar(NOW)
+        day = self.days(out)["2026-11-03"]
+        self.assertEqual((day["own"], day["count"], day["jobs"], out["total"]), (13, 0, 0, 0))
 
     def test_weeks_start_at_first_data_and_end_today(self):
         self.project("shop", [("101-a", "done", "2026-11-04", None)], ["- [x] [3] Alpha → 101-a"])
