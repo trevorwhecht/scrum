@@ -9701,8 +9701,8 @@ def shop_cleanup(jobs_by_project: dict[str, list[dict]]) -> dict[str, tuple[int,
     (leading digits of the id) of every done or aborted job in jobs_by_project, minus any number a job in another stage
     also has. One shop.run call per worker out of backoff (not board.cooling_down(alias)) and not called within
     SHOP_CLEANUP_EVERY (SHOP_CLEANUP_AT), sending SHOP_CLEANUP_SCRIPT on stdin. Returns {alias: (stopped, removed, still
-    running "pid command" lines)} for the workers that answered. A failed worker prints one `watchdog:` line and never stops the next; no finished job
-    sends nothing."""
+    running "pid command" lines)} for the workers that answered. A failed worker prints one
+    `watchdog:` line and never stops the next; no finished job sends nothing."""
     done, live, ids = set(), set(), {}
     for jobs in jobs_by_project.values():
         for j in jobs if isinstance(jobs, list) else []:
