@@ -3479,6 +3479,7 @@ def limit_in(tail: str, written: datetime) -> tuple[bool, float | None, bool]:
 
 E2E_WAIT = board.E2E_WAIT_REASON  # newjob.md Check gate step 2 parks a job on it after two lock-wait timeouts
 CHECK_WAIT = board.CHECK_WAIT_REASON  # the same park for a Test/Typecheck/Lint wait on check.lock
+CHECK_WAIT_MAX_S = 30 * 60  # parked this long, it resumes with no free slot: on a busy Mac somebody always waits
 
 
 # TODO[4]: per-slot dev DBs (parallel E2E slots) if the E2E queue is still long
@@ -4921,7 +4922,8 @@ def auto_resume(project, root, jobs, only=None, launched=None):
     one a shop pass is sending or sent this tick (shop_may_send, job 3368) is skipped, noted shop_sending, with no try spent.
     A job parked for CPU room (board.CPU_PARK, job 3343) is held the same way while board.cpu_refusal() names a limit
     (noted with its CPU gate) or the heavy cap holds it, and never gets the pace-light bypass below. A job parked on the Check queue (CHECK_WAIT) is resumed the same way, one
-    per call, once a check.lock slot is free and nobody waits on it. A spec stall with no spec.md (a claim whose
+    per call, once a check.lock slot is free and nobody waits on it, or once its updatedAt is CHECK_WAIT_MAX_S old
+    (its own Check then joins the line). A spec stall with no spec.md (a claim whose
     launch never started) is resumed whatever its parent, with no per-stage limit, once board.ram_room(floor=0) >= 1;
     it waits, spending no try and not busy, until then. A GitHub billing stall (board.CI_BILLING_WAIT) is resumed
     60 s after it is first seen, then each time an ACTIONS_ALERT check newer than its last resume shows no refusal;
@@ -5191,7 +5193,8 @@ def auto_resume_pass(project, root, jobs, timed, only=None, launched=None):
                 relaunch(job, **light(job))
             continue
         if str(job.get("reason") or "").startswith(board.STALL + CHECK_WAIT):  # like E2E_WAIT, on check.lock
-            if check_resumed or not timed("queue_free", queue_free, "check.lock"):
+            waited = now - (board._epoch(job.get("updatedAt")) or now) >= CHECK_WAIT_MAX_S  # job 3664: it joins the line
+            if check_resumed or not (waited or timed("queue_free", queue_free, "check.lock")):
                 busy = True
                 note_stall_hold(root, job["id"], "check_queue")
             elif refused(job) is None and room(job):
@@ -9618,19 +9621,35 @@ def running(pid, kill):
     return True
 
 
-def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os.kill, sleep=time.sleep):
-    """(processes stopped, files removed, ["pid command" still running 5 s after SIGTERM]) for the finished jobs in
-    nums / ids."""
+def read_procs():
+    """[(pid, ppid, command)] for every process; empty when ps fails."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    procs = []
+    for line in out.splitlines():
+        f = line.split(None, 2)
+        if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
+            procs.append((int(f[0]), int(f[1]), f[2] if len(f) > 2 else ""))
+    return procs
+
+
+def wait_gone(alive, kill, sleep):
+    """The (pid, command) pairs still running after up to 10 waits of 0.5 s."""
+    for attempt in range(11):
+        alive = [(p, cmd) for p, cmd in alive if running(p, kill)]
+        if not alive or attempt == 10:
+            break
+        sleep(0.5)
+    return alive
+
+
+def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os.kill, sleep=time.sleep, ps=read_procs):
+    """(processes stopped, files removed, ["pid command" still running 5 s after SIGKILL]) for the finished jobs in
+    nums / ids. SIGKILL goes only to a SIGTERM survivor whose pid ps still shows with the same command."""
     if not nums:
         return 0, 0, []
     now = time.time() if now is None else now
     if procs is None:
-        out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True).stdout
-        procs = []
-        for line in out.splitlines():
-            f = line.split(None, 2)
-            if len(f) >= 2 and f[0].isdigit() and f[1].isdigit():
-                procs.append((int(f[0]), int(f[1]), f[2] if len(f) > 2 else ""))
+        procs = read_procs()
     if cwds is None:
         cwds, pid = {}, None
         out = subprocess.run(["lsof", "-d", "cwd", "-Fpn"], capture_output=True, text=True).stdout
@@ -9657,12 +9676,17 @@ def main(nums, ids, procs=None, cwds=None, tmp="/private/tmp", now=None, kill=os
             except OSError:
                 pass  # refused: it shows below as still running
             sent.append((p, cmd))
-    alive = sent
-    for attempt in range(11):  # up to 10 waits of 0.5 s
-        alive = [(p, cmd) for p, cmd in alive if running(p, kill)]
-        if not alive or attempt == 10:
-            break
-        sleep(0.5)
+    alive = wait_gone(sent, kill, sleep)
+    if alive:
+        current = {p: cmd for p, _, cmd in ps()}  # read again: a pid running another command now is not ours
+        alive = [(p, cmd) for p, cmd in alive if current.get(p, cmd) == cmd]
+        for p, _ in alive:
+            if p in current:
+                try:
+                    kill(p, 9)
+                except OSError:
+                    pass  # gone or refused: the wait below tells which
+        alive = wait_gone(alive, kill, sleep)
     stopped = len(sent) - len(alive)
     removed = 0
     try:
