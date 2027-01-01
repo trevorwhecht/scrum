@@ -966,7 +966,7 @@ QUOTE_NUMBER = re.compile(r"(?:#|\b(?:quote|order)\s+(?:number\s+)?)(\d{1,7})\b"
 
 def names_customer(text, row):
     """True when text names the row's customer: company, full name, or the first name as "Bo's" or "for Bo"."""
-    first, last, company = ((row.get(k) or "").strip() for k in ("first", "last", "company"))
+    first, last, company = ((row.get(k) or "").strip() for k in ("firstName", "lastName", "company"))
     names = [re.escape(n) for n in (company, f"{first} {last}" if first and last else "") if len(n) >= 4]
     if first:
         f = re.escape(first)
@@ -981,12 +981,12 @@ def second_quote(project, text):
     if project != QUOTE_PROJECT or not QUOTE_WORD.search(text) or not QUOTE_WORK.search(text) or QUOTE_COMPARE.search(text):
         return None
     try:
-        import owa_read  # beside this file
-        theirs = [r for r in owa_read.open_quotes() if names_customer(text, r)]
+        import open_order  # beside this file
+        theirs = [r for r in open_order.open_quotes() if names_customer(text, r)]
     except Exception as e:  # noqa: BLE001
         sys.stderr.write(f"could not check for an existing quote: {e.__class__.__name__}: {e}\n")
         return None
-    numbers = [r["order"] for r in theirs]
+    numbers = [r["id"] for r in theirs]
     if not numbers or {int(n) for n in QUOTE_NUMBER.findall(text)} & set(numbers):
         return None
     listed = ", ".join(f"#{n}" for n in numbers)

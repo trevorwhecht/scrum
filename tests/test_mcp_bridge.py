@@ -2135,13 +2135,14 @@ class BridgeTest(unittest.TestCase):
 
     def test_add_refuses_a_second_quote(self):
         """Job 3652: a change names the customer's quote or nothing is filed; force does not skip it, "to compare" does."""
-        import owa_read
-        rows = [{"order": 13, "first": "Bo", "last": "Ray", "company": "Banner Co"}]
+        import open_order
+        bo = {"firstName": "Bo", "lastName": "Ray", "company": "Banner Co"}
+        rows = [{**bo, "id": 13, "stateId": 2}, {**bo, "id": 9, "stateId": 3}]  # 9 is paid, so not a quote
         FakeDashboard.projects = [{"name": "onewitharts"}]
-        with unittest.mock.patch.object(owa_read, "open_quotes", return_value=rows):
+        with unittest.mock.patch.object(open_order, "_lookup", return_value=rows):
             for text in ("make a quote for Bo Ray, 50 tees", "change Bo's quote to navy", "Banner Co wants 60 on the quote"):
                 out = mcp_bridge.second_quote("onewitharts", text)
-                self.assertIn("#13", out["say"], text)
+                self.assertIn("quote #13.", out["say"], text)
             r = self.call("scrum_add", {"project": "onewitharts", "text": "change Bo's quote to navy", "force": True})
             self.assertFalse(json.loads(r["content"][0]["text"])["added"])
             self.assertEqual(self.posts(), [])
@@ -2152,8 +2153,8 @@ class BridgeTest(unittest.TestCase):
             self.assertIsNone(mcp_bridge.second_quote("vanguard", "change Bo's quote to navy"))
 
     def test_add_second_quote_check_failing_files_the_ask(self):
-        import owa_read
-        with unittest.mock.patch.object(owa_read, "open_quotes", side_effect=owa_read.OwaReadError("down")), \
+        import open_order
+        with unittest.mock.patch.object(open_order, "_lookup", side_effect=open_order.OrderError("down")), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertIsNone(mcp_bridge.second_quote("onewitharts", "change Bo's quote to navy"))
 

@@ -448,25 +448,21 @@ def _whole(digits):
     return int(digits) if len(digits) < 4000 else digits  # Python refuses to read a longer one
 
 
-def _rows(sql):
-    """The rows (dicts) of one checked SELECT, run read-only as claude_read."""
+def query(sql):
+    """The rows of one checked SELECT, run read-only as claude_read."""
     sql = check_sql(sql)
     answer = _lookup("--query", text=json.dumps({"sql": sql, **_function_names(sql)}))
     if answer.get("functions"):
         names = ", ".join(_value(name) for name in answer["functions"])
         raise OwaReadError(f"sql may not use {names}: the database has a function of that name that is not on the list of "
                            "allowed read-only functions. If it is a name the query gives with AS, choose another.")
+    texts = answer["rows"]
+    if not texts:
+        return "No rows."
     try:
-        return [json.loads(t, parse_float=Decimal, parse_int=_whole, object_pairs_hook=_pairs) for t in answer["rows"]]
+        rows = [json.loads(t, parse_float=Decimal, parse_int=_whole, object_pairs_hook=_pairs) for t in texts]
     except (ValueError, RecursionError):
         raise OwaReadError("The database's rows could not be read.") from None
-
-
-def query(sql):
-    """_rows as numbered lines under a header."""
-    rows = _rows(sql)
-    if not rows:
-        return "No rows."
     shown = rows[:ROWS_MAX]
     head = f"{_count(len(shown), 'row')}. Times are UTC.\n" + " | ".join(_value(name) for name in rows[0])
     lines = [f"{n}. " + " | ".join(_value(v) for v in row.values()) for n, row in enumerate(shown, 1)]
@@ -561,13 +557,6 @@ def recent_quotes(args):
         f'{where} ORDER BY o."createdAt" DESC, o."id" DESC LIMIT {limit}')
     states = ", ".join(f"{n} {name}" for n, name in sorted(STATE_NAMES.items()))
     return f"{answer}\nState ids: {states}."
-
-
-def open_quotes():
-    """The quotes not yet paid (states 1 and 2), newest first: dicts of order, first, last and company."""
-    return _rows('SELECT o."id" AS "order", u."firstName" AS "first", u."lastName" AS "last", u."companyName" AS "company" '
-                 'FROM "Order" o JOIN "User" u ON u."id" = o."userId" WHERE o."stateId" IN (1, 2) '
-                 'ORDER BY o."createdAt" DESC LIMIT 200')
 
 
 # --- the CLI ---
