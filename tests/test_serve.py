@@ -19235,6 +19235,28 @@ class IdleClaimTest(unittest.TestCase):
                 self.assertIs(s.shop_pass("ic", self.repo, self.root, 0.0, []), False)
         self.assertEqual(reads["heavy"], 1)
 
+    def shop_order(self, **fields):
+        """The job ids shop_pass tries, in order: every job is a main job, so none is sent and it goes on to the next."""
+        s, b = self.serve, self.board
+        self.write(kids={"002-plain": ["a.py"], "003-red": ["b.py"], "004-cust": ["c.py"]})
+        (self.root / "jobs" / "003-red" / "feature.md").write_text("RED MAIN: 6 tests fail\n")
+        pool = [{**j, **fields.get(j["id"][4:], {}), "lane": "fast"} for j in self.jobs() if j.get("parent")]
+        worker = mock.Mock(alias="shopmac", max=4)
+        with mock.patch.object(s, "shop_held_pool", return_value=pool), \
+                mock.patch.object(b, "shop_project_excluded", return_value=False), \
+                mock.patch.object(b, "shop_tunnel_port", return_value=None), \
+                mock.patch.object(s, "shop_worker", return_value=(x for x in [(worker, "acct")])), \
+                mock.patch.object(s, "auto_continue", return_value=None), mock.patch.object(s, "passed_over"), \
+                mock.patch.object(b, "tag_runs_on", return_value="main") as tried:
+            s.shop_pass("ic", self.repo, self.root, 0.0, [])
+        return [c.args[1] for c in tried.call_args_list]
+
+    def test_red_main_child_goes_to_the_shop_before_a_lower_numbered_child(self):
+        self.assertEqual(self.shop_order(), ["003-red", "002-plain", "004-cust"])
+
+    def test_customer_job_goes_to_the_shop_before_a_red_main_child(self):
+        self.assertEqual(self.shop_order(cust={"customer_waiting": True}), ["004-cust", "003-red", "002-plain"])
+
     def cause(self, cause):
         s = self.serve
         with mock.patch.object(s, "CLAIM_OFF_BY", cause):
@@ -35738,6 +35760,19 @@ class StallFirstTest(unittest.TestCase):
         self.stall("billmeez", "010-three", 3)
         self.stall("onewitharts", "020-nine", 9)
         self.assertEqual(self.tick(), ["020-nine"])
+
+    def test_a_limit_held_stall_resumed_first_is_logged_and_ends_the_pass(self):
+        self.stall("billmeez", "010-three", 3)
+        self.stall("onewitharts", "020-nine", 9)
+        path = self.roots["onewitharts"] / "board.json"
+        job = json.loads(path.read_text())["jobs"][0]
+        path.write_text(json.dumps({"jobs": [{**job, "limitResetAt": time.time() - 600}]}))
+        with mock.patch.object(serve, "resume_job", return_value="log") as resume, \
+                mock.patch.object(serve.board, "log_process") as log:
+            serve.stall_first_tick()
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["020-nine"])
+        self.assertEqual([(c.args[0], c.kwargs["job"]) for c in log.call_args_list if c.args[0] == "Watcher"],
+                         [("Watcher", "020-nine")])
 
     def test_a_paused_or_running_stall_is_not_tried_first(self):
         self.stall("onewitharts", "020-old", 3)

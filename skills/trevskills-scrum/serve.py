@@ -5056,7 +5056,8 @@ def auto_resume_pass(project, root, jobs, timed, only=None, launched=None):
         if job.get("paused") or no_pr_job(job):  # an ops job has no worktree or builder: never resumed (lanes/ops.md)
             continue
         if job.get("limitResetAt") and job["stage"] in board.WATCHED:
-            busy = timed("resume_held", resume_held, project, root, job, jobs, now, **light(job)) or busy
+            kw = {**light(job), **({} if launched is None else {"launched": launched})}  # stall_first_tick counts it
+            busy = timed("resume_held", resume_held, project, root, job, jobs, now, **kw) or busy
             continue
         if job.get("stage") == "needs-human" and not board.stalled(job) \
                 and str(job.get("reason") or "").startswith(BUILD_CHECK_STOP) \
@@ -5365,7 +5366,7 @@ def port_sweep_tick(project, repo, root) -> list[str]:
     return filed
 
 
-def resume_held(project, root, job, jobs, now, pace_light=False):
+def resume_held(project, root, job, jobs, now, pace_light=False, launched=None):
     """auto_resume for a limit-held job: wait for reset + 120 s and a free slot, then resume it in its stage; at AUTO_RESUME_MAX
     tries it is parked for Trevor (park_spent). Before the reset it resumes at once when board.pick_account offers an
     account other than the one the job ran on (board.spawn records the new one). True when it resumed the job
@@ -5373,7 +5374,8 @@ def resume_held(project, root, job, jobs, now, pace_light=False):
     or a queued launch past queued_holds_claims' limits (job 3176). A billingHold job while BILLING holds (job 1541)
     is the probe instead: one job resumes once BILLING's probe_at and its own reset pass and no probe is out, spending no
     try, and the next probe is due BILLING_RETRY_EVERY later; with no BILLING (a serve.py restart) it is an ordinary hold.
-    pace_light (auto_resume's behind-pace pace-light job, job 3343) goes to resume_refusal, take_room and resume_job."""
+    pace_light (auto_resume's behind-pace pace-light job, job 3343) goes to resume_refusal, take_room and resume_job.
+    A resume it started (never a slot wait or a queued launch) appends the job id to launched, when given."""
     light = {"pace_light": True} if pace_light else {}
     key = f"{project}/{job['id']}"
     tries = AUTO_RESUME.get(key, [0, 0.0])[0]
@@ -5389,6 +5391,8 @@ def resume_held(project, root, job, jobs, now, pace_light=False):
         if not resume_job(project, root, job, jobs, **light):  # a queued launch is no probe
             return queued_holds_claims(root, job["id"])
         BILLING.update(probe=(project, root, job["id"], now), probe_at=now + BILLING_RETRY_EVERY)
+        if launched is not None:
+            launched.append(job["id"])
         return True
     if now < job["limitResetAt"] + 120:
         other = board.pick_account(now)[0]  # job 1184: no prefer, so a backup job resumes early on the primary
@@ -5410,6 +5414,8 @@ def resume_held(project, root, job, jobs, now, pace_light=False):
     if not resume_job(project, root, job, jobs, **light):  # a queued launch spends no try
         return queued_holds_claims(root, job["id"])
     AUTO_RESUME[key] = [tries + 1, now + AUTO_RESUME_EVERY]
+    if launched is not None:
+        launched.append(job["id"])
     return True
 
 
@@ -6884,8 +6890,16 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
             items = None
         return {j["id"]: board.heavy_job(root, j, parent_lane=board.job_lane(root, by_id[j["parent"]]) if j.get("parent") in by_id else None, items=items) for j in pool}
     heavy = tm("heavy", heavy_flags)
+    def red_main(job):  # job 3610: every other job waives main's failing tests until this one lands
+        try:
+            text = (jobs_dir / job["id"] / "feature.md").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        return text.lstrip().lower().startswith("red main")
+
     pool.sort(key=lambda j: (-1, *quick_order(j)) if j.get("customer_waiting") else  # job 3398: customer work before all else
               (0, *quick_order(j)) if board.quick_job(root, j) else  # job 3106: then quick jobs
+              (0.5, int(j["id"].split("-")[0]), j["id"]) if red_main(j) else  # job 3610: then red main fixes
               (1, not (capped and heavy[j["id"]]), {"simple": 0, "fast": 1}.get(board.job_lane(root, j), 2), int(j["id"].split("-")[0]), j["id"]))  # at the heavy cap heavy jobs first, then a simple job the gates held past SHOP_SIMPLE_HELD_SECS (shop_excluded let it through), then fast, then numeric id: 1000- sorts after 999-
     # new work, under auto_continue_tick's own rules (opted in, its run-all not running, a claimable line), without finish_first: it holds claims for work starved by this Mac's load,
     # and the shop has its own CPU and e2e.lock
