@@ -25770,6 +25770,11 @@ class MainRedHeldTest(unittest.TestCase):
         plain = "tidy tests/test_x.py names (from 009-y)"
         self.assertEqual(board.cmd_backlog_add(self.root, [plain]), [plain])
 
+    def test_an_item_naming_no_test_file_is_held_by_its_first_path(self):
+        (self.root / "backlog.md").write_text("# Backlog\n- [ ] src/lib/rates.ts typecheck fails on main {#aaaa}\n")
+        again = "src/lib/rates.ts:12 breaks src/lib/quote.ts, fails on main (from 009-y)"
+        self.assertEqual(board.cmd_backlog_add(self.root, [again]), [])
+
     def test_a_bare_held_name_covers_a_full_path_and_failing_on_main_is_skipped(self):
         inks = "src/app/admin/dashboard/views/inks/"
         (self.root / "backlog.md").write_text(
