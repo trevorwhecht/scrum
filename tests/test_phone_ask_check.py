@@ -48,9 +48,11 @@ class PhoneAskCheckTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.real = Path(tmp.name)  # stands in for the real home and state folder of whoever runs the script
-        patch = mock.patch.dict(os.environ, {"HOME": tmp.name, "SCRUM_REGISTRY": str(self.real / "projects.json"),
+        # ServeTest's setup leaves SCRUM_CLAUDE set, and a run_parallel.py shard runs both in one process
+        kept = {k: v for k, v in os.environ.items() if not k.startswith(("SCRUM_", "CLAUDE"))}
+        patch = mock.patch.dict(os.environ, kept | {"HOME": tmp.name, "SCRUM_REGISTRY": str(self.real / "projects.json"),
                                              "SCRUM_DASHBOARD_URL": "http://127.0.0.1:1",
-                                             "SCRUM_MCP_ACTIONS_LOG": str(self.real / "mcp-actions.log")})
+                                             "SCRUM_MCP_ACTIONS_LOG": str(self.real / "mcp-actions.log")}, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -232,11 +234,12 @@ class PhoneAskCheckTest(unittest.TestCase):
                 refused.exception.close()
             return _stream("Done.")
 
+        before = set(threading.enumerate())  # another test file's server may still run in this process
         with mock.patch.object(phone_ask_check, "ThreadingHTTPServer", keep):
             code, out = self.run_asks(["look"], fake)
         self.assertEqual(code, 0, out)
         self.assertEqual(servers[0].fileno(), -1)  # closed again after the ask
-        self.assertEqual([t.name for t in threading.enumerate() if "serve_forever" in t.name], [])
+        self.assertEqual([t.name for t in set(threading.enumerate()) - before if "serve_forever" in t.name], [])
 
     def test_the_temp_connector_stops_after_its_ask(self):
         urls = []
