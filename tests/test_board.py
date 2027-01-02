@@ -29183,6 +29183,22 @@ class PrintTaskTest(unittest.TestCase):
                      "print the report. The film is black.", "print it", "the film is black"):
             self.assertFalse(board.print_text(text), text)
 
+    def test_paper_print_is_a_print_task(self):
+        """Job 3693: a paper sheet is a print (the text of trevorhecht-skills jobs 480 and 481); work on print code is not."""
+        papers = ("Print 1 copy of the new left chest placement guide on paper, now. Replaces job 476, whose notes name an "
+                  "out of date file.\nLane: task\nSize: quick\n",
+                  "One-off lil guy task, no code: print 1 paper copy of placement-guide.html from the Mason printouts "
+                  "artifact. Letter, landscape, color, 1 page.\nLane: task\nSize: quick\n")
+        for text in papers:
+            self.assertTrue(board.print_task(self.root, {"id": self.job(text), "started_by": "hand", "lane": "task"}), text)
+        for text in ("print this placement guide on paper", "Print the order sheet", "print 2 copies", "print out the PDF"):
+            self.assertTrue(board.print_text(text), text)
+        for text in ("add a button that prints screen stickers", "fix the print page layout", "save the print notes on paper",
+                     "check the print ready sheet", "print it, then copy the file",
+                     "fix the print button on the order page", "add a print button to the sign up page",
+                     "show print time on each page", "make print pages load faster"):
+            self.assertFalse(board.print_text(text), text)
+
     def test_print_task_needs_trevors_task_job(self):
         text = "Lane: task\nprint the Holly Electric #594 box labels"
         mine = self.job(text)

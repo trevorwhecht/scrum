@@ -664,14 +664,14 @@ class ServeTest(unittest.TestCase):
         with mock.patch.object(self.serve, "spawn", side_effect=held):
             code, out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Compa the pickup", "urgency": "now"})
         self.assertEqual(code, 202)
-        self.assertEqual(out, {"id": out["id"], "feature": "Text Compa the pickup", "held": "hard_stop: owa at 98%",
+        self.assertEqual(out, {"id": out["id"], "feature": "Text Compa the pickup", "lane": out["lane"], "held": "hard_stop: owa at 98%",
                                "heads": ["hard_stop"]})
         with mock.patch.object(self.serve, "spawn", return_value=None):
             out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Dylan", "urgency": "now"})[1]
         self.assertEqual(out["held"], "queued, not started")
         with mock.patch.object(self.serve, "spawn", return_value="runs/x.log"):
             out = self.req("POST", "/api/p/repo/backlog", {"op": "add", "text": "Text Nick", "urgency": "now"})[1]
-        self.assertEqual(set(out), {"id", "feature"})
+        self.assertEqual(set(out), {"id", "feature", "lane"})
 
     def test_backlog_add_customer_waiting_goes_first_as_critical(self):
         """Job 3158: customer_waiting files the item at the top with {p:5}, at any backlog urgency."""
