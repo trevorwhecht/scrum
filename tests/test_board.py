@@ -17076,6 +17076,22 @@ class GuardMutantsTsTest(unittest.TestCase):
             self.assertEqual(board.guard_mutants_report(self.repo, "main")[0],
                              ["a.ts:1 " + self.LEFT + " (unknown: not run, time limit)"] * 2 + ["b.ts:1 " + self.LEFT])
 
+    def test_a_call_killed_in_its_first_mutant_keeps_the_passed_unmutated_run(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a")
+        state, real, ran = Path(self.tmp.name) / "state.json", board._run_group, []
+
+        def killed(cmd, *rest):
+            if "--runTestsByPath" in cmd:
+                ran.append(cmd)
+                if len(ran) == 2:
+                    raise KeyboardInterrupt
+            return real(cmd, *rest)
+        with mock.patch.object(board, "_run_group", killed), self.assertRaises(KeyboardInterrupt):
+            board.guard_mutants_report(self.repo, "main", state=state)
+        self.assertEqual(self.runs(), ["a.test.ts"])
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", state=state)[0], ["a.ts:1 " + self.LEFT])
+        self.assertEqual(self.runs(), ["a.test.ts"] * 3)  # the two mutants only
+
     def test_an_uncommitted_new_test_is_listed_by_the_next_call(self):
         self.files(a__ts=self.BOTH)
         state = Path(self.tmp.name) / "state.json"
