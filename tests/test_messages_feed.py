@@ -43,16 +43,17 @@ STUB = {
                 raise OSError("SECRET WORDS")
             return data()["contacts"]
 
-        def lookup_contact(handle):
+        def lookup_contact(handle, read=None):
             key = last10(handle)
             if len(key) < 10:
                 return None
-            out = _contacts_stdout()
+            out = (read or _contacts_stdout)()
             if out is None:
                 return None
             return [p for p in (line.split("\\t") for line in out.splitlines()) if key == last10(p[3])]
     ''',
     "message_manager/core/recent_activity.py": '''
+        import functools
         from datetime import timedelta, timezone
         from message_manager.core import imessage
         UNAVAILABLE_REASONS = {"text": "no text", "calls": "no calls", "whatsapp": "no whatsapp", "instagram": "no instagram"}
@@ -75,8 +76,8 @@ STUB = {
 
         _texts, _whatsapp, _instagram, _calls = map(_reader, ("text", "whatsapp", "instagram", "calls"))
 
-        def _name(handle):
-            found = imessage.lookup_contact(handle)
+        def _name(handle, read):
+            found = imessage.lookup_contact(handle, read)
             return " ".join(filter(None, found[0][1:3])) if found else None
 
         def read_activity(days=7, now=None):
@@ -87,9 +88,10 @@ STUB = {
                     handles.setdefault(key, handle)
                     p = people.setdefault(key, {"key": key, "name": None, "messages": [], "calls": []})
                     p["calls" if name == "calls" else "messages"].append(item)
+            read_contacts = functools.cache(imessage._contacts_stdout)
             for key, p in people.items():
                 p["last_at"] = max(i["at"] for i in p["messages"] + p["calls"])
-                p["name"] = None if key.startswith("instagram:") else _name(handles[key])
+                p["name"] = None if key.startswith("instagram:") else _name(handles[key], read_contacts)
             return {"since": _iso(since), "people": sorted(people.values(), key=lambda p: p["last_at"], reverse=True),
                     "unavailable": []}
     ''',

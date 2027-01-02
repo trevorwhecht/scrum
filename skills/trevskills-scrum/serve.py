@@ -5706,7 +5706,7 @@ OFFLOAD_WORKER_PREFIX = "a worker claim needs an api credit with its keys: "  # 
 def offload_skip_log(project, repo, reason, now):
     """Write one `offload skipped` processes.log line naming reason, at most once an hour per project and reason, and
     once a day for `project is not offloadable` and for every api credit spent, expired or unknown with the cloud
-    credit unknown. pick_route's dollar amounts and dispatched count move as jobs start
+    credit unknown. pick_route's dollar amounts, dispatched count and plan `N% weekly` move as jobs start
     and settle, and the `; held jobs left: ...` (job 3086) and `; items left home: ...` (job 3535) lists change as jobs and items
     change, so none of them makes a new reason (the logged reason keeps the list; only the dedupe key is cut at it). The last-logged times are kept in offload-skips.json beside
     processes.log (read while OFFLOAD_SKIP_LOGGED is empty, as after a restart; rewritten with each line, entries a
@@ -5720,7 +5720,7 @@ def offload_skip_log(project, repo, reason, now):
             OFFLOAD_SKIP_LOGGED.update({(p, r): t for p, r, t in json.loads(path.read_text()) if board.is_num(t)})
         except (OSError, ValueError, TypeError):
             pass
-    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched", "#", re.split("; (?:held jobs left|items left home): ", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, ""))[0]))
+    key = (project, re.sub(r"\$\d[\d.]*|\d+ dispatched|\d+% weekly", "#", re.split("; (?:held jobs left|items left home): ", reason.replace("no route: " + OFFLOAD_WORKER_PREFIX, ""))[0]))
     every = (OFFLOAD_SKIP_DAY if "project is not offloadable" in reason
              or OFFLOAD_CREDIT_OUT_RE.match(reason.replace(OFFLOAD_WORKER_PREFIX, "")) else OFFLOAD_SKIP_EVERY)
     if now - OFFLOAD_SKIP_LOGGED.get(key, -every) < every:
@@ -5732,6 +5732,52 @@ def offload_skip_log(project, repo, reason, now):
             replay.write_text(path, json.dumps([[*k, t] for k, t in OFFLOAD_SKIP_LOGGED.items() if now - t < OFFLOAD_SKIP_DAY]))
         except OSError as e:
             print(f"offload: {project}: skip times: {e}", file=sys.stderr, flush=True)
+
+
+OFFLOAD_QUIET_S = 86400  # offload_quiet_note: overload passes this long with no offload started
+OFFLOAD_QUIET_FRESH_S = 7200  # ... the last of them at most this long ago, so a Mac no longer held says nothing
+OFFLOAD_QUIET_WRITE_S = 600  # offload_quiet_mark rewrites its file at most this often while the stretch goes on
+OFFLOAD_QUIET_LOCK = threading.Lock()
+
+
+def offload_quiet_path():
+    """offload-quiet.json beside processes.log; None under unittest for the real default file, never read or written."""
+    path = board.processes_path().with_name("offload-quiet.json")
+    return None if "unittest" in sys.modules and path == Path.home() / ".claude" / "trevskills-scrum" / path.name else path
+
+
+def offload_quiet_mark(now, reason):
+    """Job 3695: keep {"since", "at", "reason"} of the stretch of overload passes in which offload_tick started nothing
+    (since = its first pass, at and reason = its last, written at most every OFFLOAD_QUIET_WRITE_S). reason None is a
+    started offload: the stretch ends and the file goes. A failed read or write only prints."""
+    path = offload_quiet_path()
+    if path is None:
+        return
+    with OFFLOAD_QUIET_LOCK:
+        old = board._health_file(path, dict)
+        try:
+            if reason is None:
+                path.unlink(missing_ok=True)
+            elif not board.is_num(old.get("since")) or not board.is_num(old.get("at")) or now - old["at"] >= OFFLOAD_QUIET_WRITE_S:
+                going = board.is_num(old.get("since")) and board.is_num(old.get("at")) and now - old["at"] < OFFLOAD_QUIET_FRESH_S
+                since = old["since"] if going else now  # a gap with no held pass starts a new stretch
+                replay.write_text(path, json.dumps({"since": since, "at": now, "reason": reason}))
+        except OSError as e:
+            print(f"offload: quiet mark: {e}", file=sys.stderr, flush=True)
+
+
+def offload_quiet_note(now) -> str | None:
+    """`Overflow to the cloud has started nothing in 24 hours: <route and reason>.` while offload_quiet_mark's stretch
+    is OFFLOAD_QUIET_S long and its last pass under OFFLOAD_QUIET_FRESH_S old, else None. machine_alerts adds it to the
+    dashboard's held-work alert, once."""
+    path = offload_quiet_path()
+    state = board._health_file(path, dict) if path else {}
+    since, at, reason = state.get("since"), state.get("at"), state.get("reason")
+    if not (board.is_num(since) and board.is_num(at) and isinstance(reason, str)) \
+            or now - since < OFFLOAD_QUIET_S or now - at >= OFFLOAD_QUIET_FRESH_S:
+        return None
+    reason = re.split("; (?:held jobs left|items left home): ", reason)[0]
+    return f"Overflow to the cloud has started nothing in 24 hours: {board.clean(reason, 300)}."
 
 
 def offload_boards():
@@ -5880,7 +5926,10 @@ def offload_tick(project, repo, root, jobs, now=None):
     cloud_runner.setup(account=...) at most once per RETRY_EVERY per account (OFFLOAD_SETUP_AT) and re-reads the file;
     offload_setup_requeue requeues this board's CLOUD_SETUP stops whose account account_missing now passes, each tick.
     cloud_runner.pick_route picks the credit (the api credit of main or owa that expires first, preferring an
-    account whose keys are complete, then cloud, else wait) after cloud_runner.held_by_account of every board; a wait, or the cloud route with no `- Cloud environment:` line, claims nothing. Every return that claims nothing
+    account whose keys are complete, then cloud, then the plan route on cloud_runner.plan_reading (job 3695: cloud sessions inside owa's plan, overload claims only,
+    never a cloud database project), else wait) after cloud_runner.held_by_account of every board; a wait, the cloud route with no `- Cloud environment:` line, or the plan route
+    with no `- Cloud environment (owa):` line or an untrusted repo folder (cloud_runner.folder_trusted), claims nothing. An overload pass that claims nothing and a pass that starts one
+    feed offload_quiet_mark. Every return that claims nothing
     logs its reason through offload_skip_log, with the held jobs offload_held left and why (job 3086). A
     board.cloud_database project (job 3535) takes only the api route and no held launch, leaves the items
     board.cloud_needs_home names, and until its cloud proof passes (board.cloud_proof_pending) claims one item whose
@@ -5891,7 +5940,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     cloud-runner.env incomplete or unproven for that account, the claimed job becomes a CLOUD_SETUP stop naming its
     missing keys. Otherwise cloud_runner.start_api (on that account's key and ids, cloud_runner.account_env; a Managed
     Agents session mounting the scrum and project repos with GH_TOKEN, its
-    budget cloud_runner.session_cap of the job's spec.md, the credit left and the held dollars) or start_cloud (`claude --cloud` on main's account)
+    budget cloud_runner.session_cap of the job's spec.md, the credit left and the held dollars) or start_cloud (`claude --cloud` on main's account; the plan route: on owa's)
     starts it and an `offload` line is logged; a failed start of a job still in stage spec drops its feature.md (so
     the claimed line reopens in place with its spec), aborts it with a requeue reason (cloud-runner.env values
     redacted) and holds the project for RETRY_EVERY; an error once the job reached stage cloud only prints and holds.
@@ -5919,8 +5968,12 @@ def offload_tick(project, repo, root, jobs, now=None):
         print(f"offload: {project}: cloud proof: {e}", file=sys.stderr, flush=True)
     left = []  # job 3086: held jobs offload_held passed over, and why
 
+    overload = False  # set once the machine guard or a hot CPU holds new work here: only those passes count as a stopped overflow
+
     def skipped(reason):
         offload_skip_log(project, repo, reason + (f"; held jobs left: {', '.join(left)}" if left else ""), now)
+        if overload and not reason.startswith("nothing claimable"):  # an empty backlog is no stopped overflow
+            offload_quiet_mark(now, reason)
     if auto_continue(root) is None or board.shop_project_excluded(root, offload=True):
         return skipped("no route: project is not offloadable (no Auto continue line, or no git, Base branch, docker, Runs on main)")
     if now < OFFLOAD_RETRY_AT.get(project, 0):
@@ -5936,6 +5989,7 @@ def offload_tick(project, repo, root, jobs, now=None):
     if why and held_gate(why) not in OFFLOAD_GATES:
         return skipped(f"machine hold: {held_gate(why)}")  # the token, not why: its live readings would be a new reason each tick
     worker = not why and not cpu_hot()  # room on this Mac: the API runner still takes work, as a worker (job 1917)
+    overload = not worker
     ready = {a for a, m in unready.items() if not m}
     if worker and not ready:
         return skipped("no route: cloud-runner.env incomplete for every account")  # a worker never asks for the setup: only an overload claim raises CLOUD_SETUP
@@ -5944,8 +5998,9 @@ def offload_tick(project, repo, root, jobs, now=None):
         return skipped("in-flight cap reached")
     held = cloud_runner.held_by_account(boards)
     credits = credit_status()
-    route, reason, account = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held, ready)
-    if route == "cloud" and cloud_db:
+    route, reason, account = cloud_runner.pick_route(credits, datetime.now(timezone.utc), held, ready,
+                                                     cloud_runner.plan_reading(now, boards))
+    if route in ("cloud", "plan") and cloud_db:
         return skipped(board.CLOUD_API_ONLY)
     missing = unready[account] if route == "api" else []
     sfx = cloud_runner.ACCOUNT_SUFFIX.get(account, "")
@@ -5970,6 +6025,13 @@ def offload_tick(project, repo, root, jobs, now=None):
                        + (f"{account} cloud-runner.env lacks {', '.join(missing)}" if missing else reason))
     if route == "cloud" and cloud_runner.cloud_environment(root) is None:
         route, reason = None, "no Cloud environment line in project.md"
+    if route == "plan" and held_job and not gate_heads(root, held_job) & (OFFLOAD_GATES - {"usage_allowance"}):
+        left.append(f"{held_job['id']}: not held on RAM, disk or CPU")  # never the plan a usage or shop hold is waiting on
+        held_job = None
+    if route == "plan" and cloud_runner.cloud_environment(root, account) is None:
+        route, reason = None, f"{reason}; no Cloud environment ({account}) line in project.md"
+    elif route == "plan" and not cloud_runner.folder_trusted(account, repo):
+        route, reason = None, f"{reason}; {account} has not trusted this repo folder: open claude in it once on the {account} account"
     if route is None:
         return skipped(reason)
     terms = board.main_only_terms()  # read before cmd_cloud_claim's lock
@@ -6048,7 +6110,7 @@ def offload_tick(project, repo, root, jobs, now=None):
                                    cap_usd=cap, account=account, commands=cloud_db,
                                    vault_ids=[acct_env["MANAGED_VAULT_ID"]] if acct_env.get("MANAGED_VAULT_ID") else ())
         elif cloud_runner.start_cloud(repo, root, job_id, feature, credit_path=credit_dir() / "cloud-credit.json",
-                                      lock=CREDIT_LOCK) is None:
+                                      lock=CREDIT_LOCK, account=account if route == "plan" else None) is None:
             raise RuntimeError("no Cloud environment line in project.md")
     except (Exception, SystemExit) as e:
         why = board.clean(cloud_runner.redact(str(e), env), 200) or type(e).__name__
@@ -6060,6 +6122,8 @@ def offload_tick(project, repo, root, jobs, now=None):
         if stage != "spec":  # it reached stage cloud (its session runs) or moved on: a requeue would run it twice
             print(f"offload: {project}: {job_id}: error after the start, left in {stage}: {why}", file=sys.stderr, flush=True)
             return
+        if overload:
+            offload_quiet_mark(now, f"the {route} route did not start: {why}")
         if dropped is not None:  # a held launch: back to held work, nothing requeued
             offload_untake(root, job_id, dropped)
             print(f"offload: {project}: {job_id}: held launch did not start: {why}", file=sys.stderr, flush=True)
@@ -6073,6 +6137,7 @@ def offload_tick(project, repo, root, jobs, now=None):
         return
     board.log_process("Cloud jobs", "offload", repo=str(repo), job=job_id, credit=route,
                       **({"account": account} if account else {}))
+    offload_quiet_mark(now, None)
     return True
 
 
@@ -12442,8 +12507,13 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
             if uclaim > 0:
                 usage_text = f"Nothing starts on this Mac though {uclaim} items could start: {usage}; {stuck_shop_running()} jobs run on the shop"
                 try:  # the offload route as offload_tick reads it: with none, say which credit is out
+                    boards = offload_boards()
                     route, reason, _ = cloud_runner.pick_route(credit_status(), datetime.now(timezone.utc),
-                                                               cloud_runner.held_by_account(offload_boards()))
+                                                               cloud_runner.held_by_account(boards), None,
+                                                               cloud_runner.plan_reading(now, boards))
+                    if route == "plan" and not any(cloud_runner.cloud_environment(Path(repo) / "scrum", cloud_runner.PLAN_ACCOUNT)
+                                                   for repo in board.projects().values()):
+                        route, reason = None, f"{reason}; no project has a Cloud environment ({cloud_runner.PLAN_ACCOUNT}) line"
                 except (Exception, SystemExit):
                     route, reason = "api", ""
                 if route is None:
@@ -12524,6 +12594,7 @@ def alert_dispatch(path: Path, now: float, why: str, text: str, key: str, send=N
 
 # Job 3601: the watchdog's watcher (watch_tick), code only, so it costs no tokens.
 WATCH_STALL_S = 3 * 3600  # a stall held this long that stall_first_tick could not resume is texted
+WATCH_TEXT_GAP_S = 3 * 3600  # stalls newly due wait this long after the last stalled jobs text that was sent (job 3633)
 WATCH_HOLD_S = 10 * 60  # claimable work with WATCH_FEW_SESSIONS or fewer sessions this long runs auto continue
 WATCH_FEW_SESSIONS = 1
 WATCH_GRACE_S = 10 * 60  # stuck_alert waits at most this long for the fix watch_tick just applied to a gate
@@ -12647,6 +12718,8 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
     stuck_alert's.
     A stall held WATCH_STALL_S (held_stalls; stall_first_tick already tried its resume): texted once per job and stall
     with its cause and the API credit spent today, every due job in one text; a failed text is tried again.
+    A job due within WATCH_TEXT_GAP_S of the last such text that was sent (watch.json's last_text) is held, then
+    named with every other one still stalled (job 3633).
     State lives in watch.json beside pulse.log. `send` replaces the imsg-send.sh run (alert_dispatch)."""
     if "unittest" in sys.modules and board.pulse_path() == Path.home() / ".claude" / "trevskills-scrum" / "pulse.log":
         return
@@ -12702,11 +12775,12 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
         del state[name]
     with STUCK_LOCK:  # keep a text's mark written since the read (the last tick's send finishing)
         state.update({k: v for k, v in board._health_file(path, dict).items()
-                      if k.startswith("sent:") and k.split(":", 1)[1] in live})
+                      if k == "last_text" or k.startswith("sent:") and k.split(":", 1)[1] in live})
         stuck_write_to(path, state, old)
         sending = STUCK_SEND is not None and STUCK_SEND.is_alive()  # its mark may not be written yet: the next tick texts
     due = [d for d in due if d[-1] not in state]
-    if not due or sending:
+    last = state.get("last_text")
+    if not due or sending or board.is_num(last) and now - last < WATCH_TEXT_GAP_S:
         return
     if len(due) == 1:
         project, job_id, hours, cause, _ = due[0]
@@ -12715,7 +12789,8 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
         text = f"{len(due)} stalled jobs have been held for hours: " \
             + "; ".join(f"{p} job {j} {h} hours: {c}" for p, j, h, c, _ in due) + "."
     text += f" API credit spent today: ${api_spent_today(now):.2f}."
-    alert_dispatch(path, now, "stalled jobs", text, tuple(d[-1] for d in due), send, background)
+    keys = tuple(d[-1] for d in due) + (() if alert_missing() else ("last_text",))  # nothing sent, no gap
+    alert_dispatch(path, now, "stalled jobs", text, keys, send, background)
 
 
 STARVED_S = 2 * 3600  # starved_alert: a project's claimable work sits unstarted this long in a row before it texts (job 2671)
@@ -17195,6 +17270,8 @@ def machine_alerts(timed) -> tuple:
         if MACHINE_ALERTS["at"] is None or now - MACHINE_ALERTS["at"] >= MACHINE_ALERTS_TTL:
             MACHINE_ALERTS["mem"] = timed("mem_alert", mem_alert)
             MACHINE_ALERTS["hog"] = timed("hog_alert", hog_alert)
+            if (key := next((k for k in ("mem", "hog") if MACHINE_ALERTS[k]), None)) and (note := offload_quiet_note(time.time())):
+                MACHINE_ALERTS[key] += " " + note  # job 3695: jobs wait on this Mac and the overflow took none for a day; on one line only
             MACHINE_ALERTS["at"] = time.monotonic()
         return MACHINE_ALERTS["mem"], MACHINE_ALERTS["hog"]
 
@@ -20269,6 +20346,7 @@ class Handler(BaseHTTPRequestHandler):
                     feature = board.feature_text(text)
                     if size == "quick" and not board.header_in(feature, "Lane", board.LANES):
                         feature += "Lane: task\n"
+                    landed["lane"] = board.header_in(feature, "Lane", board.LANES)  # job 3693: the reply says the lane filed
                     feature = f"{feature}Size: {size}\n"
                     tag = "shop" if away else "main" if machine == "main" else None  # a `best` fallback to main adds none
                     if tag:
