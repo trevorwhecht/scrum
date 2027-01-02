@@ -678,7 +678,7 @@ class LaunchCpuGate(ServeBase):
         with self.cooling(), mock.patch.object(self.serve.board, "spawn", side_effect=self.fake_session) as spawn:
             code, out = add("Lane: task. print the Holly Electric #594 box labels")
             self.addCleanup(self.edit_job, out["id"], now_task=False, stage="aborted")
-            self.assertEqual((code, set(out)), (202, {"id", "feature"}))
+            self.assertEqual((code, set(out)), (202, {"id", "feature", "lane"}))
             self.assertEqual(spawn.call_count, 1)
             for text in ("Lane: task. text Sam the pickup", "print the black film", "Lane: task. save the print notes"):
                 self.assertEqual(self.raw_post("/api/p/repo/backlog", {"op": "add", "text": text, "urgency": "now"}),

@@ -722,6 +722,12 @@ class NoteTickTest(FilingCase):
         self.assertEqual(len(self.queued()), 1)
         self.assertEqual(self.tick(), 1)
 
+    def test_a_hold_whose_number_moves_is_logged_once(self):
+        self.put(1000)
+        for self.hold in ("swap used 91%", "swap used 92%", "free RAM 3% (< 10%)"):
+            self.assertEqual(self.tick(), 0)
+        self.assertEqual([f["reason"] for _, _, f in self.logged], ["swap used 91%", "free RAM 3% (< 10%)"])
+
     def test_the_session_and_its_limit_follow_the_picked_account(self):
         """Either account can file a batch: its own login folder, and its own hard stop."""
         second = self.tmp / "claude-owa"

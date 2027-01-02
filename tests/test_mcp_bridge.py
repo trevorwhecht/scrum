@@ -1731,19 +1731,19 @@ class BridgeTest(unittest.TestCase):
                  {"id": "i3", "text": "brand new zebra task"}]
         raw = self.add_with_reply(items)
         self.assertEqual(json.loads(raw), {"added": True, "id": "i3", "text": "brand new zebra task", "started": False,
-                                           "say": "On the backlog, not started."})
+                                           "say": SCRUM + "On the backlog, not started."})
         self.assertNotIn("SECRET", raw)
 
     def test_add_next_returns_first_item(self):
         items = [{"id": "i1", "text": "brand new zebra task"}, {"id": "i2", "text": "old SECRET2"}]
         raw = self.add_with_reply(items, urgency="next")
         self.assertEqual(json.loads(raw), {"added": True, "id": "i1", "text": "brand new zebra task", "started": False,
-                                           "say": "On the backlog, not started."})
+                                           "say": SCRUM + "On the backlog, not started."})
 
     def test_add_now_reports_started(self):
         raw = self.add_with_reply({"id": "3060", "feature": "do the zebra thing"}, urgency="now")
         self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "do the zebra thing", "started": True,
-                                           "say": "Started."})
+                                           "say": SCRUM + "Started."})
 
     def test_add_say_names_phase(self):
         """Job 3391: the say for a backlog line, a job started or queued now, an async queued add and words merged into
@@ -1751,14 +1751,14 @@ class BridgeTest(unittest.TestCase):
         two = {"phase": 2, "phaseWhy": "", "phaseLabel": "Phase 2: signup and isolation"}
         five = {"phase": 5, "phaseWhy": "no phase clearly covers it", "phaseLabel": "Phase 5: AI builder"}
         out = json.loads(self.add_with_reply([{"id": "i1", "text": "old"}, {"id": "i3", "text": "brand new zebra task", **two}]))
-        self.assertEqual(out["say"], "On the backlog, not started. Phase 2: signup and isolation.")
+        self.assertEqual(out["say"], SCRUM + "On the backlog, not started. Phase 2: signup and isolation.")
         self.assertEqual(out["phase"], "Phase 2: signup and isolation")
         out = json.loads(self.add_with_reply({"id": "3060", "feature": "x", **five}, urgency="now"))
-        self.assertEqual(out["say"], "Started. Phase 5: AI builder (closest: no phase clearly covers it).")
+        self.assertEqual(out["say"], SCRUM + "Started. Phase 5: AI builder (closest: no phase clearly covers it).")
         out = json.loads(self.add_with_reply({"id": "3061", "feature": "y", "held": "queued, not started", **two}, urgency="now"))
-        self.assertEqual(out["say"], "Queued, not started. Phase 2: signup and isolation.")
+        self.assertEqual(out["say"], SCRUM + "Queued, not started. Phase 2: signup and isolation.")
         out = json.loads(self.add_with_reply({"queued": True, "id": "ab12", **two}))
-        self.assertEqual(out["say"], "On the backlog, not started. Phase 2: signup and isolation.")
+        self.assertEqual(out["say"], SCRUM + "On the backlog, not started. Phase 2: signup and isolation.")
         self.forget_adds()
         FakeDashboard.add_reply = [{"id": "x1", "text": "Vanguard dark mode toggle Also: add a dark mode toggle", "phase": 3,
                                     "phaseWhy": "", "phaseLabel": "Phase 3: theming and storefront sections"}]
@@ -1766,9 +1766,9 @@ class BridgeTest(unittest.TestCase):
             out = json.loads(unstamped(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"]))
         finally:
             FakeDashboard.add_reply = None
-        self.assertEqual(out["say"], "Added to backlog item x1, which has not started. Phase 3: theming and storefront sections.")
+        self.assertEqual(out["say"], SCRUM + "Added to backlog item x1, which has not started. Phase 3: theming and storefront sections.")
         out = json.loads(self.add_with_reply([{"id": "i3", "text": "brand new zebra task"}]))  # an unphased project
-        self.assertEqual(out["say"], "On the backlog, not started.")
+        self.assertEqual(out["say"], SCRUM + "On the backlog, not started.")
         self.assertNotIn("phase", out)
 
     def test_add_now_held_reports_held_not_started(self):
@@ -1776,12 +1776,12 @@ class BridgeTest(unittest.TestCase):
         raw = self.add_with_reply({"id": "3060", "feature": "x", "held": "hard_stop: owa at 98%"}, urgency="now")
         self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "x", "started": False,
                                            "held": "hard_stop: owa at 98%",
-                                           "say": "Queued, not started: held by hard_stop: owa at 98%."})
+                                           "say": SCRUM + "Queued, not started: held by hard_stop: owa at 98%."})
         raw = self.add_with_reply({"id": "3061", "feature": "y", "held": "queued, not started"}, urgency="now")
         self.assertEqual(json.loads(raw), {"added": True, "id": "3061", "text": "y", "started": False,
-                                           "held": "queued, not started", "say": "Queued, not started."})
+                                           "held": "queued, not started", "say": SCRUM + "Queued, not started."})
         raw = self.add_with_reply({"id": "3062", "feature": "z", "held": "Hard stop until 9:00 PM."}, urgency="now")
-        self.assertEqual(json.loads(raw)["say"], "Queued, not started: held by Hard stop until 9:00 PM.")
+        self.assertEqual(json.loads(raw)["say"], SCRUM + "Queued, not started: held by Hard stop until 9:00 PM.")
 
     def test_add_now_passes_main_only_note(self):
         """Job 3106: the dashboard's main-only note reaches the chat."""
@@ -1804,7 +1804,7 @@ class BridgeTest(unittest.TestCase):
         raw = self.add_with_reply({"id": "3060", "feature": "flash the lamp", "direct_failed": "lamp not found"},
                                   urgency="now")
         self.assertEqual(json.loads(raw), {"added": True, "id": "3060", "text": "flash the lamp", "started": True,
-                                           "say": "The command failed, so a task session has it. Started."})
+                                           "say": SCRUM + "The command failed, so a task session has it. Started."})
 
     def test_direct_run_can_repeat(self):
         self.forget_adds()
@@ -1820,7 +1820,7 @@ class BridgeTest(unittest.TestCase):
             raw = self.add_with_reply(reply)
             self.assertEqual(json.loads(raw), {"added": True, "started": False, "say": "Queued."})  # job 3158: act_say's word
         self.assertEqual(json.loads(self.add_with_reply({"queued": True, "id": "q9"})),
-                         {"added": True, "id": "q9", "started": False, "say": "On the backlog, not started."})
+                         {"added": True, "id": "q9", "started": False, "say": SCRUM + "On the backlog, not started."})
 
     def test_add_for_later_marks_text(self):
         """Job 2987: for_later=true with lane=lilguy writes the `{for-later}` marker after the Lane prefix."""
@@ -2986,7 +2986,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(FakeDashboard.seen[-1][3], {"op": "add", "text": "brand new zebra task [FROM PHONE: no access to home rules/MD files] (via phone chat)",
                                                               "urgency": "later", "replaces": "3134-old-zebra"})
         raw = self.add_with_reply({"id": "5", "feature": "x", "replaced": old}, urgency="now", replaces="3134")  # a started job
-        self.assertEqual(STAMP.sub("", json.loads(raw)["say"]), "Started. Old job 3134-old-zebra is paused and replaced by 5.")
+        self.assertEqual(STAMP.sub("", json.loads(raw)["say"]), SCRUM + "Started. Old job 3134-old-zebra is paused and replaced by 5.")
         for bad in (True, "  ", ["3134"]):
             r = self.call("scrum_add", {**args, "replaces": bad})
             self.assertTrue(r["isError"], bad)
@@ -3098,7 +3098,7 @@ class BridgeTest(unittest.TestCase):
                 FakeDashboard.seen.clear()
                 raw = self.add_with_reply({"id": "500", "feature": "x"}, text=text)
                 out = json.loads(raw)
-                self.assertEqual((out["routed"], out["started"], STAMP.sub("", out["say"])), ("Message Helper task in messageManager", True, "Started."))
+                self.assertEqual((out["routed"], out["started"], STAMP.sub("", out["say"])), ("Message Helper task in messageManager", True, TASK + "Started."))
                 posts = [x for x in FakeDashboard.seen if x[0] == "POST"]
                 self.assertEqual([(x[1], x[3]) for x in posts],
                                  [("/api/p/messageManager/backlog", {"op": "add", "text": f"Lane: task. {text}" + TAG, "urgency": "now"})])
@@ -3308,19 +3308,19 @@ class BridgeTest(unittest.TestCase):
     def test_add_machine_reports_where_and_started(self):
         add = {"id": "300-x", "feature": "Fix it", "machine": "mac2"}
         out = json.loads(self.machine_add(add, [{"id": "300-x", "stage": "cloud", "worker": "mac2"}], machine="mac2"))
-        self.assertEqual((out["started"], out["machine"], out["say"].split(" At ")[0]), (True, "mac2", "Started on mac2."))
+        self.assertEqual((out["started"], out["machine"], out["say"].split(" At ")[0]), (True, "mac2", SCRUM + "Started on mac2."))
         hold = "shop_full:mac2 (its free slot is reserved for a quick job)"
         out = json.loads(self.machine_add(add, [{"id": "300-x", "stage": "spec", "shopHold": hold}], machine="mac2"))
         self.assertEqual((out["started"], out["machine"]), (False, "mac2"))
-        self.assertTrue(out["say"].startswith("Queued for mac2, not started: mac2 has no free slot."), out["say"])
+        self.assertTrue(out["say"].startswith(SCRUM + "Queued for mac2, not started: mac2 has no free slot."), out["say"])
         out = json.loads(self.machine_add({**add, "machine": "shop"}, [], machine="best"))
-        self.assertTrue(out["say"].startswith("Queued for a shop worker, not started."), out["say"])
+        self.assertTrue(out["say"].startswith(SCRUM + "Queued for a shop worker, not started."), out["say"])
         out = json.loads(self.machine_add({**add, "machine": "main"}, [], machine="main"))
         self.assertEqual((out["started"], out["machine"]), (True, "main"))
-        self.assertTrue(out["say"].startswith("Started on the main Mac."), out["say"])
+        self.assertTrue(out["say"].startswith(SCRUM + "Started on the main Mac."), out["say"])
         out = json.loads(self.machine_add({**add, "machine": "main", "held": "ram", "heads": ["ram"]}, [], machine="main"))
         self.assertEqual(out["started"], False)
-        self.assertTrue(out["say"].startswith("On the main Mac. "), out["say"])
+        self.assertTrue(out["say"].startswith(SCRUM + "On the main Mac. "), out["say"])
 
     def test_add_machine_messages_and_notes(self):
         FakeDashboard.seen.clear()
@@ -5036,6 +5036,7 @@ class ActionLogTest(unittest.TestCase):
 OLD_NOTE = ('---\nname: voice-chat-handoff\ndescription: "x"\nmetadata:\n  type: project\n---\n\n## Open\n\n## Timers\n\n'
             '## Drafts waiting on his yes\n\n## Already sent, never send again\n')  # a left off note made before job 3158
 STAMP = re.compile(r" At \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} [ap]m P[SD]T\.$")  # job 3158: act_say's time on a say
+SCRUM, TASK = "Filed as a normal Scrum job. ", "Filed as a Little Guy task. "  # job 3693: every add say opens with its lane
 
 
 def relayed(text):
@@ -5392,12 +5393,12 @@ class SayLineTest(PhoneStateBase):
     def test_load_gate_hold_says_mac_full(self):
         for head in ("cpu_load", "cpu_busy", "ram", "ram_room", "vm_pressure", "swap"):  # heavy_cap: test_held_reply_names_the_hold
             out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": f"{head}: held", "heads": [head]}, "now")
-            self.assertEqual(out["say"], "Waiting, the Mac is full.", head)
+            self.assertEqual(out["say"], SCRUM + "Waiting, the Mac is full.", head)
             self.assertEqual(out["started"], False)
         out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": "runs alone", "heads": ["runs_alone"]}, "now")
-        self.assertEqual(out["say"], "Queued, not started: held by runs alone.")
+        self.assertEqual(out["say"], SCRUM + "Queued, not started: held by runs alone.")
         out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": "queued, not started", "heads": []}, "now")
-        self.assertEqual(out["say"], "Queued, not started.")
+        self.assertEqual(out["say"], SCRUM + "Queued, not started.")
 
     def test_held_reply_names_the_hold(self):
         """Job 3398: only a load gate says the Mac is full; every other hold is named, the first matching row winning."""
@@ -5421,7 +5422,7 @@ class SayLineTest(PhoneStateBase):
                 ("runs alone", ["runs_alone"], "Queued, not started: held by runs alone.")):
             with self.subTest(held, heads=heads):
                 out = mcp_bridge.added_summary({"id": "3060", "feature": "x", "held": held, "heads": heads}, "now")
-                self.assertEqual((out["say"], out["started"], out["held"]), (say, False, held))
+                self.assertEqual((out["say"].removeprefix(SCRUM), out["started"], out["held"]), (say, False, held))
 
 
 class QueuedNotRunningTest(unittest.TestCase):
@@ -5480,13 +5481,58 @@ class CustomerWaitingTest(PhoneStateBase):
     def posts(self, fake, op=None):
         return [(path, body) for method, path, body in fake.calls if method == "POST" and (op is None or (body or {}).get("op") == op)]
 
+    def test_held_task_says_its_lane_and_that_it_starts_by_itself(self):
+        """Job 3693: the say opens with the lane really filed, and a held task adds that it needs no refiling."""
+        held = {"id": "480", "feature": "print 1 paper copy", "lane": "task", "held": "ram", "heads": ["ram"]}
+        self.assertEqual(mcp_bridge.added_summary(held, "now")["say"], TASK + "Waiting, the Mac is full. " + mcp_bridge.TASK_WAITS)
+        self.assertEqual(mcp_bridge.added_summary({"id": "480", "feature": "x", "lane": "task"}, "now")["say"], TASK + "Started.")
+        self.assertEqual(mcp_bridge.added_summary([{"id": "i1", "text": "Lane: task. text Sam"}], "later")["say"], TASK + mcp_bridge.ON_BACKLOG)
+        self.assertEqual(mcp_bridge.added_summary({"queued": True, "id": "q9"}, "later", "Lane: task. text Sam")["say"], TASK + mcp_bridge.ON_BACKLOG)
+        sent = {"id": "480", "feature": "x", "lane": "task", "machine": "mac2"}  # a worker with no free slot
+        for reply, say in (({**sent, "why": "mac2 has no free slot"}, TASK + "Queued for mac2, not started: mac2 has no free slot. It starts by itself, so never file it again."),
+                           ({**sent, "worker": "mac2"}, TASK + "Started on mac2."),
+                           ({**sent, "machine": "main"}, TASK + "Started on the main Mac."),
+                           ({**sent, "lane": "fast"}, SCRUM + "Queued for mac2, not started.")):
+            self.assertEqual(mcp_bridge.added_summary(reply, "now")["say"], say)
+
+    def test_replacing_a_running_task_with_a_reworded_one_files_nothing(self):
+        """Job 3693: `replaces` naming a task still running or queued returns that job, unless force is true."""
+        jobs = [{"id": "480-print-guide", "title": "Print guide", "stage": "build", "lane": "task"},
+                {"id": "481-queued", "title": "Print sign", "stage": "spec", "lane": "task", "play_queued": "2027-01-02T08:00:00Z"}]
+        text = "Print 1 copy of the new left chest placement guide on paper, reworded"
+        for ref, state in (("480", "running"), ("481", "queued")):
+            fake = FakeBoard(jobs=jobs)
+            out = self.reply(self.add(fake, text, replaces=ref))
+            self.assertEqual((out["added"], out["add_to"], out["job"]["id"]), (False, jobs[ref == "481"]["id"], jobs[ref == "481"]["id"]))
+            self.assertIn(f"is {state}, so nothing new was filed. {mcp_bridge.TASK_WAITS}", out["say"])
+            self.assertEqual(self.posts(fake), [])
+        fake = FakeBoard(jobs=jobs)
+        self.assertIs(self.reply(self.add(fake, text, replaces="480", force=True))["added"], True)
+        fake = FakeBoard(jobs=[{**jobs[0], "lane": "fast"}])
+        self.assertIs(self.reply(self.add(fake, text, replaces="480"))["added"], True, "the old job is no task")
+        fake = FakeBoard(jobs=jobs)
+        self.assertIs(self.reply(self.add(fake, "add a csv export of the order list", replaces="480"))["added"], True, "the new text is no task")
+        fake = FakeBoard(jobs=jobs)
+        self.assertIs(self.reply(self.add(fake, "text Sam the pickup", replaces="480"))["added"], False, "a task that prints nothing")
+        for code in ("the order list needs a csv export", "change the packing slip so it prints on one page", "fix printing on the sign up page",
+                     "make the invoice print two copies"):
+            fake = FakeBoard(jobs=jobs)
+            self.assertIs(self.reply(self.add(fake, code, replaces="480"))["added"], True, code)
+        fake = FakeBoard(jobs=jobs)
+        with unittest.mock.patch.object(board, "chat_only_reason", return_value=None):
+            out = self.reply(self.add(fake, "Update docs/printing.md with the dryer temp", replaces="480"))
+        self.assertEqual((out["added"], out.get("routed")), (True, "docs-only scrum job"), "a note edit is a scrum job")
+        for change in ({"stage": "done"}, {"paused": True}, {"stalled": True}):
+            fake = FakeBoard(jobs=[{**jobs[0], **change}])
+            self.assertIs(self.reply(self.add(fake, text, replaces="480"))["added"], True, change)
+
     def test_backlog_add_is_filed_urgent_with_the_flag(self):
         fake = FakeBoard(items=[{"id": "old1", "text": "Dark mode", "done": False}])
         out = self.reply(self.add(fake, customer_waiting=True))
         (path, body), = self.posts(fake, "add")
         self.assertEqual((path, body["urgency"], body["customer_waiting"]), ("/api/p/vanguard/backlog", "next", True))
         self.assertEqual(out["id"], "nw01")
-        self.assertEqual(STAMP.sub("", out["say"]), "On the backlog, not started. It is first on the backlog, marked critical.")
+        self.assertEqual(STAMP.sub("", out["say"]), SCRUM + "On the backlog, not started. It is first on the backlog, marked critical.")
         fake = FakeBoard()
         self.forget()
         self.reply(self.add(fake, customer_waiting=False))
@@ -5507,7 +5553,7 @@ class CustomerWaitingTest(PhoneStateBase):
         out = self.reply(self.add(fake, urgency="now", customer_waiting=True))
         (_path, body), = self.posts(fake, "add")
         self.assertEqual((body["urgency"], body["customer_waiting"]), ("now", True))
-        self.assertEqual(STAMP.sub("", out["say"]), "Waiting, the Mac is full.")
+        self.assertEqual(STAMP.sub("", out["say"]), SCRUM + "Waiting, the Mac is full.")
 
     def test_not_boolean_refused_with_nothing_filed(self):
         for bad in ("maybe", 1, ["yes"]):
@@ -5527,7 +5573,7 @@ class CustomerWaitingTest(PhoneStateBase):
         self.assertEqual(self.posts(fake, "priority")[0][1], {"op": "priority", "id": "ab12", "priority": 5})
         self.assertEqual(self.posts(fake, "move")[0][1], {"op": "move", "index": 1, "to": 0})
         self.assertEqual(STAMP.sub("", out["say"]),
-                         "Added to backlog item ab12, which has not started. It is first on the backlog, marked critical.")
+                         SCRUM + "Added to backlog item ab12, which has not started. It is first on the backlog, marked critical.")
 
     def test_merge_note_raises_the_note_item(self):
         note = mcp_bridge.KNOWLEDGE_SAVE + " Add the proof rule to docs/proofs.md"
@@ -5537,7 +5583,12 @@ class CustomerWaitingTest(PhoneStateBase):
                                       customer_waiting=True))
         self.assertEqual([b["op"] for _p, b in self.posts(fake)], ["edit", "priority", "move"])
         self.assertEqual(self.posts(fake, "priority")[0][1], {"op": "priority", "id": "nt01", "priority": 5})
-        self.assertIn("It is first on the backlog, marked critical.", out["say"])
+        self.assertEqual(STAMP.sub("", out["say"]), SCRUM + "It is first on the backlog, marked critical.")
+        for urgency in ("later", "next"):  # job 3693: a merge with nothing else to say still names the lane
+            self.forget()
+            with unittest.mock.patch.object(board, "chat_only_reason", return_value=None):
+                out = self.reply(self.add(fake, text="Update docs/printing.md with the dryer temp", urgency=urgency))
+            self.assertEqual((out["id"], STAMP.sub("", out["say"])), ("nt01", "Filed as a normal Scrum job."), urgency)
 
     def test_repeat_words_file_nothing_but_raise(self):
         fake = FakeBoard(items=[{"id": "old1", "text": "Dark mode", "done": False}])
@@ -5568,7 +5619,7 @@ class CustomerWaitingTest(PhoneStateBase):
         (path, body), = self.posts(fake, "add")
         self.assertEqual((path, body["urgency"]), ("/api/p/billmeez/backlog", "next"))
         self.assertNotIn("Started", out["say"])
-        self.assertTrue(STAMP.sub("", out["say"]).startswith("On the backlog, not started on the billmeez list."), out["say"])
+        self.assertTrue(STAMP.sub("", out["say"]).startswith(SCRUM + "On the backlog, not started on the billmeez list."), out["say"])
 
     def test_raise_of_started_or_deleted_item_does_not_fail(self):
         items = [{"id": "old1", "text": "Dark mode", "done": False},
