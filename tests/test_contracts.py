@@ -2015,6 +2015,16 @@ class Cross:
                        "link goes out."):
             self.assertIn(phrase, section, phrase)
 
+    def test_quote_rules_centering_check(self):
+        """Job 3673: every quote link or mockup is held to the centering check first."""
+        lines = self.h2(self.lane("quotes"), "## Customer art").splitlines()
+        at = next(n for n, l in enumerate(lines) if l.startswith("- **Compare before done.**"))
+        self.assertEqual(lines[at + 1], (
+            "- **Run the centering check** (Trevor 2027-01-01, order 610). Before any quote link or mockup is shown, and "
+            "again after every blank swap, run `python3 $HOME/.claude/skills/trevskills-scrum/owa_center.py --order=<id>`. "
+            "A print it reports `OFF` is fixed first. A `chest print` or `could not measure` line is looked at by eye at "
+            "full size and is never counted as passed."))
+
     def test_task_lane_reads_quote_rules(self):
         """Job 3389: a quote job reads the quote rules and asks its open question after the quote exists."""
         task = self.lane("task")
