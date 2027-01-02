@@ -120,12 +120,12 @@ class _Names:
                 self.failed = True
         return self.out[args]
 
-    def name(self, handle):
+    def name(self, handle, *read):  # read: read_activity's cached Contacts read, over stdout above
         key = self.key(handle)
         if key in self.saved and self.fresh:
             self.found[key] = self.saved[key]
             return self.found[key]
-        asked = self.look_up(handle)
+        asked = self.look_up(handle, *read)
         if not self.failed:
             self.found[key] = asked
         elif key in self.saved:
