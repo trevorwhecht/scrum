@@ -6141,6 +6141,20 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("whose `head.txt` equals the latest round's `head.txt`", rule)
         self.assertIn("the changed-screen rule after it", rule)
 
+    def test_render_carried_over_tests_only_fix(self):
+        """Job 3690: the approver takes an earlier render after a tests-only fix, and no reviewer line says otherwise."""
+        approver = (ROOT / "agents" / "scrum-approver.md").read_text()
+        rule = next(l for l in approver.splitlines() if l.startswith("**UI must be rendered.**"))
+        for phrase in ("any earlier ui or ux `VERDICT: PASS` with `Rendered: yes`",
+                       "`git -C WORKTREE diff --no-renames --name-only <its head> <latest head>` lists only unit test "
+                       "files (never an E2E spec)"):
+            self.assertIn(phrase, rule, phrase)
+        for name in ("review-ui", "review-ux"):
+            text = (ROOT / "agents" / f"scrum-{name}.md").read_text()
+            line = next(l for l in text.splitlines() if l.startswith("- Round 2+: when spawned"))
+            self.assertIn("UI-glob file, render", line, name)
+            self.assertNotIn("even after a test-only fix", text, name)
+
     def test_unblocker_has_no_edit(self):
         path = ROOT / "agents" / "scrum-unblocker.md"
         self.assertEqual(frontmatter(path).get("tools"), "Read, Grep, Glob, Bash, Write")
