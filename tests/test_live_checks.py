@@ -197,9 +197,11 @@ class LiveRecordTest(Base):
             self.assertEqual(len(added), 1, bullet)
             self.assertIn(f"Refused E2E live check from {ID}: `{command}` never ran; run it to prove: {proves}. "
                           "Runs on: main", added[0])
-        before = self.backlog()
-        self.record("- `npm run build` | from tomorrow | by +1d | the playwright page builds")
-        self.assertEqual(self.backlog(), before)
+
+    def test_malformed_bullet_of_another_command_files_nothing(self):
+        self.assertEqual(self.record("- `npm run build` | from tomorrow | by +1d | the playwright page builds",
+                                     "- `python3 live/check.py` | from tomorrow | by +1d | an allowed command"), 2)
+        self.assertEqual(self.backlog(), [])
 
     def test_other_refused_commands_file_nothing(self):
         self.job_dir(ID, spec="# Spec\n\n## Live checks\n"
