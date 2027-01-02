@@ -24715,7 +24715,7 @@ class DesignPickLinkTest(ScratchBoardCase):
     def test_design_pick_in_session_without_artifact_tool_hands_off(self):
         """Job 3692: a standard job's design pick stop still publishes: the refusal marks the job and names the hand-off,
         and the session that hand-off starts gets the Artifact tool."""
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_ARTIFACT"}
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ARTIFACT", "SCRUM_SHOP")}
         with mock.patch.dict(os.environ, {**env, "SCRUM_SPAWN": "1"}, clear=True):
             self.setup_job(feature="# Add a button\n")
             self.assertFalse(board.publishes_pick_page(self.root, self.jobs()[0], "010-me"))
@@ -24725,10 +24725,34 @@ class DesignPickLinkTest(ScratchBoardCase):
         self.assertEqual(self.jobs()[0]["stage"], "build")
         self.assertTrue(board.publishes_pick_page(self.root, self.jobs()[0], "010-me"))
 
+    def test_design_pick_in_shop_session_without_artifact_tool_comes_home_marked(self):
+        """Job 3696: a shop session with no Artifact tool is told to report the blocked ask (never B spawn on a worker),
+        and the files the Artifacts push takes carry the mark home, so the resume there gets the tool."""
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_ARTIFACT", "SCRUM_SPAWN")}
+        with mock.patch.dict(os.environ, {**env, "SCRUM_SHOP": "1"}, clear=True), \
+                mock.patch.object(board, "write_cost_json"):  # it reads this Mac's transcripts
+            why = self.refused("DESIGN PICK: 1) red 2) blue", feature="# Add a button\n")
+            pushed = board.cmd_artifacts(self.root, "010-me")
+            self.assertIn("blocked: the pictures page could not be published", why)
+            self.assertIn("lanes/cloud.md Needs-human", why)
+            self.assertNotIn("B spawn", why)
+            self.assertNotIn("publish the pictures page with the Artifact tool", why)
+            with mock.patch.object(board, "play"):  # the ask it names is not refused in turn
+                board.cmd_ask(self.root, "010-me", "blocked: the pictures page could not be published: no Artifact tool",
+                              self.OPTS, title="BUILDER_BLOCKED")
+        self.assertEqual(self.jobs()[0]["stage"], "needs-human")
+        with tempfile.TemporaryDirectory() as home:  # git carries files only, never an empty picks/
+            for rel in pushed:
+                dest = Path(home) / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(self.root / rel, dest)
+            self.assertTrue(board.publishes_pick_page(home, {"id": "010-me"}, "010-me"))
+
     def test_design_pick_hands_off_only_in_a_spawned_session_without_the_tool(self):
         """Job 3692: Trevor's own session and a spawned session that has the tool publish the page themselves."""
-        base = {k: v for k, v in os.environ.items() if k not in ("SCRUM_SPAWN", "CLAUDE_CODE_ARTIFACT")}
-        for name, env in (("interactive", {}), ("spawned with the tool", {"SCRUM_SPAWN": "1", "CLAUDE_CODE_ARTIFACT": "1"})):
+        base = {k: v for k, v in os.environ.items() if k not in ("SCRUM_SPAWN", "SCRUM_SHOP", "CLAUDE_CODE_ARTIFACT")}
+        for name, env in (("interactive", {}), ("spawned with the tool", {"SCRUM_SPAWN": "1", "CLAUDE_CODE_ARTIFACT": "1"}),
+                          ("shop with the tool", {"SCRUM_SHOP": "1", "CLAUDE_CODE_ARTIFACT": "1"})):
             with self.subTest(name), mock.patch.dict(os.environ, {**base, **env}, clear=True):
                 why = self.refused("DESIGN PICK: 1) red 2) blue", feature="# Add a button\n")
                 self.assertIn("publish the pictures page with the Artifact tool", why)
