@@ -16185,6 +16185,7 @@ def cmd_stuck_escalate(root, job_id):
         if job["stage"] != "needs-human":
             raise SystemExit(f"stuck-escalate: job {job_id} is {job['stage']}, not needs-human; left alone")
         title = job.get("stopTitle") or "UNTITLED"
+        stop = (job.get("stopTitle"), job.get("question"))
         question = re.sub(r"[{}→]", " ", str(job.get("question") or job.get("reason") or ""))  # no backlog markers
         question = " ".join(question.split())[:STUCK_QUESTION_MAX].strip()
         evidence = ""
@@ -16203,7 +16204,7 @@ def cmd_stuck_escalate(root, job_id):
     added = cmd_backlog_add(target, [item], top=True, unless_open=key)
     with locked_board(root) as board:  # only now: a failed add leaves the job unmarked, so it is tried again
         job = live(board, job_id)
-        if job["stage"] == "needs-human":
+        if job["stage"] == "needs-human" and (job.get("stopTitle"), job.get("question")) == stop:  # not a newer stop
             job.update(stuck=True, stuckFiled=True, updatedAt=now())
     return {"stuck": True, "added": added}
 

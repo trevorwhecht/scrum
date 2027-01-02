@@ -25544,6 +25544,18 @@ class StuckEscalateTest(_StuckBase):
         self.assertEqual((self.job(job_id)["stuck"], self.job(job_id)["stuckFiled"]), (True, True))
         self.assertEqual(len(self.items()), 1)
 
+    def test_a_new_stop_asked_during_the_add_is_not_marked(self):
+        job_id = self.parked()
+
+        def add(*a, **kw):
+            board.cmd_ask(self.root, job_id, "A newer stop?", [f"Try again=resume {job_id}", f"Remove=abort {job_id}"],
+                          title="CHECKS_FAILING")
+            return []
+        with mock.patch.object(board, "cmd_backlog_add", side_effect=add):
+            board.cmd_stuck_escalate(self.root, job_id)
+        self.assertNotIn("stuck", self.job(job_id))
+        self.assertNotIn("stuckFiled", self.job(job_id))
+
     def test_item_cuts_question_to_120_chars(self):
         job_id = self.parked(question="w" * 200)
         board.cmd_stuck_escalate(self.root, job_id)
