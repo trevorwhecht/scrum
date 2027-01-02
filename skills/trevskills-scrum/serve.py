@@ -20269,6 +20269,7 @@ class Handler(BaseHTTPRequestHandler):
                     feature = board.feature_text(text)
                     if size == "quick" and not board.header_in(feature, "Lane", board.LANES):
                         feature += "Lane: task\n"
+                    landed["lane"] = board.header_in(feature, "Lane", board.LANES)  # job 3693: the reply says the lane filed
                     feature = f"{feature}Size: {size}\n"
                     tag = "shop" if away else "main" if machine == "main" else None  # a `best` fallback to main adds none
                     if tag:

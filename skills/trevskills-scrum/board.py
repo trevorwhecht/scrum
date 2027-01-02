@@ -12920,16 +12920,20 @@ PRINT_MIN_FREE_DISK_GB = 1  # job 3247: a print task holds only under this much 
 PRINT_VERB_RE = re.compile(r"\b(?:print|prints|printed|printing|reprint)\b")
 PRINT_NOT_RE = re.compile(r"\bprint (?:notes?|ready|timers?|time)\b")  # a noun phrase that is not a print request
 PRINT_THING_RE = re.compile(r"\bfilms?\b|\b(?:box|ink|order) labels?\b|\blabels? (?:for )?tub\b|\blabels? on the (?:polono|knaon)\b")
+# job 3693: a paper sheet, only as the verb's object with a word between ("print 1 copy", never "the print page layout")
+PRINT_PAPER_RE = re.compile(r"(?<!the )(?<! a )" + PRINT_VERB_RE.pattern + r"(?: [^\s,;:]+){1,8}? "
+                            r"(?:pages?|sheets?|signs?|guides?|paper|copy|copies|pdfs?|printouts?)\b")
 
 
 def print_text(text: str) -> bool:
     """True when one sentence of `text` (split on `.`, `!`, `?` or a newline) holds a print verb (PRINT_VERB_RE: print,
     prints, printed, printing, reprint) and a film, a box, ink, order or tub label, or `label(s) on the POLONO / Knaon`
-    (PRINT_THING_RE), in either order, any case. The phrases print notes, print ready, print time and print timer
+    (PRINT_THING_RE), in either order, any case, or the verb and then a paper sheet (PRINT_PAPER_RE: page, sheet, sign,
+    guide, paper, copy, pdf, printout; job 3693). The phrases print notes, print ready, print time and print timer
     never count as the verb (job 3247)."""
     for sentence in re.split(r"[.!?\n]", text or ""):
         low = PRINT_NOT_RE.sub(" ", sentence.lower())
-        if PRINT_VERB_RE.search(low) and PRINT_THING_RE.search(low):
+        if PRINT_VERB_RE.search(low) and PRINT_THING_RE.search(low) or PRINT_PAPER_RE.search(low):
             return True
     return False
 
