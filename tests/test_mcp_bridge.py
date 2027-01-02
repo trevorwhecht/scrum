@@ -5511,7 +5511,8 @@ class CustomerWaitingTest(PhoneStateBase):
         self.assertIs(self.reply(self.add(fake, "add a csv export of the order list", replaces="480"))["added"], True, "the new text is no task")
         fake = FakeBoard(jobs=jobs)
         self.assertIs(self.reply(self.add(fake, "text Sam the pickup", replaces="480"))["added"], False, "a task that prints nothing")
-        for code in ("change the packing slip so it prints on one page", "fix printing on the sign up page", "make the invoice print two copies"):
+        for code in ("the order list needs a csv export", "change the packing slip so it prints on one page", "fix printing on the sign up page",
+                     "make the invoice print two copies"):
             fake = FakeBoard(jobs=jobs)
             self.assertIs(self.reply(self.add(fake, code, replaces="480"))["added"], True, code)
         fake = FakeBoard(jobs=jobs)
