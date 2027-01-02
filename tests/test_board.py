@@ -16061,7 +16061,7 @@ sys.exit(0 if ran else 5)
         self.git("commit", "-q", "-m", "ts")
         mutant = ("a.ts", 1, "dropped operand of `&&`", "export const a = 2\n")
         with mock.patch.object(board, "ts_mutations", return_value=[mutant]), \
-                mock.patch.object(board, "_jest_tests", return_value=["a.test.ts"]):
+                mock.patch.object(board, "_jest_tests", return_value=(0, ["a.test.ts"])):
             self.assertEqual(board.guard_mutants_report(self.repo, "main", test_line="pytest")[0],
                              ["a.ts:1 dropped operand of `&&`"])
 
@@ -16504,7 +16504,7 @@ sys.exit(0 if ran else 5)
         self.change(self.GUARD, self.HEAD + "    def test_a(self):\n        self.assertEqual(mod.ok(1, 1), 2)\n\n"
                     "    def test_b(self):\n        self.assertEqual(mod.ok(1, 0), 0)\n")
         with mock.patch.object(board, "ts_mutations", return_value=[("mod.ts", 1, "dropped A", "A\n")]), \
-                mock.patch.object(board, "_jest_tests", return_value=["mod.test.ts"]):
+                mock.patch.object(board, "_jest_tests", return_value=(0, ["mod.test.ts"])):
             self.assertEqual(self.progress()[0], ["mod.py:2 dropped operand 1 of `and`", "mod.ts:1 dropped A"])
 
     def test_an_edit_while_cases_run_alone_runs_them_all_again(self):
@@ -16841,17 +16841,25 @@ sys.exit(0 if ran else 5)
 
 
 class GuardMutantsTsTest(unittest.TestCase):
-    """board.py guard-mutants for .ts/.tsx: an added `&&`/`||` operand, `.filter(...)` or `if (...) return` no related
-    jest test fails without (job 3396; onewitharts jobs 3549 and 3566)."""
+    """board.py guard-mutants for .ts/.tsx: an added `&&`/`||` operand, `.filter(...)`, `if (...) return` or call
+    statement no related jest test fails without (job 3396; onewitharts jobs 3549 and 3566)."""
     # the first of the shop Mac's and Trevor's Mac's copies that is there
     TYPESCRIPTS = (Path("/Users/onewithartsonewitharts/scrum-work/onewitharts/node_modules/typescript"),
                    Path.home() / "Developer/repos/onewitharts/node_modules/typescript")
     TYPESCRIPT = next((p for p in TYPESCRIPTS if (p / "lib" / "typescript.js").exists()), TYPESCRIPTS[0])
     # a stand-in for jest: --listTests prints every *.test.ts under cwd that imports a named file, --runTestsByPath
-    # logs its files to runs.log beside the repo and runs each one with node
+    # logs its files to runs.log beside the repo and runs each one with node. Each --listTests logs its source to
+    # lists.log there; hold.json {source: n} makes that listing wait until lists.log has n lines, 0 makes it fail
     FAKE_JEST = ("#!/usr/bin/env node\nconst fs = require('fs'), path = require('path'), cp = require('child_process');\n"
                  "const a = process.argv.slice(2);\n"
                  "if (a.includes('--listTests')) { const srcs = a.slice(a.indexOf('--findRelatedTests') + 1);\n"
+                 "const top = path.join(__dirname, '..', '..', '..'), log = path.join(top, 'lists.log');\n"
+                 "fs.appendFileSync(log, srcs.join(' ') + '\\n');\n"
+                 "const hold = fs.existsSync(path.join(top, 'hold.json')) ? "
+                 "JSON.parse(fs.readFileSync(path.join(top, 'hold.json'), 'utf8'))[srcs[0]] : 1;\n"
+                 "if (hold === 0) process.exit(1);\n"
+                 "while (fs.readFileSync(log, 'utf8').split('\\n').length - 1 < (hold || 1)) "
+                 "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);\n"
                  "for (const f of fs.readdirSync('.')) if (f.endsWith('.test.ts') && srcs.some((s) => "
                  "fs.readFileSync(f, 'utf8').includes('./' + path.basename(s)))) "
                  "console.log(path.resolve(f)); process.exit(0); }\n"
@@ -16941,6 +16949,12 @@ class GuardMutantsTsTest(unittest.TestCase):
     def runs(self):
         return (Path(self.tmp.name) / "runs.log").read_text().splitlines()
 
+    def lists(self):
+        return sorted((Path(self.tmp.name) / "lists.log").read_text().splitlines())
+
+    def hold(self, **lines):
+        (Path(self.tmp.name) / "hold.json").write_text(json.dumps({f"{f}.ts": n for f, n in lines.items()}))
+
     BOTH = "export const both = (a: number, b: number) => a > 0 && b > 0;\n"
     USE = ("import assert from 'node:assert';\nimport { both } from './%s.ts';\n"
            "assert.equal(both(1, 1), true);\nassert.equal(both(0, 1), false);\n")
@@ -17009,6 +17023,65 @@ class GuardMutantsTsTest(unittest.TestCase):
             missed, _ = board.guard_mutants_report(self.repo, "main", state=state)
         self.assertEqual(missed, ["b.ts:1 " + self.LEFT])
         self.assertIn("left out, failing on the unmutated copy: a.ts", err.getvalue())
+
+    def test_listings_the_limit_cuts_are_not_run_and_the_next_call_lists_only_those(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a", b__ts=self.BOTH, c__ts=self.BOTH,
+                   c__test__ts=self.USE % "c")
+        state = Path(self.tmp.name) / "state.json"
+        self.hold(c=99)
+        missed, _ = board.guard_mutants_report(self.repo, "main", limit=30, state=state)
+        cut = self.LEFT + " (unknown: not run, time limit)"
+        self.assertEqual(missed, ["a.ts:1 " + cut] * 2 + ["b.ts:1 " + self.LEFT] * 2 + ["c.ts:1 " + cut] * 2)
+        self.assertEqual(self.lists(), ["a.ts", "b.ts", "c.ts"])
+        self.hold()
+        missed, _ = board.guard_mutants_report(self.repo, "main", state=state)
+        self.assertEqual(missed, ["a.ts:1 " + self.LEFT] + ["b.ts:1 " + self.LEFT] * 2 + ["c.ts:1 " + self.LEFT])
+        self.assertEqual(self.lists(), ["a.ts", "b.ts", "c.ts", "c.ts"])
+
+    def test_files_are_listed_side_by_side(self):
+        # each listing ends only once both have started
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a", b__ts=self.BOTH, b__test__ts=self.USE % "b")
+        self.hold(a=2, b=2)
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", limit=60)[0],
+                         ["a.ts:1 " + self.LEFT, "b.ts:1 " + self.LEFT])
+
+    def test_no_listing_starts_once_the_limit_is_spent(self):
+        with mock.patch.object(board.subprocess, "Popen", side_effect=AssertionError("started a listing")):
+            self.assertEqual(board._jest_tests(self.repo, ["mod.ts"], 0), (None, []))
+
+    def test_a_failed_listing_is_tried_again_by_the_next_call(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a")
+        state = Path(self.tmp.name) / "state.json"
+        self.hold(a=0)
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", state=state)[0], ["a.ts:1 " + self.LEFT] * 2)
+        self.hold()
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", state=state)[0], ["a.ts:1 " + self.LEFT])
+
+    def test_a_worktree_without_jest_is_listed_again_once_it_has_one(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a")
+        state, jest = Path(self.tmp.name) / "state.json", self.repo / "node_modules/.bin/jest"
+        self.git("rm", "-q", "--cached", "node_modules/.bin/jest")
+        (self.repo / ".gitignore").write_text("node_modules\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-q", "-m", "ignore jest")
+        jest.rename(Path(self.tmp.name) / "jest")
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", state=state)[0], ["a.ts:1 " + self.LEFT] * 2)
+        (Path(self.tmp.name) / "jest").rename(jest)
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", state=state)[0], ["a.ts:1 " + self.LEFT])
+
+    def test_one_listing_that_hangs_leaves_the_other_file_judged(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a", b__ts=self.BOTH, b__test__ts=self.USE % "b")
+        self.hold(a=99)
+        with mock.patch.object(board, "TS_LIST_TIMEOUT", 20):
+            self.assertEqual(board.guard_mutants_report(self.repo, "main")[0],
+                             ["a.ts:1 " + self.LEFT + " (unknown: not run, time limit)"] * 2 + ["b.ts:1 " + self.LEFT])
+
+    def test_an_uncommitted_new_test_is_listed_by_the_next_call(self):
+        self.files(a__ts=self.BOTH)
+        state = Path(self.tmp.name) / "state.json"
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", state=state)[0], ["a.ts:1 " + self.LEFT] * 2)
+        (self.repo / "a.test.ts").write_text(self.USE % "a")
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", state=state)[0], ["a.ts:1 " + self.LEFT])
 
     def test_every_files_tests_failing_still_stops(self):
         fail = "assert.equal(1, 2);\n"
