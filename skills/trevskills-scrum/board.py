@@ -425,6 +425,7 @@ STOP_TITLES = {
                          "an env var, a payment method or a webhook event), so Merge waits until he confirms it is set",
     "ROUND_LIMIT": "the approver asked for a second round of fixes, and a job only gets one",
     "BUILDER_BLOCKED": "the builder, debugger or approver could not go on (blocked:, debug: blocked, Hard stop: blocked)",
+    "SEND_APPROVAL": "words the job wrote wait for Trevor's yes before they go to anyone",
     "REVIEW_ESCALATED": "the approver escalated for another reason (Hard stop: render, any other decision line, or "
                         "output that could not be read)",
     "BIGBOY_OFF_TRACK": "the tracker says the remaining tickets no longer reach the goal",
