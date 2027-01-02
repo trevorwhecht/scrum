@@ -123,6 +123,16 @@ class CenterTest(unittest.TestCase):
             code = owa_center.main(["--order=610"])
         self.assertEqual((code, out.getvalue()), (2, "Order 610: could not check (node is not installed).\n"))
 
+    def test_a_crash_is_not_an_off_print(self):
+        self.add("T-shirt", SHIRT, art(200), embellishmentBridge={"embellishments": [{"imageUrl": "a.png"}]})
+        code, lines = self.main()
+        self.assertEqual((code, lines), (2, ["Order 610: could not check ('location')."]))
+
+    def test_art_above_the_cap_could_not_measure(self):
+        self.add("Hat", (CROWN,), art(200, top=10), location="back", inches=4)
+        self.assertEqual(self.check(), [("unmeasured", "S1 Natural back: could not measure (the crown's edges cannot be "
+                                                       "found against the background), look by eye")])
+
     def test_decoder_answers(self):
         done = lambda code, out=b"", err=b"": mock.Mock(returncode=code, stdout=out, stderr=err)  # noqa: E731
         later = time.monotonic() + 60

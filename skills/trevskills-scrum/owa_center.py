@@ -210,8 +210,11 @@ def cap_seam(photo, box):
 
 def cap_opening(photo, box):
     """The middle of the back opening's arch: background or deep shadow inside the crown, below the print."""
-    cloth = statistics.median(photo.gray(x, y) for y in range(photo.top, box[3], 4)
-                              for left, right in photo.runs[y] for x in range(left, right, 4))
+    shades = [photo.gray(x, y) for y in range(photo.top, min(box[3], photo.height), 4)
+              for left, right in photo.runs[y] for x in range(left, right, 4)]
+    if not shades:
+        return None
+    cloth = statistics.median(shades)
     centers = []
     for y in range(box[3], photo.bottom):
         extent = cap_extent(photo, y)
@@ -309,14 +312,14 @@ def check(base, order, deadline, load=load_pixels):
 
 
 def main(argv=None):
-    from owa_quote import Refuse, base_url  # here: owa_quote imports this module
+    from owa_quote import base_url  # here: owa_quote imports this module
     parser = argparse.ArgumentParser(prog="owa_center.py", description="Check that an order's prints are centered.")
     parser.add_argument("--order", required=True, type=int)
     parser.add_argument("--dev", action="store_true")
     args = parser.parse_args(argv)
     try:
         rows = check(base_url(args.dev), args.order, time.monotonic() + BUDGET, load_pixels)
-    except (Refuse, Unread, NoDecoder, TimeoutError) as e:
+    except Exception as e:  # noqa: BLE001 - a crash exits 1, which would read as an OFF print
         print(f"Order {args.order}: could not check ({e}).")
         return 2
     print("\n".join(line for _, line in rows) or f"Order {args.order}: no front or back prints to check.")

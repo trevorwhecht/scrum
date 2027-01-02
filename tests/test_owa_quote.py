@@ -10,7 +10,7 @@ SKILL = Path(__file__).resolve().parents[1] / "skills" / "trevskills-scrum"
 sys.path[:0] = [str(SKILL), str(Path(__file__).resolve().parent)]
 import owa_center  # noqa: E402
 import owa_quote  # noqa: E402
-from test_owa_center import BAG, PINK, SIZE, art, image  # noqa: E402
+from test_owa_center import BAG, PINK, SIZE, art as art_rect, image  # noqa: E402
 
 TOKEN = "tok-3421-secret"
 OLD_ART = "https://cdn.example/old.png"
@@ -649,7 +649,7 @@ class QuoteTest(unittest.TestCase):
         for n, center in enumerate(centers, 1):
             url = f"https://cdn.example/print-{n}.png"
             blank = image(PINK, *BAG)
-            photos[url] = (blank, image(PINK, *BAG, art(center)) if center else blank)
+            photos[url] = (blank, image(PINK, *BAG, art_rect(center)) if center else blank)
             self.stub.order_lines.append({
                 "blankMaster": {"vendorCode": f"S{n}", "garmentType": "Bag", "blankVariants": []},
                 "blankVariant": {"id": "v", "color": "Natural", "frontImageUrl": "https://cdn.example/front.png"},
