@@ -7228,5 +7228,48 @@ class HeldWriteGuardTest(unittest.TestCase):
         self.assertEqual(found, [], 'set os.environ["SCRUM_HELD_INLINE"] = "1" at the top; block a mocked write on an Event')
 
 
+MACHINE_SETTINGS = {"SCRUM_CPU_LOAD_PCT", "SCRUM_CPU_BUSY_PCT", "SCRUM_SWAP_PCT", "SCRUM_FREE_RAM"}
+
+
+def import_time_settings(source):
+    """The (name, value) pairs of MACHINE_SETTINGS that a test file's `source` puts in os.environ when imported."""
+    found, todo = set(), [ast.parse(source)]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        todo.extend(ast.iter_child_nodes(node))
+        pairs = []
+        if isinstance(node, ast.Assign):
+            pairs = [(t.slice, node.value) for t in node.targets
+                     if isinstance(t, ast.Subscript) and ast.unparse(t.value) == "os.environ"]
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) == "os.environ.setdefault":
+            pairs = [(node.args[0], node.args[1])]
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) == "os.environ.update":
+            pairs = [(ast.Constant(k.arg), k.value) for k in node.keywords if k.arg]
+            pairs += [p for d in node.args if isinstance(d, ast.Dict) for p in zip(d.keys, d.values)]
+        found |= {(k.value, ast.unparse(v)) for k, v in pairs
+                  if isinstance(k, ast.Constant) and k.value in MACHINE_SETTINGS}
+    return found
+
+
+class MachineSettingGuardTest(unittest.TestCase):
+    """Job 3684: one unittest run imports many test files, so the last import-time value wins for all of them."""
+
+    def test_reads_only_import_time_settings(self):
+        source = ('os.environ["SCRUM_SWAP_PCT"] = "1"\nif True:\n    os.environ.setdefault("SCRUM_FREE_RAM", "2")\n'
+                  'os.environ.update({"SCRUM_CPU_BUSY_PCT": "3"}, SCRUM_CPU_LOAD_PCT="4")\n'
+                  'def f():\n    os.environ["SCRUM_SWAP_PCT"] = "9"\n')
+        self.assertEqual(import_time_settings(source), {("SCRUM_SWAP_PCT", "'1'"), ("SCRUM_FREE_RAM", "'2'"),
+                                                        ("SCRUM_CPU_BUSY_PCT", "'3'"), ("SCRUM_CPU_LOAD_PCT", "'4'")})
+
+    def test_no_two_test_files_set_a_machine_setting_differently(self):
+        values = {}
+        for p in sorted(Path(__file__).parent.glob("test_*.py")):
+            for name, value in import_time_settings(p.read_text(encoding="utf-8")):
+                values.setdefault(name, {}).setdefault(value, []).append(p.name)
+        self.assertEqual({n: v for n, v in values.items() if len(v) > 1}, {})
+
+
 if __name__ == "__main__":
     unittest.main()
