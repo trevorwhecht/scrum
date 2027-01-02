@@ -557,9 +557,16 @@ class HeavyHoldTest(unittest.TestCase):
         self.lock.parent.mkdir(parents=True)
         held = bl.take([self.lock])
         self.addCleanup(held.close)
-        got = self.main_inproc(self.board(None), SCRUM_BUILD_LOCK_TIMEOUT="1", SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="20")
+        began = time.monotonic()
+        got = self.main_inproc(self.board(None), SCRUM_BUILD_LOCK_TIMEOUT="1", SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="60")
+        self.assertLess(time.monotonic() - began, 30, "the 1 s slot timeout ends the wait, not the 60 s cap")
         self.assertEqual(got, (124, f"buildlock: waiting for the build lock ({self.lock})\n"
                                     f"buildlock: timed out after 1 s waiting for the build lock ({self.lock})\n", False))
+
+    def test_slot_taken_as_the_caps_pass_still_runs(self):
+        got = self.main_inproc(self.board(self.LOAD, None), code=5, SCRUM_BUILD_LOCK_TIMEOUT="0",
+                               SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="0")  # both already passed when the hold lifts
+        self.assertEqual(got, (5, f"buildlock: holding for the machine: {self.LOAD} ({self.lock})\n", True))
 
     def test_e2e_stem_held(self):
         board, e2e = self.board(self.LOAD), self.dir / "sub" / "e2e.lock"
