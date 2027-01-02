@@ -11487,6 +11487,22 @@ print("stub err", file=sys.stderr)
         proc.wait(timeout=self.WAIT_S)
         return self.records()[0]["argv"]
 
+    def test_spawn_artifact_tool_only_for_pick_page_jobs(self):
+        """Job 3692: only an edit job or a marked design pick starts with the Artifact tool and its permission."""
+        def run(job_id, fields, feature=None, picks=False):
+            if picks:
+                (self.root / "jobs" / job_id / "picks").mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_ARTIFACT": "1"}):  # a parent's setting is never inherited
+                argv, _ = self.mcp_run(job_id, self.tmp.name, fields, feature)
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            return self.records()[0]["artifact"], settings.get("permissions")
+
+        self.assertEqual(run("1-std", {}, "# Add a button\n"), (None, None))
+        for job_id, kw in (("2-pick", {"fields": {}, "picks": True}), ("3-pick", {"fields": {}, "feature": "# Design pick: logo\n"}),
+                           ("4-edit", {"fields": {"lane": "edit"}}), ("5-edit", {"fields": {}, "feature": "# Reel\nKind: edit-reel\n"})):
+            with self.subTest(job_id):
+                self.assertEqual(run(job_id, **kw), ("1", {"allow": ["Artifact"]}))
+
     def mcp_run(self, job_id, home, fields=None, feature=None, flags=None, env=None):
         """Spawn one job with HOME at `home`; return (argv, parsed --mcp-config file or None)."""
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec", **(fields or {})}] if fields is not None else []}))
@@ -11972,8 +11988,8 @@ print("stub err", file=sys.stderr)
                                        "--permission-mode", "acceptEdits", "--strict-mcp-config", "--settings", board.NO_CACHE_TAX, "--disallowedTools", *board.UNUSED_TOOLS])
         self.assertEqual(os.path.realpath(rec["cwd"]), os.path.realpath(self.repo))
         self.assertEqual(rec["notifier"], "1")
-        self.assertEqual(rec["artifact"], "1")  # job 3390
-        self.assertEqual(json.loads(board.NO_CACHE_TAX)["permissions"], {"allow": ["Artifact"]})
+        self.assertIsNone(rec["artifact"])  # job 3692: a standard job starts without the Artifact tool
+        self.assertNotIn("Artifact", rec["argv"][rec["argv"].index("--settings") + 1])
         self.assertTrue(rec["new_session"])
         self.assertTrue(rec["stdin_devnull"])
         log = self.root / line["log"]
@@ -24676,6 +24692,19 @@ class DesignPickLinkTest(ScratchBoardCase):
                 self.setup_job(**kw)
                 self.ask("PICK: keep the old note or the new one?")
                 self.assertEqual(self.jobs()[0]["stage"], "needs-human")
+
+    def test_design_pick_in_session_without_artifact_tool_hands_off(self):
+        """Job 3692: a standard job's design pick stop still publishes: the refusal marks the job and names the hand-off,
+        and the session that hand-off starts gets the Artifact tool."""
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_ARTIFACT"}
+        with mock.patch.dict(os.environ, {**env, "SCRUM_SPAWN": "1"}, clear=True):
+            self.setup_job(feature="# Add a button\n")
+            self.assertFalse(board.publishes_pick_page(self.root, self.jobs()[0], "010-me"))
+            with self.assertRaises(SystemExit) as cm:
+                self.ask("DESIGN PICK: 1) red 2) blue")
+        self.assertIn("`B spawn 010-me resume` and stop", str(cm.exception))
+        self.assertEqual(self.jobs()[0]["stage"], "build")
+        self.assertTrue(board.publishes_pick_page(self.root, self.jobs()[0], "010-me"))
 
     def test_ask_edit_approve_page_needs_link(self):
         self.put({"id": "010-me", "stage": "build", "lane": "edit"})

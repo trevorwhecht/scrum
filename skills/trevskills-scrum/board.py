@@ -12329,7 +12329,8 @@ MAX_CPU_LOAD_PCT = 300  # ... or with the 1-minute load average above this share
 # Job 1240: agent-model-clamp.py keeps a sonnet/haiku-pinned scrum agent off an Opus `model` override; --settings
 # hooks merge with settings.json's (code.claude.com/docs/en/hooks: "Hook entries merge across settings levels")
 # Job 3130: send-guard.py denies gmail-send.py and imsg-send.sh sends to anyone but Trevor
-NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": False}, "permissions": {"allow": ["Artifact"]}, "hooks": {"PreToolUse": [
+# Job 3692: no Artifact permission here; spawn_settings adds it only for a job that publishes a pick page
+NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": False}, "hooks": {"PreToolUse": [
     {"matcher": matcher, "hooks": [{"type": "command", "command": "python3 " + shlex.quote(
         str(Path(__file__).resolve().parent / script))}]}
     for matcher, script in (("Agent|Task", "agent-model-clamp.py"), ("Bash", "send-guard.py"))]}})
@@ -14746,6 +14747,11 @@ def pick_page_missing(root, job_id: str, title: str, question: str) -> str | Non
         return None
     if ARTIFACT_LINK_RE.search(question):
         return None
+    if os.environ.get("SCRUM_SPAWN") and os.environ.get("CLAUDE_CODE_ARTIFACT") != "1":  # job 3692: publishes_pick_page was False at spawn
+        (d / "picks").mkdir(parents=True, exist_ok=True)  # marks the job, so its next session gets the tool
+        return (f"a {title} with pictures to judge asks only with a private Artifact link, and this session started "
+                f"without the Artifact tool: jobs/{job_id}/picks/ now marks the job, so save the options there, run "
+                f"`B spawn {job_id} resume` and stop; the new session can publish the pictures page and ask")
     return (f"a {title} with pictures to judge asks only with a private Artifact link: publish the pictures page with the "
             "Artifact tool (every option side by side under its letter), put its https://claude.ai/artifact/<id> link "
             "in the question, then ask again (lanes/stops.md Pick)")
@@ -20299,11 +20305,25 @@ def in_band(account, now) -> bool:
     return is_num(pct) and is_num(reset) and reset > now and pct >= BAND_PCT
 
 
-def spawn_settings(config_dir: Path, repo: Path, effort: str | None = None) -> str:
+def publishes_pick_page(root, job: dict, job_id: str) -> bool:
+    """Job 3692: whether a job's session may have to publish a pick page, so spawn gives it the Artifact tool (13.6k
+    tokens on every start otherwise): an edit job (lane or kind) or a job is_design_pick marks before any question."""
+    try:
+        text = (Path(root) / "jobs" / job_id / "feature.md").read_text(errors="replace")
+    except OSError:
+        text = ""
+    return job.get("lane") == "edit" or str(job.get("kind") or edit_kind(text) or "").startswith("edit-") \
+        or is_design_pick(root, job_id, "")
+
+
+def spawn_settings(config_dir: Path, repo: Path, effort: str | None = None, artifact: bool = False) -> str:
     """The --settings JSON for a headless run: NO_CACHE_TAX plus every plugin named in the account's settings.json or the
     repo's .claude/settings(.local).json turned off (job 1253: ~10k tokens a session start), read at spawn time so a newly
-    installed plugin is covered too. hookify stays on while the repo has .claude/hookify.*.md rule files."""
+    installed plugin is covered too. hookify stays on while the repo has .claude/hookify.*.md rule files. `artifact`
+    (publishes_pick_page) allows the Artifact tool."""
     settings = json.loads(NO_CACHE_TAX)
+    if artifact:
+        settings["permissions"] = {"allow": ["Artifact"]}
     if effort:
         settings["effortLevel"] = effort
     hookify = any((repo / ".claude").glob("hookify.*.md"))
@@ -20478,7 +20498,10 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     env = dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1",  # board.py plays scrum's sounds
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
     account_env(acc, env)
-    env["CLAUDE_CODE_ARTIFACT"] = "1"  # job 3390: a headless session gets the Artifact tool, to publish a design pick's pictures
+    artifact = publishes_pick_page(root, job, job_id)  # job 3390, job 3692: only a session that may publish a design pick's pictures
+    env.pop("CLAUDE_CODE_ARTIFACT", None)  # a parent session's own setting is inherited otherwise
+    if artifact:
+        env["CLAUDE_CODE_ARTIFACT"] = "1"
     env["SCRUM_SPAWN"] = "1"  # job 1261: simple-fit tells a spawn session from Trevor's interactive one
     if job_lane(root, job) in ("simple", "task") and not messages:  # its orchestrator writes the code (a task session runs skills by the global rules), so it keeps CLAUDE.md and the rules
         env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)  # a Run-all parent's own setting is inherited otherwise
@@ -20500,7 +20523,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     argv = [CLAUDE, "-p", prompt, *(("--model", model) if model else ()), *flags,
             *(() if "--strict-mcp-config" in flags else ("--strict-mcp-config",)),  # job 1253: no MCP server loads
             *(("--mcp-config", str(mcp)) if mcp else ()),
-            *(() if "--settings" in flags else ("--settings", spawn_settings(acc.dir, root.parent, "medium" if band else None))),
+            *(() if "--settings" in flags else ("--settings", spawn_settings(acc.dir, root.parent, "medium" if band else None, artifact))),
             *(() if {"--disallowedTools", "--disallowed-tools"} & set(flags)
               else ("--disallowedTools", *UNUSED_TOOLS, *(  # job 1469
                   MESSAGE_UNUSED_TOOLS if messages else ("Agent",) if job_lane(root, job) == "task" else ())))]  # job 3239
