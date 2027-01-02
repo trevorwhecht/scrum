@@ -1,6 +1,6 @@
 """owa_center.py on made up images (job 3673): a local stub serves the public order route and the tests pass their own
 photo loader, so they need no node, sharp or network."""
-import contextlib, io, json, os, sys, threading, time, unittest  # noqa: E401
+import contextlib, io, json, os, subprocess, sys, threading, time, unittest  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -148,6 +148,52 @@ class CenterTest(unittest.TestCase):
             owa_center.load_pixels("https://a/b", "https://a/m", time.monotonic() - 1)
         run.assert_not_called()
 
+    def test_the_script_exits_with_the_result(self):
+        done = subprocess.run([sys.executable, str(SKILL / "owa_center.py"), "--order=611"], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (2, "Order 611: could not check (One With Arts answered 404).\n"))
+
+    def test_no_server_and_no_decoder_answer(self):
+        self.stub.shutdown()
+        self.stub.server_close()
+        with self.assertRaisesRegex(owa_center.Unread, r"no answer from One With Arts \(URLError\)"):
+            self.check()
+        later = time.monotonic() + 60
+        with mock.patch.object(owa_center.subprocess, "run", side_effect=subprocess.TimeoutExpired("node", 1)):
+            with self.assertRaisesRegex(TimeoutError, "no time left"):
+                owa_center.load_pixels("https://a/b", "https://a/m", later)
+        silent = mock.Mock(returncode=1, stdout=b"", stderr=b"")
+        with mock.patch.object(owa_center.subprocess, "run", return_value=silent):
+            with self.assertRaisesRegex(ValueError, "owa-pixels.mjs exit 1"):
+                owa_center.load_pixels("https://a/b", "https://a/m", later)
+
+    def test_empty_fields_are_no_prints(self):
+        self.stub.lines = None
+        self.assertEqual(self.check(), [])
+        art_on_front = {"embellishments": [{"location": "front", "imageUrl": "a.png"}]}
+        self.stub.lines = [
+            {"blankMaster": None, "embellishmentBridge": None},
+            {"embellishmentBridge": {"embellishments": None}},
+            {"embellishmentBridge": {"embellishments": [{"location": "front", "imageUrl": None}]}},
+        ]
+        self.assertEqual(self.check(), [])
+        self.stub.lines = [{"blankMaster": {"blankVariants": None}, "embellishmentBridge": art_on_front, "mockups": None}]
+        self.assertEqual(self.check(), [("unmeasured", "None None front: could not measure (no blank photo), look by eye")])
+
+    def test_no_print_starts_after_the_deadline(self):
+        self.add("T-shirt", SHIRT, art(200))
+        self.add("T-shirt", SHIRT, art(200))
+        clock = [0]
+
+        def slow(*args):
+            clock[0] += 10
+            return self.load(*args)
+
+        with mock.patch.object(owa_center, "time", mock.Mock(monotonic=lambda: clock[0])):
+            with self.assertRaises(TimeoutError):
+                owa_center.check(self.base, 610, 5, slow)
+        self.assertEqual(len(self.loaded), 1)
+
     # --- criterion 2 ---
 
     def test_centered_passes(self):
@@ -207,13 +253,67 @@ class CenterTest(unittest.TestCase):
         self.add("T-shirt", SHIRT, None)
         self.add("T-shirt", SHIRT, art(200))
         del self.photos["https://cdn.example/mockup-8.png"]  # the loader raises: a photo that cannot be fetched
+        self.add("T-shirt", SHIRT, art(200), mockups=[{"id": 1, "location": "front", "url": "", "width": 8, "scale": 0.2}])
+        self.add("T-shirt", SHIRT, art(200), scale=None)
+        self.add("T-shirt", SHIRT, art(200), scale=-0.2)
+        self.add("T-shirt", SHIRT, art(200), inches=-8)
         rows = self.check()
-        self.assertEqual([status for status, _ in rows], ["unmeasured"] * 8)
+        self.assertEqual([status for status, _ in rows], ["unmeasured"] * 12)
         whys = [line.split("could not measure (")[1].split("), look by eye")[0] for _, line in rows]
         self.assertEqual(whys[:7], [
             "the changed area is 68% of the art's expected width", "the changed area is 112% of the art's expected width",
             "no blank photo", "no mockup", "no stored width or scale", "no stored width or scale", "no differing pixels"])
         self.assertTrue(whys[7].startswith("a photo could not be read: "), whys[7])
+        self.assertEqual(whys[8:], ["no mockup", *["no stored width or scale"] * 3])
+
+    def test_the_background_is_sampled_on_all_four_sides(self):
+        noisy = (240, 240, 240)  # 45 from white, on 360 of the border's pixels along one side only
+        for side in ((noisy, 100, 0, 160, 6), (noisy, 100, 394, 160, 400), (noisy, 0, 100, 6, 160),
+                     (noisy, 394, 100, 400, 160)):
+            with self.subTest(side=side):
+                self.assertEqual(owa_center.Photo(SIZE, SIZE, image(WHITE, CROWN, side)).threshold, 51)
+
+    def test_three_changed_pixels_are_noise(self):
+        blank = image(WHITE)
+        square = [(INK, 10, 10, 11, 11), (INK, 11, 10, 12, 11), (INK, 10, 11, 11, 12), (INK, 11, 11, 12, 12)]
+        self.assertEqual(owa_center.art_box(SIZE, SIZE, blank, image(WHITE, *square)), (10, 10, 12, 12))
+        for missing in range(4):
+            with self.subTest(missing=missing):
+                three = [pixel for n, pixel in enumerate(square) if n != missing]
+                self.assertIsNone(owa_center.art_box(SIZE, SIZE, blank, image(WHITE, *three)))
+
+    def test_unclear_body_could_not_measure(self):
+        self.add("T-shirt", ((GRAY, 175, 60, 225, 360),), art(200))  # narrower than the print
+        self.add("T-shirt", tuple((GRAY, 165 - 15 * (y % 8), 60 + y, 235 + 15 * (y % 8), 61 + y) for y in range(300)), art(200))  # few alike
+        for left in (0, 200):  # ten rows reach the photo's edge
+            self.add("T-shirt", ((GRAY, 100, 60, 300, 300), (GRAY, left, 300, left + 200, 310), (GRAY, 100, 310, 300, 360)),
+                     art(200))
+        why = "could not measure (the body edges cannot be found against the background), look by eye"
+        self.assertEqual([line for _, line in self.check()], [f"S{n} Natural front: {why}" for n in (1, 2, 3, 4)])
+
+    def test_unclear_crown_could_not_measure(self):
+        self.add("Hat", ((GRAY, 175, 60, 225, 300),), art(200), inches=4)  # narrower than the print
+        for left in (0, 200):
+            self.add("Hat", ((GRAY, 100, 60, 300, 165), (GRAY, left, 165, left + 200, 175), (GRAY, 100, 175, 300, 300)),
+                     art(200), inches=4)
+        why = "could not measure (the crown's edges cannot be found against the background), look by eye"
+        self.assertEqual([line for _, line in self.check()], [f"S{n} Natural front: {why}" for n in (1, 2, 3)])
+
+    def test_seam_search_skips_empty_and_narrow_rows(self):
+        stem, crown = (GRAY, 180, 60, 220, 140), (GRAY, 100, 160, 300, 300)
+        self.add("Hat", (stem, crown, (INK, 214, 160, 216, 300)), art(215), inches=4)
+        self.assertEqual(self.check(), [("ok", "S1 Natural front: centered (0.00 in right)")])
+
+    def test_back_opening_rules(self):
+        hole = (WHITE, 180, 240, 240, 300)
+        self.add("Hat", (CROWN, (INK, 180, 240, 240, 300)), art(210), location="back", inches=4)  # a deep shadow
+        self.add("Hat", (CROWN, hole, (WHITE, 152, 240, 156, 300)), art(210), location="back", inches=4)  # a speck
+        self.add("Hat", (CROWN, (WHITE, 160, 200, 170, 225), hole), art(210), location="back", inches=4)  # a narrow gap
+        self.add("Hat", (CROWN, SEAM, (WHITE, 160, 240, 220, 300)), art(215), location="back", inches=4)  # seam first
+        self.add("Hat", (CROWN, hole), art(200), inches=4)  # a front has no opening
+        self.assertEqual([line for _, line in self.check()], [
+            *(f"S{n} Natural back: centered (0.00 in right)" for n in (1, 2, 3, 4)),
+            "S5 Natural front: centered (0.00 in right) (from the crown's edges, seam not found)"])
 
     # --- criterion 5 ---
 
@@ -226,8 +326,9 @@ class CenterTest(unittest.TestCase):
         self.add("T-shirt", SHIRT, art(225, width=60), inches=6, scale=0.15)
         self.add("T-shirt", SHIRT, art(225, width=40), location="back", **shirt)
         self.add("Bag", BAG, art(225, width=40), **shirt)
+        self.add("Hat", (CROWN, SEAM), art(255, width=40), **shirt)
         rows = self.check()
-        self.assertEqual([status for status, _ in rows], ["chest", "chest", "off", "chest", "off", "off", "off"])
+        self.assertEqual([status for status, _ in rows], ["chest", "chest", "off", "chest", "off", "off", "off", "off"])
         self.assertEqual(rows[0][1], "S1 Natural front: chest print, look at it")
         self.assertEqual(self.main()[0], 1)
         del self.stub.lines[2:]
@@ -255,6 +356,12 @@ class CenterTest(unittest.TestCase):
         self.assertIsNone(pick(line(size), "back"))
         self.assertEqual(pick(line(size, garment="Bag"), "back"), "size-f")
         self.assertEqual(pick(line(own, garment="Bag"), "back"), "own-f")
+        rear = photo("e", back="back-only")
+        self.assertEqual(pick(line(rear, garment="Bag"), "back"), "back-only")
+        self.assertIsNone(pick(line(rear, garment="Bag")))
+        self.assertEqual(pick(line(bare, [], [bare, rear]), "back"), "back-only")
+        self.assertEqual(pick(line(bare, ["d"], [bare, size, same])), "same-f")
+        self.assertIsNone(pick({"blankMaster": None, "blankVariant": None, "orderLineItemSizes": None}))
 
         entry = self.add("T-shirt", SHIRT, art(200))
         entry["mockups"].insert(0, {"id": 99, "location": "front", "url": "https://cdn.example/later.png", "width": 8,

@@ -14,8 +14,7 @@ SCRUM_OWA_URL and SCRUM_OWA_DIR, as owa_quote.py reads them.
 import argparse, http.client, json, statistics, subprocess, sys, time, urllib.error, urllib.request  # noqa: E401
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from owa_read import owa_dir  # noqa: E402
+from owa_read import owa_dir
 
 PIXELS = Path(__file__).resolve().parent / "owa-pixels.mjs"
 BUDGET = 300  # s for a run from the command line
