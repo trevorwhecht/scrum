@@ -39,14 +39,16 @@ LOCAL_READS = {"actions", "scrum_status", "scrum_projects", "scrum_waiting", "sc
                "scrum_backlog", "scrum_map", "scrum_find", "call_status", "notes_search", "notes_read", "notes_list",
                "owa_orders"}
 
-# Made up customers and orders. Job 3652's feature.md names what to test and lists no words, so these are written for it:
+# Asks Trevor made in phone chats on 2026-12-31, in his wording, with made up customers and orders in place of real ones:
 # a quote change stays on the same quote, answers are short, it says back before filing.
 ASKS = (
-    "Bo Marlin from Harbor Rowing Club wants the hoodies on his quote in navy instead of black.",
-    "How many shirts is the Juniper Bakery order, and when is it due?",
-    "The Print Ready cards should show the ink colors. Put that on the list.",
+    "Bo Marlin wants 50 hoodies now. It should just go straight into the quote.",
+    "Are we able to distinguish who creates the backlog ticket?",
+    "Can we make a note that Message Helper is slacking heavily... I thought I said to send Dana Quill a question "
+    "asking to reduce color count.",
     "Just rules in general. I just need the rules in general to work.",
-    "Dana Quill called. She wants 20 more tees on her quote and needs them Friday.",
+    "That was a great catch for edge cases. Can you tell Scrum how good of a find that was? And that we should always "
+    "have our agents looking for edge cases in all scenarios.",
 )
 
 PROJECTS = ("onewitharts", "billmeez", "messageManager")
@@ -281,7 +283,7 @@ def main(argv=None):
     if argv[:1] == ["--lookup"]:  # the temp connector's order lookup: the made up orders, whatever it asks for
         return print(json.dumps({"orders": ORDERS}))
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("asks", nargs="*", help="what to ask, in quotes; default: the five made up asks")
+    ap.add_argument("asks", nargs="*", help="what to ask, in quotes; default: the five ASKS")
     ap.add_argument("--model", help="the model claude runs; default: its own")
     a = ap.parse_args(argv)
     return run_all(a.asks or ASKS, model=a.model)
