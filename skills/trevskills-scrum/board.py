@@ -20154,7 +20154,7 @@ LIVE_DENY_RE = re.compile(r"(?i)prisma|migrate|db:push|playwright|next (build|de
 LIVE_BULLET_RE = re.compile(r"- `([^`]+)` \| from (merge|\+6h|\+1d) \| by (\+1d|\+7d) \| (.+)")
 LIVE_OFFSETS = {"merge": 0, "+6h": 6 * 3600, "+1d": 86400, "+7d": 7 * 86400}
 LIVE_SHAPE = "not in the shape - `<command>` | from <merge|+6h|+1d> | by <+1d|+7d> | <proves>"
-LIVE_E2E_RE = re.compile(r"\A`?(npm run test:e2e\b|(npx )?playwright\b)")  # a refused E2E run is filed, not dropped
+LIVE_E2E_RE = re.compile(r"\A(npm run test:e2e\b|(npx )?playwright\b)")  # a refused E2E run is filed, not dropped
 
 
 def live_check_bullets(text: str) -> list[dict]:
@@ -20206,6 +20206,24 @@ def live_command_refusal(repo: Path, command: str) -> str | None:
     return None if r.returncode == 0 else f"{path} is not a file git tracks"
 
 
+def refused_e2e(repo: Path, check: dict) -> tuple[str, str] | None:
+    """(command, proves) of a refused live-checks.json entry that is an E2E run (LIVE_E2E_RE, or a script refused for
+    running playwright), else None. An entry refused for its shape holds the whole bullet: its command is the first
+    backtick span (else the first `|` field) and its proves the last `|` field, "" when that is a from or by field."""
+    if check["state"] != "refused":
+        return None
+    command, proves, reason = check["command"], check["proves"], check["reason"]
+    if reason == LIVE_SHAPE:
+        span = re.match(r"[^`|]*`([^`]+)`", command)
+        first, *rest = (command[span.end():] if span else command).split("|")
+        command = (span[1] if span else first).strip()
+        proves = rest[-1].strip() if rest else ""
+        if re.fullmatch(r"(from|by) \S+", proves):
+            proves = ""
+        reason = live_command_refusal(repo, command) or ""
+    return (command, proves) if LIVE_E2E_RE.match(command) or " runs playwright," in reason.lower() else None
+
+
 def live_state(checks: list) -> str:
     """The board `liveCheck` for a live-checks.json list: failed when any check failed, else waiting while any is
     pending, else refused when any was refused, else passed."""
@@ -20220,8 +20238,7 @@ def cmd_live_record(root: Path, job_id: str) -> int:
     by as epoch seconds counted from now, proves, state pending (refused, with reason, when live_command_refusal or the
     bullet shape refuses it), runs [] and done_at. Writes nothing for no section, only `- none`, a job not at stage
     done, a `merged, not live` reason, or an existing live-checks.json (a resumed Merge keeps its runs). Each refused
-    E2E run (LIVE_E2E_RE, or a script refused for running playwright) files one backlog item. Returns the number of
-    checks recorded."""
+    E2E run (refused_e2e) files one backlog item. Returns the number of checks recorded."""
     root = Path(root)
     d = root / "jobs" / check_id(job_id)
     path = d / "live-checks.json"
@@ -20255,11 +20272,12 @@ def cmd_live_record(root: Path, job_id: str) -> int:
         _write_json(path, checks, indent=1)
         job["liveCheck"] = live_state(checks)
     for c in checks:  # outside the lock: cmd_backlog_add takes its own
-        command = clean(c["command"])
-        if c["state"] != "refused" or not (LIVE_E2E_RE.match(command) or re.search(r"(?i) runs playwright,", c["reason"])):
+        if not (found := refused_e2e(root.parent, c)):
             continue
+        command = clean(found[0], None)  # never cut: cmd_backlog_add refuses an item over ITEM_MAX
         head = f"Refused E2E live check from {job_id}: `{command}`"
-        proves = clean(c["proves"], ITEM_MAX - len(head) - 100) or "not stated"
+        proves = clean(found[1], max(0, ITEM_MAX - len(head) - 100)) or (
+            "see live-checks.json" if found[1] else "not stated")  # the command left no room for it
         try:
             cmd_backlog_add(root, [f"{head} never ran; run it to prove: {proves}. Runs on: main"], unless_open=head)
         except SystemExit as e:  # the record is written; a refused add never fails Mark done
