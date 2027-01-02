@@ -303,6 +303,21 @@ class PlanOffloadTest(tso.OffloadCloudRouteTest):
         self.assert_nothing()
         self.assertEqual(self.runs, [])
 
+    def test_job_held_on_usage_alone_stays_off_the_plan(self):
+        held = tso.OffloadHeldLaunchTest.held
+        for gate, stage in (("usage_allowance", "spec"), ("shop_full:shopmac", "spec"), ("swap", "cloud")):
+            with self.subTest(gate=gate):
+                root = self.project(gate[:4], items=(), profile=self.PROFILE)
+                (root / "board.json").write_text(json.dumps({"jobs": [dict({"reason": None}, **held(self, root, "1-u", gate))]}))
+                self.plan(gate[:4])
+                self.tick(gate[:4])
+                job, = self.jobs(gate[:4])
+                self.assertEqual((job["stage"], job.get("cloudAccount")), (stage, "owa" if stage == "cloud" else None))
+                del self.projects[gate[:4]]
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual([l["reason"] for l in self.skipped()],
+                         ["nothing claimable; held jobs left: 1-u: not held on RAM, disk or CPU"] * 2)
+
     def test_moving_weekly_percent_is_one_skip_line(self):
         log = self.serve.offload_skip_log
         t = time.time()
@@ -362,7 +377,8 @@ class OffloadQuietTest(tso.OffloadCloudRouteTest):
         note, mark, day = self.serve.offload_quiet_note, self.serve.offload_quiet_mark, self.serve.OFFLOAD_QUIET_S
         self.assertIsNone(note(5.0))
         mark(0.0, "no route: " + OUT + "; owa plan usage unknown; held jobs left: 007-x (client data)")
-        mark(day - 1.0, "later")
+        for at in range(3600, int(day), 3600):  # a pass at least every OFFLOAD_QUIET_FRESH_S keeps the stretch going
+            mark(float(at), "later")
         self.assertIsNone(note(day - 1.0), "under 24 hours")
         mark(day + 700.0, OUT + "; owa plan at 50% weekly, limit 45%; items left home: a, b")
         self.assertEqual(note(day + 800.0), "Overflow to the cloud has started nothing in 24 hours: "
@@ -372,6 +388,22 @@ class OffloadQuietTest(tso.OffloadCloudRouteTest):
         self.assertIsNone(note(day + 901.0))
         self.quiet.write_text("not json")
         self.assertIsNone(note(day))
+
+    def test_a_gap_in_the_hold_starts_a_new_stretch(self):
+        mark, fresh = self.serve.offload_quiet_mark, self.serve.OFFLOAD_QUIET_FRESH_S
+        mark(1000.0, "first")
+        mark(1000.0 + fresh - 1, "still held")
+        self.assertEqual(self.state()["since"], 1000.0)
+        mark(1000.0 + 2 * fresh, "held again")
+        self.assertEqual((self.state()["since"], self.state()["reason"]), (1000.0 + 2 * fresh, "held again"))
+
+    def test_a_start_that_fails_counts_as_nothing_started(self):
+        root = self.project(profile=self.PROFILE)
+        with mock.patch.dict(os.environ, accounts(self.base, trusted=(root.parent,))), \
+                mock.patch.object(self.cr, "start_cloud", side_effect=RuntimeError("boom")):
+            self.tick(now=1000.0)
+        self.assertEqual((self.state()["since"], self.state()["reason"]), (1000.0, "the plan route did not start: boom"))
+        self.assertEqual([j["stage"] for j in self.jobs()], ["aborted"])
 
     def test_held_work_alert_carries_the_note_once(self):
         now = time.time()

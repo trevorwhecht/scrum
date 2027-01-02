@@ -5759,7 +5759,8 @@ def offload_quiet_mark(now, reason):
             if reason is None:
                 path.unlink(missing_ok=True)
             elif not board.is_num(old.get("since")) or not board.is_num(old.get("at")) or now - old["at"] >= OFFLOAD_QUIET_WRITE_S:
-                since = old["since"] if board.is_num(old.get("since")) else now
+                going = board.is_num(old.get("since")) and board.is_num(old.get("at")) and now - old["at"] < OFFLOAD_QUIET_FRESH_S
+                since = old["since"] if going else now  # a gap with no held pass starts a new stretch
                 replay.write_text(path, json.dumps({"since": since, "at": now, "reason": reason}))
         except OSError as e:
             print(f"offload: quiet mark: {e}", file=sys.stderr, flush=True)
@@ -6024,6 +6025,9 @@ def offload_tick(project, repo, root, jobs, now=None):
                        + (f"{account} cloud-runner.env lacks {', '.join(missing)}" if missing else reason))
     if route == "cloud" and cloud_runner.cloud_environment(root) is None:
         route, reason = None, "no Cloud environment line in project.md"
+    if route == "plan" and held_job and not gate_heads(root, held_job) & (OFFLOAD_GATES - {"usage_allowance"}):
+        left.append(f"{held_job['id']}: not held on RAM, disk or CPU")  # never the plan a usage or shop hold is waiting on
+        held_job = None
     if route == "plan" and cloud_runner.cloud_environment(root, account) is None:
         route, reason = None, f"{reason}; no Cloud environment ({account}) line in project.md"
     elif route == "plan" and not cloud_runner.folder_trusted(account, repo):
@@ -6118,6 +6122,8 @@ def offload_tick(project, repo, root, jobs, now=None):
         if stage != "spec":  # it reached stage cloud (its session runs) or moved on: a requeue would run it twice
             print(f"offload: {project}: {job_id}: error after the start, left in {stage}: {why}", file=sys.stderr, flush=True)
             return
+        if overload:
+            offload_quiet_mark(now, f"the {route} route did not start: {why}")
         if dropped is not None:  # a held launch: back to held work, nothing requeued
             offload_untake(root, job_id, dropped)
             print(f"offload: {project}: {job_id}: held launch did not start: {why}", file=sys.stderr, flush=True)
@@ -12505,6 +12511,9 @@ def stuck_alert(now: float, why: str | None, sessions: int, send=None, backgroun
                     route, reason, _ = cloud_runner.pick_route(credit_status(), datetime.now(timezone.utc),
                                                                cloud_runner.held_by_account(boards), None,
                                                                cloud_runner.plan_reading(now, boards))
+                    if route == "plan" and not any(cloud_runner.cloud_environment(Path(repo) / "scrum", cloud_runner.PLAN_ACCOUNT)
+                                                   for repo in board.projects().values()):
+                        route, reason = None, f"{reason}; no project has a Cloud environment ({cloud_runner.PLAN_ACCOUNT}) line"
                 except (Exception, SystemExit):
                     route, reason = "api", ""
                 if route is None:
