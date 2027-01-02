@@ -7105,8 +7105,9 @@ def _rework_roles(prev):
 
 
 def _unrendered_roles(root, jobdir, n, wt, base):
-    """{"ui", "ux"} minus each role that rendered (a `^Rendered:` line) in an earlier round at the current HEAD; empty
-    when the diff hits no UI globs. The approver only accepts a same-HEAD render, so an older one is never carried."""
+    """{"ui", "ux"} minus each role that rendered in an earlier round: a `^Rendered:` line at the current HEAD, or a
+    PASS with `Rendered: yes` at a head from which only unit test files changed (_tests_only_since). Empty when the
+    diff hits no UI globs. The approver accepts only these two, so no other older render is carried."""
     globs, files = ui_globs(root), _names(wt, f"{base}...HEAD")
     if not globs or files is None or not any(glob_match(f, globs) for f in files):
         return set()
@@ -7118,11 +7119,14 @@ def _unrendered_roles(root, jobdir, n, wt, base):
     for k in range(1, n):
         d = jobdir / f"round-{k}"
         try:
-            if (d / "head.txt").read_text(encoding="utf-8", errors="replace").strip() != head:
-                continue
-            out -= {r for r in ("ui", "ux") if (d / f"review-{r}.md").is_file() and re.search(
-                r"^Rendered:", (d / f"review-{r}.md").read_text(encoding="utf-8", errors="replace"), re.M)}
-        except OSError:
+            at = (d / "head.txt").read_text(encoding="utf-8", errors="replace").strip()
+            mark = r"^Rendered:" if at == head else r"^Rendered:\s*yes\b"
+            done = {r for r in ("ui", "ux") if (d / f"review-{r}.md").is_file() and re.search(
+                mark, (d / f"review-{r}.md").read_text(encoding="utf-8", errors="replace"), re.M)
+                and (at == head or first_word(d / f"review-{r}.md", ("PASS", "CHANGES")) == "PASS")}
+            if done and (at == head or _tests_only_since(wt, at)):
+                out -= done
+        except (ValueError, OSError, subprocess.SubprocessError):
             continue
     return out
 
