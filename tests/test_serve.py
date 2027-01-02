@@ -32622,7 +32622,7 @@ class AutoAnswerTest(unittest.TestCase):
     def test_refused_titles_never_answered(self):
         self.assertEqual(self.serve.AUTO_ANSWER_HUMAN_TITLES, {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS",
                                                                 "MD_CONTRADICTION", "PROD_SETUP_NEEDED", "CLOUD_SETUP",
-                                                                "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "CONFIRM"})
+                                                                "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "CONFIRM", "SEND_APPROVAL"})
         for title in sorted(self.serve.AUTO_ANSWER_HUMAN_TITLES):
             with self.subTest(title=title):
                 jid = self.ask(title, age=7200)
@@ -33091,6 +33091,23 @@ class StuckTickTest(unittest.TestCase):
         self.tick(sweep=self.NOW).assert_not_called()
         self.assertNotIn("stuck", self.job(jid))
         self.assertEqual(self.items(), [])
+
+    def test_send_approval_is_never_stuck(self):
+        """Job 3675: a send approval shaped like job 478 is left for Trevor, also after an earlier unblock."""
+        def stop(title):
+            return self.ask(title, command='rework {id} "Send Mason these words"', lane="simple")
+        fresh, used = stop("SEND_APPROVAL"), stop("SEND_APPROVAL")
+        self.edit(used, unblocks=1, unblockKinds=["check-fail"])
+        for jid in (fresh, used):
+            with self.subTest(job=jid):
+                self.assertFalse(self.serve.auto_answer_candidate(self.job(jid), self.NOW, "reg"))
+                self.assertFalse(self.serve.stuck_eligible(self.root, self.job(jid), self.NOW, "reg", self.NOW))
+        self.tick(sweep=self.NOW).assert_not_called()
+        for jid in (fresh, used):
+            self.assertEqual((self.job(jid).get("stuck"), self.job(jid).get("stuckFiled")), (None, None))
+        self.assertEqual(self.items(), [])
+        blocked = stop("BUILDER_BLOCKED")  # the same stop under the old title, offered by the sweep and left open
+        self.assertTrue(self.serve.stuck_eligible(self.root, self.job(blocked), self.NOW, "reg", self.NOW))
 
     def test_a_stale_job_list_never_wipes_a_queued_rework(self):
         """Job 3427: a job list read before the pick, while the live row holds a queued rework, starts no pass."""
