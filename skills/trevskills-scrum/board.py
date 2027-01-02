@@ -425,6 +425,7 @@ STOP_TITLES = {
                          "an env var, a payment method or a webhook event), so Merge waits until he confirms it is set",
     "ROUND_LIMIT": "the approver asked for a second round of fixes, and a job only gets one",
     "BUILDER_BLOCKED": "the builder, debugger or approver could not go on (blocked:, debug: blocked, Hard stop: blocked)",
+    "SEND_APPROVAL": "words the job wrote wait for Trevor's yes before they go to anyone",
     "REVIEW_ESCALATED": "the approver escalated for another reason (Hard stop: render, any other decision line, or "
                         "output that could not be read)",
     "BIGBOY_OFF_TRACK": "the tracker says the remaining tickets no longer reach the goal",
@@ -5067,7 +5068,8 @@ def resume_abort_only(commands):
 
 LOGIN_RE = re.compile(r"^\W*Not logged in\b[^\n]*Please run /login", re.I | re.M)  # copy of serve.py LOGIN_RE: a signed-out run log
 HEALTH_STOP_KINDS = ("ask", "stall", "machine", "refused", "bigboy")
-RESUME_ANSWER_TITLES = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK")  # job 2494: Answer=resume carries Trevor's typed answer
+# Titles whose ask may offer only resume and abort. Job 2494: Answer=resume carries Trevor's typed answer. Job 3675: resume is his yes to send.
+RESUME_ANSWER_TITLES = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "SEND_APPROVAL")
 HEALTH_TEST_ROLES = ("review-e2e", "review-ui", "review-ux")
 
 
@@ -14735,10 +14737,13 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             if not any(t[0] for t in tries) and not serve.preview_files(r, after):
                 raise SystemExit("EDIT_APPROVE needs something to open: " + "; ".join(t[2] for t in tries)
                                  + "; and preview.md lists no valid picture. Write view.md or preview.md first, then ask again")
-        if swap := _no_vector_ask(root, job, question, parsed):  # job 3258: ask the customer for the vector, never build with the PNG
+        if title != "SEND_APPROVAL" and (swap := _no_vector_ask(root, job, question, parsed)):  # job 3258: ask the customer for the vector, never build with the PNG
             question, parsed, recommend = swap
             kind = None  # no unblocker session for it
-        send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
+        # job 3109: a draft's own words are no failure text
+        send_ask = title == "SEND_APPROVAL" or message_send_ask(root, job, title, parsed)
+        if title == "SEND_APPROVAL":
+            kind = None  # job 3675: only Trevor can say yes, so no unblocker session
         if not send_ask and live_chat_stop(question) and not any(o["command"].split()[0] in ("approve", "rework", "simple") for o in parsed):
             parsed, recommend, kind = live_chat_options(job["id"]), {"key": "a", "why": LIVE_CHAT_WHY}, None  # job 3442: only a chat gets past it
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too

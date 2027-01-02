@@ -8631,7 +8631,7 @@ AUTO_ANSWER_MIN_AGE = 0  # a needs-human ask is a candidate at once
 # An option whose label speaks as Trevor (AUTO_ANSWER_FIRST_PERSON: "I ...", "... I ...", "I've") claims a manual step too,
 # and so does one that says a step is done (AUTO_ANSWER_DONE_CLAIM: "CSVs added", "It is in Downloads", job 3506).
 AUTO_ANSWER_HUMAN_TITLES = {"EDIT_APPROVE", "VIDEO_REVIEW", "CONTENT_DRAFT", "CONTENT_QUESTIONS", "MD_CONTRADICTION",
-                            "PROD_SETUP_NEEDED", "CLOUD_SETUP", "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "CONFIRM"}
+                            "PROD_SETUP_NEEDED", "CLOUD_SETUP", "SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "CONFIRM", "SEND_APPROVAL"}
 AUTO_ANSWER_VERBS = ("rework", "resume", "approve", "followup", "apply", "abort")  # abort in any form; never shell, datafix, simple
 AUTO_ANSWER_FIRST_PERSON = re.compile(r"(?:^|\s)I(?:\s|'ve|\u2019ve)")  # a label in Trevor's voice, capital I as a whole word
 AUTO_ANSWER_DONE_CLAIM = re.compile(r"\b(?:added|uploaded|exported)\b|\bin (?:(?:my|the) )?downloads\b", re.I)  # any case; whole words
