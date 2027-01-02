@@ -16843,13 +16843,20 @@ sys.exit(0 if ran else 5)
 class GuardMutantsTsTest(unittest.TestCase):
     """board.py guard-mutants for .ts/.tsx: an added `&&`/`||` operand, `.filter(...)` or `if (...) return` no related
     jest test fails without (job 3396; onewitharts jobs 3549 and 3566)."""
-    TYPESCRIPT = Path("/Users/onewithartsonewitharts/scrum-work/onewitharts/node_modules/typescript")
-    # a stand-in for jest: --listTests prints every *.test.ts under cwd, --runTestsByPath runs each file with node
+    # the first of the shop Mac's and Trevor's Mac's copies that is there
+    TYPESCRIPTS = (Path("/Users/onewithartsonewitharts/scrum-work/onewitharts/node_modules/typescript"),
+                   Path.home() / "Developer/repos/onewitharts/node_modules/typescript")
+    TYPESCRIPT = next((p for p in TYPESCRIPTS if (p / "lib" / "typescript.js").exists()), TYPESCRIPTS[0])
+    # a stand-in for jest: --listTests prints every *.test.ts under cwd that imports a named file, --runTestsByPath
+    # logs its files to runs.log beside the repo and runs each one with node
     FAKE_JEST = ("#!/usr/bin/env node\nconst fs = require('fs'), path = require('path'), cp = require('child_process');\n"
                  "const a = process.argv.slice(2);\n"
-                 "if (a.includes('--listTests')) { for (const f of fs.readdirSync('.')) if (f.endsWith('.test.ts')) "
+                 "if (a.includes('--listTests')) { const srcs = a.slice(a.indexOf('--findRelatedTests') + 1);\n"
+                 "for (const f of fs.readdirSync('.')) if (f.endsWith('.test.ts') && srcs.some((s) => "
+                 "fs.readFileSync(f, 'utf8').includes('./' + path.basename(s)))) "
                  "console.log(path.resolve(f)); process.exit(0); }\n"
                  "const files = a.slice(a.indexOf('--runTestsByPath') + 1);\n"
+                 "fs.appendFileSync(path.join(__dirname, '..', '..', '..', 'runs.log'), files.join(' ') + '\\n');\n"
                  "for (const f of files) { const r = cp.spawnSync('node', [f], {stdio: 'inherit'}); "
                  "if (r.status) process.exit(1); }\n")
     BASE = "export const isObj = (x: unknown) => typeof x === 'object' && x !== null;\n"
@@ -16923,6 +16930,60 @@ class GuardMutantsTsTest(unittest.TestCase):
                 board.main(["--dir", self.tmp.name, "guard-mutants", "1"])
         self.assertEqual(out.getvalue().splitlines(), ["mod.ts:3 dropped `.filter(...)`",
                                                        "guard-mutants: 1 changes left out"])
+
+    def files(self, **files):
+        """Commits each `name__ts` / `name__test__ts` keyword as that file."""
+        for name, text in files.items():
+            (self.repo / name.replace("__", ".")).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+
+    def runs(self):
+        return (Path(self.tmp.name) / "runs.log").read_text().splitlines()
+
+    BOTH = "export const both = (a: number, b: number) => a > 0 && b > 0;\n"
+    USE = ("import assert from 'node:assert';\nimport { both } from './%s.ts';\n"
+           "assert.equal(both(1, 1), true);\nassert.equal(both(0, 1), false);\n")
+    LEFT = "dropped operand of `&&`"
+
+    def test_each_mutant_runs_only_its_own_files_tests(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a", b__ts=self.BOTH, b__test__ts=self.USE % "b")
+        state = Path(self.tmp.name) / "state.json"
+        missed, _ = board.guard_mutants_report(self.repo, "main", state=state)
+        self.assertEqual(missed, ["a.ts:1 " + self.LEFT, "b.ts:1 " + self.LEFT])
+        self.assertEqual(self.runs(), ["a.test.ts"] * 3 + ["b.test.ts"] * 3)
+        self.assertEqual(board.guard_mutants_report(self.repo, "main", state=state)[0], missed)
+        self.assertEqual(len(self.runs()), 6)  # the second call at this HEAD runs nothing again
+
+    def test_a_slow_second_file_leaves_the_first_files_mutants_judged(self):
+        # aaa.ts sorts first by name but has more related tests, so it runs second
+        slow = "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120000);\n"
+        self.files(mod__ts=self.BOTH, mod__test__ts=self.USE % "mod", aaa__ts=self.BOTH,
+                   aaa__test__ts=self.USE % "aaa", aaa2__test__ts=self.USE % "aaa" + slow)
+        missed, _ = board.guard_mutants_report(self.repo, "main", limit=30)
+        self.assertEqual(missed, ["aaa.ts:1 " + self.LEFT + " (unknown: not run, time limit)"] * 2
+                         + ["mod.ts:1 " + self.LEFT])
+
+    def test_a_file_with_no_related_test_is_listed_beside_one_that_has_one(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a" + "assert.equal(both(1, 0), false);\n",
+                   b__ts=self.BOTH)
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["b.ts:1 " + self.LEFT] * 2)
+        self.assertEqual(self.runs(), ["a.test.ts"] * 3)
+
+    def test_a_file_whose_tests_already_fail_is_named_and_left_out(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a" + "assert.equal(1, 2);\n",
+                   b__ts=self.BOTH, b__test__ts=self.USE % "b")
+        with redirect_stderr(io.StringIO()) as err:
+            missed = board.guard_mutants(self.repo, "main")
+        self.assertEqual(missed, ["b.ts:1 " + self.LEFT])
+        self.assertIn("guard-mutants: left out, failing on the unmutated copy: a.ts", err.getvalue())
+
+    def test_every_files_tests_failing_still_stops(self):
+        fail = "assert.equal(1, 2);\n"
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a" + fail, b__ts=self.BOTH,
+                   b__test__ts=self.USE % "b" + fail)
+        with self.assertRaisesRegex(SystemExit, "related tests already fail on the unmutated copy"):
+            board.guard_mutants(self.repo, "main")
 
     def test_usage_names_the_ts_changes(self):
         self.assertIn("`.filter(...)` call or `if (...) return`", board.__doc__)

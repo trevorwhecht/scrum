@@ -7925,7 +7925,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in
     its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
     `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
-    the job's related tests (`related_tests` for .py, jest `--findRelatedTests` for .ts/.tsx) run there with gh,
+    the job's related tests (`related_tests` for .py; for each changed .ts/.tsx file its own jest
+    `--findRelatedTests` list) run there with gh,
     osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit means a test
     caught it, except a jest run with a TypeScript compile error (`error TS<n>:`) and no failed test. A run that
     times out is listed as `file:line what (unknown: tests timed out after <timeout> s)`, its whole process group
@@ -7941,6 +7942,9 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     that the limit cuts after it had half the limit is listed as timed out, so the next call moves past it. The copy is its own git repo with one commit. When the unmutated .py run
     fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
     SystemExit when none is left, or when the unmutated copy's tests time out.
+    The .ts/.tsx files run one at a time, fewest related tests first: the file's list once unmutated, then only that list
+    for its mutants. A file with no related test has its mutants listed as missed. A file whose list fails or times out
+    unmutated is named on stderr and left out, with SystemExit only when nothing else was judged or listed.
     A `test_line` (project.md `Test:`) naming pytest runs every .py run with wt's own `.venv/bin/python -m pytest -q`,
     the copy (then its src/) first on PYTHONPATH (job 3602); SystemExit when that python is missing."""
     start = time.monotonic()
@@ -7967,12 +7971,13 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     ts_work = ts_work[:TS_MUTANT_CAP]
     if not work and not ts_work:
         return [], left_out
-    ts_tests = _jest_tests(wt, [f for f in changed if f.endswith((".ts", ".tsx")) and (wt / f).is_file()]) if ts_work else []
+    ts_tests = {f: _jest_tests(wt, [f]) for f in sorted({w[0] for w in ts_work})}  # each file's own list
     # a guard with no related test at all is untested in every half
     missed = [f"{f}:{line} {what}" for f, line, what, *_ in work] if not tests else []
-    missed += [f"{f}:{line} {what}" for f, line, what, _ in ts_work] if not ts_tests else []
+    missed += [f"{f}:{line} {what}" for f, line, what, _ in ts_work if not ts_tests[f]]
     work = work if tests else []
-    ts_work = ts_work if ts_tests else []
+    # fewest related tests first, so a slow file cannot spend the limit before a quick one is judged
+    ts_work = sorted((w for w in ts_work if ts_tests[w[0]]), key=lambda w: (len(ts_tests[w[0]]), w[0]))
     if not work and not ts_work:
         return sorted(missed), left_out
     pytest = bool(re.search(r"\bpytest\b", test_line))
@@ -8079,53 +8084,47 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             """True when jest's output holds a TypeScript compile error and no failed test."""
             plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
             return bool(re.search(r"error TS\d+:", plain)) and not re.search(r"Tests:[^\n]*\b\d+ failed", plain)
-        ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath", *ts_tests]
+        ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath"]
         good_units = py_units
         if saved["alone"].get("tree") != tree:
             saved["alone"] = {"tree": tree, "rc": {}}
         alone = saved["alone"]["rc"]  # a unit -> its exit code when run alone, None when it timed out
-        for kind, units, cmd in (("py", py_units, [*py_run, *guard_once(py_units, tests)] if work else None),
-                                 ("ts", ts_tests, ts_cmd if ts_work else None)):
-            passed = saved["unmutated"].get(kind)
-            if passed and passed["units"] == units and passed.get("tree") == tree:
-                if kind == "py":
-                    good_units = passed["good"]
-            elif cmd:
-                # units already run alone mean an earlier call saw this run fail
-                rc = 1 if kind == "py" and alone else run(cmd)[0]
-                if rc is LIMIT:
-                    return sorted(missed + not_run(work + ts_work)), left_out
-                if rc is None:
-                    raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
-                                     "unmutated copy")
-                if rc and cmd is not ts_cmd:
-                    # run each module (or picked case) alone and keep the passing ones
-                    for u in py_units:
-                        if u in alone:
-                            continue
-                        urc, _ = run([*py_run, u])
-                        if urc is LIMIT:
-                            return sorted(missed + not_run(work + ts_work)), left_out
-                        alone[u] = urc
-                        save()
-                    good_units = [u for u in py_units if alone[u] == 0]
-                    if good_units:
-                        rc2, _ = run([*py_run, *guard_once(good_units, tests)])  # kept modules may clash together
-                        if rc2 is LIMIT:
-                            return sorted(missed + not_run(work + ts_work)), left_out
-                        if rc2 != 0:
-                            raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                        print("guard-mutants: left out, failing on the unmutated copy: "
-                              + ", ".join(u for u in py_units if u not in good_units), file=sys.stderr)
-                elif rc:
-                    raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                if rc and cmd is not ts_cmd and not good_units:
+        passed = saved["unmutated"].get("py")
+        if passed and passed["units"] == py_units and passed.get("tree") == tree:
+            good_units = passed["good"]
+        elif work:
+            # units already run alone mean an earlier call saw this run fail
+            rc = 1 if alone else run([*py_run, *guard_once(py_units, tests)])[0]
+            if rc is LIMIT:
+                return sorted(missed + not_run(work + ts_work)), left_out
+            if rc is None:
+                raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
+                                 "unmutated copy")
+            if rc:
+                # run each module (or picked case) alone and keep the passing ones
+                for u in py_units:
+                    if u in alone:
+                        continue
+                    urc, _ = run([*py_run, u])
+                    if urc is LIMIT:
+                        return sorted(missed + not_run(work + ts_work)), left_out
+                    alone[u] = urc
+                    save()
+                good_units = [u for u in py_units if alone[u] == 0]
+                if good_units:
+                    rc2, _ = run([*py_run, *guard_once(good_units, tests)])  # kept modules may clash together
+                    if rc2 is LIMIT:
+                        return sorted(missed + not_run(work + ts_work)), left_out
+                    if rc2 != 0:
+                        raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
+                    print("guard-mutants: left out, failing on the unmutated copy: "
+                          + ", ".join(u for u in py_units if u not in good_units), file=sys.stderr)
+                else:
                     alone.clear()  # what broke them all may be outside the repo, so the next call runs them again
                     save()
                     raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                saved["unmutated"][kind] = {"units": units, "tree": tree,
-                                            "good": good_units if kind == "py" else units}
-                save()
+            saved["unmutated"]["py"] = {"units": py_units, "tree": tree, "good": good_units}
+            save()
         runs = []
         for i, w in enumerate(work):
             units = [u for u in py_cases.get(i, tests) if u in good_units]
@@ -8133,12 +8132,30 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 runs.append((w[:4], [*py_run, *units], False))
             else:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
-        runs += [(w, ts_cmd, True) for w in ts_work]
+        runs += [(w, [*ts_cmd, *ts_tests[w[0]]], True) for w in ts_work]
         first = True  # no mutant has run in this call yet
+        ts_ok, ts_failed = set(), {}  # the .ts/.tsx files whose list passed unmutated; file -> why its list did not
+
+        def unrun(k) -> list:
+            return not_run([w for w, _, _ in runs[k - 1:] if done_key(*w) not in saved["done"]])
         for k, ((f, line, what, mutated), cmd, is_ts) in enumerate(runs, 1):
             done = done_key(f, line, what, mutated)
-            if done in saved["done"]:
+            if done in saved["done"] or f in ts_failed:
                 continue
+            if is_ts and f not in ts_ok:
+                passed = saved["unmutated"].get(f"ts:{f}")
+                if not (passed and passed["units"] == ts_tests[f] and passed.get("tree") == tree):
+                    rc = run(cmd)[0]
+                    if rc is LIMIT:
+                        missed += unrun(k)
+                        break
+                    if rc != 0:
+                        ts_failed[f] = (f"timed out after {timeout} s" if rc is None else "already fail")
+                        print(f"guard-mutants: left out, failing on the unmutated copy: {f}", file=sys.stderr)
+                        continue
+                    saved["unmutated"][f"ts:{f}"] = {"units": ts_tests[f], "tree": tree}
+                    save()
+                ts_ok.add(f)
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
             try:
@@ -8149,7 +8166,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                     rc, secs = None, round(room)
                 first = False
                 if rc is LIMIT:
-                    missed += not_run([w for w, _, _ in runs[k - 1:] if done_key(*w) not in saved["done"]])
+                    missed += unrun(k)
                     break
                 if rc is None:
                     saved["done"][done] = f"{f}:{line} {what} (unknown: tests timed out after {secs} s)"
@@ -8158,6 +8175,10 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 save()
             finally:
                 (copy / f).write_text(orig, encoding="utf-8")
+        # nothing is left when every .ts/.tsx list failed and there was no other change to judge or list
+        if ts_failed and not work and not missed and len(ts_failed) == len({w[0] for w in ts_work}):
+            why = list(ts_failed.values())[-1]
+            raise SystemExit(f"guard-mutants: the job's related tests {why} on the unmutated copy")
         missed += [m for w, _, _ in runs if (m := saved["done"].get(done_key(*w)))]
     return sorted(missed), left_out
 
