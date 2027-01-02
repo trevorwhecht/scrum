@@ -268,6 +268,15 @@ class PhoneAskCheckTest(unittest.TestCase):
         self.assertEqual(out, '\n=== Ask 1 of 1: hand off\nCalls:\n  act handoff {"a": 1} (refused)\n'
                               '  act handoff {"a": 1}\nReply:\nNo handoff.\n\n1 of 1 asks answered.\n')
 
+    def test_the_asks_cover_a_quote_change_a_short_answer_and_filing_with_made_up_customers(self):
+        change, question, note = phone_ask_check.ASKS[:3]
+        bo, _, dana = (f"{o['firstName']} {o['lastName']}" for o in phone_ask_check.ORDERS)
+        self.assertTrue(change.startswith(bo))
+        self.assertIn("straight into the quote", change)
+        self.assertTrue(question.startswith("Are we able to") and question.endswith("?"))
+        self.assertIn("make a note", note)
+        self.assertIn(dana, note)
+
     def test_the_command_line_runs_the_five_asks_or_the_ones_given(self):
         ran = []
 
@@ -283,7 +292,7 @@ class PhoneAskCheckTest(unittest.TestCase):
                 self.assertEqual(phone_ask_check.main(["a third"]), 0)
         self.assertEqual([ran[0][0], ran[5][0], ran[6][0]], ["/found/claude", "claude", "/set/claude"])
         asks = [cmd[cmd.index("-p") + 1] for cmd in ran]
-        self.assertEqual(len(set(asks[:5])), 5)
+        self.assertEqual(asks[:5], list(phone_ask_check.ASKS))
         self.assertEqual(asks[5:], ["only this", "a third"])
         self.assertNotIn("--model", ran[0])
         self.assertEqual(ran[5][-2:], ["--model", "sonnet"])
