@@ -243,9 +243,12 @@
                                    string entry of a tuple, list or set of 2 or more strings, or top-level `|` regex
                                    alternative of a literal passed to `re` (one that no longer compiles is skipped)
                                    at a time in a temp copy, and for each changed non-test .ts/.tsx file one added `&&`/
-                                   `||` operand, `.filter(...)` call or `if (...) return` (parsed with the worktree's
-                                   typescript; node_modules linked, related jest files run; first 20 changes, then
-                                   `guard-mutants: N changes left out`); run the job's related tests there (gh, git push,
+                                   `||` operand, `.filter(...)` call or `if (...) return`, or added call statement
+                                   (awaited or not, not console; these come last) (parsed with the worktree's
+                                   typescript; node_modules linked; first 20 changes, then
+                                   `guard-mutants: N changes left out`; each file runs its own related jest files, fewest
+                                   first; one with none is listed, one whose files fail unchanged is named on stderr and
+                                   left out); run the job's related tests there (gh, git push,
                                    osascript stubbed; a .py change runs only the test cases naming its function or holding
                                    an added line, or, with no such case, the whole modules; a related .py test module
                                    over 1 MB is not run whole, so such a change is listed; a jest run with only a
@@ -4609,6 +4612,7 @@ TREVOR_CONTEXT_MAX = 300  # chars of the assistant message a chat quote replied 
 TREVOR_QUOTE_MAX = 400
 TREVOR_SKIP_PREFIXES = ("<command-", "<local-command", "Caveat:")
 TREVOR_MATCH_WORDS = 6  # words in a row a job's feature.md must share with a chat quote to be listed under it
+TREVOR_ATTACHMENT_RE = re.compile(r" (?:Screenshot|Screenshot text|Video): ")  # what follows is not his words
 
 
 def jev_rank_path() -> Path:
@@ -4696,11 +4700,13 @@ def _trevor_words(text):
 def _trevor_matches(root, quotes):
     """{quote: [`<repo>/<job id> (<stage>)`]}: every job, in this project then each registered one (projects()), whose
     jobs/*/feature.md holds TREVOR_MATCH_WORDS words of the quote in a row (_trevor_words folds case and punctuation).
-    <stage> is the job's board stage, `?` when it is off the board; an unreadable board or feature.md is skipped. A
-    quote shorter than that matches nothing."""
+    <stage> is the job's board stage, `?` when it is off the board; an unreadable board or feature.md is skipped. Only
+    his own words are compared: a quote loses its trailing HTML comments and everything from the first attachment
+    label (TREVOR_ATTACHMENT_RE), though it stays the key whole. Fewer than 6 words of his match nothing."""
     n, grams = TREVOR_MATCH_WORDS, {}
     for q in quotes:
-        w = _trevor_words(q)
+        own = TREVOR_ATTACHMENT_RE.split(re.sub(r"(\s*<!--(?:(?!-->).)*-->)+\s*$", "", q), maxsplit=1)[0]
+        w = _trevor_words(own)
         for i in range(len(w) - n + 1):
             grams.setdefault(tuple(w[i:i + n]), set()).add(q)
     out, firsts = {q: [] for q in quotes}, {g[0] for g in grams}
@@ -7102,8 +7108,9 @@ def _rework_roles(prev):
 
 
 def _unrendered_roles(root, jobdir, n, wt, base):
-    """{"ui", "ux"} minus each role that rendered (a `^Rendered:` line) in an earlier round at the current HEAD; empty
-    when the diff hits no UI globs. The approver only accepts a same-HEAD render, so an older one is never carried."""
+    """{"ui", "ux"} minus each role that rendered in an earlier round: a `^Rendered:` line at the current HEAD, or a
+    PASS with `Rendered: yes` at a head from which only unit test files changed (_tests_only_since). Empty when the
+    diff hits no UI globs. The approver accepts only these two, so no other older render is carried."""
     globs, files = ui_globs(root), _names(wt, f"{base}...HEAD")
     if not globs or files is None or not any(glob_match(f, globs) for f in files):
         return set()
@@ -7115,11 +7122,14 @@ def _unrendered_roles(root, jobdir, n, wt, base):
     for k in range(1, n):
         d = jobdir / f"round-{k}"
         try:
-            if (d / "head.txt").read_text(encoding="utf-8", errors="replace").strip() != head:
-                continue
-            out -= {r for r in ("ui", "ux") if (d / f"review-{r}.md").is_file() and re.search(
-                r"^Rendered:", (d / f"review-{r}.md").read_text(encoding="utf-8", errors="replace"), re.M)}
-        except OSError:
+            at = (d / "head.txt").read_text(encoding="utf-8", errors="replace").strip()
+            mark = r"^Rendered:" if at == head else r"^Rendered:\s*yes\b"
+            done = {r for r in ("ui", "ux") if (d / f"review-{r}.md").is_file() and re.search(
+                mark, (d / f"review-{r}.md").read_text(encoding="utf-8", errors="replace"), re.M)
+                and (at == head or first_word(d / f"review-{r}.md", ("PASS", "CHANGES")) == "PASS")}
+            if done and (at == head or _tests_only_since(wt, at)):
+                out -= done
+        except (ValueError, OSError, subprocess.SubprocessError):
             continue
     return out
 
@@ -7825,8 +7835,9 @@ def _stub_bin(d: Path, log: Path) -> None:
 
 
 # Reads {"file": [added lines]} on stdin, parses each file with the worktree's own typescript package and prints JSON
-# edits [{file, line, what, start, end, replacement}]: one per added `&&`/`||` operand, `.filter(...)` call and
-# `if (...) return` statement, as a text span of the file to replace.
+# edits [{file, line, what, start, end, replacement}]: one per added `&&`/`||` operand, `.filter(...)` call,
+# `if (...) return` statement and call statement (awaited or not, console calls skipped), as a text span of the file to
+# replace.
 TS_MUTATOR = r"""
 const path = require('path'), fs = require('fs');
 const wt = process.argv[2];
@@ -7851,6 +7862,12 @@ for (const file of Object.keys(added)) {
       add(n.expression.name.getStart(sf), 'dropped `.filter(...)`', n.expression.expression.end, n.end, '');
     } else if (ts.isIfStatement(n) && !n.elseStatement && isRet(n.thenStatement)) {
       add(n.getStart(sf), 'dropped `if (...) return`', n.getStart(sf), n.end, ';');
+    } else if (ts.isExpressionStatement(n)) {
+      const call = ts.isAwaitExpression(n.expression) ? n.expression.expression : n.expression;
+      if (ts.isCallExpression(call)) {
+        const name = call.expression.getText(sf).replace(/\s+/g, '');
+        if (!/^console\??\./.test(name)) add(n.getStart(sf), 'dropped call `' + name.slice(0, 60) + '`', n.getStart(sf), n.end, ';');
+      }
     }
     ts.forEachChild(n, visit);
   };
@@ -7859,13 +7876,16 @@ for (const file of Object.keys(added)) {
 edits.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start || a.end - b.end);
 console.log(JSON.stringify(edits));
 """
+TS_LIST_WORKERS = 4  # jest listings guard_mutants_report runs at once
+TS_LIST_TIMEOUT = 300  # seconds one jest listing may take
 TS_MUTANT_CAP = 20
 LIMIT = "limit"  # guard_mutants_report's run() status when the whole-command limit cut or barred a run
 
 
 def ts_mutations(wt, base: str, names: list) -> list:
     """[(file, line, what, mutated source)] for each added `&&`/`||` operand, `.filter(...)` call and `if (...) return`
-    in the changed non-test .ts/.tsx `names`, found with the worktree's own typescript package. [] when it has none."""
+    in the changed non-test .ts/.tsx `names`, then each added call statement (so a cap cuts those first), found with the
+    worktree's own typescript package. [] when it has none."""
     added = {f: sorted(_added_lines(wt, base, f)) for f in names}
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "mutate.cjs"
@@ -7880,7 +7900,7 @@ def ts_mutations(wt, base: str, names: list) -> list:
     if r.returncode or not out:
         raise SystemExit(f"guard-mutants: typescript mutator failed: {r.stderr.strip()[:300]}")
     res, srcs = [], {}
-    for e in json.loads(out):
+    for e in sorted(json.loads(out), key=lambda e: e["what"].startswith("dropped call ")):  # stable: calls last
         src = srcs.setdefault(e["file"], (Path(wt) / e["file"]).read_text(encoding="utf-8"))
         # the script counts UTF-16 units, as JS strings do
         u = src.encode("utf-16-le")
@@ -7889,18 +7909,37 @@ def ts_mutations(wt, base: str, names: list) -> list:
     return res
 
 
-def _jest_tests(wt, files: list) -> list:
-    """The test files `jest --listTests --findRelatedTests files` prints for wt, as paths relative to wt, sorted."""
+def _run_group(cmd: list, cwd, timeout: float, env=None) -> tuple:
+    """(exit code, None when `timeout` cut it, stdout, stderr) of cmd in its own process group."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:  # its own group: a child holding the pipes dies with it
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.communicate()
+        return None, b"", b""
+    return p.returncode, out, err
+
+
+def _jest_tests(wt, files: list, left: float) -> tuple:
+    """(exit code, test files jest relates to `files`). The code is None when the listing did not finish in the `left`
+    seconds (none starts at 0) or in TS_LIST_TIMEOUT. The list is [] then, when jest fails and, with code 1, when the
+    worktree has no jest."""
     jest = Path(wt) / "node_modules" / ".bin" / "jest"
-    if not files or not jest.exists():
-        return []
-    r = subprocess.run([str(jest), "--listTests", "--findRelatedTests", *files], cwd=wt, capture_output=True,
-                       text=True, timeout=300)
-    if r.returncode:
-        return []
+    if not jest.exists():
+        return 1, []
+    if left <= 0:
+        return None, []
+    rc, out, _ = _run_group([str(jest), "--listTests", "--findRelatedTests", *files], wt,
+                            min(TS_LIST_TIMEOUT, left))
+    if rc != 0:
+        return rc, []
     root = str(Path(wt).resolve())
-    return sorted({os.path.relpath(l.strip(), root) if l.strip().startswith("/") else l.strip()
-                   for l in r.stdout.splitlines() if l.strip()})
+    return 0, sorted({os.path.relpath(l.strip(), root) if l.strip().startswith("/") else l.strip()
+                      for l in out.decode(errors="replace").splitlines() if l.strip()})
 
 
 def guard_once(units: list, tests: list) -> list:
@@ -7924,10 +7963,11 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                          state=None) -> tuple:
     """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half, bare call, string entry or
     regex alternative (see `guard_mutations`) in the diff
-    base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in
-    its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
-    `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
-    the job's related tests (`related_tests` for .py, jest `--findRelatedTests` for .ts/.tsx) run there with gh,
+    base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call, `if (...) return` or
+    call statement in its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no
+    test caught, as `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
+    the job's related tests (`related_tests` for .py; for each changed .ts/.tsx file its own jest
+    `--findRelatedTests` list) run there with gh,
     osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit means a test
     caught it, except a jest run with a TypeScript compile error (`error TS<n>:`) and no failed test. A run that
     times out is listed as `file:line what (unknown: tests timed out after <timeout> s)`, its whole process group
@@ -7943,6 +7983,11 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     that the limit cuts after it had half the limit is listed as timed out, so the next call moves past it. The copy is its own git repo with one commit. When the unmutated .py run
     fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
     SystemExit when none is left, or when the unmutated copy's tests time out.
+    The .ts/.tsx files run one at a time, fewest related tests first: the file's list once unmutated, then only that list
+    for its mutants. The lists are found TS_LIST_WORKERS files at a time inside `limit` and kept in `state` with the
+    `_tree_digest`; a file whose listing is cut has its mutants listed as not run.
+    A file with no related test has its mutants listed as missed. A file whose list fails or times out
+    unmutated is named on stderr and left out, with SystemExit only when nothing else was judged or listed.
     A `test_line` (project.md `Test:`) naming pytest runs every .py run with wt's own `.venv/bin/python -m pytest -q`,
     the copy (then its src/) first on PYTHONPATH (job 3602); SystemExit when that python is missing."""
     start = time.monotonic()
@@ -7969,12 +8014,46 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     ts_work = ts_work[:TS_MUTANT_CAP]
     if not work and not ts_work:
         return [], left_out
-    ts_tests = _jest_tests(wt, [f for f in changed if f.endswith((".ts", ".tsx")) and (wt / f).is_file()]) if ts_work else []
+    saved = {"key": None, "unmutated": {}, "alone": {}, "done": {}, "lists": {}}
+    tree = ""
+    if state:
+        state = Path(state)
+        # the merge base, not the base ref: another job's merge moves origin/main and leaves this diff as it was
+        key = [_git(wt, *a).decode().strip() for a in (("rev-parse", "HEAD"), ("merge-base", base, "HEAD"))]
+        try:
+            old = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = {}
+        saved = {**saved, **old} if old.get("key") == key else {**saved, "key": key}
+        tree = _tree_digest(wt)
+        if saved["done"]:
+            print(f"guard-mutants: {len(saved['done'])} finished at this HEAD kept; commit a new test to start over",
+                  file=sys.stderr)
+
+    def save() -> None:
+        if state:
+            state.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(state, saved)
+
+    # each .ts/.tsx file's own list, None when its listing was cut
+    if saved["lists"].get("tree") != tree:
+        saved["lists"] = {"tree": tree, "files": {}}
+    ts_tests = dict(saved["lists"]["files"])
+    unlisted = sorted({w[0] for w in ts_work} - set(ts_tests))
+    with ThreadPoolExecutor(max_workers=TS_LIST_WORKERS) as pool:
+        got = pool.map(lambda f: _jest_tests(wt, [f], limit - (time.monotonic() - start)), unlisted)
+        for f, (rc, found) in zip(unlisted, got):
+            ts_tests[f] = None if rc is None else found
+            if rc == 0:  # a failed listing is tried again by the next call
+                saved["lists"]["files"][f] = found
+                save()
     # a guard with no related test at all is untested in every half
     missed = [f"{f}:{line} {what}" for f, line, what, *_ in work] if not tests else []
-    missed += [f"{f}:{line} {what}" for f, line, what, _ in ts_work] if not ts_tests else []
+    missed += [f"{f}:{line} {what}" for f, line, what, _ in ts_work if ts_tests[f] == []]
     work = work if tests else []
-    ts_work = ts_work if ts_tests else []
+    # fewest related tests first, so a slow file cannot spend the limit before a quick one is judged; unlisted ones last
+    ts_work = sorted((w for w in ts_work if ts_tests[w[0]] != []),
+                     key=lambda w: (ts_tests[w[0]] is None, len(ts_tests[w[0]] or []), w[0]))
     if not work and not ts_work:
         return sorted(missed), left_out
     pytest = bool(re.search(r"\bpytest\b", test_line))
@@ -8007,26 +8086,6 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
         py_units = sorted(union) + (tests if whole else [])
     if not work and not ts_work:
         return sorted(missed), left_out
-    saved = {"key": None, "unmutated": {}, "alone": {}, "done": {}}
-    tree = ""
-    if state:
-        state = Path(state)
-        # the merge base, not the base ref: another job's merge moves origin/main and leaves this diff as it was
-        key = [_git(wt, *a).decode().strip() for a in (("rev-parse", "HEAD"), ("merge-base", base, "HEAD"))]
-        try:
-            old = json.loads(state.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            old = {}
-        saved = {**saved, **old} if old.get("key") == key else {**saved, "key": key}
-        tree = _tree_digest(wt)
-        if saved["done"]:
-            print(f"guard-mutants: {len(saved['done'])} finished at this HEAD kept; commit a new test to start over",
-                  file=sys.stderr)
-
-    def save() -> None:
-        if state:
-            state.parent.mkdir(parents=True, exist_ok=True)
-            _write_json(state, saved)
 
     def done_key(f, line, what, mutated) -> str:
         return f"{f}:{line} {what} {hashlib.sha256(mutated.encode()).hexdigest()}"
@@ -8060,18 +8119,10 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 return LIMIT, ""
             if progress:
                 print(progress, file=sys.stderr, flush=True)
-            p = subprocess.Popen(cmd, cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 start_new_session=True)
-            try:
-                out, err = p.communicate(timeout=min(timeout, left))
-            except subprocess.TimeoutExpired:
-                try:  # its own group: a child holding the pipes dies with it
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                p.communicate()
+            rc, out, err = _run_group(cmd, copy, min(timeout, left), env)
+            if rc is None:
                 return (None if timeout <= left else LIMIT), ""
-            return p.returncode, (out + err).decode(errors="replace")
+            return rc, (out + err).decode(errors="replace")
 
         def not_run(ws) -> list:
             print(f"guard-mutants: {len(ws)} left; run again at this HEAD to continue", file=sys.stderr)
@@ -8081,53 +8132,47 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             """True when jest's output holds a TypeScript compile error and no failed test."""
             plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
             return bool(re.search(r"error TS\d+:", plain)) and not re.search(r"Tests:[^\n]*\b\d+ failed", plain)
-        ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath", *ts_tests]
+        ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath"]
         good_units = py_units
         if saved["alone"].get("tree") != tree:
             saved["alone"] = {"tree": tree, "rc": {}}
         alone = saved["alone"]["rc"]  # a unit -> its exit code when run alone, None when it timed out
-        for kind, units, cmd in (("py", py_units, [*py_run, *guard_once(py_units, tests)] if work else None),
-                                 ("ts", ts_tests, ts_cmd if ts_work else None)):
-            passed = saved["unmutated"].get(kind)
-            if passed and passed["units"] == units and passed.get("tree") == tree:
-                if kind == "py":
-                    good_units = passed["good"]
-            elif cmd:
-                # units already run alone mean an earlier call saw this run fail
-                rc = 1 if kind == "py" and alone else run(cmd)[0]
-                if rc is LIMIT:
-                    return sorted(missed + not_run(work + ts_work)), left_out
-                if rc is None:
-                    raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
-                                     "unmutated copy")
-                if rc and cmd is not ts_cmd:
-                    # run each module (or picked case) alone and keep the passing ones
-                    for u in py_units:
-                        if u in alone:
-                            continue
-                        urc, _ = run([*py_run, u])
-                        if urc is LIMIT:
-                            return sorted(missed + not_run(work + ts_work)), left_out
-                        alone[u] = urc
-                        save()
-                    good_units = [u for u in py_units if alone[u] == 0]
-                    if good_units:
-                        rc2, _ = run([*py_run, *guard_once(good_units, tests)])  # kept modules may clash together
-                        if rc2 is LIMIT:
-                            return sorted(missed + not_run(work + ts_work)), left_out
-                        if rc2 != 0:
-                            raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                        print("guard-mutants: left out, failing on the unmutated copy: "
-                              + ", ".join(u for u in py_units if u not in good_units), file=sys.stderr)
-                elif rc:
-                    raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                if rc and cmd is not ts_cmd and not good_units:
+        passed = saved["unmutated"].get("py")
+        if passed and passed["units"] == py_units and passed.get("tree") == tree:
+            good_units = passed["good"]
+        elif work:
+            # units already run alone mean an earlier call saw this run fail
+            rc = 1 if alone else run([*py_run, *guard_once(py_units, tests)])[0]
+            if rc is LIMIT:
+                return sorted(missed + not_run(work + ts_work)), left_out
+            if rc is None:
+                raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
+                                 "unmutated copy")
+            if rc:
+                # run each module (or picked case) alone and keep the passing ones
+                for u in py_units:
+                    if u in alone:
+                        continue
+                    urc, _ = run([*py_run, u])
+                    if urc is LIMIT:
+                        return sorted(missed + not_run(work + ts_work)), left_out
+                    alone[u] = urc
+                    save()
+                good_units = [u for u in py_units if alone[u] == 0]
+                if good_units:
+                    rc2, _ = run([*py_run, *guard_once(good_units, tests)])  # kept modules may clash together
+                    if rc2 is LIMIT:
+                        return sorted(missed + not_run(work + ts_work)), left_out
+                    if rc2 != 0:
+                        raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
+                    print("guard-mutants: left out, failing on the unmutated copy: "
+                          + ", ".join(u for u in py_units if u not in good_units), file=sys.stderr)
+                else:
                     alone.clear()  # what broke them all may be outside the repo, so the next call runs them again
                     save()
                     raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                saved["unmutated"][kind] = {"units": units, "tree": tree,
-                                            "good": good_units if kind == "py" else units}
-                save()
+            saved["unmutated"]["py"] = {"units": py_units, "tree": tree, "good": good_units}
+            save()
         runs = []
         for i, w in enumerate(work):
             units = [u for u in py_cases.get(i, tests) if u in good_units]
@@ -8135,12 +8180,32 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 runs.append((w[:4], [*py_run, *units], False))
             else:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
-        runs += [(w, ts_cmd, True) for w in ts_work]
+        runs += [(w, [*ts_cmd, *(ts_tests[w[0]] or [])], True) for w in ts_work]
         first = True  # no mutant has run in this call yet
+        ts_failed = {}  # a .ts/.tsx file whose list did not pass unmutated -> why
+
+        def unrun(k) -> list:
+            return not_run([w for w, _, _ in runs[k - 1:] if done_key(*w) not in saved["done"]])
         for k, ((f, line, what, mutated), cmd, is_ts) in enumerate(runs, 1):
             done = done_key(f, line, what, mutated)
-            if done in saved["done"]:
+            if done in saved["done"] or f in ts_failed:
                 continue
+            if is_ts:
+                if ts_tests[f] is None:
+                    missed += unrun(k)
+                    break
+                # the same tree means the same list: both are kept per tree
+                if saved["unmutated"].get(f"ts:{f}") != {"tree": tree}:
+                    rc = run(cmd)[0]
+                    if rc is LIMIT:
+                        missed += unrun(k)
+                        break
+                    if rc != 0:
+                        ts_failed[f] = (f"timed out after {timeout} s" if rc is None else "already fail")
+                        print(f"guard-mutants: left out, failing on the unmutated copy: {f}", file=sys.stderr)
+                        continue
+                    saved["unmutated"][f"ts:{f}"] = {"tree": tree}
+                    save()
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
             try:
@@ -8151,7 +8216,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                     rc, secs = None, round(room)
                 first = False
                 if rc is LIMIT:
-                    missed += not_run([w for w, _, _ in runs[k - 1:] if done_key(*w) not in saved["done"]])
+                    missed += unrun(k)
                     break
                 if rc is None:
                     saved["done"][done] = f"{f}:{line} {what} (unknown: tests timed out after {secs} s)"
@@ -8160,6 +8225,10 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 save()
             finally:
                 (copy / f).write_text(orig, encoding="utf-8")
+        # nothing is left when every .ts/.tsx list failed and there was no other change to judge or list
+        if not work and not missed and len(ts_failed) == len({w[0] for w in ts_work}):
+            why = list(ts_failed.values())[-1]
+            raise SystemExit(f"guard-mutants: the job's related tests {why} on the unmutated copy")
         missed += [m for w, _, _ in runs if (m := saved["done"].get(done_key(*w)))]
     return sorted(missed), left_out
 
@@ -12263,7 +12332,8 @@ MAX_CPU_LOAD_PCT = 300  # ... or with the 1-minute load average above this share
 # Job 1240: agent-model-clamp.py keeps a sonnet/haiku-pinned scrum agent off an Opus `model` override; --settings
 # hooks merge with settings.json's (code.claude.com/docs/en/hooks: "Hook entries merge across settings levels")
 # Job 3130: send-guard.py denies gmail-send.py and imsg-send.sh sends to anyone but Trevor
-NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": False}, "permissions": {"allow": ["Artifact"]}, "hooks": {"PreToolUse": [
+# Job 3692: no Artifact permission here; spawn_settings adds it only for a job that publishes a pick page
+NO_CACHE_TAX = json.dumps({"enabledPlugins": {"cache-tax@claude-code-mods": False}, "hooks": {"PreToolUse": [
     {"matcher": matcher, "hooks": [{"type": "command", "command": "python3 " + shlex.quote(
         str(Path(__file__).resolve().parent / script))}]}
     for matcher, script in (("Agent|Task", "agent-model-clamp.py"), ("Bash", "send-guard.py"))]}})
@@ -12853,16 +12923,20 @@ PRINT_MIN_FREE_DISK_GB = 1  # job 3247: a print task holds only under this much 
 PRINT_VERB_RE = re.compile(r"\b(?:print|prints|printed|printing|reprint)\b")
 PRINT_NOT_RE = re.compile(r"\bprint (?:notes?|ready|timers?|time)\b")  # a noun phrase that is not a print request
 PRINT_THING_RE = re.compile(r"\bfilms?\b|\b(?:box|ink|order) labels?\b|\blabels? (?:for )?tub\b|\blabels? on the (?:polono|knaon)\b")
+# job 3693: a paper sheet, only as the verb's object with a word between ("print 1 copy", never "the print page layout")
+PRINT_PAPER_RE = re.compile(r"(?<!the )(?<! a )" + PRINT_VERB_RE.pattern + r"(?: [^\s,;:]+){1,8}? "
+                            r"(?:pages?|sheets?|signs?|guides?|paper|copy|copies|pdfs?|printouts?)\b")
 
 
 def print_text(text: str) -> bool:
     """True when one sentence of `text` (split on `.`, `!`, `?` or a newline) holds a print verb (PRINT_VERB_RE: print,
     prints, printed, printing, reprint) and a film, a box, ink, order or tub label, or `label(s) on the POLONO / Knaon`
-    (PRINT_THING_RE), in either order, any case. The phrases print notes, print ready, print time and print timer
+    (PRINT_THING_RE), in either order, any case, or the verb and then a paper sheet (PRINT_PAPER_RE: page, sheet, sign,
+    guide, paper, copy, pdf, printout; job 3693). The phrases print notes, print ready, print time and print timer
     never count as the verb (job 3247)."""
     for sentence in re.split(r"[.!?\n]", text or ""):
         low = PRINT_NOT_RE.sub(" ", sentence.lower())
-        if PRINT_VERB_RE.search(low) and PRINT_THING_RE.search(low):
+        if PRINT_VERB_RE.search(low) and PRINT_THING_RE.search(low) or PRINT_PAPER_RE.search(low):
             return True
     return False
 
@@ -14680,6 +14754,11 @@ def pick_page_missing(root, job_id: str, title: str, question: str) -> str | Non
         return None
     if ARTIFACT_LINK_RE.search(question):
         return None
+    if os.environ.get("SCRUM_SPAWN") and os.environ.get("CLAUDE_CODE_ARTIFACT") != "1":  # job 3692: publishes_pick_page was False at spawn
+        (d / "picks").mkdir(parents=True, exist_ok=True)  # marks the job, so its next session gets the tool
+        return (f"a {title} with pictures to judge asks only with a private Artifact link, and this session started "
+                f"without the Artifact tool: jobs/{job_id}/picks/ now marks the job, so save the options there, run "
+                f"`B spawn {job_id} resume` and stop; the new session can publish the pictures page and ask")
     return (f"a {title} with pictures to judge asks only with a private Artifact link: publish the pictures page with the "
             "Artifact tool (every option side by side under its letter), put its https://claude.ai/artifact/<id> link "
             "in the question, then ask again (lanes/stops.md Pick)")
@@ -20092,6 +20171,7 @@ LIVE_DENY_RE = re.compile(r"(?i)prisma|migrate|db:push|playwright|next (build|de
 LIVE_BULLET_RE = re.compile(r"- `([^`]+)` \| from (merge|\+6h|\+1d) \| by (\+1d|\+7d) \| (.+)")
 LIVE_OFFSETS = {"merge": 0, "+6h": 6 * 3600, "+1d": 86400, "+7d": 7 * 86400}
 LIVE_SHAPE = "not in the shape - `<command>` | from <merge|+6h|+1d> | by <+1d|+7d> | <proves>"
+LIVE_E2E_RE = re.compile(r"\A(npm run test:e2e\b|(npx )?playwright\b)")  # a refused E2E run is filed, not dropped
 
 
 def live_check_bullets(text: str) -> list[dict]:
@@ -20143,6 +20223,24 @@ def live_command_refusal(repo: Path, command: str) -> str | None:
     return None if r.returncode == 0 else f"{path} is not a file git tracks"
 
 
+def refused_e2e(repo: Path, check: dict) -> tuple[str, str] | None:
+    """(command, proves) of a refused live-checks.json entry that is an E2E run (LIVE_E2E_RE, or a script refused for
+    running playwright), else None. An entry refused for its shape holds the whole bullet: its command is the first
+    backtick span (else the first `|` field) and its proves the last `|` field, "" when that is a from or by field."""
+    if check["state"] != "refused":
+        return None
+    command, proves, reason = check["command"], check["proves"], check["reason"]
+    if reason == LIVE_SHAPE:
+        span = re.match(r"[^`|]*`([^`]+)`", command)
+        first, *rest = (command[span.end():] if span else command).split("|")
+        command = (span[1] if span else first).strip()
+        proves = rest[-1].strip() if rest else ""
+        if re.fullmatch(r"(from|by) \S+", proves):
+            proves = ""
+        reason = live_command_refusal(repo, command) or ""
+    return (command, proves) if LIVE_E2E_RE.match(command) or " runs playwright," in reason.lower() else None
+
+
 def live_state(checks: list) -> str:
     """The board `liveCheck` for a live-checks.json list: failed when any check failed, else waiting while any is
     pending, else refused when any was refused, else passed."""
@@ -20156,8 +20254,8 @@ def cmd_live_record(root: Path, job_id: str) -> int:
     else spec.md's, and set the board job's `liveCheck` (live_state) under locked_board. Each entry: command, from and
     by as epoch seconds counted from now, proves, state pending (refused, with reason, when live_command_refusal or the
     bullet shape refuses it), runs [] and done_at. Writes nothing for no section, only `- none`, a job not at stage
-    done, a `merged, not live` reason, or an existing live-checks.json (a resumed Merge keeps its runs). Returns the
-    number of checks recorded."""
+    done, a `merged, not live` reason, or an existing live-checks.json (a resumed Merge keeps its runs). Each refused
+    E2E run (refused_e2e) files one backlog item. Returns the number of checks recorded."""
     root = Path(root)
     d = root / "jobs" / check_id(job_id)
     path = d / "live-checks.json"
@@ -20190,6 +20288,17 @@ def cmd_live_record(root: Path, job_id: str) -> int:
             return 0
         _write_json(path, checks, indent=1)
         job["liveCheck"] = live_state(checks)
+    for c in checks:  # outside the lock: cmd_backlog_add takes its own
+        if not (found := refused_e2e(root.parent, c)):
+            continue
+        command = clean(found[0], None)  # never cut: cmd_backlog_add refuses an item over ITEM_MAX
+        head = f"Refused E2E live check from {job_id}: `{command}`"
+        proves = clean(found[1], max(0, ITEM_MAX - len(head) - 100)) or (
+            "see live-checks.json" if found[1] else "not stated")  # the command left no room for it
+        try:
+            cmd_backlog_add(root, [f"{head} never ran; run it to prove: {proves}. Runs on: main"], unless_open=head)
+        except SystemExit as e:  # the record is written; a refused add never fails Mark done
+            print(f"live-record: not filed: {e}", file=sys.stderr)
     return len(checks)
 
 
@@ -20233,11 +20342,25 @@ def in_band(account, now) -> bool:
     return is_num(pct) and is_num(reset) and reset > now and pct >= BAND_PCT
 
 
-def spawn_settings(config_dir: Path, repo: Path, effort: str | None = None) -> str:
+def publishes_pick_page(root, job: dict, job_id: str) -> bool:
+    """Job 3692: whether a job's session may have to publish a pick page, so spawn gives it the Artifact tool (13.6k
+    tokens on every start otherwise): an edit job (lane or kind) or a job is_design_pick marks before any question."""
+    try:
+        text = (Path(root) / "jobs" / job_id / "feature.md").read_text(errors="replace")
+    except OSError:
+        text = ""
+    return job.get("lane") == "edit" or str(job.get("kind") or edit_kind(text)).startswith("edit-") \
+        or is_design_pick(root, job_id, "")
+
+
+def spawn_settings(config_dir: Path, repo: Path, effort: str | None = None, artifact: bool = False) -> str:
     """The --settings JSON for a headless run: NO_CACHE_TAX plus every plugin named in the account's settings.json or the
     repo's .claude/settings(.local).json turned off (job 1253: ~10k tokens a session start), read at spawn time so a newly
-    installed plugin is covered too. hookify stays on while the repo has .claude/hookify.*.md rule files."""
+    installed plugin is covered too. hookify stays on while the repo has .claude/hookify.*.md rule files. `artifact`
+    (publishes_pick_page) allows the Artifact tool."""
     settings = json.loads(NO_CACHE_TAX)
+    if artifact:
+        settings["permissions"] = {"allow": ["Artifact"]}
     if effort:
         settings["effortLevel"] = effort
     hookify = any((repo / ".claude").glob("hookify.*.md"))
@@ -20412,7 +20535,10 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     env = dict(os.environ, CLAUDE_NOTIFIER_DISABLE="1",  # board.py plays scrum's sounds
                CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0")  # -p kills background agents 10 min after the last turn otherwise
     account_env(acc, env)
-    env["CLAUDE_CODE_ARTIFACT"] = "1"  # job 3390: a headless session gets the Artifact tool, to publish a design pick's pictures
+    artifact = publishes_pick_page(root, job, job_id)  # job 3390, job 3692: only a session that may publish a design pick's pictures
+    env.pop("CLAUDE_CODE_ARTIFACT", None)  # a parent session's own setting is inherited otherwise
+    if artifact:
+        env["CLAUDE_CODE_ARTIFACT"] = "1"
     env["SCRUM_SPAWN"] = "1"  # job 1261: simple-fit tells a spawn session from Trevor's interactive one
     if job_lane(root, job) in ("simple", "task") and not messages:  # its orchestrator writes the code (a task session runs skills by the global rules), so it keeps CLAUDE.md and the rules
         env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)  # a Run-all parent's own setting is inherited otherwise
@@ -20434,7 +20560,7 @@ def spawn(root: Path, job_id: str, action: str, prompt: str | None = None, flags
     argv = [CLAUDE, "-p", prompt, *(("--model", model) if model else ()), *flags,
             *(() if "--strict-mcp-config" in flags else ("--strict-mcp-config",)),  # job 1253: no MCP server loads
             *(("--mcp-config", str(mcp)) if mcp else ()),
-            *(() if "--settings" in flags else ("--settings", spawn_settings(acc.dir, root.parent, "medium" if band else None))),
+            *(() if "--settings" in flags else ("--settings", spawn_settings(acc.dir, root.parent, "medium" if band else None, artifact))),
             *(() if {"--disallowedTools", "--disallowed-tools"} & set(flags)
               else ("--disallowedTools", *UNUSED_TOOLS, *(  # job 1469
                   MESSAGE_UNUSED_TOOLS if messages else ("Agent",) if job_lane(root, job) == "task" else ())))]  # job 3239

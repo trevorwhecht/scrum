@@ -1,7 +1,7 @@
 """Job 1496: `## Live checks` bullets. board.py live-record writes jobs/<id>/live-checks.json at Mark done, serve.py
 live_check_tick runs one due check per watchdog tick, a failure files one debug backlog item (a chained one texts
 Trevor), board_with_activity gives each job its live-check line, and live/pulse_gaps.py is the first user."""
-import builtins, importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import builtins, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -133,6 +133,83 @@ class LiveRecordTest(Base):
         self.assertEqual(entry["state"], "refused")
         self.assertTrue(entry["reason"])
         self.assertEqual(self.job()["liveCheck"], "refused")
+
+    def backlog(self):
+        path = self.root / "backlog.md"
+        return [l for l in path.read_text().splitlines() if l.startswith("- [ ]")] if path.exists() else []
+
+    def test_refused_e2e_bullet_files_one_item_once(self):
+        for command in ("npm run test:e2e -- e2e/cart.spec.ts", "npx playwright test", "npm run shot"):
+            job_id = f"1502-{command.split()[-1].replace('/', '-').replace('.', '-')}"
+            self.job_dir(job_id, spec=f"# Spec\n\n## Live checks\n- `{command}` | from merge | by +1d | cart loads\n")
+            before = len(self.backlog())
+            board.cmd_live_record(self.root, job_id)
+            board.cmd_live_record(self.root, job_id)
+            added = self.backlog()[before:]
+            self.assertEqual(len(added), 1, command)
+            self.assertIn(f"`{command}`", added[0])
+            self.assertIn("cart loads. Runs on: main", added[0])
+
+    def record(self, *bullets):
+        self.job_dir(ID, spec="# Spec\n\n## Live checks\n" + "\n".join(bullets) + "\n")
+        return board.cmd_live_record(self.root, ID)
+
+    def test_long_e2e_commands_are_filed_whole(self):
+        stem = "npm run test:e2e -- " + "e2e/some-long-folder/cart.spec.ts " * 12
+        for last in ("one.spec.ts", "two.spec.ts"):  # the same first 400 characters
+            self.record(f"- `{stem}{last}` | from merge | by +1d | cart loads")
+            (self.jobs / ID / "live-checks.json").unlink()
+        items = self.backlog()
+        self.assertEqual(len(items), 2)
+        self.assertIn(f"`{stem}one.spec.ts` never ran; run it to prove: cart loads. Runs on: main", items[0])
+        self.assertIn(f"`{stem}two.spec.ts` never ran; run it to prove: cart loads. Runs on: main", items[1])
+
+    def test_e2e_command_over_the_item_cap_is_printed_not_cut(self):
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(self.record(f"- `npm run test:e2e -- {'a' * 2100}` | from merge | by +1d | cart loads"), 1)
+        self.assertEqual(self.backlog(), [])
+        self.assertIn("live-record: not filed: backlog item text is", err.getvalue())
+        self.assertEqual(self.job()["liveCheck"], "refused")
+
+    def test_e2e_command_that_leaves_no_room_for_its_proof_points_to_the_record(self):
+        command = "npm run test:e2e -- " + "a" * 1860
+        self.record(f"- `{command}` | from merge | by +1d | {'cart loads ' * 20}")
+        items = self.backlog()
+        self.assertEqual(len(items), 1)
+        self.assertIn(f"`{command}` never ran; run it to prove: see live-checks.json. Runs on: main", items[0])
+
+    def test_the_same_e2e_command_twice_files_one_item(self):
+        bullet = "- `npm run test:e2e -- e2e/cart.spec.ts` | from merge | by +1d | cart loads"
+        self.assertEqual(self.record(bullet, bullet), 2)
+        self.assertEqual(len(self.backlog()), 1)
+
+    def test_malformed_e2e_bullet_files_its_command_and_proof(self):
+        for bullet, command, proves in (
+                ("- `npm run test:e2e` | from tomorrow | by +1d | cart loads", "npm run test:e2e", "cart loads"),
+                ("- npx playwright test | from merge | by +1d | menu opens", "npx playwright test", "menu opens"),
+                ("- `npm run shot` | from tomorrow | by +1d | photo shows", "npm run shot", "photo shows"),
+                ("- Run `npx playwright test a.ts` | from merge | by +1d", "npx playwright test a.ts", "not stated"),
+                ("- `npm run test:e2e -- b.ts`", "npm run test:e2e -- b.ts", "not stated")):
+            before = len(self.backlog())
+            self.record(bullet)
+            (self.jobs / ID / "live-checks.json").unlink()
+            added = self.backlog()[before:]
+            self.assertEqual(len(added), 1, bullet)
+            self.assertIn(f"Refused E2E live check from {ID}: `{command}` never ran; run it to prove: {proves}. "
+                          "Runs on: main", added[0])
+
+    def test_malformed_bullet_of_another_command_files_nothing(self):
+        self.assertEqual(self.record("- `npm run build` | from tomorrow | by +1d | the playwright page builds",
+                                     "- `python3 live/check.py` | from tomorrow | by +1d | an allowed command"), 2)
+        self.assertEqual(self.backlog(), [])
+
+    def test_other_refused_commands_file_nothing(self):
+        self.job_dir(ID, spec="# Spec\n\n## Live checks\n"
+                     "- `rm -rf /` | from merge | by +1d | nothing\n"
+                     "- `npm run db:fix` | from merge | by +1d | the playwright rows are fixed\n"
+                     "- `npm run build` | from merge | by +1d | it builds\n")
+        self.assertEqual(board.cmd_live_record(self.root, ID), 3)
+        self.assertEqual(self.backlog(), [])
 
 
 class LiveCommandTest(Base):
