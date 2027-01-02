@@ -134,6 +134,30 @@ class LiveRecordTest(Base):
         self.assertTrue(entry["reason"])
         self.assertEqual(self.job()["liveCheck"], "refused")
 
+    def backlog(self):
+        path = self.root / "backlog.md"
+        return [l for l in path.read_text().splitlines() if l.startswith("- [ ]")] if path.exists() else []
+
+    def test_refused_e2e_bullet_files_one_item_once(self):
+        for command in ("npm run test:e2e -- e2e/cart.spec.ts", "npx playwright test", "npm run shot"):
+            job_id = f"1502-{command.split()[-1].replace('/', '-').replace('.', '-')}"
+            self.job_dir(job_id, spec=f"# Spec\n\n## Live checks\n- `{command}` | from merge | by +1d | cart loads\n")
+            before = len(self.backlog())
+            board.cmd_live_record(self.root, job_id)
+            board.cmd_live_record(self.root, job_id)
+            added = self.backlog()[before:]
+            self.assertEqual(len(added), 1, command)
+            self.assertIn(f"`{command}`", added[0])
+            self.assertIn("cart loads. Runs on: main", added[0])
+
+    def test_other_refused_commands_file_nothing(self):
+        self.job_dir(ID, spec="# Spec\n\n## Live checks\n"
+                     "- `rm -rf /` | from merge | by +1d | nothing\n"
+                     "- `npm run db:fix` | from merge | by +1d | the playwright rows are fixed\n"
+                     "- `npm run build` | from merge | by +1d | it builds\n")
+        self.assertEqual(board.cmd_live_record(self.root, ID), 3)
+        self.assertEqual(self.backlog(), [])
+
 
 class LiveCommandTest(Base):
     def refused(self, command):
