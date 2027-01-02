@@ -1137,7 +1137,7 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
                     lead = KNOWLEDGE_LEAD  # an older note stays a note, so open_note_item still finds it
                 edited = ok_or_raise(*call_dashboard("POST", path, {"op": "edit", "id": item["id"], "text": tagged(f"{lead}{item['text']} Also: {a['text']}")}))
                 out = {"added": True, "id": item["id"], "merged": "into the open backlog item, not started yet",
-                       "say": f"Added to backlog item {item['id']}, which has not started."}
+                       "say": f"{lane_say(None, item.get('text'))} Added to backlog item {item['id']}, which has not started."}
                 if named := item_phase(edited, item["id"]):  # job 3391: that item's phase, given one first if it had none
                     out["phase"] = named
                 self_record(project, words_now, out["id"], file, day, ask)

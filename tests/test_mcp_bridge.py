@@ -1766,7 +1766,7 @@ class BridgeTest(unittest.TestCase):
             out = json.loads(unstamped(self.call("scrum_add", {"project": "vanguard", "text": "add a dark mode toggle"})["content"][0]["text"]))
         finally:
             FakeDashboard.add_reply = None
-        self.assertEqual(out["say"], "Added to backlog item x1, which has not started. Phase 3: theming and storefront sections.")
+        self.assertEqual(out["say"], SCRUM + "Added to backlog item x1, which has not started. Phase 3: theming and storefront sections.")
         out = json.loads(self.add_with_reply([{"id": "i3", "text": "brand new zebra task"}]))  # an unphased project
         self.assertEqual(out["say"], SCRUM + "On the backlog, not started.")
         self.assertNotIn("phase", out)
@@ -5556,7 +5556,7 @@ class CustomerWaitingTest(PhoneStateBase):
         self.assertEqual(self.posts(fake, "priority")[0][1], {"op": "priority", "id": "ab12", "priority": 5})
         self.assertEqual(self.posts(fake, "move")[0][1], {"op": "move", "index": 1, "to": 0})
         self.assertEqual(STAMP.sub("", out["say"]),
-                         "Added to backlog item ab12, which has not started. It is first on the backlog, marked critical.")
+                         SCRUM + "Added to backlog item ab12, which has not started. It is first on the backlog, marked critical.")
 
     def test_merge_note_raises_the_note_item(self):
         note = mcp_bridge.KNOWLEDGE_SAVE + " Add the proof rule to docs/proofs.md"
