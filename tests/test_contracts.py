@@ -4333,7 +4333,7 @@ class Cross:
                 continue
             self.assertEqual(words[words.index("--title") + 2], "--recommend", span)
             self.assertRegex(span, r"--recommend (<key> '<why>'|a '<why>'|a 'Trevor always runs these in a Terminal window'|a 'the browser tests only waited for the shared test slot'|a 'it is not a code failure; the board resumes it when CI runs again'|a 'the machine was overloaded, not the code'|a 'this Mac can run the check'|a 'only a Terminal window can chat with you')$")
-        self.assertEqual(len(board.STOP_TITLES), 30)
+        self.assertEqual(len(board.STOP_TITLES), 31)
         self.assertIn("PICK", board.STOP_TITLES)
         self.assertIn("CONFIRM", board.STOP_TITLES)  # job 3087: one card per {confirm:} tag question
         writer = (ROOT / "agents" / "scrum-spec-writer.md").read_text()
