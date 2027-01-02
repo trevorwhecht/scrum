@@ -5,12 +5,13 @@ usage: buildlock.py '<Build string>'   (run through sh -c)
        buildlock.py <cmd> [args...]    (run as argv, no shell)
        buildlock.py --project <file>   (run the `- Build:` line of <file> through sh -c; exit 2 when it is missing or none)
 
-SCRUM_BUILD_LOCK overrides the lock file; SCRUM_BUILD_LOCK_TIMEOUT the wait in seconds (default 1800);
+SCRUM_BUILD_LOCK overrides the lock file; SCRUM_BUILD_LOCK_TIMEOUT the wait for a slot in seconds (default 1800,
+time held for the machine not counted); SCRUM_BUILD_LOCK_TOTAL_TIMEOUT the whole wait, holds included (default 5400);
 SCRUM_<STEM>_LOCK_SLOTS how many may hold it at once (see slots(); default 2 for check.lock, else 1).
 While board.py's cool-down flag is on, waiters go in board.lock_rank order (nearest the finish line first), then by
 arrival; the waiting marker holds `<cwd>\n<rank>`.
 On a HEAVY_LOCKS lock (build.lock, check.lock, e2e.lock) it also waits, marker written and no slot taken, while board.heavy_hold()
-gives a reason (machine_hold, re-read every HOLD_POLL s), up to the same timeout.
+gives a reason (machine_hold, re-read every HOLD_POLL s), up to the total timeout.
 On check.lock, while another Check holds a slot, it also waits that way until board.free_ram_pct() reads at least
 SECOND_CHECK_FREE_RAM_PCT and while swap is pressing at half board.MAX_SWAP_PCT (take_slot; job 2185: two Checks' node processes ran macOS out of memory).
 Each run that took a slot appends one line to heavy-steps.log (SCRUM_HEAVY_STEPS_LOG overrides it; log_step) with its wait, run time, cpu seconds of its child processes, load and cores.
@@ -20,6 +21,7 @@ import fcntl, math, os, re, resource, subprocess, sys, time
 from pathlib import Path
 
 DEFAULT_TIMEOUT = 1800.0
+DEFAULT_TOTAL_TIMEOUT = 5400.0  # ends a wait inside the agents' 2 h Bash limit
 HEAVY_LOCKS = ("build", "check", "e2e")  # lock stems held while board.heavy_hold gives a reason (jobs 1227, 1312); check.lock keeps its 2 slots
 HOLD_POLL = 5  # seconds at least between heavy_hold (and free RAM) reads while waiting
 SECOND_CHECK_FREE_RAM_PCT = 50  # free RAM a Check needs to start beside another Check (job 2185)
@@ -85,12 +87,20 @@ def prune_dead_waiters(lock: Path) -> None:
             pass  # alive but not ours, a non-pid name, or an unlink failure: leave it
 
 
-def timeout_s() -> float:
+def env_seconds(name: str, default: float) -> float:
     try:
-        value = float(os.environ.get("SCRUM_BUILD_LOCK_TIMEOUT", ""))
+        value = float(os.environ.get(name, ""))
     except ValueError:
-        return DEFAULT_TIMEOUT
-    return value if math.isfinite(value) and value >= 0 else DEFAULT_TIMEOUT
+        return default
+    return value if math.isfinite(value) and value >= 0 else default
+
+
+def timeout_s() -> float:
+    return env_seconds("SCRUM_BUILD_LOCK_TIMEOUT", DEFAULT_TIMEOUT)
+
+
+def total_timeout_s() -> float:
+    return env_seconds("SCRUM_BUILD_LOCK_TOTAL_TIMEOUT", DEFAULT_TOTAL_TIMEOUT)
 
 
 def board_module():
@@ -273,8 +283,8 @@ def main(argv: list[str]) -> int:
         print(f"buildlock: holding for the machine: {why or ram_why} ({path})" if why or ram_why else
               f"buildlock: waiting for the build lock ({path})", file=sys.stderr, flush=True)
         told, told_ram, read_at = bool(why), bool(ram_why), time.monotonic()
-        limit = timeout_s()
-        deadline = time.monotonic() + limit
+        limit, total = timeout_s(), total_timeout_s()
+        slot_wait, last = 0.0, asked  # slot_wait leaves out the time the machine held us
         marker = waiting_dir(path) / str(os.getpid())  # the dashboard reads this to show the Check is queued
         board, rank = board_module(), 0
         try:
@@ -300,8 +310,12 @@ def main(argv: list[str]) -> int:
                 if ram_why and not told_ram:
                     print(f"buildlock: holding for the machine: {ram_why} ({path})", file=sys.stderr, flush=True)
                     told_ram = True
-                if f is None and time.monotonic() >= deadline:
-                    print(f"buildlock: timed out after {limit:g} s waiting for the build lock ({path})",
+                now = time.monotonic()
+                if not (why or ram_why):
+                    slot_wait += now - last
+                last = now
+                if f is None and (slot_wait >= limit or now - asked >= total):
+                    print(f"buildlock: timed out after {limit if slot_wait >= limit else total:g} s waiting for the build lock ({path})",
                           file=sys.stderr)
                     return 124
         finally:

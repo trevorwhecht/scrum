@@ -32,6 +32,7 @@ class BuildLockTest(unittest.TestCase):
                     "SCRUM_FREE_RAM": "100",  # a second Check never holds on this machine's free RAM (job 2185)
                     "SCRUM_HEAVY_STEPS_LOG": str(self.dir / "heavy-steps.log")}  # never the real heavy-steps.log
         self.env.pop("SCRUM_BUILD_LOCK_TIMEOUT", None)
+        self.env.pop("SCRUM_BUILD_LOCK_TOTAL_TIMEOUT", None)
         self.procs = []
 
     def tearDown(self):
@@ -146,6 +147,13 @@ class BuildLockTest(unittest.TestCase):
                 self.assertEqual(mod.timeout_s(), 1800)
             os.environ["SCRUM_BUILD_LOCK_TIMEOUT"] = "7"
             self.assertEqual(mod.timeout_s(), 7)
+            os.environ.pop("SCRUM_BUILD_LOCK_TOTAL_TIMEOUT", None)
+            self.assertEqual(mod.total_timeout_s(), 5400)
+            for bad in ("", "abc", "-1", "inf"):
+                os.environ["SCRUM_BUILD_LOCK_TOTAL_TIMEOUT"] = bad
+                self.assertEqual(mod.total_timeout_s(), 5400, bad)
+            os.environ["SCRUM_BUILD_LOCK_TOTAL_TIMEOUT"] = "9"
+            self.assertEqual(mod.total_timeout_s(), 9)
             os.environ["SCRUM_BUILD_LOCK"] = "/x/y.lock"
             self.assertEqual(mod.lock_path(), Path("/x/y.lock"))
         # parent directory is created when missing
@@ -517,7 +525,7 @@ class HeavyHoldTest(unittest.TestCase):
     def test_held_over_load_times_out_124(self):
         ran = self.dir / "ran"
         r = self.run_wrap(sys.executable, "-c", f"open({str(ran)!r}, 'w')", SCRUM_CPU_LOAD_PCT="400",
-                          SCRUM_BUILD_LOCK_TIMEOUT="1")
+                          SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="1")
         load = f"CPU load 400% of {os.cpu_count()} cores (> 300%)"
         self.assertEqual((r.returncode, r.stderr), (124, f"buildlock: holding for the machine: {load} ({self.lock})\n"
                          f"buildlock: timed out after 1 s waiting for the build lock ({self.lock})\n"))
@@ -531,9 +539,31 @@ class HeavyHoldTest(unittest.TestCase):
         self.assertEqual(seen, [(False, False, False), (False, True, False)], "slot free yet untaken, marker written")
         self.assertEqual(list(self.marker_dir().glob("*")), [])
 
+    def test_hold_longer_than_slot_timeout_then_runs(self):
+        board = self.board(*[self.LOAD] * 5, None)  # 5 reads, 0.5 s apart: held about 2.5 s, past the 1 s slot timeout
+        got = self.main_inproc(board, code=5, SCRUM_BUILD_LOCK_TIMEOUT="1", SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="60")
+        self.assertEqual(got, (5, f"buildlock: holding for the machine: {self.LOAD} ({self.lock})\n", True))
+
+    def test_hold_past_total_cap_exits_124(self):
+        ran = self.dir / "ran"
+        r = self.run_wrap(sys.executable, "-c", f"open({str(ran)!r}, 'w')", SCRUM_CPU_LOAD_PCT="400",
+                          SCRUM_BUILD_LOCK_TIMEOUT="10", SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="2")
+        self.assertEqual(r.returncode, 124, r.stderr)
+        self.assertIn(f"buildlock: timed out after 2 s waiting for the build lock ({self.lock})", r.stderr)
+        self.assertFalse(ran.exists())
+
+    def test_plain_slot_wait_exits_124_at_slot_timeout(self):
+        bl = load()
+        self.lock.parent.mkdir(parents=True)
+        held = bl.take([self.lock])
+        self.addCleanup(held.close)
+        got = self.main_inproc(self.board(None), SCRUM_BUILD_LOCK_TIMEOUT="1", SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="20")
+        self.assertEqual(got, (124, f"buildlock: waiting for the build lock ({self.lock})\n"
+                                    f"buildlock: timed out after 1 s waiting for the build lock ({self.lock})\n", False))
+
     def test_e2e_stem_held(self):
         board, e2e = self.board(self.LOAD), self.dir / "sub" / "e2e.lock"
-        got = self.main_inproc(board, "e2e.lock", poll=30, SCRUM_BUILD_LOCK_TIMEOUT="1")
+        got = self.main_inproc(board, "e2e.lock", poll=30, SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="1")
         self.assertEqual(got, (124, f"buildlock: holding for the machine: {self.LOAD} ({e2e})\n"
                                     f"buildlock: timed out after 1 s waiting for the build lock ({e2e})\n", False))
         self.assertEqual(board.calls, 1, "re-read at most every HOLD_POLL s")
@@ -609,13 +639,13 @@ class SecondCheckTest(unittest.TestCase):
         self.assertEqual(list((self.dir / "sub" / "check.lock.waiting").glob("*")), [])
         (self.dir / "ran").unlink()
         board = self.ram_board(45.0)
-        got = self.main_inproc(board, "check.lock", poll=30, SCRUM_BUILD_LOCK_TIMEOUT="1")
+        got = self.main_inproc(board, "check.lock", poll=30, SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="1")
         self.assertEqual(got, (124, f"buildlock: holding for the machine: {self.LOW} ({lock})\n"
                                     f"buildlock: timed out after 1 s waiting for the build lock ({lock})\n", False))
         self.assertEqual(board.ram_calls, 1, "re-read at most every HOLD_POLL s")
         ran = self.dir / "ran-real"  # the real board.free_ram_pct, SCRUM_FREE_RAM standing in for the reading
         r = self.run_wrap(sys.executable, "-c", f"open({str(ran)!r}, 'w')", SCRUM_BUILD_LOCK=str(lock),
-                          SCRUM_FREE_RAM="45", SCRUM_BUILD_LOCK_TIMEOUT="1")
+                          SCRUM_FREE_RAM="45", SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="1")
         self.assertEqual((r.returncode, r.stderr), (124, f"buildlock: holding for the machine: {self.LOW} ({lock})\n"
                          f"buildlock: timed out after 1 s waiting for the build lock ({lock})\n"))
         self.assertFalse(ran.exists())
@@ -630,6 +660,14 @@ class SecondCheckTest(unittest.TestCase):
         r = self.run_wrap(sys.executable, "-c", "raise SystemExit(3)", SCRUM_BUILD_LOCK=str(self.dir / "sub" / "check.lock"),
                           SCRUM_FREE_RAM="50", SCRUM_BUILD_LOCK_TIMEOUT="1")
         self.assertEqual((r.returncode, r.stderr), (3, ""))
+
+    def test_ram_hold_longer_than_slot_timeout_then_runs(self):
+        lock = self.dir / "sub" / "check.lock"
+        self.hold_path(self.dir / "sub" / "check.lock.0")
+        board = self.ram_board(*[45.0] * 5, 80.0)  # held about 2.5 s, past the 1 s slot timeout
+        got = self.main_inproc(board, "check.lock", code=4, SCRUM_BUILD_LOCK_TIMEOUT="1",
+                               SCRUM_BUILD_LOCK_TOTAL_TIMEOUT="60")
+        self.assertEqual(got, (4, f"buildlock: holding for the machine: {self.LOW} ({lock})\n", True))
 
     def test_first_check_ignores_the_second_slot_floor(self):
         for lock in ("check.lock", "build.lock", "e2e.lock", "x.lock"):
