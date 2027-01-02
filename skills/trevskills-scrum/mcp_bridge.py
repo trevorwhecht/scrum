@@ -637,7 +637,8 @@ def added_summary(reply, urgency, filed=""):
             out[key] = item[key]
     if item:  # job 3693: the lane first, and a held task says it needs no refiling
         lane = lane_say(reply, item.get("text"), filed)
-        out["say"] = f"{lane} {out['say']}" + (f" {TASK_WAITS}" if "held" in out and "Little Guy" in lane else "")
+        waits = "held" in out or out.get("machine") not in (None, "main") and not out["started"]  # held here, or queued for a worker
+        out["say"] = f"{lane} {out['say']}" + (f" {TASK_WAITS}" if waits and "Little Guy" in lane else "")
     if isinstance(replaced, dict):  # the old job: named with the new one, and the words to say about it
         old, new = replaced.get("id"), out.get("id")
         out["replaced"] = old
@@ -785,7 +786,8 @@ def merge_note(a, urgency, approval, kind, customer=False):
         return None
     path = f"/api/p/{p(a.get('project'))}/backlog"
     merged = tagged(f"{kind}{open_note['text'].removeprefix(kind)} Also: {a['text']}")
-    out = {"added": True, "id": open_note["id"], "merged": MERGED, "routed": "docs-only scrum job"}
+    out = {"added": True, "id": open_note["id"], "merged": MERGED, "routed": "docs-only scrum job",
+           "say": lane_say(None, merged)}  # job 3693
     if urgency == "now":
         reply = ok_or_raise(*call_dashboard("POST", path, {"op": "add", "text": merged, "urgency": "now",
                                                           **({"customer_waiting": True} if customer else {}),
@@ -804,8 +806,9 @@ def merge_note(a, urgency, approval, kind, customer=False):
     if named := item_phase(edited, open_note["id"]):  # job 3391: the note item's phase, given one first if it had none
         out["phase"] = named
     if customer:  # job 3158: the note item is raised to critical at the top (raise_item moves it too)
-        out["say"] = raise_item(a.get("project"), open_note["id"])
-        if out["say"] == RAISED:
+        raised = raise_item(a.get("project"), open_note["id"])
+        out["say"] = f"{out['say']} {raised}"
+        if raised == RAISED:
             out["merged"] = "into the open note job, first on the backlog as critical, not started yet"
         return out
     if urgency == "next":
@@ -1096,9 +1099,11 @@ def t_add(a):  # job 3157: `lane` is accepted and ignored; the connector picks i
         kind = KNOWLEDGE_LEAD  # a note edit needs no Jev pick
     if old and not a.get("force"):  # job 3693: a reworded task (or print) never stops and refiles one still going
         import board  # beside this file
-        job = lane == "lilguy" or board.print_text(a["text"])
-        job = job and next((j for j in jobs_of(project) if str(j.get("id")) == old), None)
-        if job and job.get("lane") == "task" and job.get("stage") in RUNNING_STAGES and not job.get("paused"):
+        # a note edit (routed) and work on print code (SEND_CHANGE) are scrum jobs; a stalled task never starts by itself
+        task = lane == "lilguy" and not routed or board.print_text(a["text"]) and not SEND_CHANGE.search(a["text"])
+        job = task and next((j for j in jobs_of(project) if str(j.get("id")) == old), None)
+        if (job and job.get("lane") == "task" and job.get("stage") in RUNNING_STAGES and not job.get("paused")
+                and not job_stalled(job)):
             state = "running" if is_running(job) else "queued"
             return {"added": False, "add_to": old, "job": brief(job), "say": f"Job {old} is already a Little Guy task and "
                     f"is {state}, so nothing new was filed. {TASK_WAITS}", "reason": "pass force=true only if Trevor says to replace it"}

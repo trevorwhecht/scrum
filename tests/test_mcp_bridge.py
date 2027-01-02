@@ -5485,6 +5485,12 @@ class CustomerWaitingTest(PhoneStateBase):
         self.assertEqual(mcp_bridge.added_summary({"id": "480", "feature": "x", "lane": "task"}, "now")["say"], TASK + "Started.")
         self.assertEqual(mcp_bridge.added_summary([{"id": "i1", "text": "Lane: task. text Sam"}], "later")["say"], TASK + mcp_bridge.ON_BACKLOG)
         self.assertEqual(mcp_bridge.added_summary({"queued": True, "id": "q9"}, "later", "Lane: task. text Sam")["say"], TASK + mcp_bridge.ON_BACKLOG)
+        sent = {"id": "480", "feature": "x", "lane": "task", "machine": "mac2"}  # a worker with no free slot
+        for reply, say in (({**sent, "why": "mac2 has no free slot"}, TASK + "Queued for mac2, not started: mac2 has no free slot. It starts by itself, so never file it again."),
+                           ({**sent, "worker": "mac2"}, TASK + "Started on mac2."),
+                           ({**sent, "machine": "main"}, TASK + "Started on the main Mac."),
+                           ({**sent, "lane": "fast"}, SCRUM + "Queued for mac2, not started.")):
+            self.assertEqual(mcp_bridge.added_summary(reply, "now")["say"], say)
 
     def test_replacing_a_running_task_with_a_reworded_one_files_nothing(self):
         """Job 3693: `replaces` naming a task still running or queued returns that job, unless force is true."""
@@ -5505,7 +5511,14 @@ class CustomerWaitingTest(PhoneStateBase):
         self.assertIs(self.reply(self.add(fake, "add a csv export of the order list", replaces="480"))["added"], True, "the new text is no task")
         fake = FakeBoard(jobs=jobs)
         self.assertIs(self.reply(self.add(fake, "text Sam the pickup", replaces="480"))["added"], False, "a task that prints nothing")
-        for change in ({"stage": "done"}, {"paused": True}):
+        for code in ("change the packing slip so it prints on one page", "fix printing on the sign up page", "make the invoice print two copies"):
+            fake = FakeBoard(jobs=jobs)
+            self.assertIs(self.reply(self.add(fake, code, replaces="480"))["added"], True, code)
+        fake = FakeBoard(jobs=jobs)
+        with unittest.mock.patch.object(board, "chat_only_reason", return_value=None):
+            out = self.reply(self.add(fake, "Update docs/printing.md with the dryer temp", replaces="480"))
+        self.assertEqual((out["added"], out.get("routed")), (True, "docs-only scrum job"), "a note edit is a scrum job")
+        for change in ({"stage": "done"}, {"paused": True}, {"stalled": True}):
             fake = FakeBoard(jobs=[{**jobs[0], **change}])
             self.assertIs(self.reply(self.add(fake, text, replaces="480"))["added"], True, change)
 
@@ -5566,7 +5579,12 @@ class CustomerWaitingTest(PhoneStateBase):
                                       customer_waiting=True))
         self.assertEqual([b["op"] for _p, b in self.posts(fake)], ["edit", "priority", "move"])
         self.assertEqual(self.posts(fake, "priority")[0][1], {"op": "priority", "id": "nt01", "priority": 5})
-        self.assertIn("It is first on the backlog, marked critical.", out["say"])
+        self.assertEqual(STAMP.sub("", out["say"]), SCRUM + "It is first on the backlog, marked critical.")
+        for urgency in ("later", "next"):  # job 3693: a merge with nothing else to say still names the lane
+            self.forget()
+            with unittest.mock.patch.object(board, "chat_only_reason", return_value=None):
+                out = self.reply(self.add(fake, text="Update docs/printing.md with the dryer temp", urgency=urgency))
+            self.assertEqual((out["id"], STAMP.sub("", out["say"])), ("nt01", "Filed as a normal Scrum job."), urgency)
 
     def test_repeat_words_file_nothing_but_raise(self):
         fake = FakeBoard(items=[{"id": "old1", "text": "Dark mode", "done": False}])
