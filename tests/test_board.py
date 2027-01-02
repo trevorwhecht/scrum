@@ -11499,7 +11499,8 @@ print("stub err", file=sys.stderr)
 
         self.assertEqual(run("1-std", {}, "# Add a button\n"), (None, None))
         for job_id, kw in (("2-pick", {"fields": {}, "picks": True}), ("3-pick", {"fields": {}, "feature": "# Design pick: logo\n"}),
-                           ("4-edit", {"fields": {"lane": "edit"}}), ("5-edit", {"fields": {}, "feature": "# Reel\nKind: edit-reel\n"})):
+                           ("4-edit", {"fields": {"lane": "edit"}}), ("5-edit", {"fields": {}, "feature": "# Reel\nKind: edit-reel\n"}),
+                           ("6-edit", {"fields": {"kind": "edit-photo"}})):
             with self.subTest(job_id):
                 self.assertEqual(run(job_id, **kw), ("1", {"allow": ["Artifact"]}))
 
@@ -24705,6 +24706,16 @@ class DesignPickLinkTest(ScratchBoardCase):
         self.assertIn("`B spawn 010-me resume` and stop", str(cm.exception))
         self.assertEqual(self.jobs()[0]["stage"], "build")
         self.assertTrue(board.publishes_pick_page(self.root, self.jobs()[0], "010-me"))
+
+    def test_design_pick_hands_off_only_in_a_spawned_session_without_the_tool(self):
+        """Job 3692: Trevor's own session and a spawned session that has the tool publish the page themselves."""
+        base = {k: v for k, v in os.environ.items() if k not in ("SCRUM_SPAWN", "CLAUDE_CODE_ARTIFACT")}
+        for name, env in (("interactive", {}), ("spawned with the tool", {"SCRUM_SPAWN": "1", "CLAUDE_CODE_ARTIFACT": "1"})):
+            with self.subTest(name), mock.patch.dict(os.environ, {**base, **env}, clear=True):
+                why = self.refused("DESIGN PICK: 1) red 2) blue", feature="# Add a button\n")
+                self.assertIn("publish the pictures page with the Artifact tool", why)
+                self.assertNotIn("B spawn", why)
+                self.assertFalse((self.root / "jobs" / "010-me" / "picks").exists())
 
     def test_ask_edit_approve_page_needs_link(self):
         self.put({"id": "010-me", "stage": "build", "lane": "edit"})

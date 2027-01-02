@@ -20342,7 +20342,7 @@ def publishes_pick_page(root, job: dict, job_id: str) -> bool:
         text = (Path(root) / "jobs" / job_id / "feature.md").read_text(errors="replace")
     except OSError:
         text = ""
-    return job.get("lane") == "edit" or str(job.get("kind") or edit_kind(text) or "").startswith("edit-") \
+    return job.get("lane") == "edit" or str(job.get("kind") or edit_kind(text)).startswith("edit-") \
         or is_design_pick(root, job_id, "")
 
 
