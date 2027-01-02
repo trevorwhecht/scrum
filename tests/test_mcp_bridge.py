@@ -5503,6 +5503,11 @@ class CustomerWaitingTest(PhoneStateBase):
         self.assertIs(self.reply(self.add(fake, text, replaces="480"))["added"], True, "the old job is no task")
         fake = FakeBoard(jobs=jobs)
         self.assertIs(self.reply(self.add(fake, "add a csv export of the order list", replaces="480"))["added"], True, "the new text is no task")
+        fake = FakeBoard(jobs=jobs)
+        self.assertIs(self.reply(self.add(fake, "text Sam the pickup", replaces="480"))["added"], False, "a task that prints nothing")
+        for change in ({"stage": "done"}, {"paused": True}):
+            fake = FakeBoard(jobs=[{**jobs[0], **change}])
+            self.assertIs(self.reply(self.add(fake, text, replaces="480"))["added"], True, change)
 
     def test_backlog_add_is_filed_urgent_with_the_flag(self):
         fake = FakeBoard(items=[{"id": "old1", "text": "Dark mode", "done": False}])
