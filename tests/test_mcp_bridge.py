@@ -2419,6 +2419,8 @@ class BridgeTest(unittest.TestCase):
                                                                       "sent": time.time()}))
         self.assertEqual(self.ok("message_draft", {"draft_id": out["draft_id"]})["note"],
                          "already sent; art on file; vector unconfirmed")
+        fake.reply = {**fake.reply, "note": True}
+        self.assertEqual(self.new_draft()["note"], "vector unconfirmed")
 
     def test_message_draft_revision_keeps_all_facts_and_retires_old(self):
         fake = self.helper()
