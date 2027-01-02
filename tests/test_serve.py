@@ -35481,6 +35481,27 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(len(self.texts), 1)
         self.assertTrue(self.texts[0].startswith("2 stalled jobs"), self.texts[0])
 
+    def test_a_text_time_written_during_the_tick_starts_the_gap(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+
+        def cause(*a):
+            (self.base / "watch.json").write_text(json.dumps({"last_text": self.NOW}))
+            return "stuck"
+        with mock.patch.object(serve, "stall_cause", side_effect=cause):
+            self.watch()
+        self.assertEqual(self.texts, [])
+
+    def test_a_text_that_could_not_be_sent_for_want_of_a_handle_starts_no_gap(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        self.stall("onewitharts", "020-b", 2.5)
+        with mock.patch.object(serve, "alert_missing", return_value="alert-to.txt"):
+            self.watch()
+        self.watch(43)
+        self.assertEqual(self.texts, ["onewitharts job 020-b has been stalled for 3 hours: "
+                                      "stalled: no board or job-dir change. API credit spent today: $0.00."])
+
     def test_todays_spend_starts_at_pacific_midnight_on_both_clock_change_days(self):
         utc = lambda *a: datetime(*a, tzinfo=timezone.utc).timestamp()
         for now, midnight in ((utc(2026, 11, 1, 20), utc(2026, 11, 1, 7)), (utc(2027, 3, 14, 19), utc(2027, 3, 14, 8))):
