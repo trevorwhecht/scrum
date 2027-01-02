@@ -843,6 +843,24 @@ class ChatFolderTest(FilingCase):
             self.apply([{"outcome": "detail", "file": str(other), "before": "- Hats go out Friday", "after": "- Hats go out Monday"}])
         self.assertEqual(other.read_text(), "- Hats go out Friday\n")
 
+    def test_a_line_of_another_kind_starts_after_a_blank_line(self):
+        self.truck.write_text("## Last done\n| Item |\n|---|\n| Battery |\n\n## Sources\nThe manual.\n")
+        self.apply([self.line("- Tires: new", section="Last done"), self.line("The dealer.", section="Sources")])
+        self.assertEqual(self.truck.read_text(), "## Last done\n| Item |\n|---|\n| Battery |\n\n- Tires: new\n\n"
+                         "## Sources\nThe manual.\n\nThe dealer.\n")
+
+    def test_a_change_to_a_missing_memory_note_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "no such file"):
+            self.apply([{"outcome": "detail", "file": str(self.memory / "gone.md"), "before": "- a", "after": "- a b"}])
+
+    def test_a_projects_file_in_the_memory_folder_needs_its_section(self):
+        (self.tmp / "home" / ".claude" / "scrum" / "jobs").mkdir(parents=True)
+        (self.tmp / "projects.json").write_text(json.dumps([str(self.repo), str(self.tmp / "home" / ".claude")]))
+        other = self.memory / "hats.txt"
+        other.write_text("## Hats\n- Friday\n")
+        with self.assertRaisesRegex(ValueError, "no section 'Dryer'"):
+            self.apply([self.line(file=str(other), section="Dryer")])
+
     def test_a_list_line_goes_after_the_words_under_a_table(self):
         self.truck.write_text("## Last done\n| Item |\n|---|\n| Battery |\n\n- Odometer: 161,272\n\n## Sources\n- manual\n")
         self.apply([self.line("- Tires: new", section="Last done")])
@@ -886,17 +904,18 @@ class ChatFolderTest(FilingCase):
         parts = self.truck.with_name("parts.md")
         parts.write_text("| Speakers | |\n")
         fact = self.row(file=str(parts), before="| Speakers | |", after="| Speakers | yes |")
-        for why, body in (("no script", None), ("Chrome is gone", "sys.exit('Chrome is gone')")):
+        for why, body in (("no script", None), ("Chrome is gone", "sys.exit('Chrome is gone')"),
+                          ("exit 3", "sys.exit(3)")):
             with self.subTest(why), contextlib.redirect_stderr(io.StringIO()) as err:
                 if body:
                     self.pdf_script(body)
-                    self.batch("got the speakers, all four")
+                    self.batch(f"got the speakers, {why}")
                 self.apply([fact])
                 self.assertEqual((parts.read_text(), self.status()), ("| Speakers | yes |\n", ["done"]))
                 self.assertEqual(note_filing.undo_change(self.log()[-1]["id"]), {"job": None})
                 self.assertEqual(parts.read_text(), "| Speakers | |\n")
                 self.assertEqual(err.getvalue().count("parts.pdf may be out of date"), 2)
-                self.assertIn("Chrome is gone" if body else "md-pdf.py", err.getvalue())
+                self.assertIn(why if body else "md-pdf.py", err.getvalue())
 
     def test_a_pdf_that_hangs_is_given_up(self):
         parts = self.truck.with_name("parts.md")
