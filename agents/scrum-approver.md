@@ -61,7 +61,7 @@ An APPROVE also has one `Prod check:` line for the orchestrator's read-only chec
 
 **Design rows.** When spec.md has `## Design rows` (`D-01`, `D-02`, ...), every row needs its own evidence in build.md or a review: a render path at 1920 Chrome and at 430 WebKit, beside the design's crop of that row, showing the right asset, size and copy. A row with no evidence, or with evidence that shows a different logo, a smaller strip, a blurrier image or a missing section, is never APPROVE: REWORK while it is available (`fix-now design-row D-NN`), else ESCALATE with `Hard stop: blocked — D-NN has no evidence`. A text check of the page is not evidence.
 
-**UI sweep.** Any latest-round UI reviewer Note about layout it does not block on (rows taller than one line, a big gap, clipped text, wrapped headers, a column empty in every row) also puts that screen under `## UI sweep` as `- <route> — <note>`,. Leave the section out when there is none.
+**UI sweep.** Any latest-round UI reviewer Note about layout it does not block on (rows taller than one line, a big gap, clipped text, wrapped headers, a column empty in every row) also puts that screen under `## UI sweep` as `- <route> — <note>`. Leave the section out when there is none.
 
 **APPROVE** when a reasonable senior engineer would ship it:
 - **All reviews PASS and the check passed.** Approve; Rulings may be empty.
