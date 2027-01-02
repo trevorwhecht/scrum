@@ -5068,7 +5068,8 @@ def resume_abort_only(commands):
 
 LOGIN_RE = re.compile(r"^\W*Not logged in\b[^\n]*Please run /login", re.I | re.M)  # copy of serve.py LOGIN_RE: a signed-out run log
 HEALTH_STOP_KINDS = ("ask", "stall", "machine", "refused", "bigboy")
-RESUME_ANSWER_TITLES = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK")  # job 2494: Answer=resume carries Trevor's typed answer
+# Titles whose ask may offer only resume and abort. Job 2494: Answer=resume carries Trevor's typed answer. Job 3675: resume is his yes to send.
+RESUME_ANSWER_TITLES = ("SPEC_QUESTION", "PRODUCT_QUESTION", "PICK", "SEND_APPROVAL")
 HEALTH_TEST_ROLES = ("review-e2e", "review-ui", "review-ux")
 
 

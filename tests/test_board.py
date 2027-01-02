@@ -581,6 +581,24 @@ class BoardTest(unittest.TestCase):
                                    {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}],
                                   {"key": "a", "why": "the words are ready"}))
 
+    def test_send_approval_cli_takes_resume_and_abort(self):
+        """Job 3675: the command line parks a send approval that offers only resume and abort; the word limit still applies."""
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"])
+
+        def ask(question):
+            board.main(["--dir", str(self.root), "ask", job_id, question, "--a", f"Send these words=resume {job_id}",
+                        "--b", f"Remove this job=abort {job_id} --cascade", "--title", "SEND_APPROVAL"])
+        with self.assertRaisesRegex(SystemExit, "keep the question to 40 words or fewer"):
+            ask("word " * 41)
+        with mock.patch.object(board, "play"):
+            ask("Send this text to Mason?")
+        job = self.jobs()[0]
+        self.assertEqual((job["stage"], job["stopTitle"], job["question"], job["options"]),
+                         ("needs-human", "SEND_APPROVAL", "Send this text to Mason?",
+                          [{"key": "a", "label": "Send these words", "command": f"resume {job_id}"},
+                           {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}]))
+
     def test_pick_note_latest_only(self):
         job_id, other = "101-a", "102-b"
         self.root.mkdir(parents=True, exist_ok=True)
@@ -21487,6 +21505,17 @@ class ProcessHealthTest(unittest.TestCase):
         m = self.run_health("001")["metrics"]
         self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (0, []))
         self.assertEqual(m["stops_per_job"]["jobs"], ["101-alpha"])
+
+    def test_send_approval_ask_not_resume_abort_stop(self):
+        """Job 3675: a send approval offers only resume and abort by design; the same ask under another title counts."""
+        self.board(("101-alpha", "done", "standard", None, "merged"), ("102-beta", "done", "standard", None, "merged"))
+        self.digest("001", "101-alpha", "102-beta")
+        self.lines("questions.log", [
+            {"job": j, "kind": "ask", "question": "Send this text to Mason?", "stopTitle": title,
+             "options": [{"command": f"resume {j}"}, {"command": f"abort {j} --cascade"}]}
+            for j, title in (("101-alpha", "SEND_APPROVAL"), ("102-beta", "BUILDER_BLOCKED"))])
+        m = self.run_health("001")["metrics"]
+        self.assertEqual((m["resume_abort_stops"]["value"], m["resume_abort_stops"]["jobs"]), (1, ["102-beta"]))
 
     def test_mac_permission_ask_not_resume_abort_stop(self):
         self.board(("101-alpha", "done", "standard", None, "merged"), ("102-beta", "done", "standard", None, "merged"))
