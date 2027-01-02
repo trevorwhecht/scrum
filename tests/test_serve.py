@@ -35115,6 +35115,7 @@ class WatcherTest(unittest.TestCase):
                   mock.patch.object(serve, "reclaim_disk", side_effect=lambda repo, jobs: self.calls.append(("reclaim", repo.name))),
                   mock.patch.object(serve, "stop_leftovers", side_effect=lambda: self.calls.append(("leftovers",))),
                   mock.patch.object(serve, "idle_cleanup_bg", side_effect=lambda busy: self.calls.append(("idle_cleanup",))),
+                  mock.patch.object(serve, "restart_notify", lambda text: None),  # never a real osascript
                   mock.patch.object(serve, "alert_missing", return_value=None),
                   mock.patch.object(serve, "alert_argv", side_effect=lambda text: ["send", text])):
             p.start()
