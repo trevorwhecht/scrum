@@ -8,8 +8,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "trevskills-scrum"))
-os.environ["SCRUM_SWAP_PCT"] = "0"  # no swap: main()'s hold (job 1227) never reads this machine's swap
-os.environ["SCRUM_CPU_LOAD_PCT"] = "0"  # no load: main()'s hold never waits on this machine's load
+os.environ["SCRUM_SWAP_PCT"] = "1"  # swap nearly empty, as test_board sets it: main()'s hold (job 1227) never reads this machine's swap
+os.environ["SCRUM_CPU_LOAD_PCT"] = "1"  # load nearly nil, as test_board sets it: main()'s hold never waits on this machine's load
 os.environ["SCRUM_NET_UP"] = "1"  # the network lookup passes unless a test says so; no test resolves api.anthropic.com
 os.environ["SCRUM_VM_PRESSURE"] = "1"  # kernel memory pressure normal: main()'s hold never runs sysctl
 os.environ["SCRUM_CLOUDINARY_CACHE"] = tempfile.mkdtemp(prefix="render-cld-")  # never the real cache
