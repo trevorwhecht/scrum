@@ -243,9 +243,12 @@
                                    string entry of a tuple, list or set of 2 or more strings, or top-level `|` regex
                                    alternative of a literal passed to `re` (one that no longer compiles is skipped)
                                    at a time in a temp copy, and for each changed non-test .ts/.tsx file one added `&&`/
-                                   `||` operand, `.filter(...)` call or `if (...) return` (parsed with the worktree's
-                                   typescript; node_modules linked, related jest files run; first 20 changes, then
-                                   `guard-mutants: N changes left out`); run the job's related tests there (gh, git push,
+                                   `||` operand, `.filter(...)` call or `if (...) return`, or added call statement
+                                   (awaited or not, not console; these come last) (parsed with the worktree's
+                                   typescript; node_modules linked; first 20 changes, then
+                                   `guard-mutants: N changes left out`; each file runs its own related jest files, fewest
+                                   first; one with none is listed, one whose files fail unchanged is named on stderr and
+                                   left out); run the job's related tests there (gh, git push,
                                    osascript stubbed; a .py change runs only the test cases naming its function or holding
                                    an added line, or, with no such case, the whole modules; a related .py test module
                                    over 1 MB is not run whole, so such a change is listed; a jest run with only a
@@ -7825,8 +7828,9 @@ def _stub_bin(d: Path, log: Path) -> None:
 
 
 # Reads {"file": [added lines]} on stdin, parses each file with the worktree's own typescript package and prints JSON
-# edits [{file, line, what, start, end, replacement}]: one per added `&&`/`||` operand, `.filter(...)` call and
-# `if (...) return` statement, as a text span of the file to replace.
+# edits [{file, line, what, start, end, replacement}]: one per added `&&`/`||` operand, `.filter(...)` call,
+# `if (...) return` statement and call statement (awaited or not, console calls skipped), as a text span of the file to
+# replace.
 TS_MUTATOR = r"""
 const path = require('path'), fs = require('fs');
 const wt = process.argv[2];
@@ -7851,6 +7855,12 @@ for (const file of Object.keys(added)) {
       add(n.expression.name.getStart(sf), 'dropped `.filter(...)`', n.expression.expression.end, n.end, '');
     } else if (ts.isIfStatement(n) && !n.elseStatement && isRet(n.thenStatement)) {
       add(n.getStart(sf), 'dropped `if (...) return`', n.getStart(sf), n.end, ';');
+    } else if (ts.isExpressionStatement(n)) {
+      const call = ts.isAwaitExpression(n.expression) ? n.expression.expression : n.expression;
+      if (ts.isCallExpression(call)) {
+        const name = call.expression.getText(sf).replace(/\s+/g, '');
+        if (!/^console\??\./.test(name)) add(n.getStart(sf), 'dropped call `' + name.slice(0, 60) + '`', n.getStart(sf), n.end, ';');
+      }
     }
     ts.forEachChild(n, visit);
   };
@@ -7859,13 +7869,16 @@ for (const file of Object.keys(added)) {
 edits.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : a.start - b.start || a.end - b.end);
 console.log(JSON.stringify(edits));
 """
+TS_LIST_WORKERS = 4  # jest listings guard_mutants_report runs at once
+TS_LIST_TIMEOUT = 300  # seconds one jest listing may take
 TS_MUTANT_CAP = 20
 LIMIT = "limit"  # guard_mutants_report's run() status when the whole-command limit cut or barred a run
 
 
 def ts_mutations(wt, base: str, names: list) -> list:
     """[(file, line, what, mutated source)] for each added `&&`/`||` operand, `.filter(...)` call and `if (...) return`
-    in the changed non-test .ts/.tsx `names`, found with the worktree's own typescript package. [] when it has none."""
+    in the changed non-test .ts/.tsx `names`, then each added call statement (so a cap cuts those first), found with the
+    worktree's own typescript package. [] when it has none."""
     added = {f: sorted(_added_lines(wt, base, f)) for f in names}
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "mutate.cjs"
@@ -7880,7 +7893,7 @@ def ts_mutations(wt, base: str, names: list) -> list:
     if r.returncode or not out:
         raise SystemExit(f"guard-mutants: typescript mutator failed: {r.stderr.strip()[:300]}")
     res, srcs = [], {}
-    for e in json.loads(out):
+    for e in sorted(json.loads(out), key=lambda e: e["what"].startswith("dropped call ")):  # stable: calls last
         src = srcs.setdefault(e["file"], (Path(wt) / e["file"]).read_text(encoding="utf-8"))
         # the script counts UTF-16 units, as JS strings do
         u = src.encode("utf-16-le")
@@ -7889,18 +7902,37 @@ def ts_mutations(wt, base: str, names: list) -> list:
     return res
 
 
-def _jest_tests(wt, files: list) -> list:
-    """The test files `jest --listTests --findRelatedTests files` prints for wt, as paths relative to wt, sorted."""
+def _run_group(cmd: list, cwd, timeout: float, env=None) -> tuple:
+    """(exit code, None when `timeout` cut it, stdout, stderr) of cmd in its own process group."""
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:  # its own group: a child holding the pipes dies with it
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.communicate()
+        return None, b"", b""
+    return p.returncode, out, err
+
+
+def _jest_tests(wt, files: list, left: float) -> tuple:
+    """(exit code, test files jest relates to `files`). The code is None when the listing did not finish in the `left`
+    seconds (none starts at 0) or in TS_LIST_TIMEOUT. The list is [] then, when jest fails and, with code 1, when the
+    worktree has no jest."""
     jest = Path(wt) / "node_modules" / ".bin" / "jest"
-    if not files or not jest.exists():
-        return []
-    r = subprocess.run([str(jest), "--listTests", "--findRelatedTests", *files], cwd=wt, capture_output=True,
-                       text=True, timeout=300)
-    if r.returncode:
-        return []
+    if not jest.exists():
+        return 1, []
+    if left <= 0:
+        return None, []
+    rc, out, _ = _run_group([str(jest), "--listTests", "--findRelatedTests", *files], wt,
+                            min(TS_LIST_TIMEOUT, left))
+    if rc != 0:
+        return rc, []
     root = str(Path(wt).resolve())
-    return sorted({os.path.relpath(l.strip(), root) if l.strip().startswith("/") else l.strip()
-                   for l in r.stdout.splitlines() if l.strip()})
+    return 0, sorted({os.path.relpath(l.strip(), root) if l.strip().startswith("/") else l.strip()
+                      for l in out.decode(errors="replace").splitlines() if l.strip()})
 
 
 def guard_once(units: list, tests: list) -> list:
@@ -7924,10 +7956,11 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                          state=None) -> tuple:
     """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half, bare call, string entry or
     regex alternative (see `guard_mutations`) in the diff
-    base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in
-    its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
-    `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
-    the job's related tests (`related_tests` for .py, jest `--findRelatedTests` for .ts/.tsx) run there with gh,
+    base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call, `if (...) return` or
+    call statement in its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no
+    test caught, as `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
+    the job's related tests (`related_tests` for .py; for each changed .ts/.tsx file its own jest
+    `--findRelatedTests` list) run there with gh,
     osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit means a test
     caught it, except a jest run with a TypeScript compile error (`error TS<n>:`) and no failed test. A run that
     times out is listed as `file:line what (unknown: tests timed out after <timeout> s)`, its whole process group
@@ -7943,6 +7976,11 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     that the limit cuts after it had half the limit is listed as timed out, so the next call moves past it. The copy is its own git repo with one commit. When the unmutated .py run
     fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
     SystemExit when none is left, or when the unmutated copy's tests time out.
+    The .ts/.tsx files run one at a time, fewest related tests first: the file's list once unmutated, then only that list
+    for its mutants. The lists are found TS_LIST_WORKERS files at a time inside `limit` and kept in `state` with the
+    `_tree_digest`; a file whose listing is cut has its mutants listed as not run.
+    A file with no related test has its mutants listed as missed. A file whose list fails or times out
+    unmutated is named on stderr and left out, with SystemExit only when nothing else was judged or listed.
     A `test_line` (project.md `Test:`) naming pytest runs every .py run with wt's own `.venv/bin/python -m pytest -q`,
     the copy (then its src/) first on PYTHONPATH (job 3602); SystemExit when that python is missing."""
     start = time.monotonic()
@@ -7969,12 +8007,46 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     ts_work = ts_work[:TS_MUTANT_CAP]
     if not work and not ts_work:
         return [], left_out
-    ts_tests = _jest_tests(wt, [f for f in changed if f.endswith((".ts", ".tsx")) and (wt / f).is_file()]) if ts_work else []
+    saved = {"key": None, "unmutated": {}, "alone": {}, "done": {}, "lists": {}}
+    tree = ""
+    if state:
+        state = Path(state)
+        # the merge base, not the base ref: another job's merge moves origin/main and leaves this diff as it was
+        key = [_git(wt, *a).decode().strip() for a in (("rev-parse", "HEAD"), ("merge-base", base, "HEAD"))]
+        try:
+            old = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = {}
+        saved = {**saved, **old} if old.get("key") == key else {**saved, "key": key}
+        tree = _tree_digest(wt)
+        if saved["done"]:
+            print(f"guard-mutants: {len(saved['done'])} finished at this HEAD kept; commit a new test to start over",
+                  file=sys.stderr)
+
+    def save() -> None:
+        if state:
+            state.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(state, saved)
+
+    # each .ts/.tsx file's own list, None when its listing was cut
+    if saved["lists"].get("tree") != tree:
+        saved["lists"] = {"tree": tree, "files": {}}
+    ts_tests = dict(saved["lists"]["files"])
+    unlisted = sorted({w[0] for w in ts_work} - set(ts_tests))
+    with ThreadPoolExecutor(max_workers=TS_LIST_WORKERS) as pool:
+        got = pool.map(lambda f: _jest_tests(wt, [f], limit - (time.monotonic() - start)), unlisted)
+        for f, (rc, found) in zip(unlisted, got):
+            ts_tests[f] = None if rc is None else found
+            if rc == 0:  # a failed listing is tried again by the next call
+                saved["lists"]["files"][f] = found
+                save()
     # a guard with no related test at all is untested in every half
     missed = [f"{f}:{line} {what}" for f, line, what, *_ in work] if not tests else []
-    missed += [f"{f}:{line} {what}" for f, line, what, _ in ts_work] if not ts_tests else []
+    missed += [f"{f}:{line} {what}" for f, line, what, _ in ts_work if ts_tests[f] == []]
     work = work if tests else []
-    ts_work = ts_work if ts_tests else []
+    # fewest related tests first, so a slow file cannot spend the limit before a quick one is judged; unlisted ones last
+    ts_work = sorted((w for w in ts_work if ts_tests[w[0]] != []),
+                     key=lambda w: (ts_tests[w[0]] is None, len(ts_tests[w[0]] or []), w[0]))
     if not work and not ts_work:
         return sorted(missed), left_out
     pytest = bool(re.search(r"\bpytest\b", test_line))
@@ -8007,26 +8079,6 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
         py_units = sorted(union) + (tests if whole else [])
     if not work and not ts_work:
         return sorted(missed), left_out
-    saved = {"key": None, "unmutated": {}, "alone": {}, "done": {}}
-    tree = ""
-    if state:
-        state = Path(state)
-        # the merge base, not the base ref: another job's merge moves origin/main and leaves this diff as it was
-        key = [_git(wt, *a).decode().strip() for a in (("rev-parse", "HEAD"), ("merge-base", base, "HEAD"))]
-        try:
-            old = json.loads(state.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            old = {}
-        saved = {**saved, **old} if old.get("key") == key else {**saved, "key": key}
-        tree = _tree_digest(wt)
-        if saved["done"]:
-            print(f"guard-mutants: {len(saved['done'])} finished at this HEAD kept; commit a new test to start over",
-                  file=sys.stderr)
-
-    def save() -> None:
-        if state:
-            state.parent.mkdir(parents=True, exist_ok=True)
-            _write_json(state, saved)
 
     def done_key(f, line, what, mutated) -> str:
         return f"{f}:{line} {what} {hashlib.sha256(mutated.encode()).hexdigest()}"
@@ -8060,18 +8112,10 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 return LIMIT, ""
             if progress:
                 print(progress, file=sys.stderr, flush=True)
-            p = subprocess.Popen(cmd, cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 start_new_session=True)
-            try:
-                out, err = p.communicate(timeout=min(timeout, left))
-            except subprocess.TimeoutExpired:
-                try:  # its own group: a child holding the pipes dies with it
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                p.communicate()
+            rc, out, err = _run_group(cmd, copy, min(timeout, left), env)
+            if rc is None:
                 return (None if timeout <= left else LIMIT), ""
-            return p.returncode, (out + err).decode(errors="replace")
+            return rc, (out + err).decode(errors="replace")
 
         def not_run(ws) -> list:
             print(f"guard-mutants: {len(ws)} left; run again at this HEAD to continue", file=sys.stderr)
@@ -8081,53 +8125,47 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             """True when jest's output holds a TypeScript compile error and no failed test."""
             plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
             return bool(re.search(r"error TS\d+:", plain)) and not re.search(r"Tests:[^\n]*\b\d+ failed", plain)
-        ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath", *ts_tests]
+        ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath"]
         good_units = py_units
         if saved["alone"].get("tree") != tree:
             saved["alone"] = {"tree": tree, "rc": {}}
         alone = saved["alone"]["rc"]  # a unit -> its exit code when run alone, None when it timed out
-        for kind, units, cmd in (("py", py_units, [*py_run, *guard_once(py_units, tests)] if work else None),
-                                 ("ts", ts_tests, ts_cmd if ts_work else None)):
-            passed = saved["unmutated"].get(kind)
-            if passed and passed["units"] == units and passed.get("tree") == tree:
-                if kind == "py":
-                    good_units = passed["good"]
-            elif cmd:
-                # units already run alone mean an earlier call saw this run fail
-                rc = 1 if kind == "py" and alone else run(cmd)[0]
-                if rc is LIMIT:
-                    return sorted(missed + not_run(work + ts_work)), left_out
-                if rc is None:
-                    raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
-                                     "unmutated copy")
-                if rc and cmd is not ts_cmd:
-                    # run each module (or picked case) alone and keep the passing ones
-                    for u in py_units:
-                        if u in alone:
-                            continue
-                        urc, _ = run([*py_run, u])
-                        if urc is LIMIT:
-                            return sorted(missed + not_run(work + ts_work)), left_out
-                        alone[u] = urc
-                        save()
-                    good_units = [u for u in py_units if alone[u] == 0]
-                    if good_units:
-                        rc2, _ = run([*py_run, *guard_once(good_units, tests)])  # kept modules may clash together
-                        if rc2 is LIMIT:
-                            return sorted(missed + not_run(work + ts_work)), left_out
-                        if rc2 != 0:
-                            raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                        print("guard-mutants: left out, failing on the unmutated copy: "
-                              + ", ".join(u for u in py_units if u not in good_units), file=sys.stderr)
-                elif rc:
-                    raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                if rc and cmd is not ts_cmd and not good_units:
+        passed = saved["unmutated"].get("py")
+        if passed and passed["units"] == py_units and passed.get("tree") == tree:
+            good_units = passed["good"]
+        elif work:
+            # units already run alone mean an earlier call saw this run fail
+            rc = 1 if alone else run([*py_run, *guard_once(py_units, tests)])[0]
+            if rc is LIMIT:
+                return sorted(missed + not_run(work + ts_work)), left_out
+            if rc is None:
+                raise SystemExit(f"guard-mutants: the job's related tests timed out after {timeout} s on the "
+                                 "unmutated copy")
+            if rc:
+                # run each module (or picked case) alone and keep the passing ones
+                for u in py_units:
+                    if u in alone:
+                        continue
+                    urc, _ = run([*py_run, u])
+                    if urc is LIMIT:
+                        return sorted(missed + not_run(work + ts_work)), left_out
+                    alone[u] = urc
+                    save()
+                good_units = [u for u in py_units if alone[u] == 0]
+                if good_units:
+                    rc2, _ = run([*py_run, *guard_once(good_units, tests)])  # kept modules may clash together
+                    if rc2 is LIMIT:
+                        return sorted(missed + not_run(work + ts_work)), left_out
+                    if rc2 != 0:
+                        raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
+                    print("guard-mutants: left out, failing on the unmutated copy: "
+                          + ", ".join(u for u in py_units if u not in good_units), file=sys.stderr)
+                else:
                     alone.clear()  # what broke them all may be outside the repo, so the next call runs them again
                     save()
                     raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
-                saved["unmutated"][kind] = {"units": units, "tree": tree,
-                                            "good": good_units if kind == "py" else units}
-                save()
+            saved["unmutated"]["py"] = {"units": py_units, "tree": tree, "good": good_units}
+            save()
         runs = []
         for i, w in enumerate(work):
             units = [u for u in py_cases.get(i, tests) if u in good_units]
@@ -8135,12 +8173,32 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 runs.append((w[:4], [*py_run, *units], False))
             else:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
-        runs += [(w, ts_cmd, True) for w in ts_work]
+        runs += [(w, [*ts_cmd, *(ts_tests[w[0]] or [])], True) for w in ts_work]
         first = True  # no mutant has run in this call yet
+        ts_failed = {}  # a .ts/.tsx file whose list did not pass unmutated -> why
+
+        def unrun(k) -> list:
+            return not_run([w for w, _, _ in runs[k - 1:] if done_key(*w) not in saved["done"]])
         for k, ((f, line, what, mutated), cmd, is_ts) in enumerate(runs, 1):
             done = done_key(f, line, what, mutated)
-            if done in saved["done"]:
+            if done in saved["done"] or f in ts_failed:
                 continue
+            if is_ts:
+                if ts_tests[f] is None:
+                    missed += unrun(k)
+                    break
+                # the same tree means the same list: both are kept per tree
+                if saved["unmutated"].get(f"ts:{f}") != {"tree": tree}:
+                    rc = run(cmd)[0]
+                    if rc is LIMIT:
+                        missed += unrun(k)
+                        break
+                    if rc != 0:
+                        ts_failed[f] = (f"timed out after {timeout} s" if rc is None else "already fail")
+                        print(f"guard-mutants: left out, failing on the unmutated copy: {f}", file=sys.stderr)
+                        continue
+                    saved["unmutated"][f"ts:{f}"] = {"tree": tree}
+                    save()
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
             try:
@@ -8151,7 +8209,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                     rc, secs = None, round(room)
                 first = False
                 if rc is LIMIT:
-                    missed += not_run([w for w, _, _ in runs[k - 1:] if done_key(*w) not in saved["done"]])
+                    missed += unrun(k)
                     break
                 if rc is None:
                     saved["done"][done] = f"{f}:{line} {what} (unknown: tests timed out after {secs} s)"
@@ -8160,6 +8218,10 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 save()
             finally:
                 (copy / f).write_text(orig, encoding="utf-8")
+        # nothing is left when every .ts/.tsx list failed and there was no other change to judge or list
+        if not work and not missed and len(ts_failed) == len({w[0] for w in ts_work}):
+            why = list(ts_failed.values())[-1]
+            raise SystemExit(f"guard-mutants: the job's related tests {why} on the unmutated copy")
         missed += [m for w, _, _ in runs if (m := saved["done"].get(done_key(*w)))]
     return sorted(missed), left_out
 
