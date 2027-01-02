@@ -11299,7 +11299,7 @@ def window_tick_bg() -> bool:
 NOTE_TICK_LOCK = threading.Lock()  # job 3037: held while note_tick_bg's thread runs note_tick; one at a time
 NOTE_TICK_THREADS: list[threading.Thread] = []  # note_tick_bg's threads still alive at the last start (tests join them)
 NOTE_PROCS: dict[str, subprocess.Popen] = {}  # batch id -> the note taker session this serve.py started for it
-NOTE_HOLD: dict[str, str] = {}  # {"why"}: the hold note_tick logged last, so one hold is logged once
+NOTE_HOLD: dict[str, str] = {}  # {"kind"}: stuck_kind of the hold note_tick logged last, so one hold is logged once
 NOTE_SESSION_SECS = 1800  # a note taker session older than this is stopped and its notes queued again
 NOTE_START_SECS = 120  # a claimed batch with no recorded session is one whose start was cut short after this long
 NOTE_PROMPT = ("Read {agent} and follow it: you are that agent, and this is one batch. Batch file: {batch}. Open questions: {questions}. "
@@ -11510,8 +11510,8 @@ def note_tick(now: float | None = None) -> None:
         return
     account, held = note_taker_room(HERE, now)
     if account is None:
-        if NOTE_HOLD.get("why") != held:
-            NOTE_HOLD["why"] = held
+        if NOTE_HOLD.get("kind") != (kind := stuck_kind(held)):
+            NOTE_HOLD["kind"] = kind
             board.log_process("Note taker", "held", reason=held)
         return
     NOTE_HOLD.clear()
