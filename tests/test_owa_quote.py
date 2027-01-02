@@ -1,14 +1,16 @@
 """owa_quote.py against a local stub of the One With Arts agent routes (job 3421). The stub keeps one quote in memory and
 answers as the routes in onewitharts src/app/api/quotes/agent/ do: GET lines, POST update, GET link?mockups=1, POST clone and
-the POST discount preview."""
-import contextlib, io, json, os, sys, tempfile, threading, time, unittest  # noqa: E401
+the POST discount preview; and the public order route owa_center.py reads."""
+import contextlib, io, json, os, re, sys, tempfile, threading, time, unittest  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 SKILL = Path(__file__).resolve().parents[1] / "skills" / "trevskills-scrum"
-sys.path.insert(0, str(SKILL))
+sys.path[:0] = [str(SKILL), str(Path(__file__).resolve().parent)]
+import owa_center  # noqa: E402
 import owa_quote  # noqa: E402
+from test_owa_center import BAG, PINK, SIZE, art, image  # noqa: E402
 
 TOKEN = "tok-3421-secret"
 OLD_ART = "https://cdn.example/old.png"
@@ -38,6 +40,7 @@ class Stub(ThreadingHTTPServer):
         self.discount_refuses = False
         self.delay = 0
         self.drop_mockups = False
+        self.order_lines, self.public_status = [], 200  # the public order route: the prints to center check
         for ln in self.lines:
             self.remake(ln)
 
@@ -85,6 +88,8 @@ class Handler(BaseHTTPRequestHandler):
         self.handle_any("POST")
 
     def route(self, app, method, path, query, body):
+        if method == "GET" and re.fullmatch(r"/api/orders/[0-9]+/public", path):
+            return self.reply(app.public_status, {"order": {"orderLineItems": app.order_lines}})
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.reply(401, {"error": "Unauthorized"})
         if path == "/api/quotes/agent/lines":
@@ -500,8 +505,10 @@ class QuoteTest(unittest.TestCase):
         self.run_ask("copy", "--order=598")
         self.assertEqual({(r["method"], r["path"]) for r in self.stub.log},
                          {("POST", "/api/quotes/agent/update"), ("GET", "/api/quotes/agent/lines"), ("GET", "/api/quotes/agent/link"),
-                          ("POST", "/api/quotes/agent/clone"), ("POST", "/api/orders/agent/discount")})
-        self.assertEqual({r["auth"] for r in self.stub.log}, {f"Bearer {TOKEN}"})
+                          ("POST", "/api/quotes/agent/clone"), ("POST", "/api/orders/agent/discount"),
+                          ("GET", "/api/orders/598/public"), ("GET", "/api/orders/700/public")})
+        self.assertEqual({(r["auth"], r["path"].endswith("/public")) for r in self.stub.log},
+                         {(f"Bearer {TOKEN}", False), (None, True)})
         with self.assertRaises(AssertionError):
             owa_quote.Api("http://127.0.0.1:1", "t", time.monotonic() + 5).call("POST", "/api/orders/agent/payments", {})
 
@@ -633,6 +640,65 @@ class QuoteTest(unittest.TestCase):
         self.stub.problem = "no mockup"
         out = self.run_ask("copy", "--order=598", "--again=again")
         self.assertIn("but check the mockup:", out.splitlines()[0])
+
+    # --- the centering check (job 3673) ---
+
+    def prints(self, *centers):
+        """One bag line per center on the public order route, its art centered there on a bag centered on 200."""
+        photos = {}
+        for n, center in enumerate(centers, 1):
+            url = f"https://cdn.example/print-{n}.png"
+            blank = image(PINK, *BAG)
+            photos[url] = (blank, image(PINK, *BAG, art(center)) if center else blank)
+            self.stub.order_lines.append({
+                "blankMaster": {"vendorCode": f"S{n}", "garmentType": "Bag", "blankVariants": []},
+                "blankVariant": {"id": "v", "color": "Natural", "frontImageUrl": "https://cdn.example/front.png"},
+                "embellishmentBridge": {"embellishments": [{"location": "front", "imageUrl": OLD_ART}]},
+                "mockups": [{"id": n, "location": "front", "url": url, "width": 8, "scale": 0.2}]})
+        patch = mock.patch.object(owa_center, "load_pixels", lambda blank, made, deadline: (SIZE, SIZE, *photos[made]))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_reply_names_off_center_print(self):
+        self.prints(192, 200, None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = owa_quote.main(["color", "--order=598", "--color=Navy", "--yes=yes"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue().splitlines()[:4], [
+            "Saved, but check the mockup:", "- S1 Natural front: OFF 0.80 in left of center",
+            "- S3 Natural front: could not measure (no differing pixels), look by eye",
+            "Changed: change line 1 color from Black to Navy."])
+        self.stub.order_lines.clear()
+        self.prints(200)
+        out = self.run_ask("sizes", "--order=598", "--sizes=S 20", "--yes=yes")
+        self.assertEqual(out.splitlines()[0], "Saved.")
+        self.assertNotIn("S1 Natural", out)
+
+    def test_reply_says_when_not_checked(self):
+        said = "centering not checked ({}): run owa_center.py --order=598 and look before showing the quote"
+        self.prints(200)
+        cases = [("One With Arts answered 500", mock.patch.object(self.stub, "public_status", 500)),
+                 ("node is not installed", mock.patch.object(owa_center, "load_pixels",
+                                                             side_effect=owa_center.NoDecoder("node is not installed"))),
+                 ("sharp is not installed", mock.patch.object(owa_center, "load_pixels",
+                                                              side_effect=owa_center.NoDecoder("sharp is not installed"))),
+                 ("boom", mock.patch.object(owa_center, "check", side_effect=RuntimeError("boom")))]
+        for n, (why, broken) in enumerate(cases, 1):
+            with self.subTest(why=why), broken:
+                out = self.run_ask("sizes", "--order=598", f"--sizes=S {20 + n}", "--yes=yes")
+                self.assertEqual(out.splitlines()[:2], ["Saved, but check the mockup:", "- " + said.format(why)])
+                self.assertIn("Total: $", out)
+                self.assertIn("Quote: https://app.example/order/598", out)
+        late = owa_quote.Api(os.environ["SCRUM_OWA_URL"], TOKEN, time.monotonic() - 1)
+        self.assertEqual(owa_quote.centering(late, 598), [said.format("no time left")])
+
+    def test_copy_checks_the_new_quote(self):
+        self.prints(192)
+        out = self.run_ask("copy", "--order=598")
+        self.assertEqual(out.splitlines()[:2], ["Copied quote 598 as quote 700, but check the mockup:",
+                                                "- S1 Natural front: OFF 0.80 in left of center"])
+        self.assertEqual([r["path"] for r in self.stub.log if r["path"].endswith("/public")], ["/api/orders/700/public"])
 
     def test_copy_twice_makes_one_quote(self):
         self.run_ask("copy", "--order=598")
