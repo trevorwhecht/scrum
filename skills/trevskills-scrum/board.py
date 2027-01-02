@@ -239,19 +239,26 @@
                                    files for the job's base, one per line (the jest fast-lane Test adds them to its
                                    related files)
   board.py guard-mutants <id>      for each changed non-test .py file, drop one added `and`/`or` operand, added `except`,
-                                   half of an added chained comparison (`0 <= x < 5`) or bare call (replaced by `pass`)
+                                   half of an added chained comparison (`0 <= x < 5`), bare call (replaced by `pass`),
+                                   string entry of a tuple, list or set of 2 or more strings, or top-level `|` regex
+                                   alternative of a literal passed to `re` (one that no longer compiles is skipped)
                                    at a time in a temp copy, and for each changed non-test .ts/.tsx file one added `&&`/
                                    `||` operand, `.filter(...)` call or `if (...) return` (parsed with the worktree's
                                    typescript; node_modules linked, related jest files run; first 20 changes, then
                                    `guard-mutants: N changes left out`); run the job's related tests there (gh, git push,
-                                   osascript stubbed; a related .py test module over 1 MB is not run whole: a change runs
-                                   only the cases naming its function or holding an added line; a jest run with only a
+                                   osascript stubbed; a .py change runs only the test cases naming its function or holding
+                                   an added line, or, with no such case, the whole modules; a related .py test module
+                                   over 1 MB is not run whole, so such a change is listed; a jest run with only a
                                    TypeScript compile error is no catch), and print each change no test failed on, one
                                    `file:line what` per line, and `file:line what (unknown: tests timed out after N s)`
                                    for a timeout (removed lines are not covered); the whole command stops starting runs
                                    at 480 s and prints `file:line what (unknown: not run, time limit)` for each change
-                                   not finished; stderr gets `guard-mutants: <k>/<n> <file>:<line> <what>` before each
-                                   run
+                                   not finished and stderr their count; a second call at the same HEAD and merge base
+                                   continues at the first unrun change (jobs/<id>/guard-mutants.json; an uncommitted edit
+                                   reruns only the unmutated tests, commit it to start
+                                   over; a call's first change cut after it had half the limit is listed as timed
+                                   out); stderr gets
+                                   `guard-mutants: <k>/<n> <file>:<line> <what>` before each run
   board.py simple-tests <id>       print the test files a simple Check runs, one per line: every tracked test file naming a
                                    changed file's basename, plus tests/test_dashboard_parses.py for a dashboard.html change;
                                    nothing printed for an .md-only diff (lanes/simple.md step 3)
@@ -362,7 +369,7 @@ Verdicts are never typed in by hand: sync derives them from the first line of ea
 from the files. --dir points at the project's scrum/ folder (default ./scrum; for guard-mutants
 in a linked worktree, the main checkout's scrum/).
 """
-import argparse, fcntl, fnmatch, functools, glob, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
+import argparse, bisect, fcntl, fnmatch, functools, glob, hashlib, importlib.util, json, os, pwd, re, secrets, shlex, shutil, signal, socket, statistics, string, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, namedtuple
 from contextlib import ExitStack, contextmanager
@@ -4538,6 +4545,12 @@ def _promoted_on_purpose(folder) -> bool:
                for l in text.splitlines())
 
 
+def _round_numbers(folder):
+    """The numbers of a job folder's round-N folders, in order."""
+    return sorted(int(p.name[6:]) for p in folder.glob("round-*")
+                  if re.fullmatch(r"round-\d+", p.name) and p.is_dir())
+
+
 def _fit_job(root, job_id: str, job: dict, globs, fresh: list | None = None) -> dict:
     """One pipeline-fit row for job_id (its board entry `job`, {} when gone): lane, agents spawned, diff size,
     verdicts per round, fix rounds, over_routed and the cheapest lane that would have done; `excluded`
@@ -4545,8 +4558,7 @@ def _fit_job(root, job_id: str, job: dict, globs, fresh: list | None = None) -> 
     non-UI diff that _promote_trigger passes. `fresh` goes to _fit_diff."""
     folder = Path(root) / "jobs" / job_id
     lane = job.get("lane") or "standard"
-    rounds = sorted(int(p.name[6:]) for p in folder.glob("round-*")
-                    if re.fullmatch(r"round-\d+", p.name) and p.is_dir())
+    rounds = _round_numbers(folder)
     agents = [a for a, f in (("spec", "spec.md"), ("builder", "build.md")) if (folder / f).is_file()]
     agents += [f"review-{r}" for r in REVIEWERS if any(_real_review(folder / f"round-{n}" / f"review-{r}.md")
                                                        for n in rounds)]
@@ -6612,6 +6624,74 @@ SO_FAR_TAIL_BYTES = 4_000_000  # window_so_far first reads this much of the end 
 PULSE_NOT_TICK = ("orphan_killed", "idle_release", "login_session_gone")  # pulse.log lines that are no watchdog tick
 
 
+def _done_jobs_with_points(skipped=None):
+    """(repo, updatedAt epoch, board job, points or None) for every registered project's done job with a readable
+    updatedAt. Points are the sum of the sized backlog items the job claimed, None when it has none. A project whose
+    board or backlog cannot be read is left out, with a line on stderr and its folder name added to `skipped`."""
+    for repo in projects().values():
+        try:
+            state = read_board(repo / "scrum")
+            _, items = read_backlog(repo / "scrum")
+        except (OSError, SystemExit) as e:
+            print(f"points: skipped {repo}: {e}", file=sys.stderr)
+            if skipped is not None:
+                skipped.append(repo.name)
+            continue
+        pts = {}
+        for it in items:
+            if it["job"] and it["points"] is not None:
+                pts[it["job"]] = pts.get(it["job"], 0) + it["points"]
+        for j in state.get("jobs", []) if isinstance(state, dict) else []:
+            if isinstance(j, dict) and j.get("stage") == "done" and (t := _epoch(j.get("updatedAt"))) is not None:
+                yield repo, t, j, pts.get(j.get("id"))
+
+
+OWN_POINTS_REPOS = ("trevskills-scrum", "trevorhecht-skills")  # scrum's own work: shown apart, never in the headline
+POINT_LEVELS = ("NONE", "FIRST_QUARTILE", "SECOND_QUARTILE", "THIRD_QUARTILE", "FOURTH_QUARTILE")  # GitHub's names
+
+
+def points_calendar(now=None):
+    """GET /api/points-calendar (job 3642): points finished per local day, in the shape the dashboard's GitHub
+    graph draws: {"weeks": [[{"date", "count", "level", "jobs", "unsized", "own"}, ...], ...], "total",
+    "first_pass_rate", "skipped" (projects that could not be read)}. Weeks run Sunday to Saturday, from the week of the first done job to today. count, jobs and
+    unsized (done jobs with no points) leave out OWN_POINTS_REPOS, whose points are own. level ranks a day's count
+    among the days that have points. first_pass_rate is the share of the last 7 days' done jobs outside
+    OWN_POINTS_REPOS with no second round (bigboy left out, as the scorecard does), None without one. A job's day is
+    its updatedAt: the board keeps no other done time. Run-all parents are left out and a job counts once."""
+    today = date.fromtimestamp(time.time() if now is None else now)
+    days, seen, first_pass, skipped = {}, set(), [], []
+    resolved = functools.cache(Path.resolve)  # once per repo: resolving per job is thousands of lstats
+    for repo, t, job, points in _done_jobs_with_points(skipped):
+        folder = resolved(repo)
+        if job.get("lane") == "runall" or (folder, job.get("id")) in seen:
+            continue
+        seen.add((folder, job.get("id")))
+        when = date.fromtimestamp(t)
+        day = days.setdefault(when, dict.fromkeys(("count", "jobs", "unsized", "own"), 0))
+        if folder.name in OWN_POINTS_REPOS:
+            day["own"] += points or 0
+            continue
+        day["count"] += points or 0
+        day["jobs"] += 1
+        day["unsized"] += points is None
+        if 0 <= (today - when).days < 7 and job.get("lane") != "bigboy" and job.get("id"):
+            first_pass.append(max(_round_numbers(repo / "scrum" / "jobs" / job["id"]), default=1) <= 1)
+    sized = sorted(d["count"] for d in days.values() if d["count"])
+    calendar = []
+    if days:
+        start = min(days)
+        start -= timedelta((start.weekday() + 1) % 7)  # back to that week's Sunday
+        for n in range((today - start).days + 1):
+            when = start + timedelta(n)
+            day = days.get(when) or dict.fromkeys(("count", "jobs", "unsized", "own"), 0)
+            level = -(-4 * bisect.bisect_right(sized, day["count"]) // len(sized)) if day["count"] else 0
+            calendar.append({"date": when.isoformat(), **day, "level": POINT_LEVELS[level]})
+    return {"weeks": [calendar[i:i + 7] for i in range(0, len(calendar), 7)],
+            "total": sum(d["count"] for d in calendar),
+            "first_pass_rate": round(sum(first_pass) / len(first_pass), 3) if first_pass else None,
+            "skipped": skipped}
+
+
 def window_so_far(now=None):
     """The Usage dialog's This window so far lines (job 3563). `accounts`: per accounts() entry {account, start,
     resets_at, used_pct, jobs_done, points_done, points_per_pct}; start is its usage.json seven_day resets_at less
@@ -6624,20 +6704,8 @@ def window_so_far(now=None):
     MAX_CPU_LOAD_PCT or MAX_SWAP_PCT cover (a tick lasts to the next, capped at PULSE_TICK_CAP_S, the last
     PULSE_LAST_S, as write_pulse counts), None when no tick falls in that span."""
     now = time.time() if now is None else now
-    done = []  # (updatedAt epoch, account or None, points)
-    for repo in projects().values():
-        try:
-            state = read_board(repo / "scrum")
-            _, items = read_backlog(repo / "scrum")
-        except (OSError, SystemExit):
-            continue
-        pts = {}
-        for it in items:
-            if it["job"]:
-                pts[it["job"]] = pts.get(it["job"], 0) + (it["points"] or 0)
-        for j in state.get("jobs", []) if isinstance(state, dict) else []:
-            if isinstance(j, dict) and j.get("stage") == "done" and (t := _epoch(j.get("updatedAt"))) is not None:
-                done.append((t, j.get("account") or None, pts.get(j.get("id"), 0)))
+    done = [(t, j.get("account") or None, points or 0)  # (updatedAt epoch, account or None, points)
+            for _, t, j, points in _done_jobs_with_points()]
     rows = []
     for a in accounts():
         limits = (read_usage(a.name) or {}).get("rate_limits")
@@ -7497,14 +7565,71 @@ def _swap_node(tree, old, new) -> None:
                         val[j] = new
 
 
+RE_PATTERN_FUNCS = {"compile", "search", "match", "fullmatch", "split", "sub", "subn", "findall", "finditer"}
+
+
+def _regex_mutants(call) -> list:
+    """(alternative, pattern without it) for each top-level `|` alternative of the string literal that the `re.<fn>`
+    call takes as its pattern, leaving out a pattern that no longer compiles. [] for any other call."""
+    import ast
+    func = call.func
+    if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "re"
+            and func.attr in RE_PATTERN_FUNCS):
+        return []
+    pat = _regex_pattern(call)
+    if not (isinstance(pat, ast.Constant) and isinstance(pat.value, str)):
+        return []
+    # the leading global flag groups apply to every alternative, so they all stay (spaces between them need `x`)
+    prefix = re.match(r"(?:\s*\(\?[aiLmsux]+\))*", pat.value).group()
+    body = pat.value[len(prefix):]
+    others = [*call.args[1:], *(k.value for k in call.keywords if k.arg == "flags")]
+    verbose = "x" in prefix or any(re.search(r"\bre\.(X|VERBOSE)\b", ast.unparse(a)) for a in others)
+    parts, depth, cls, last, i = [], 0, False, 0, 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\":
+            i += 1
+        elif cls:
+            cls = c != "]"
+        elif c == "[":
+            cls = True
+            i += body[i + 1:i + 2] == "^"
+            i += body[i + 1:i + 2] == "]"  # a `]` first in a class is a literal
+        elif c == "#" and verbose:
+            i = body.find("\n", i) if "\n" in body[i:] else len(body)
+        elif c in "()":
+            depth += 1 if c == "(" else -1
+        elif c == "|" and not depth:
+            parts.append(body[last:i])
+            last = i + 1
+        i += 1
+    parts.append(body[last:])
+    out = []
+    for k, part in enumerate(parts if len(parts) > 1 else []):
+        new = prefix + "|".join(parts[:k] + parts[k + 1:])
+        try:
+            re.compile(new, re.X if verbose else 0)
+        except re.error:
+            continue
+        out.append((part, new))
+    return out
+
+
+def _regex_pattern(call):
+    """The node a re call takes as its pattern, None when it has none."""
+    return call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "pattern"), None)
+
+
 def guard_mutations(source: str, added: set) -> list:
     """[(line, what, mutated source)]: one per added `and`/`or` operand (dropped), per added `except` handler
     (dropped), per half of an added chained comparison (`a <= b < c`: each half dropped in turn, the others kept; a
     half counts as added when either operand starts on an added line, and is reported on the right operand's line when
-    that is added, else the left's) and per added statement that is only a call (`f(x)`, `obj.f(x)`, `await f(x)`,
-    replaced by `pass`), in source, an operand, handler or statement counting as added when its first line is in
-    `added`. A try left with no handler and no `finally` is replaced by its body. Removed lines are not covered
-    (job 3269)."""
+    that is added, else the left's), per added statement that is only a call (`f(x)`, `obj.f(x)`, `await f(x)`,
+    replaced by `pass`), per added string entry of a tuple, list or set literal holding 2 or more strings (dropped,
+    job 3580) and per top-level `|` alternative of a string literal passed as a `re` call's pattern (dropped, job 3641;
+    one that no longer compiles is skipped), in source, an operand, handler, statement or entry counting as added when
+    its first line is in `added` and a pattern when any of its lines is. A try left with no handler and no `finally` is
+    replaced by its body. Removed lines are not covered (job 3269)."""
     import ast
     tree = ast.parse(source)
     sites = []
@@ -7525,6 +7650,18 @@ def guard_mutations(source: str, added: set) -> list:
             call = node.value.value if isinstance(node.value, ast.Await) else node.value
             if isinstance(call, ast.Call) and node.lineno in added:
                 sites.append((node.lineno, f"dropped call `{ast.unparse(call.func)}`", idx, 0))
+        elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            strings = [(i, e) for i, e in enumerate(node.elts)
+                       if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+            if len(strings) >= 2:
+                sites += [(e.lineno, f"dropped string entry {e.value!r:.40}", idx, i)
+                          for i, e in strings if e.lineno in added]
+        elif isinstance(node, ast.Call):
+            for part, new in _regex_mutants(node):
+                pat = _regex_pattern(node)
+                hit_lines = added.intersection(range(pat.lineno, pat.end_lineno + 1))
+                if hit_lines:
+                    sites.append((min(hit_lines), f"dropped regex alternative {part!r:.40}", idx, new))
     out = []
     for line, what, idx, k in sorted(sites, key=lambda x: x[0]):
         t = ast.parse(source)
@@ -7541,6 +7678,10 @@ def guard_mutations(source: str, added: set) -> list:
             _swap_node(t, hit, halves[0] if len(halves) == 1 else ast.BoolOp(op=ast.And(), values=halves))
         elif isinstance(hit, ast.Expr):
             _swap_node(t, hit, ast.Pass())
+        elif isinstance(hit, (ast.Tuple, ast.List, ast.Set)):
+            del hit.elts[k]
+        elif isinstance(hit, ast.Call):
+            _swap_node(t, _regex_pattern(hit), ast.Constant(k))
         else:
             del hit.handlers[k]
             if not hit.handlers and not hit.finalbody:
@@ -7760,8 +7901,27 @@ def _jest_tests(wt, files: list) -> list:
                    for l in r.stdout.splitlines() if l.strip()})
 
 
-def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, test_line: str = "") -> tuple:
-    """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half or bare call in the diff
+def guard_once(units: list, tests: list) -> list:
+    """`units` without each case whose whole module (one of `tests`) is also in it: unittest runs such a case twice in
+    one process."""
+    whole = [t for t in tests if t in units]
+    inside = tuple(p for t in whole for p in (f"{t}::", ".".join(Path(t).with_suffix("").parts) + "."))
+    return [u for u in units if u in whole or not u.startswith(inside)]
+
+
+def _tree_digest(wt) -> str:
+    """A hash of what wt's files add to HEAD: its uncommitted changes and its untracked files that git does not ignore."""
+    h = hashlib.sha256(_git(wt, "diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"))
+    for f in sorted(_git(wt, "ls-files", "-z", "--others", "--exclude-standard").decode(errors="surrogateescape").split("\0")):
+        if (Path(wt) / f).is_file():
+            h.update(f"\0{f}\0".encode(errors="surrogateescape") + (Path(wt) / f).read_bytes())
+    return h.hexdigest()
+
+
+def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, test_line: str = "",
+                         state=None) -> tuple:
+    """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half, bare call, string entry or
+    regex alternative (see `guard_mutations`) in the diff
     base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in
     its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
     `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
@@ -7772,9 +7932,13 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     killed. `limit` caps the whole command, counted from entry: each run gets the smaller of `timeout` and the time
     left, no run starts once it is spent, and every mutant not finished (the one cut mid-run, and all of them when the
     unmutated run or its one-at-a-time rerun is cut) is listed as `file:line what (unknown: not run, time limit)`.
-    Each mutant run prints `guard-mutants: <k>/<n> <file>:<line> <what>` to stderr first. When a related .py test
-    module is over GUARD_LONG_TEST_BYTES no module runs whole: a mutant runs only the cases `guard_cases` picks
-    (one with no case is listed as missed). The copy is its own git repo with one commit. When the unmutated .py run
+    Each mutant run prints `guard-mutants: <k>/<n> <file>:<line> <what>` to stderr first, and the changes the limit
+    left unrun are counted there. A mutant runs only the cases `guard_cases` picks from the related .py modules; one
+    with no case runs the modules whole, or, when a module is over GUARD_LONG_TEST_BYTES, is listed as missed.
+    With `state` (a file path) the passed unmutated run and each finished mutant's result are kept there, keyed by HEAD
+    and the merge base, so a second call at the same HEAD continues at the first unrun mutant. An uncommitted edit
+    (`_tree_digest`) makes the unmutated run, and the one-at-a-time rerun kept case by case, start over. A call's first mutant
+    that the limit cuts after it had half the limit is listed as timed out, so the next call moves past it. The copy is its own git repo with one commit. When the unmutated .py run
     fails, each module (or case) runs alone, the failing ones are printed as left out and the mutants run on the rest.
     SystemExit when none is left, or when the unmutated copy's tests time out.
     A `test_line` (project.md `Test:`) naming pytest runs every .py run with wt's own `.venv/bin/python -m pytest -q`,
@@ -7819,22 +7983,51 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             raise SystemExit(f"guard-mutants: the Test line runs pytest but {venv} is missing; run the Install first")
         py_run = [str(venv), "-m", "pytest", "-q"]
     py_units = list(tests)  # what the unmutated run covers, and what is run alone when it fails
-    py_cases = {}  # a .py mutant's index in work -> the cases it runs (long modules only)
-    if work and any((wt / t).stat().st_size > GUARD_LONG_TEST_BYTES for t in tests if (wt / t).is_file()):
+    py_cases = {}  # a .py mutant's index in work -> the cases it runs; one not here runs the modules whole
+    if work:
+        long_module = any((wt / t).stat().st_size > GUARD_LONG_TEST_BYTES for t in tests if (wt / t).is_file())
         tadded = {t: _added_lines(wt, base, t) for t in tests}
-        kept, union = [], set()
+        kept, union, picked, whole = [], set(), {}, False
         for w in work:
-            cases = guard_cases(wt, tests, w[4], tadded, pytest)
-            if not cases:
+            if w[4] not in picked:
+                picked[w[4]] = guard_cases(wt, tests, w[4], tadded, pytest)
+            cases = picked[w[4]]
+            if cases:
+                py_cases[len(kept)] = cases
+                union.update(cases)
+            elif long_module:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
                 continue
-            py_cases[len(kept)] = cases
+            else:
+                whole = True
             kept.append(w)
-            union.update(cases)
         work = kept
-        py_units = sorted(union)
+        py_units = sorted(union) + (tests if whole else [])
     if not work and not ts_work:
         return sorted(missed), left_out
+    saved = {"key": None, "unmutated": {}, "alone": {}, "done": {}}
+    tree = ""
+    if state:
+        state = Path(state)
+        # the merge base, not the base ref: another job's merge moves origin/main and leaves this diff as it was
+        key = [_git(wt, *a).decode().strip() for a in (("rev-parse", "HEAD"), ("merge-base", base, "HEAD"))]
+        try:
+            old = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old = {}
+        saved = {**saved, **old} if old.get("key") == key else {**saved, "key": key}
+        tree = _tree_digest(wt)
+        if saved["done"]:
+            print(f"guard-mutants: {len(saved['done'])} finished at this HEAD kept; commit a new test to start over",
+                  file=sys.stderr)
+
+    def save() -> None:
+        if state:
+            state.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(state, saved)
+
+    def done_key(f, line, what, mutated) -> str:
+        return f"{f}:{line} {what} {hashlib.sha256(mutated.encode()).hexdigest()}"
     with tempfile.TemporaryDirectory() as tmp:
         copy, stubs = Path(tmp) / "copy", Path(tmp) / "bin"
         stubs.mkdir()
@@ -7879,6 +8072,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             return p.returncode, (out + err).decode(errors="replace")
 
         def not_run(ws) -> list:
+            print(f"guard-mutants: {len(ws)} left; run again at this HEAD to continue", file=sys.stderr)
             return [f"{w[0]}:{w[1]} {w[2]} (unknown: not run, time limit)" for w in ws]
 
         def compile_only(out: str) -> bool:
@@ -7887,9 +8081,18 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             return bool(re.search(r"error TS\d+:", plain)) and not re.search(r"Tests:[^\n]*\b\d+ failed", plain)
         ts_cmd = [str(copy / "node_modules" / ".bin" / "jest"), "--runTestsByPath", *ts_tests]
         good_units = py_units
-        for cmd in ([*py_run, *py_units] if work else None, ts_cmd if ts_work else None):
-            if cmd:
-                rc, _ = run(cmd)
+        if saved["alone"].get("tree") != tree:
+            saved["alone"] = {"tree": tree, "rc": {}}
+        alone = saved["alone"]["rc"]  # a unit -> its exit code when run alone, None when it timed out
+        for kind, units, cmd in (("py", py_units, [*py_run, *guard_once(py_units, tests)] if work else None),
+                                 ("ts", ts_tests, ts_cmd if ts_work else None)):
+            passed = saved["unmutated"].get(kind)
+            if passed and passed["units"] == units and passed.get("tree") == tree:
+                if kind == "py":
+                    good_units = passed["good"]
+            elif cmd:
+                # units already run alone mean an earlier call saw this run fail
+                rc = 1 if kind == "py" and alone else run(cmd)[0]
                 if rc is LIMIT:
                     return sorted(missed + not_run(work + ts_work)), left_out
                 if rc is None:
@@ -7897,14 +8100,17 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                                      "unmutated copy")
                 if rc and cmd is not ts_cmd:
                     # run each module (or picked case) alone and keep the passing ones
-                    alone = {}
                     for u in py_units:
-                        alone[u] = run([*py_run, u])[0]
-                        if alone[u] is LIMIT:
+                        if u in alone:
+                            continue
+                        urc, _ = run([*py_run, u])
+                        if urc is LIMIT:
                             return sorted(missed + not_run(work + ts_work)), left_out
+                        alone[u] = urc
+                        save()
                     good_units = [u for u in py_units if alone[u] == 0]
                     if good_units:
-                        rc2, _ = run([*py_run, *good_units])  # kept modules may clash together
+                        rc2, _ = run([*py_run, *guard_once(good_units, tests)])  # kept modules may clash together
                         if rc2 is LIMIT:
                             return sorted(missed + not_run(work + ts_work)), left_out
                         if rc2 != 0:
@@ -7914,29 +8120,45 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 elif rc:
                     raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
                 if rc and cmd is not ts_cmd and not good_units:
+                    alone.clear()  # what broke them all may be outside the repo, so the next call runs them again
+                    save()
                     raise SystemExit("guard-mutants: the job's related tests already fail on the unmutated copy")
+                saved["unmutated"][kind] = {"units": units, "tree": tree,
+                                            "good": good_units if kind == "py" else units}
+                save()
         runs = []
         for i, w in enumerate(work):
-            units = [u for u in py_cases.get(i, py_units) if u in good_units]
+            units = [u for u in py_cases.get(i, tests) if u in good_units]
             if units:
                 runs.append((w[:4], [*py_run, *units], False))
             else:
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
         runs += [(w, ts_cmd, True) for w in ts_work]
+        first = True  # no mutant has run in this call yet
         for k, ((f, line, what, mutated), cmd, is_ts) in enumerate(runs, 1):
+            done = done_key(f, line, what, mutated)
+            if done in saved["done"]:
+                continue
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
             try:
+                room, secs = limit - (time.monotonic() - start), timeout
                 rc, out = run(cmd, f"guard-mutants: {k}/{len(runs)} {f}:{line} {what}")
+                # a hung mutant would be cut again by every later call, so one that had half the limit is finished
+                if rc is LIMIT and first and room >= limit / 2:
+                    rc, secs = None, round(room)
+                first = False
                 if rc is LIMIT:
-                    missed += not_run([w for w, _, _ in runs[k - 1:]])
+                    missed += not_run([w for w, _, _ in runs[k - 1:] if done_key(*w) not in saved["done"]])
                     break
                 if rc is None:
-                    missed.append(f"{f}:{line} {what} (unknown: tests timed out after {timeout} s)")
-                elif rc == 0 or (is_ts and compile_only(out)):
-                    missed.append(f"{f}:{line} {what}")
+                    saved["done"][done] = f"{f}:{line} {what} (unknown: tests timed out after {secs} s)"
+                else:
+                    saved["done"][done] = f"{f}:{line} {what}" if rc == 0 or (is_ts and compile_only(out)) else ""
+                save()
             finally:
                 (copy / f).write_text(orig, encoding="utf-8")
+        missed += [m for w, _, _ in runs if (m := saved["done"].get(done_key(*w)))]
     return sorted(missed), left_out
 
 
@@ -7953,7 +8175,8 @@ def cmd_guard_mutants(root, job_id) -> tuple:
     except OSError:
         line = ""
     return guard_mutants_report(job["worktree"], job["base"],
-                                **({"test_line": line} if re.search(r"\bpytest\b", line) else {}))
+                                **({"test_line": line} if re.search(r"\bpytest\b", line) else {}),
+                                state=Path(root) / "jobs" / job["id"] / "guard-mutants.json")
 
 
 def simple_tests(wt, base: str) -> list:

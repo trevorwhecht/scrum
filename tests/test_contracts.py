@@ -1975,6 +1975,16 @@ class Cross:
                        "If the create fails, the job says no quote exists, gives the error and gives no total."):
             self.assertIn(phrase, section, phrase)
 
+    def test_quote_rules_site_blanks_only(self):
+        """Job 3631: a quote uses only onewitharts.com blanks unless Trevor asks for a search."""
+        section = self.h2(self.lane("quotes"), "## Quotes")
+        for phrase in ("`trevskills-email/profiles/owa/blanks.md`: Trevor's pick wins",
+                       "no vendor or web search for a new blank unless his request asks for it",
+                       "when nothing on the site fits the job stops and asks him, naming the closest site blanks "
+                       "and what does not match.",
+                       "A customer provided line is only for garments the customer really brings"):
+            self.assertIn(phrase, section, phrase)
+
     def test_quote_rules_never_a_second(self):
         """Job 3389: one ask makes one quote, through a retry, resume or rework too."""
         section = self.h2(self.lane("quotes"), "## Quotes")
