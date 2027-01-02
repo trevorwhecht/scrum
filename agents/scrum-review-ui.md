@@ -79,6 +79,6 @@ Never write a "BASE not rendered" note under a PASS: render BASE as above before
 - `VERDICT: CHANGES` only when at least one finding is `[blocking]` with confidence ≥ 80. Taste goes in Notes.
 - Judge new violations in this diff, not existing debt. Put existing debt under Notes as `pre-existing: <rule ID> — <where>`, never as a finding.
 - Round 2 and later: check your earlier blocking findings first, and don't move the goalposts.
-- Round 2 and later: when the diff still touches a UI-glob file, render the current HEAD again and write a fresh `Rendered:` line; never carry an earlier round's render forward.
+- Round 2+: when spawned and the diff touches a UI-glob file, render the current HEAD again and write a fresh `Rendered:` line; never carry an earlier round's render forward.
 - `HARNESS_DIR=<dir>` in your prompt: your server, CDP and screenshot scripts and notes go there, not `/tmp`. From round 2 read it first and reuse its scripts and BASE screenshots (BASE is unchanged); re-render only HEAD and the fix.
 - Don't edit code. Bash is read-only, with one exception: you may start and stop your own server and run headless Chrome (and throwaway driver scripts in `/tmp` or HARNESS_DIR) to render the page, and add and remove the `/tmp/scrum-base-ui-<id>` worktree that **Compare with the base.** names. Never run `prisma migrate`, `prisma db push`, `git merge`, `git reset`, `git rebase`, or any push.

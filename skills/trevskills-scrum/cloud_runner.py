@@ -42,6 +42,9 @@ CLOUD_FLOOR_USD = 25  # the cloud lane's Credit check: usd > CLOUD_FLOOR_USD + C
 CLOUD_PER_JOB_USD = 5
 CLOUD_CHECK_MAX_AGE = timedelta(days=7)  # ... typed under this long ago
 CLOUD_START_TIMEOUT = 300  # seconds `claude --cloud` may take to print its session URL
+PLAN_ACCOUNT = "owa"  # the plan route (job 3695): `claude --cloud` sessions on this board.accounts() account, inside its plan
+PLAN_MAX_PCT = 45  # ... only while that account's seven_day use is under this percent
+PLAN_MAX_IN_FLIGHT = 2  # ... and with fewer than this many of its sessions in stage cloud, every board counted
 PROVE_WAIT = 600  # seconds prove waits for its session to end
 PROVE_POLL = 5
 SETTLE_POLLS = 6  # most reads settled_session makes of an ended session while its cost is still rising
@@ -77,7 +80,7 @@ UI_SKILL = "nextjs/skills/trevskills-nextjs-ui"  # that skill's folder in SKILLS
 SESSION_URL_RE = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_-]+")
 API_URL_RE = re.compile(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~%/?=&-]*)?")  # a session link the dashboard may show
 SLUG_RE = re.compile(r"(?:https://github\.com/|git@github\.com:)([A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
-CLOUD_ENV_RE = re.compile(r"^- Cloud environment: *([A-Za-z0-9_-]+)[ \t]*$", re.M)  # the Dispatch bash's CE check
+CLOUD_ENV_RE = re.compile(r"^- Cloud environment( \([a-z0-9-]+\))?: *([A-Za-z0-9_-]+)[ \t]*$", re.M)  # the Dispatch bash's CE check; `(owa)` names an account's own environment
 # The cloud lane's Dispatch launch text (lanes/cloud.md step 1), word for word with $ID and $FEAT filled in: an edit to
 # one updates the other (tests/test_cloud_runner.py pins them equal).
 LAUNCH = ("First run: bash ~/scrum/cloud/setup.sh (the environment caches an old copy of the skill). Then check that the "
@@ -281,15 +284,62 @@ def behind_pace(entry, now) -> bool:
     return entry["spent_usd"] / entry["grant_usd"] < elapsed
 
 
-def pick_route(credits: dict, now: datetime, held: dict, ready=None) -> tuple[str | None, str, str | None]:
+def plan_reading(now: float, boards=()) -> dict:
+    """What pick_route's plan route needs to know about PLAN_ACCOUNT, read the way board.hard_stop reads usage:
+    {"used": its seven_day used_percentage, None when usage.json is missing, older than board.USAGE_STALE_SECS, has no
+    numeric percentage or its window already reset; "limited": board.limited_until is ahead (a window is used up);
+    "extra_off": <its dir>/.claude.json holds a non-empty cachedExtraUsageDisabledReason, so extra usage can never pay
+    (a missing or unreadable file, or no such key, is False: it might); "in_flight": the stage-cloud jobs in `boards`
+    (serve.offload_boards) start_cloud marked cloudAccount=PLAN_ACCOUNT}. An account board.accounts() does not list
+    reads as unknown, and so does every account under unittest without SCRUM_ACCOUNTS (no test reads a real one)."""
+    out = {"used": None, "limited": False, "extra_off": False,
+           "in_flight": sum(j.get("stage") == "cloud" and j.get("cloudAccount") == PLAN_ACCOUNT for js in boards for j in js)}
+    acc = next((a for a in board.accounts() if a.name == PLAN_ACCOUNT), None)
+    if acc is None or "unittest" in sys.modules and not os.environ.get("SCRUM_ACCOUNTS"):
+        return out
+    at = (board.read_usage(PLAN_ACCOUNT) or {}).get("written_at")
+    w = board.seven_day_window(PLAN_ACCOUNT) or {}
+    pct, reset = w.get("used_percentage"), w.get("resets_at")
+    if _num(at) and now - at <= board.USAGE_STALE_SECS and _num(pct) and _num(reset) and reset > now:
+        out["used"] = pct
+    out["limited"] = board.limited_until(PLAN_ACCOUNT, now) is not None
+    try:
+        reason = json.loads((Path(acc.dir) / ".claude.json").read_text()).get("cachedExtraUsageDisabledReason")
+    except (OSError, ValueError, AttributeError):
+        reason = None
+    out["extra_off"] = isinstance(reason, str) and bool(reason)
+    return out
+
+
+def plan_block(plan) -> str | None:
+    """Why the plan route may not run on plan_reading's dict, None when it may (pure). Unknown usage waits; so does a
+    used-up window, extra usage that could pay, PLAN_MAX_PCT or more used, and PLAN_MAX_IN_FLIGHT sessions running."""
+    plan = plan if isinstance(plan, dict) else {}
+    used = plan.get("used")
+    if not _num(used):
+        return f"{PLAN_ACCOUNT} plan usage unknown"
+    if plan.get("limited"):
+        return f"{PLAN_ACCOUNT} plan at a usage limit"
+    if plan.get("extra_off") is not True:
+        return f"{PLAN_ACCOUNT} plan: extra usage could pay"
+    if used >= PLAN_MAX_PCT:
+        return f"{PLAN_ACCOUNT} plan at {used:.0f}% weekly, limit {PLAN_MAX_PCT}%"
+    if type(plan.get("in_flight")) is not int or plan["in_flight"] >= PLAN_MAX_IN_FLIGHT:
+        return f"{PLAN_ACCOUNT} plan has {PLAN_MAX_IN_FLIGHT} sessions running"
+    return None
+
+
+def pick_route(credits: dict, now: datetime, held: dict, ready=None, plan=None) -> tuple[str | None, str, str | None]:
     """Which credit the next offload spends, from serve.credit_status()'s {"api": {account: A}, "cloud"} (pure):
     ("api", why, account) for the account whose api credit parses, has not expired and has left - held[account] -
     API_FLOOR_USD >= API_MIN_CAP_USD, or nothing held and left >= API_LAST_USD (the last session; held: held_by_account's dollars), the one whose expires_at comes first (job
     2132: main's and owa's swap as their plan accounts do), preferring an account in ready (the accounts cloud-runner.env
     can run; None is every account) so a setup stop is raised only when none of them is; else ("cloud", why, None)
     while the cloud credit parses, checked_at is under CLOUD_CHECK_MAX_AGE old and usd > CLOUD_FLOOR_USD +
-    CLOUD_PER_JOB_USD * dispatched (the cloud lane's Credit check); else (None, why, None): wait, claim nothing. A
-    missing or malformed credit counts as out."""
+    CLOUD_PER_JOB_USD * dispatched (the cloud lane's Credit check); else, with `plan` (plan_reading's dict; None
+    offers no plan route), ("plan", why, PLAN_ACCOUNT) while plan_block finds nothing against it (job 3695: cloud
+    sessions inside owa's plan, no dollars); else (None, why, None): wait, claim nothing, why naming each route and
+    what stops it. A missing or malformed credit counts as out."""
     credits = credits if isinstance(credits, dict) else {}
     held = held if isinstance(held, dict) else {}
     apis, c = credits.get("api"), credits.get("cloud")
@@ -322,7 +372,11 @@ def pick_route(credits: dict, now: datetime, held: dict, ready=None) -> tuple[st
         return "cloud", f"{api_why}; cloud credit ${c['usd']:.2f} with {c['dispatched']} dispatched", None
     else:
         cloud_why = f"cloud credit at its ${CLOUD_FLOOR_USD} + ${CLOUD_PER_JOB_USD} a job floor"
-    return None, f"{api_why}; {cloud_why}", None
+    if plan is None:
+        return None, f"{api_why}; {cloud_why}", None
+    if (plan_why := plan_block(plan)) is None:
+        return "plan", f"{api_why}; {cloud_why}; {PLAN_ACCOUNT} plan {plan['used']:.0f}% weekly", PLAN_ACCOUNT
+    return None, f"{api_why}; {cloud_why}; {plan_why}", None
 
 
 def launch_prompt(job_id: str, feature: str) -> str:
@@ -398,13 +452,30 @@ def repo_slug(url: str) -> str | None:
     return m[1] if m else None
 
 
-def cloud_environment(root) -> str | None:
-    """The project's `- Cloud environment:` id when it is a plain [A-Za-z0-9_-] word, else None."""
+def cloud_environment(root, account=None) -> str | None:
+    """The project's `- Cloud environment:` id when it is a plain [A-Za-z0-9_-] word, else None. With `account`, the
+    id of its own `- Cloud environment (<account>):` line and nothing else: an environment belongs to the account
+    that made it."""
     try:
-        m = CLOUD_ENV_RE.search((Path(root) / "project.md").read_text(errors="replace"))
+        text = (Path(root) / "project.md").read_text(errors="replace")
     except OSError:
         return None
-    return m[1] if m else None
+    want = f" ({account})" if account else None
+    return next((m[2] for m in CLOUD_ENV_RE.finditer(text) if m[1] == want), None)
+
+
+def folder_trusted(account: str, repo) -> bool:
+    """False only when <the account's dir>/.claude.json reads and trusts (hasTrustDialogAccepted) neither repo nor a
+    folder above it: `claude --cloud` would then wait at "Trust this folder?" until CLOUD_START_TIMEOUT. An unreadable
+    file or an unlisted account is True: the start itself finds out."""
+    acc = next((a for a in board.accounts() if a.name == account), None)
+    try:
+        projects = json.loads((Path(acc.dir) / ".claude.json").read_text())["projects"]
+        here = Path(repo).resolve()
+        return any(isinstance(v, dict) and v.get("hasTrustDialogAccepted") is True and Path(k) in (here, *here.parents)
+                   for k, v in projects.items())
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return True
 
 
 def write_feature(root, job_id: str, feature: str) -> str:
@@ -675,20 +746,27 @@ def start_api(client, root, job_id: str, feature: str, repo_slug: str, *, token:
                              budget_cents=cents, **extra))
 
 
-def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path, lock) -> str | None:
+def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path, lock, account=None) -> str | None:
     """The cloud lane's Dispatch for one claimed job, headless: write feature.md, run `script -q /dev/null claude
     --settings {"remote":{"defaultEnvironmentId":"<env>"}} --cloud <launch_prompt>` (stdin /dev/null, a timeout,
     CLAUDE_CONFIG_DIR removed so it runs on main's account; the prompt also carries with_held's parts), mark the job stage cloud with the first session URL, then
     add 1 to `dispatched` in credit_path under lock (a missing or unwritable file prints one stderr line, never raises). None (nothing run) when the project has no valid `- Cloud
-    environment:` line; RuntimeError when the session did not start (timeout, no URL: its last output line)."""
-    env_id = cloud_environment(root)
+    environment:` line; RuntimeError when the session did not start (timeout, no URL: its last output line).
+    `account` (job 3695, the plan route: a board.accounts() name) runs it on that account instead: its
+    CLAUDE_CONFIG_DIR (board.account_env), the id of the project's `- Cloud environment (<account>):` line (None
+    without one), the job marked cloudAccount=<account>, and credit_path left alone: a plan session spends no cloud
+    credit. RuntimeError, nothing run, when that account has not trusted the repo folder (folder_trusted)."""
+    acc = next((a for a in board.accounts() if a.name == account), None) if account else board.accounts()[0]
+    env_id = cloud_environment(root, account) if acc else None
     if env_id is None:
         return None
+    if account and not folder_trusted(account, repo):
+        raise RuntimeError(f"{account} has not trusted {Path(repo).name}: open claude in that folder once on the {account} account")
     text = write_feature(root, job_id, feature)
     argv = ["script", "-q", "/dev/null", board.CLAUDE, "--settings",
             json.dumps({"remote": {"defaultEnvironmentId": env_id}}, separators=(",", ":")), "--cloud",
             launch_prompt(job_id, with_held(root, job_id, text))]
-    env = board.account_env(board.accounts()[0])
+    env = board.account_env(acc)
     try:
         r = (run or subprocess.run)(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, timeout=CLOUD_START_TIMEOUT, env=env, cwd=str(repo))
@@ -704,7 +782,9 @@ def start_cloud(repo, root, job_id: str, feature: str, run=None, *, credit_path,
     if not m:
         last = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "no output")
         raise RuntimeError(f"claude --cloud printed no session URL: {board.clean(last, 200)}")
-    mark_cloud(root, job_id, m[0])
+    mark_cloud(root, job_id, m[0], **({"cloudAccount": account} if account else {}))
+    if account:
+        return m[0]
     if not add_dispatched(credit_path, lock):  # the session runs: never undo the dispatch for a credit file
         print(f"offload: {Path(credit_path).name} missing or malformed; dispatched not counted for {job_id}",
               file=sys.stderr, flush=True)

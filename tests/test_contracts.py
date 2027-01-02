@@ -2015,6 +2015,16 @@ class Cross:
                        "link goes out."):
             self.assertIn(phrase, section, phrase)
 
+    def test_quote_rules_centering_check(self):
+        """Job 3673: every quote link or mockup is held to the centering check first."""
+        lines = self.h2(self.lane("quotes"), "## Customer art").splitlines()
+        at = next(n for n, l in enumerate(lines) if l.startswith("- **Compare before done.**"))
+        self.assertEqual(lines[at + 1], (
+            "- **Run the centering check** (Trevor 2027-01-01, order 610). Before any quote link or mockup is shown, and "
+            "again after every blank swap, run `python3 $HOME/.claude/skills/trevskills-scrum/owa_center.py --order=<id>`. "
+            "A print it reports `OFF` is fixed first. A `chest print` or `could not measure` line is looked at by eye at "
+            "full size and is never counted as passed."))
+
     def test_task_lane_reads_quote_rules(self):
         """Job 3389: a quote job reads the quote rules and asks its open question after the quote exists."""
         task = self.lane("task")
@@ -6140,6 +6150,20 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         rule = next(l for l in approver.splitlines() if l.startswith("**UI must be rendered.**"))
         self.assertIn("whose `head.txt` equals the latest round's `head.txt`", rule)
         self.assertIn("the changed-screen rule after it", rule)
+
+    def test_render_carried_over_tests_only_fix(self):
+        """Job 3690: the approver takes an earlier render after a tests-only fix, and no reviewer line says otherwise."""
+        approver = (ROOT / "agents" / "scrum-approver.md").read_text()
+        rule = next(l for l in approver.splitlines() if l.startswith("**UI must be rendered.**"))
+        for phrase in ("any earlier ui or ux `VERDICT: PASS` with `Rendered: yes`",
+                       "`git -C WORKTREE diff --no-renames --name-only <its head> <latest head>` lists only unit test "
+                       "files (never an E2E spec)"):
+            self.assertIn(phrase, rule, phrase)
+        for name in ("review-ui", "review-ux"):
+            text = (ROOT / "agents" / f"scrum-{name}.md").read_text()
+            line = next(l for l in text.splitlines() if l.startswith("- Round 2+: when spawned"))
+            self.assertIn("UI-glob file, render", line, name)
+            self.assertNotIn("even after a test-only fix", text, name)
 
     def test_unblocker_has_no_edit(self):
         path = ROOT / "agents" / "scrum-unblocker.md"
