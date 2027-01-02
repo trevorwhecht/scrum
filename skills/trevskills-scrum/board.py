@@ -8145,7 +8145,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                 missed.append(f"{w[0]}:{w[1]} {w[2]}")
         runs += [(w, [*ts_cmd, *ts_tests[w[0]]], True) for w in ts_work]
         first = True  # no mutant has run in this call yet
-        ts_ok, ts_failed = set(), {}  # the .ts/.tsx files whose list passed unmutated; file -> why its list did not
+        ts_failed = {}  # a .ts/.tsx file whose list did not pass unmutated -> why
 
         def unrun(k) -> list:
             return not_run([w for w, _, _ in runs[k - 1:] if done_key(*w) not in saved["done"]])
@@ -8153,7 +8153,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             done = done_key(f, line, what, mutated)
             if done in saved["done"] or f in ts_failed:
                 continue
-            if is_ts and f not in ts_ok:
+            if is_ts:
                 passed = saved["unmutated"].get(f"ts:{f}")
                 if not (passed and passed["units"] == ts_tests[f] and passed.get("tree") == tree):
                     rc = run(cmd)[0]
@@ -8166,7 +8166,6 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                         continue
                     saved["unmutated"][f"ts:{f}"] = {"units": ts_tests[f], "tree": tree}
                     save()
-                ts_ok.add(f)
             orig = (copy / f).read_text(encoding="utf-8")
             (copy / f).write_text(mutated, encoding="utf-8")
             try:
@@ -8187,7 +8186,7 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
             finally:
                 (copy / f).write_text(orig, encoding="utf-8")
         # nothing is left when every .ts/.tsx list failed and there was no other change to judge or list
-        if ts_failed and not work and not missed and len(ts_failed) == len({w[0] for w in ts_work}):
+        if not work and not missed and len(ts_failed) == len({w[0] for w in ts_work}):
             why = list(ts_failed.values())[-1]
             raise SystemExit(f"guard-mutants: the job's related tests {why} on the unmutated copy")
         missed += [m for w, _, _ in runs if (m := saved["done"].get(done_key(*w)))]

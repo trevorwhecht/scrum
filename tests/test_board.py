@@ -16977,6 +16977,38 @@ class GuardMutantsTsTest(unittest.TestCase):
             missed = board.guard_mutants(self.repo, "main")
         self.assertEqual(missed, ["b.ts:1 " + self.LEFT])
         self.assertIn("guard-mutants: left out, failing on the unmutated copy: a.ts", err.getvalue())
+        self.assertEqual(self.runs(), ["a.test.ts"] + ["b.test.ts"] * 3)
+
+    def test_a_failing_list_beside_an_untested_file_does_not_stop(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a" + "assert.equal(1, 2);\n", b__ts=self.BOTH)
+        self.assertEqual(board.guard_mutants(self.repo, "main"), ["b.ts:1 " + self.LEFT] * 2)
+
+    def test_a_failing_list_beside_a_tested_python_change_does_not_stop(self):
+        (self.repo / "tests").mkdir()
+        (self.repo / "tests/test_pym.py").write_text(
+            "import unittest\nimport pym\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n"
+            "        self.assertEqual([pym.ok(1, 1), pym.ok(0, 1), pym.ok(1, 0)], [1, 0, 0])\n")
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a" + "assert.equal(1, 2);\n",
+                   pym__py="def ok(a, b):\n    return a and b\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"), [])
+
+    def test_a_file_whose_tests_time_out_unchanged_stops_when_it_is_the_only_one(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a"
+                   + "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120000);\n")
+        with self.assertRaisesRegex(SystemExit, "related tests timed out after 5 s on the unmutated copy"):
+            board.guard_mutants(self.repo, "main", timeout=5)
+
+    def test_a_file_broken_between_calls_is_left_out_and_never_counts_as_a_catch(self):
+        self.files(a__ts=self.BOTH, a__test__ts=self.USE % "a", b__ts=self.BOTH, b__test__ts=self.USE % "b")
+        state = Path(self.tmp.name) / "state.json"
+        board.guard_mutants_report(self.repo, "main", state=state)
+        kept = json.loads(state.read_text())
+        state.write_text(json.dumps({**kept, "done": {}}))  # as if the limit had cut every mutant
+        (self.repo / "a.test.ts").write_text(self.USE % "a" + "assert.equal(1, 2);\n")
+        with redirect_stderr(io.StringIO()) as err:
+            missed, _ = board.guard_mutants_report(self.repo, "main", state=state)
+        self.assertEqual(missed, ["b.ts:1 " + self.LEFT])
+        self.assertIn("left out, failing on the unmutated copy: a.ts", err.getvalue())
 
     def test_every_files_tests_failing_still_stops(self):
         fail = "assert.equal(1, 2);\n"
