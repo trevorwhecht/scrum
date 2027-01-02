@@ -14754,6 +14754,15 @@ def pick_page_missing(root, job_id: str, title: str, question: str) -> str | Non
         return None
     if ARTIFACT_LINK_RE.search(question):
         return None
+    if os.environ.get("SCRUM_SHOP") and os.environ.get("CLAUDE_CODE_ARTIFACT") != "1":  # job 3696: False at shop.start
+        (d / "picks").mkdir(parents=True, exist_ok=True)
+        (d / "picks" / "no-artifact-tool.md").write_text(  # a file, since the Artifacts push carries no empty folder
+            "The shop session had no Artifact tool: publish the pictures page from the options here, then ask the PICK.\n")
+        return (f"a {title} with pictures to judge asks only with a private Artifact link, and this shop session started "
+                f"without the Artifact tool: save the options in jobs/{job_id}/picks/ as text files (html or svg; the "
+                "Artifacts push skips pictures), run the `blocked: the pictures page could not be published: <why>` ask "
+                "of lanes/stops.md Pick and report it as lanes/cloud.md Needs-human says; the session that resumes the "
+                "job at home can publish the page")
     if os.environ.get("SCRUM_SPAWN") and os.environ.get("CLAUDE_CODE_ARTIFACT") != "1":  # job 3692: publishes_pick_page was False at spawn
         (d / "picks").mkdir(parents=True, exist_ok=True)  # marks the job, so its next session gets the tool
         return (f"a {title} with pictures to judge asks only with a private Artifact link, and this session started "

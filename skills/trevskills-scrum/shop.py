@@ -292,10 +292,10 @@ STASH = ('d="$HOME/scrum-work/{p}"; [ -d "$d/.git" ] || exit 3; f=$(git -C "$d" 
          ' if [ -n "$f" ]; then git -C "$d" stash push -q -m {m} || exit 1; fi; echo STASHED; printf "%s\\n" "$f"')
 SHOP_LOGS = ".git/scrum-shop"  # a session's prompt and log, inside the clone's .git so its worktree stays clean
 SHOP_ENV = (f'export SCRUM_PW_CHANNEL=chrome SCRUM_CHROME="{CFT_BIN}" SCRUM_SHOP=1 CLAUDE_NOTIFIER_DISABLE=1'
-            " CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 CLAUDE_CODE_ARTIFACT=1; ")  # no braces: START is a str.format template
+            " CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0; ")  # no braces: START is a str.format template
 JEV_KEY_ENV = f'[ -r "{JEV_KEY_FILE}" ] && export TYPESAFE_API_KEY="$(cat "{JEV_KEY_FILE}")"; '  # read on the shop only
 START = ("cd ~/scrum-work/{p} && (umask 077 && mkdir -p {d} && cat > {d}/{j}.prompt) || exit 1; {env}" + JEV_KEY_ENV
-         + SHOP_ENV + '[ ! -f scrum/backlog.md ] || {backlog}; nohup claude -p "$(cat {d}/{j}.prompt)" --permission-mode acceptEdits{model}'
+         + SHOP_ENV + '{art}[ ! -f scrum/backlog.md ] || {backlog}; nohup claude -p "$(cat {d}/{j}.prompt)" --permission-mode acceptEdits{model}'
          ' < /dev/null > {d}/{j}.log 2>&1 & echo $!')
 # start(): one home scrum/attachments file into the clone's git-excluded scrum/attachments/ (bytes on stdin, umask
 # 077), then the shop's $HOME after an ATTACHED marker, so the prompt can name the file there (job 2475). {f}: a file
@@ -960,14 +960,16 @@ def _attach(project: str, job_id: str, prompt: str, folder: str, alias: str) -> 
 
 
 def start(project: str, job_id: str, prompt: str, account: str, model: str | None = None,
-          alias: str = ALIAS, backlog: list[str] | None = None, attachments: str | None = None) -> int | None:
+          alias: str = ALIAS, backlog: list[str] | None = None, attachments: str | None = None,
+          artifact: bool = False) -> int | None:
     """Start a headless `claude -p` cloud-job session in the shop's ~/scrum-work/<project> on SHOP_ACCOUNTS `account`,
     in the background with its output in .git/scrum-shop/<job_id>.log: its pid, or None (a non-zero exit, output that
     is not a pid). `prompt` goes only on stdin, into a umask 077 prompt file. None with no ssh for a project off
     PROJECT_RE, a job id off JOB_RE or an unknown account. `backlog` (home's open lines naming a tests/ file) replaces the
     clone's scrum/backlog.md, when it exists, as base64 in the command (never shell text); none or empty empties it.
     `attachments` (home's scrum/attachments folder): the files the prompt names there go to the clone first (_attach);
-    a failed copy or a refused attachment name is None with no session."""
+    a failed copy or a refused attachment name is None with no session. `artifact` (board.publishes_pick_page) gives the
+    session the Artifact tool, as board.spawn does (13.6k tokens on every start)."""
     if not PROJECT_RE.fullmatch(project) or not JOB_RE.fullmatch(job_id) or account not in SHOP_ACCOUNTS:
         return None
     if attachments and (prompt := _attach(project, job_id, prompt, attachments, alias)) is None:
@@ -976,7 +978,8 @@ def start(project: str, job_id: str, prompt: str, account: str, model: str | Non
     write = (": > scrum/backlog.md" if not lines else "printf %s " + base64.b64encode(("\n".join(lines) + "\n").encode()).decode()
              + " | (base64 -D 2>/dev/null || base64 -d) > scrum/backlog.md")
     r = run(START.format(p=project, d=SHOP_LOGS, j=job_id, env=account_env(account), backlog=write,
-                         model=f" --model {shlex.quote(model)}" if model else ""), STEP_TIMEOUT, input=prompt,
+                         model=f" --model {shlex.quote(model)}" if model else "",
+                         art="export CLAUDE_CODE_ARTIFACT=1; " if artifact else ""), STEP_TIMEOUT, input=prompt,
             alias=alias)
     out = r.stdout.split()  # the pid is the last word: a shell startup line may come first
     return int(out[-1]) if r.returncode == 0 and out and re.fullmatch(r"[0-9]{1,10}", out[-1]) else None

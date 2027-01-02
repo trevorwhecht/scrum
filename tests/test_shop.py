@@ -2690,7 +2690,7 @@ START = ('cd ~/scrum-work/onewitharts && (umask 077 && mkdir -p .git/scrum-shop 
          'TYPESAFE_API_KEY="$(cat "$HOME/.config/typesafe/key")"; export SCRUM_PW_CHANNEL=chrome SCRUM_CHROME='
          '"$HOME/.local/share/chrome-for-testing-150.0.7871.125/chrome-mac-x64/Google Chrome for Testing.app/Contents/'
          'MacOS/Google Chrome for Testing" SCRUM_SHOP=1 '
-         'CLAUDE_NOTIFIER_DISABLE=1 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 CLAUDE_CODE_ARTIFACT=1; [ ! -f scrum/backlog.md ] || : > scrum/backlog.md; '
+         'CLAUDE_NOTIFIER_DISABLE=1 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0; [ ! -f scrum/backlog.md ] || : > scrum/backlog.md; '
          'nohup claude -p "$(cat '
          '.git/scrum-shop/964-shop-x.prompt)" --permission-mode acceptEdits --model \'claude-opus-4-5[1m]\' < /dev/null > '
          '.git/scrum-shop/964-shop-x.log 2>&1 & echo $!')
@@ -2762,12 +2762,12 @@ class DispatchTest(SetupCase):
         jev_key.parent.mkdir(parents=True)
         jev_key.write_text("tsk-1075\n")
 
-        def start():
+        def start(**kw):
             (h / "done").unlink(missing_ok=True)
             self.shop(("nohup claude", LOCAL, ""))
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                pid = shop.start("onewitharts", "964-shop-x", PROMPT, "owa", model="claude-opus-4-5[1m]")
+                pid = shop.start("onewitharts", "964-shop-x", PROMPT, "owa", model="claude-opus-4-5[1m]", **kw)
             self.wait_done(h)
             self.assertEqual(out.getvalue(), "")
             return pid
@@ -2781,6 +2781,8 @@ class DispatchTest(SetupCase):
                          "-p\n--\n/trevskills-scrum cloud-job 964-shop-x Build it.\n$(touch pwned) `touch pwned2` "
                          f"{TOKEN}\n--\n--permission-mode\n--\nacceptEdits\n--\n--model\n--\nclaude-opus-4-5[1m]\n--\n")
         self.assertEqual((h / "env").read_text(), f"{h}/.claude-owa|tok-owa-964|tsk-1075|chrome|{cft}|1|1|0|{clone}\n")
+        start(artifact=True)
+        self.assertEqual(self.calls[0][0], START.replace("CEILING_MS=0; ", "CEILING_MS=0; export CLAUDE_CODE_ARTIFACT=1; "))
         jev_key.unlink()  # no key file: nothing exported, and the session still starts
         pid = start()
         self.assertEqual((h / "pid").read_text(), f"{pid}\n")
