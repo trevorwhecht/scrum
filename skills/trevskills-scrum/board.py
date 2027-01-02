@@ -14740,6 +14740,8 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             question, parsed, recommend = swap
             kind = None  # no unblocker session for it
         send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
+        if title == "SEND_APPROVAL":
+            kind = None  # job 3675: only Trevor can say yes, so no unblocker session
         if not send_ask and live_chat_stop(question) and not any(o["command"].split()[0] in ("approve", "rework", "simple") for o in parsed):
             parsed, recommend, kind = live_chat_options(job["id"]), {"key": "a", "why": LIVE_CHAT_WHY}, None  # job 3442: only a chat gets past it
         # job 1536: a CHECKS_FAILING ask whose last local Test or E2E run had load5 over cores is load too

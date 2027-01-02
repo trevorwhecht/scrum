@@ -551,6 +551,19 @@ class BoardTest(unittest.TestCase):
             board.main(["--dir", str(self.root), "ask", job_id, "Which TTL should the cache use?", "--a", f"Try again=resume {job_id}",
                         "--b", f"Remove this job=abort {job_id} --cascade", "--title", "BUILDER_BLOCKED"])
 
+    def test_send_approval_ask_gets_no_unblocker(self):
+        """Job 3675: a send approval is parked for Trevor even when the ask carries an unblock kind."""
+        job_id = board.cmd_new(self.root, "x")
+        board.cmd_set(self.root, job_id, ["stage=build"])
+        opts = [f'Send these words=rework {job_id} "Send Mason the words"', f"Remove this job=abort {job_id} --cascade"]
+        with mock.patch.object(board, "play"):
+            out = board.cmd_ask(self.root, job_id, "Send this text to Mason?", opts, kind="blocked", title="SEND_APPROVAL")
+        self.assertEqual(out, [{"key": "a", "label": "Send these words", "command": f'rework {job_id} "Send Mason the words"'},
+                               {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}])
+        job = self.jobs()[0]
+        self.assertEqual((job["stage"], job["stopTitle"], "unblocks" in job, "unblockKinds" in job),
+                         ("needs-human", "SEND_APPROVAL", False, False))
+
     def test_pick_note_latest_only(self):
         job_id, other = "101-a", "102-b"
         self.root.mkdir(parents=True, exist_ok=True)
