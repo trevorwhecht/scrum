@@ -1,6 +1,6 @@
 """owa_center.py on made up images (job 3673): a local stub serves the public order route and the tests pass their own
 photo loader, so they need no node, sharp or network."""
-import contextlib, io, json, os, subprocess, sys, threading, time, unittest  # noqa: E401
+import contextlib, io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest  # noqa: E401
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -375,6 +375,54 @@ class CenterTest(unittest.TestCase):
             code = owa_center.main(["--order=610", "--dev"])
         self.assertEqual(code, 2)
         self.assertIn("--dev only runs against a local app", out.getvalue())
+
+
+# a stand in for sharp: a "photo" is the text "<width>x<height>x<letter>", and its raw pixels are that letter
+FAKE_SHARP = """
+module.exports = (bytes) => {
+  const [width, height, letter] = String(bytes).split("x");
+  let size = { width: Number(width), height: Number(height) };
+  const chain = {
+    flatten: () => chain,
+    toColourspace: () => chain,
+    raw: () => chain,
+    resize: (to) => { if (to.fit === "fill") size = { width: to.width, height: to.height }; return chain; },
+    metadata: async () => size,
+    toBuffer: async () => ({ data: Buffer.alloc(size.width * size.height * 3, letter), info: size }),
+  };
+  return chain;
+};
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class PixelsTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.owa = Path(folder.name)
+        (self.owa / "package.json").write_text("{}")
+
+    def run_script(self, blank, mockup):
+        done = subprocess.run(["node", str(SKILL / "owa-pixels.mjs"), str(self.owa), blank, mockup], capture_output=True,
+                              timeout=60)
+        return done.returncode, done.stdout, done.stderr.decode()
+
+    def test_the_decoder_script(self):
+        code, _, said = self.run_script("data:,2x1xa", "data:,2x1xb")
+        self.assertEqual((code, said), (3, f"sharp is not installed in {self.owa}"))
+        sharp = self.owa / "node_modules" / "sharp"
+        sharp.mkdir(parents=True)
+        (sharp / "index.js").write_text(FAKE_SHARP)
+        self.assertEqual(self.run_script("data:,2x1xa", "data:,4x2xb"), (0, b"2 1\naaaaaabbbbbb", ""))
+        self.assertEqual(self.run_script("data:,2x1xa", "data:,2x2xb"),
+                         (1, b"", "the mockup and the blank photo are different shapes"))
+        stub = Stub()
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        self.addCleanup(stub.server_close)
+        self.addCleanup(stub.shutdown)
+        missing = f"http://127.0.0.1:{stub.server_address[1]}/gone.png"
+        self.assertEqual(self.run_script(missing, "data:,2x1xb"), (1, b"", "status 404 for a photo"))
 
 
 if __name__ == "__main__":
