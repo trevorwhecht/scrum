@@ -2015,6 +2015,16 @@ class Cross:
                        "link goes out."):
             self.assertIn(phrase, section, phrase)
 
+    def test_quote_rules_centering_check(self):
+        """Job 3673: every quote link or mockup is held to the centering check first."""
+        lines = self.h2(self.lane("quotes"), "## Customer art").splitlines()
+        at = next(n for n, l in enumerate(lines) if l.startswith("- **Compare before done.**"))
+        self.assertEqual(lines[at + 1], (
+            "- **Run the centering check** (Trevor 2027-01-01, order 610). Before any quote link or mockup is shown, and "
+            "again after every blank swap, run `python3 $HOME/.claude/skills/trevskills-scrum/owa_center.py --order=<id>`. "
+            "A print it reports `OFF` is fixed first. A `chest print` or `could not measure` line is looked at by eye at "
+            "full size and is never counted as passed."))
+
     def test_task_lane_reads_quote_rules(self):
         """Job 3389: a quote job reads the quote rules and asks its open question after the quote exists."""
         task = self.lane("task")
@@ -6141,6 +6151,20 @@ const job = d => ({key: "k", project: "p", id: "1", diverged: d, files: ["build.
         self.assertIn("whose `head.txt` equals the latest round's `head.txt`", rule)
         self.assertIn("the changed-screen rule after it", rule)
 
+    def test_render_carried_over_tests_only_fix(self):
+        """Job 3690: the approver takes an earlier render after a tests-only fix, and no reviewer line says otherwise."""
+        approver = (ROOT / "agents" / "scrum-approver.md").read_text()
+        rule = next(l for l in approver.splitlines() if l.startswith("**UI must be rendered.**"))
+        for phrase in ("any earlier ui or ux `VERDICT: PASS` with `Rendered: yes`",
+                       "`git -C WORKTREE diff --no-renames --name-only <its head> <latest head>` lists only unit test "
+                       "files (never an E2E spec)"):
+            self.assertIn(phrase, rule, phrase)
+        for name in ("review-ui", "review-ux"):
+            text = (ROOT / "agents" / f"scrum-{name}.md").read_text()
+            line = next(l for l in text.splitlines() if l.startswith("- Round 2+: when spawned"))
+            self.assertIn("UI-glob file, render", line, name)
+            self.assertNotIn("even after a test-only fix", text, name)
+
     def test_unblocker_has_no_edit(self):
         path = ROOT / "agents" / "scrum-unblocker.md"
         self.assertEqual(frontmatter(path).get("tools"), "Read, Grep, Glob, Bash, Write")
@@ -7226,6 +7250,52 @@ class HeldWriteGuardTest(unittest.TestCase):
         found = [f"{p.name} {fault}" for p in sorted(Path(__file__).parent.glob("*.py"))
                  for fault in held_write_faults(p.read_text(encoding="utf-8"))]
         self.assertEqual(found, [], 'set os.environ["SCRUM_HELD_INLINE"] = "1" at the top; block a mocked write on an Event')
+
+
+MACHINE_SETTINGS = {"SCRUM_CPU_LOAD_PCT", "SCRUM_CPU_BUSY_PCT", "SCRUM_SWAP_PCT", "SCRUM_FREE_RAM"}
+
+
+def import_time_settings(source):
+    """The (name, value) pairs of MACHINE_SETTINGS that a test file's `source` puts in os.environ when imported."""
+    found, todo = set(), [ast.parse(source)]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        todo.extend(ast.iter_child_nodes(node))
+        pairs = []
+        if isinstance(node, ast.Assign):
+            pairs = [(t.slice, node.value) for t in node.targets
+                     if isinstance(t, ast.Subscript) and ast.unparse(t.value) == "os.environ"]
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) == "os.environ.setdefault":
+            pairs = [(node.args[0], node.args[1])]
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) == "os.environ.update":
+            pairs = [(ast.Constant(k.arg), k.value) for k in node.keywords if k.arg]
+            pairs += [p for d in node.args if isinstance(d, ast.Dict) for p in zip(d.keys, d.values)]
+        found |= {(k.value, ast.unparse(v)) for k, v in pairs
+                  if isinstance(k, ast.Constant) and k.value in MACHINE_SETTINGS}
+    return found
+
+
+class MachineSettingGuardTest(unittest.TestCase):
+    """Job 3684: one unittest run imports many test files, so the last import-time value wins for all of them."""
+
+    def test_reads_only_import_time_settings(self):
+        source = ('os.environ["SCRUM_SWAP_PCT"] = "1"\nif True:\n    os.environ.setdefault("SCRUM_FREE_RAM", "2")\n'
+                  'os.environ.update({"SCRUM_CPU_BUSY_PCT": "3"}, SCRUM_CPU_LOAD_PCT="4")\n'
+                  'def f():\n    os.environ["SCRUM_SWAP_PCT"] = "9"\n'
+                  'class T:\n    os.environ["SCRUM_SWAP_PCT"] = "5"\n'
+                  '    def setUp(self):\n        os.environ["SCRUM_SWAP_PCT"] = "8"\n')
+        self.assertEqual(import_time_settings(source), {("SCRUM_SWAP_PCT", "'1'"), ("SCRUM_SWAP_PCT", "'5'"),
+                                                        ("SCRUM_FREE_RAM", "'2'"), ("SCRUM_CPU_BUSY_PCT", "'3'"),
+                                                        ("SCRUM_CPU_LOAD_PCT", "'4'")})
+
+    def test_no_two_test_files_set_a_machine_setting_differently(self):
+        values = {}
+        for p in sorted(Path(__file__).parent.glob("test_*.py")):
+            for name, value in import_time_settings(p.read_text(encoding="utf-8")):
+                values.setdefault(name, {}).setdefault(value, []).append(p.name)
+        self.assertEqual({n: v for n, v in values.items() if len(v) > 1}, {})
 
 
 if __name__ == "__main__":

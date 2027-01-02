@@ -11487,6 +11487,23 @@ print("stub err", file=sys.stderr)
         proc.wait(timeout=self.WAIT_S)
         return self.records()[0]["argv"]
 
+    def test_spawn_artifact_tool_only_for_pick_page_jobs(self):
+        """Job 3692: only an edit job or a marked design pick starts with the Artifact tool and its permission."""
+        def run(job_id, fields, feature=None, picks=False):
+            if picks:
+                (self.root / "jobs" / job_id / "picks").mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_ARTIFACT": "1"}):  # a parent's setting is never inherited
+                argv, _ = self.mcp_run(job_id, self.tmp.name, fields, feature)
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            return self.records()[0]["artifact"], settings.get("permissions")
+
+        self.assertEqual(run("1-std", {}, "# Add a button\n"), (None, None))
+        for job_id, kw in (("2-pick", {"fields": {}, "picks": True}), ("3-pick", {"fields": {}, "feature": "# Design pick: logo\n"}),
+                           ("4-edit", {"fields": {"lane": "edit"}}), ("5-edit", {"fields": {}, "feature": "# Reel\nKind: edit-reel\n"}),
+                           ("6-edit", {"fields": {"kind": "edit-photo"}})):
+            with self.subTest(job_id):
+                self.assertEqual(run(job_id, **kw), ("1", {"allow": ["Artifact"]}))
+
     def mcp_run(self, job_id, home, fields=None, feature=None, flags=None, env=None):
         """Spawn one job with HOME at `home`; return (argv, parsed --mcp-config file or None)."""
         (self.root / "board.json").write_text(json.dumps({"jobs": [{"id": job_id, "stage": "spec", **(fields or {})}] if fields is not None else []}))
@@ -11972,8 +11989,8 @@ print("stub err", file=sys.stderr)
                                        "--permission-mode", "acceptEdits", "--strict-mcp-config", "--settings", board.NO_CACHE_TAX, "--disallowedTools", *board.UNUSED_TOOLS])
         self.assertEqual(os.path.realpath(rec["cwd"]), os.path.realpath(self.repo))
         self.assertEqual(rec["notifier"], "1")
-        self.assertEqual(rec["artifact"], "1")  # job 3390
-        self.assertEqual(json.loads(board.NO_CACHE_TAX)["permissions"], {"allow": ["Artifact"]})
+        self.assertIsNone(rec["artifact"])  # job 3692: a standard job starts without the Artifact tool
+        self.assertNotIn("Artifact", rec["argv"][rec["argv"].index("--settings") + 1])
         self.assertTrue(rec["new_session"])
         self.assertTrue(rec["stdin_devnull"])
         log = self.root / line["log"]
@@ -14703,6 +14720,63 @@ class ReviewPlanTest(unittest.TestCase):
         since = self.ui_round_one(code="CHANGES")
         self.commit("web/page.html", "<p>newer</p>\n")  # the fix moved HEAD; round 1 rendered the old one
         out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ux", "ui", "code"], "since": since})
+        self.assertEqual(self.files(2), ["review-security.md"])
+
+    # --- job 3690: a tests-only fix carries an earlier render ---
+    def fix_round_two(self, path="tests/test_page.py", **reviews):
+        """Round 1 reviewed web/page.html plus a test file; the fix then changes only `path`, moving HEAD."""
+        self.commit(path, "a = 1\n")
+        since = self.ui_round_one(code="CHANGES", **reviews)
+        self.commit(path, "a = 2\n")
+        return since
+
+    def test_review_plan_carries_render_over_tests_only_fix(self):
+        since = self.fix_round_two()
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["code"], "since": since})
+        self.assertEqual(self.read(2, "ui"), self.CARRIED)
+        self.assertEqual(self.read(2, "ux"), self.CARRIED)
+
+    def test_review_plan_tests_only_fix_needs_a_passing_rendered_yes(self):
+        for ui in ("VERDICT: CHANGES\nRendered: yes — price row visible\n",
+                   "VERDICT: PASS\nRendered: blocked — no Chrome\n",
+                   "VERDICT: PASS\nRendered: no — server down\n",
+                   "VERDICT: PASS\nRendered: n/a — no rendered change: x\n"):
+            with self.subTest(ui=ui):
+                self.setUp()
+                since = self.fix_round_two(ui=ui)
+                out = board.cmd_review_plan(self.root, self.job, incremental=True)
+                self.assertEqual(out, {"spawn": ["ui", "code"], "since": since})
+
+    def test_review_plan_ignores_an_earlier_changes_render(self):
+        self.commit("tests/test_page.py", "a = 1\n")
+        self.ui_round_one(ui="VERDICT: CHANGES\nRendered: yes - price row visible\n")
+        head = self.commit("tests/test_page.py", "a = 2\n")
+        d = self.rdir(2)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "head.txt").write_text(head + "\n")
+        for role in ("security", "ux", "ui", "code"):
+            (d / f"review-{role}.md").write_text("VERDICT: PASS\n")
+        board.cmd_set(self.root, self.job, ["round=3"])
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ui"], "since": head})
+
+    def test_review_plan_tests_only_fix_still_spawns_on_fix_now(self):
+        since = self.fix_round_two()
+        (self.rdir(1) / "decision.md").write_text("REWORK\n## Rulings\n- fix-now — the UI reviewer must look again\n")
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ui", "code"], "since": since})
+
+    def test_review_plan_spawns_ui_when_fix_changes_an_e2e_spec(self):
+        since = self.fix_round_two(path="e2e/page.spec.ts")
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ux", "ui", "code"], "since": since})
+
+    def test_review_plan_spawns_ui_when_tests_only_check_errors(self):
+        since = self.fix_round_two()
+        with mock.patch.object(board, "_tests_only_since", side_effect=ValueError("git failed")):
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
         self.assertEqual(out, {"spawn": ["ux", "ui", "code"], "since": since})
         self.assertEqual(self.files(2), ["review-security.md"])
 
@@ -19940,6 +20014,24 @@ class DigestTrevorTest(unittest.TestCase):
         stamp = self.day.isoformat(timespec="seconds")
         self.assertEqual(self.section(text, "## Chat"), [f'- {stamp} 0.9: "{ask}"', "  matched: repo/104-d (done)"])
 
+    def test_chat_matched_only_his_own_words(self):
+        """Job 3662: words after ` Screenshot: `, ` Screenshot text: ` or ` Video: `, or in a trailing HTML comment, are
+        not his, so a job sharing only those is not listed; 6 of his own words still are, and the quote prints whole."""
+        self.digest("001")
+        tails = {"shot": " Screenshot: /Users/me/scrum/attachments/one two/shot.png",
+                 "text": " Screenshot text: Order Progress Blanks Ordered Films Printed Shipped",
+                 "video": " Video: /Users/me/Desktop/screen recordings/clip one.mov",
+                 "comment": " <!-- added from the phone by the connector tool -->"}
+        asks = {k: f"scrum {k} I don't want to bother anyone{t}" for k, t in tails.items()}
+        for i, (k, t) in enumerate(tails.items()):
+            self.job(self.root, f"10{i}-{k}", "done", f"Something else.{t}\n")
+        self.job(self.root, "200-own", "done", "Trevor: I dont want to bother anyone.\n")
+        self.transcript("a.jsonl", *(self.user(a) for a in asks.values()))
+        _, text = self.run_trevor("001")
+        stamp = self.day.isoformat(timespec="seconds")
+        self.assertEqual(self.section(text, "## Chat"),
+                         [line for a in asks.values() for line in (f'- {stamp} 0.9: "{a}"', "  matched: repo/200-own (done)")])
+
     def test_chat_matched_any_registered_project_with_stage(self):
         """Job 1551: matches come from this project and every registered one, each job with its board stage (an
         aborted job included, `?` off the board); an unregistered repo is never read."""
@@ -24620,6 +24712,29 @@ class DesignPickLinkTest(ScratchBoardCase):
                 self.ask("PICK: keep the old note or the new one?")
                 self.assertEqual(self.jobs()[0]["stage"], "needs-human")
 
+    def test_design_pick_in_session_without_artifact_tool_hands_off(self):
+        """Job 3692: a standard job's design pick stop still publishes: the refusal marks the job and names the hand-off,
+        and the session that hand-off starts gets the Artifact tool."""
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_ARTIFACT"}
+        with mock.patch.dict(os.environ, {**env, "SCRUM_SPAWN": "1"}, clear=True):
+            self.setup_job(feature="# Add a button\n")
+            self.assertFalse(board.publishes_pick_page(self.root, self.jobs()[0], "010-me"))
+            with self.assertRaises(SystemExit) as cm:
+                self.ask("DESIGN PICK: 1) red 2) blue")
+        self.assertIn("`B spawn 010-me resume` and stop", str(cm.exception))
+        self.assertEqual(self.jobs()[0]["stage"], "build")
+        self.assertTrue(board.publishes_pick_page(self.root, self.jobs()[0], "010-me"))
+
+    def test_design_pick_hands_off_only_in_a_spawned_session_without_the_tool(self):
+        """Job 3692: Trevor's own session and a spawned session that has the tool publish the page themselves."""
+        base = {k: v for k, v in os.environ.items() if k not in ("SCRUM_SPAWN", "CLAUDE_CODE_ARTIFACT")}
+        for name, env in (("interactive", {}), ("spawned with the tool", {"SCRUM_SPAWN": "1", "CLAUDE_CODE_ARTIFACT": "1"})):
+            with self.subTest(name), mock.patch.dict(os.environ, {**base, **env}, clear=True):
+                why = self.refused("DESIGN PICK: 1) red 2) blue", feature="# Add a button\n")
+                self.assertIn("publish the pictures page with the Artifact tool", why)
+                self.assertNotIn("B spawn", why)
+                self.assertFalse((self.root / "jobs" / "010-me" / "picks").exists())
+
     def test_ask_edit_approve_page_needs_link(self):
         self.put({"id": "010-me", "stage": "build", "lane": "edit"})
         view = self.root / "jobs" / "010-me" / "view.md"
@@ -29066,6 +29181,22 @@ class PrintTaskTest(unittest.TestCase):
         for text in ("save the print notes for the film job", "check the print ready list and the film stock",
                      "text Sam the print time for the films", "", "set the print timer for the films",
                      "print the report. The film is black.", "print it", "the film is black"):
+            self.assertFalse(board.print_text(text), text)
+
+    def test_paper_print_is_a_print_task(self):
+        """Job 3693: a paper sheet is a print (the text of trevorhecht-skills jobs 480 and 481); work on print code is not."""
+        papers = ("Print 1 copy of the new left chest placement guide on paper, now. Replaces job 476, whose notes name an "
+                  "out of date file.\nLane: task\nSize: quick\n",
+                  "One-off lil guy task, no code: print 1 paper copy of placement-guide.html from the Mason printouts "
+                  "artifact. Letter, landscape, color, 1 page.\nLane: task\nSize: quick\n")
+        for text in papers:
+            self.assertTrue(board.print_task(self.root, {"id": self.job(text), "started_by": "hand", "lane": "task"}), text)
+        for text in ("print this placement guide on paper", "Print the order sheet", "print 2 copies", "print out the PDF"):
+            self.assertTrue(board.print_text(text), text)
+        for text in ("add a button that prints screen stickers", "fix the print page layout", "save the print notes on paper",
+                     "check the print ready sheet", "print it, then copy the file",
+                     "fix the print button on the order page", "add a print button to the sign up page",
+                     "show print time on each page", "make print pages load faster"):
             self.assertFalse(board.print_text(text), text)
 
     def test_print_task_needs_trevors_task_job(self):
