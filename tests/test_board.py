@@ -16985,8 +16985,29 @@ class GuardMutantsTsTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "related tests already fail on the unmutated copy"):
             board.guard_mutants(self.repo, "main")
 
+    def test_lists_an_untested_added_call_and_not_a_tested_one(self):
+        mod = ("export async function run(log: number[], other: number[], late: number[]) {\n"
+               "  log.push(1);\n"
+               "  other.push(2);\n"
+               "  await Promise.resolve(late.push(3));\n"
+               "  console.log('done');\n"
+               "}\n")
+        self.change(mod, self.HEAD % "run" + "const log: number[] = [];\nawait run(log, [], []);\n"
+                    "assert.deepEqual(log, [1]);\n")
+        self.assertEqual(board.guard_mutants(self.repo, "main"),
+                         ["mod.ts:4 dropped call `other.push`", "mod.ts:5 dropped call `Promise.resolve`"])
+
+    def test_calls_come_after_the_other_changes_when_the_cap_cuts_the_list(self):
+        calls = "export function run(log: number[]) {\n  log.push(1);\n  log.push(2);\n}\n"
+        mod = "".join(f"export const f{i} = (xs: number[]) => xs\n  .filter((x) => x > 0);\n" for i in range(19))
+        self.change(calls + mod, "import './mod.ts';\n")
+        missed, left_out = board.guard_mutants_report(self.repo, "main")
+        self.assertEqual(([m for m in missed if "dropped call" in m], len(missed), left_out),
+                         (["mod.ts:3 dropped call `log.push`"], 20, 1))
+
     def test_usage_names_the_ts_changes(self):
         self.assertIn("`.filter(...)` call or `if (...) return`", board.__doc__)
+        self.assertIn("added call statement", board.__doc__)
 
 
 class SimpleTestsTest(unittest.TestCase):

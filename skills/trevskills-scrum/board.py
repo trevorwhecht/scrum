@@ -243,9 +243,12 @@
                                    string entry of a tuple, list or set of 2 or more strings, or top-level `|` regex
                                    alternative of a literal passed to `re` (one that no longer compiles is skipped)
                                    at a time in a temp copy, and for each changed non-test .ts/.tsx file one added `&&`/
-                                   `||` operand, `.filter(...)` call or `if (...) return` (parsed with the worktree's
-                                   typescript; node_modules linked, related jest files run; first 20 changes, then
-                                   `guard-mutants: N changes left out`); run the job's related tests there (gh, git push,
+                                   `||` operand, `.filter(...)` call or `if (...) return`, or added call statement
+                                   (awaited or not, not console; these come last) (parsed with the worktree's
+                                   typescript; node_modules linked; first 20 changes, then
+                                   `guard-mutants: N changes left out`; each file runs its own related jest files, fewest
+                                   first; one with none is listed, one whose files fail unchanged is named on stderr and
+                                   left out); run the job's related tests there (gh, git push,
                                    osascript stubbed; a .py change runs only the test cases naming its function or holding
                                    an added line, or, with no such case, the whole modules; a related .py test module
                                    over 1 MB is not run whole, so such a change is listed; a jest run with only a
@@ -7823,8 +7826,9 @@ def _stub_bin(d: Path, log: Path) -> None:
 
 
 # Reads {"file": [added lines]} on stdin, parses each file with the worktree's own typescript package and prints JSON
-# edits [{file, line, what, start, end, replacement}]: one per added `&&`/`||` operand, `.filter(...)` call and
-# `if (...) return` statement, as a text span of the file to replace.
+# edits [{file, line, what, start, end, replacement}]: one per added `&&`/`||` operand, `.filter(...)` call,
+# `if (...) return` statement and call statement (awaited or not, console calls skipped), as a text span of the file to
+# replace.
 TS_MUTATOR = r"""
 const path = require('path'), fs = require('fs');
 const wt = process.argv[2];
@@ -7849,6 +7853,12 @@ for (const file of Object.keys(added)) {
       add(n.expression.name.getStart(sf), 'dropped `.filter(...)`', n.expression.expression.end, n.end, '');
     } else if (ts.isIfStatement(n) && !n.elseStatement && isRet(n.thenStatement)) {
       add(n.getStart(sf), 'dropped `if (...) return`', n.getStart(sf), n.end, ';');
+    } else if (ts.isExpressionStatement(n)) {
+      const call = ts.isAwaitExpression(n.expression) ? n.expression.expression : n.expression;
+      if (ts.isCallExpression(call)) {
+        const name = call.expression.getText(sf).replace(/\s+/g, '');
+        if (!/^console\??\./.test(name)) add(n.getStart(sf), 'dropped call `' + name.slice(0, 60) + '`', n.getStart(sf), n.end, ';');
+      }
     }
     ts.forEachChild(n, visit);
   };
@@ -7863,7 +7873,8 @@ LIMIT = "limit"  # guard_mutants_report's run() status when the whole-command li
 
 def ts_mutations(wt, base: str, names: list) -> list:
     """[(file, line, what, mutated source)] for each added `&&`/`||` operand, `.filter(...)` call and `if (...) return`
-    in the changed non-test .ts/.tsx `names`, found with the worktree's own typescript package. [] when it has none."""
+    in the changed non-test .ts/.tsx `names`, then each added call statement (so a cap cuts those first), found with the
+    worktree's own typescript package. [] when it has none."""
     added = {f: sorted(_added_lines(wt, base, f)) for f in names}
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "mutate.cjs"
@@ -7878,7 +7889,7 @@ def ts_mutations(wt, base: str, names: list) -> list:
     if r.returncode or not out:
         raise SystemExit(f"guard-mutants: typescript mutator failed: {r.stderr.strip()[:300]}")
     res, srcs = [], {}
-    for e in json.loads(out):
+    for e in sorted(json.loads(out), key=lambda e: e["what"].startswith("dropped call ")):  # stable: calls last
         src = srcs.setdefault(e["file"], (Path(wt) / e["file"]).read_text(encoding="utf-8"))
         # the script counts UTF-16 units, as JS strings do
         u = src.encode("utf-16-le")
@@ -7922,8 +7933,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
                          state=None) -> tuple:
     """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half, bare call, string entry or
     regex alternative (see `guard_mutations`) in the diff
-    base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call or `if (...) return` in
-    its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
+    base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call, `if (...) return` or
+    call statement in its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
     `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
     the job's related tests (`related_tests` for .py; for each changed .ts/.tsx file its own jest
     `--findRelatedTests` list) run there with gh,
