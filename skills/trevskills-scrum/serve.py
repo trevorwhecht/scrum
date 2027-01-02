@@ -8984,8 +8984,8 @@ def stuck_tick(project, root, jobs, now=None):
     unblock cap, or `stuck` already used) escalated at once and the loop goes on; a spawn that returns None or raises
     runs board.cmd_stuck_escalate, so the job never sits stuck with no pass and no backlog item. Each start or
     escalation logs one `Stuck stops` processes line. A stuck job whose pass ended with no verdict (no running session,
-    none ps sees, `stuck` in unblockKinds, no `stuckFiled`) gets board.cmd_stuck_escalate once, so it is never marked
-    Stuck with no pass and no backlog item."""
+    none ps sees, `stuck` in unblockKinds, no `stuckFiled`) gets board.cmd_stuck_escalate on each tick until its backlog
+    add succeeds (`stuckFiled`), so it is never marked Stuck with no pass and no backlog item."""
     now = time.time() if now is None else now
     last = board._health_file(Path(root) / "auto-answer.json", dict).get("lastSweep")
     alive = None
