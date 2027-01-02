@@ -29196,7 +29196,7 @@ class PrintTaskTest(unittest.TestCase):
         for text in ("add a button that prints screen stickers", "fix the print page layout", "save the print notes on paper",
                      "check the print ready sheet", "print it, then copy the file",
                      "fix the print button on the order page", "add a print button to the sign up page",
-                     "show the print time on each page", "make print pages load faster"):
+                     "show print time on each page", "make print pages load faster"):
             self.assertFalse(board.print_text(text), text)
 
     def test_print_task_needs_trevors_task_job(self):
