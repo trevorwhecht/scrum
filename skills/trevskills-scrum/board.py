@@ -16172,8 +16172,9 @@ def cmd_stuck_start(root, job_id, expect=None):
 
 def cmd_stuck_escalate(root, job_id):
     """`stuck-escalate <id>` (job 2761): the stuck pass could not clear the stop (ESCALATE, INVALID, the unblock cap or a
-    session that never started or ended with no verdict). Sets `stuck` and `stuckFiled` (serve.py stuck_tick files no
-    second time) on the needs-human job (its question stays open) and adds one --top backlog
+    session that never started or ended with no verdict). Adds one --top backlog item, then sets `stuck` and `stuckFiled`
+    (serve.py stuck_tick files no second time) on the needs-human job (its question stays open); an add that raises
+    sets neither, so the next stuck_tick tries again (job 3698). The --top backlog
     item `Fix at its source: stop <TITLE> on job <id> parked as stuck (<question, first STUCK_QUESTION_MAX chars>); name
     the repo files it changes. Project: <name>[. Evidence (<file>): <first STUCK_EVIDENCE_MAX chars of jobs/<id>/unblock-<unblocks>.md, else stop.md>]` to the trevskills-scrum board (add_target; this board when none is registered), skipped
     while an open item already holds `stop <TITLE> on job <id> parked as stuck`, so a rerun adds no second item.
@@ -16183,7 +16184,6 @@ def cmd_stuck_escalate(root, job_id):
         _stuck_refusal(job, job_id, "stuck-escalate")
         if job["stage"] != "needs-human":
             raise SystemExit(f"stuck-escalate: job {job_id} is {job['stage']}, not needs-human; left alone")
-        job.update(stuck=True, stuckFiled=True, updatedAt=now())
         title = job.get("stopTitle") or "UNTITLED"
         question = re.sub(r"[{}→]", " ", str(job.get("question") or job.get("reason") or ""))  # no backlog markers
         question = " ".join(question.split())[:STUCK_QUESTION_MAX].strip()
@@ -16200,7 +16200,12 @@ def cmd_stuck_escalate(root, job_id):
     item = (f"Fix at its source: {key} ({question}); name the repo files it changes"
             f". Project: {Path(root).resolve().parent.name}" + (f". Evidence ({name}): {evidence}" if evidence else ""))
     target = add_target(root, "trevskills-scrum") or Path(root)
-    return {"stuck": True, "added": cmd_backlog_add(target, [item], top=True, unless_open=key)}
+    added = cmd_backlog_add(target, [item], top=True, unless_open=key)
+    with locked_board(root) as board:  # only now: a failed add leaves the job unmarked, so it is tried again
+        job = live(board, job_id)
+        if job["stage"] == "needs-human":
+            job.update(stuck=True, stuckFiled=True, updatedAt=now())
+    return {"stuck": True, "added": added}
 
 
 def cmd_answer(root, job_id, key, note=None, auto=False, by=None):

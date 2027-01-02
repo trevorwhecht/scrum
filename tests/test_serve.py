@@ -33182,6 +33182,21 @@ class StuckTickTest(unittest.TestCase):
         esc.assert_not_called()
         self.assertEqual(len(self.items()), 1)
 
+    def test_failed_escalate_add_is_tried_on_the_next_tick(self):
+        """Job 3698: the add raises once (stuckFiled stays unset), and the next tick files exactly one item."""
+        jid = self.ask(recommend=None)
+        self.tick()  # the pass starts, then dies with no verdict
+        with mock.patch.object(self.serve.board, "cmd_backlog_add", side_effect=OSError("disk full")) as add:
+            self.tick().assert_not_called()
+        add.assert_called_once()
+        self.assertNotIn("stuckFiled", self.job(jid))
+        self.assertEqual(self.items(), [])
+        self.tick().assert_not_called()
+        self.assertIs(self.job(jid)["stuckFiled"], True)
+        self.tick().assert_not_called()
+        self.assertEqual(len(self.items()), 1)
+        self.assertIn(f"on job {jid} parked as stuck", self.items()[0])
+
     def test_live_pass_is_left_alone(self):
         jid = self.ask(recommend=None)
         self.tick()

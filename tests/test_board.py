@@ -25530,6 +25530,20 @@ class StuckEscalateTest(_StuckBase):
         board.cmd_stuck_escalate(self.root, job_id)
         self.assertIs(self.job(job_id)["stuckFiled"], True)
 
+    def test_failed_add_marks_nothing_and_a_rerun_files_one_item(self):
+        """Job 3698: stuckFiled is saved only after the backlog add, so an add that raises is tried again."""
+        job_id = self.parked()
+        with mock.patch.object(board, "cmd_backlog_add", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                board.cmd_stuck_escalate(self.root, job_id)
+        self.assertNotIn("stuckFiled", self.job(job_id))
+        self.assertNotIn("stuck", self.job(job_id))
+        self.assertEqual(self.items(), [])
+        board.cmd_stuck_escalate(self.root, job_id)
+        board.cmd_stuck_escalate(self.root, job_id)
+        self.assertEqual((self.job(job_id)["stuck"], self.job(job_id)["stuckFiled"]), (True, True))
+        self.assertEqual(len(self.items()), 1)
+
     def test_item_cuts_question_to_120_chars(self):
         job_id = self.parked(question="w" * 200)
         board.cmd_stuck_escalate(self.root, job_id)
