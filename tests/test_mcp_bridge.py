@@ -2396,6 +2396,30 @@ class BridgeTest(unittest.TestCase):
         self.ok("message_send", self.send_args(reply))
         self.assertNotIn("--subject", " ".join(fake.calls[-1]))
 
+    def test_message_draft_no_vector_is_passed_and_kept_on_redraft(self):
+        fake = self.helper()
+        first = self.ok("message_draft", {"query": "nick", "channel": "text", "about": "quote", "no_vector": True})
+        self.assertIn("--no-vector", fake.calls[-1])
+        self.ok("message_draft", {"draft_id": first["draft_id"], "about": "friday"})
+        self.assertIn("--no-vector", fake.calls[-1])
+        plain = self.new_draft()
+        self.assertNotIn("--no-vector", fake.calls[-1])
+        self.ok("message_draft", {"draft_id": plain["draft_id"], "about": "has no vector", "no_vector": True})
+        self.assertIn("--no-vector", fake.calls[-1])
+        self.ok("message_draft", {"query": "nick", "channel": "gmail", "subject": "S", "body": "b", "no_vector": True})
+        self.assertIn("--no-vector", fake.calls[-1])
+
+    def test_message_draft_passes_helper_notes_through(self):
+        fake = self.helper()
+        fake.reply = {"status": "drafted", "id": "0000000000000009", "person": "Nick Poma", "channel": "text",
+                      "text": "Quote is ready", "note": "art on file", "vector_note": "vector unconfirmed"}
+        out = self.new_draft()
+        self.assertEqual(out["note"], "art on file; vector unconfirmed")
+        (fake.drafts / "0000000000000009.json").write_text(json.dumps({**fake.reply, "to": "+1555", "created": time.time(),
+                                                                      "sent": time.time()}))
+        self.assertEqual(self.ok("message_draft", {"draft_id": out["draft_id"]})["note"],
+                         "already sent; art on file; vector unconfirmed")
+
     def test_message_draft_revision_keeps_all_facts_and_retires_old(self):
         fake = self.helper()
         first = self.new_draft("came out sick")
@@ -5435,6 +5459,28 @@ class QueuedNotRunningTest(unittest.TestCase):
             self.assertEqual({i: r.get("mac") for i, r in rows.items()}, {"201": None, "202": None, "203": "main"})
             self.assertNotIn("mac", mcp_bridge.t_job({"project": "p", "job_id": "201"}))
         self.assertFalse(mcp_bridge.is_running(jobs[0]))
+
+
+class BareJobNumberTest(unittest.TestCase):
+    JOBS = [{"id": "3600-phone-fix"}, {"id": "36"}, {"id": "37-a"}, {"id": "37-b"}, {"id": "3105-x"}]
+
+    def found(self, job_id):
+        with unittest.mock.patch.object(mcp_bridge, "jobs_of", return_value=self.JOBS):
+            return mcp_bridge.t_job({"project": "p", "job_id": job_id})["id"]
+
+    def test_bare_number_finds_its_one_job(self):
+        for job_id, want in (("3600", "3600-phone-fix"), ("3105", "3105-x"), (3105, "3105-x")):
+            with self.subTest(job_id):
+                self.assertEqual(self.found(job_id), want)
+
+    def test_exact_id_wins(self):
+        with unittest.mock.patch.object(self, "JOBS", [{"id": "36-other"}, {"id": "36"}]):
+            self.assertEqual(self.found("36"), "36")
+
+    def test_shorter_unknown_and_ambiguous_numbers_are_refused(self):
+        for job_id in ("360", "9999", "37", "3600-phone", ""):
+            with self.subTest(job_id), self.assertRaisesRegex(mcp_bridge.ToolError, "no job"):
+                self.found(job_id)
 
 
 class FakeBoard:
