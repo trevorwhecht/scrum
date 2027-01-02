@@ -564,6 +564,23 @@ class BoardTest(unittest.TestCase):
         self.assertEqual((job["stage"], job["stopTitle"], "unblocks" in job, "unblockKinds" in job),
                          ("needs-human", "SEND_APPROVAL", False, False))
 
+    def test_send_approval_ask_is_kept_as_asked(self):
+        """Job 3675: the words to be sent never turn a send approval into a live chat or missing vector art ask."""
+        for lane, question in (("simple", "Send this to Mason? Hi Mason, this needs a chat."),
+                               ("task", "Send this to Callie? Hi Callie, there is no vector art for this quote.")):
+            with self.subTest(lane=lane):
+                job_id = self.task_job(lane)
+                board.cmd_set(self.root, job_id, ["stage=build"])
+                opts = [f"Send these words now=resume {job_id}", f"Remove this job=abort {job_id} --cascade"]
+                with mock.patch.object(board, "play"):
+                    board.cmd_ask(self.root, job_id, question, opts, recommend=("a", "the words are ready"), title="SEND_APPROVAL")
+                job = next(j for j in self.jobs() if j["id"] == job_id)
+                self.assertEqual((job["stage"], job["question"], job["options"], job["recommend"]),
+                                 ("needs-human", question,
+                                  [{"key": "a", "label": "Send these words now", "command": f"resume {job_id}"},
+                                   {"key": "b", "label": "Remove this job", "command": f"abort {job_id} --cascade"}],
+                                  {"key": "a", "why": "the words are ready"}))
+
     def test_pick_note_latest_only(self):
         job_id, other = "101-a", "102-b"
         self.root.mkdir(parents=True, exist_ok=True)

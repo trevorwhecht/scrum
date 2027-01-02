@@ -14736,10 +14736,11 @@ def cmd_ask(root, job_id, question, options, kind=None, recommend=None, *, title
             if not any(t[0] for t in tries) and not serve.preview_files(r, after):
                 raise SystemExit("EDIT_APPROVE needs something to open: " + "; ".join(t[2] for t in tries)
                                  + "; and preview.md lists no valid picture. Write view.md or preview.md first, then ask again")
-        if swap := _no_vector_ask(root, job, question, parsed):  # job 3258: ask the customer for the vector, never build with the PNG
+        if title != "SEND_APPROVAL" and (swap := _no_vector_ask(root, job, question, parsed)):  # job 3258: ask the customer for the vector, never build with the PNG
             question, parsed, recommend = swap
             kind = None  # no unblocker session for it
-        send_ask = message_send_ask(root, job, title, parsed)  # job 3109: a draft's own words are no failure text
+        # job 3109: a draft's own words are no failure text
+        send_ask = title == "SEND_APPROVAL" or message_send_ask(root, job, title, parsed)
         if title == "SEND_APPROVAL":
             kind = None  # job 3675: only Trevor can say yes, so no unblocker session
         if not send_ask and live_chat_stop(question) and not any(o["command"].split()[0] in ("approve", "rework", "simple") for o in parsed):
