@@ -12524,6 +12524,7 @@ def alert_dispatch(path: Path, now: float, why: str, text: str, key: str, send=N
 
 # Job 3601: the watchdog's watcher (watch_tick), code only, so it costs no tokens.
 WATCH_STALL_S = 3 * 3600  # a stall held this long that stall_first_tick could not resume is texted
+WATCH_TEXT_GAP_S = 3 * 3600  # stalls newly due wait this long after the last stalled jobs text that was sent (job 3633)
 WATCH_HOLD_S = 10 * 60  # claimable work with WATCH_FEW_SESSIONS or fewer sessions this long runs auto continue
 WATCH_FEW_SESSIONS = 1
 WATCH_GRACE_S = 10 * 60  # stuck_alert waits at most this long for the fix watch_tick just applied to a gate
@@ -12647,6 +12648,8 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
     stuck_alert's.
     A stall held WATCH_STALL_S (held_stalls; stall_first_tick already tried its resume): texted once per job and stall
     with its cause and the API credit spent today, every due job in one text; a failed text is tried again.
+    A job due within WATCH_TEXT_GAP_S of the last such text that was sent (watch.json's last_text) is held, then
+    named with every other one still stalled (job 3633).
     State lives in watch.json beside pulse.log. `send` replaces the imsg-send.sh run (alert_dispatch)."""
     if "unittest" in sys.modules and board.pulse_path() == Path.home() / ".claude" / "trevskills-scrum" / "pulse.log":
         return
@@ -12702,11 +12705,12 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
         del state[name]
     with STUCK_LOCK:  # keep a text's mark written since the read (the last tick's send finishing)
         state.update({k: v for k, v in board._health_file(path, dict).items()
-                      if k.startswith("sent:") and k.split(":", 1)[1] in live})
+                      if k == "last_text" or k.startswith("sent:") and k.split(":", 1)[1] in live})
         stuck_write_to(path, state, old)
         sending = STUCK_SEND is not None and STUCK_SEND.is_alive()  # its mark may not be written yet: the next tick texts
     due = [d for d in due if d[-1] not in state]
-    if not due or sending:
+    last = state.get("last_text")
+    if not due or sending or board.is_num(last) and now - last < WATCH_TEXT_GAP_S:
         return
     if len(due) == 1:
         project, job_id, hours, cause, _ = due[0]
@@ -12715,7 +12719,8 @@ def watch_tick(busy: dict[str, bool], claimed: bool, began: float, waited: froze
         text = f"{len(due)} stalled jobs have been held for hours: " \
             + "; ".join(f"{p} job {j} {h} hours: {c}" for p, j, h, c, _ in due) + "."
     text += f" API credit spent today: ${api_spent_today(now):.2f}."
-    alert_dispatch(path, now, "stalled jobs", text, tuple(d[-1] for d in due), send, background)
+    keys = tuple(d[-1] for d in due) + (() if alert_missing() else ("last_text",))  # nothing sent, no gap
+    alert_dispatch(path, now, "stalled jobs", text, keys, send, background)
 
 
 STARVED_S = 2 * 3600  # starved_alert: a project's claimable work sits unstarted this long in a row before it texts (job 2671)

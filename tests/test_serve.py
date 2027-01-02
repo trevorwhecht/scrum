@@ -35115,6 +35115,7 @@ class WatcherTest(unittest.TestCase):
                   mock.patch.object(serve, "reclaim_disk", side_effect=lambda repo, jobs: self.calls.append(("reclaim", repo.name))),
                   mock.patch.object(serve, "stop_leftovers", side_effect=lambda: self.calls.append(("leftovers",))),
                   mock.patch.object(serve, "idle_cleanup_bg", side_effect=lambda busy: self.calls.append(("idle_cleanup",))),
+                  mock.patch.object(serve, "restart_notify", lambda text: None),  # never a real osascript
                   mock.patch.object(serve, "alert_missing", return_value=None),
                   mock.patch.object(serve, "alert_argv", side_effect=lambda text: ["send", text])):
             p.start()
@@ -35443,6 +35444,65 @@ class WatcherTest(unittest.TestCase):
         self.watch(2)
         self.assertEqual(json.loads((self.base / "watch.json").read_text()), {})
 
+    def second_stall_43_min_later(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        self.stall("onewitharts", "020-b", 2.5)  # due from minute 30
+        self.watch()
+        self.watch(43)
+        self.assertEqual(len(self.texts), 1)
+
+    def test_a_job_due_soon_after_a_text_is_named_three_hours_after_it(self):
+        self.second_stall_43_min_later()
+        self.stall("billmeez", "030-c", 2)
+        self.watch(179)
+        self.assertEqual(len(self.texts), 1)
+        self.watch(180)
+        self.assertEqual(self.texts[1:], ["2 stalled jobs have been held for hours: "
+                                          "onewitharts job 020-b 5 hours: stalled: no board or job-dir change; "
+                                          "billmeez job 030-c 5 hours: stalled: no board or job-dir change. "
+                                          "API credit spent today: $0.00."])
+
+    def test_a_held_job_whose_stall_ended_first_is_not_texted(self):
+        self.second_stall_43_min_later()
+        (self.roots["onewitharts"] / "board.json").write_text(json.dumps({"jobs": []}))
+        self.serve.BOARD_CACHE.pop(str(self.roots["onewitharts"]), None)
+        self.watch(180)
+        self.assertEqual(len(self.texts), 1)
+
+    def test_a_failed_first_text_starts_no_gap(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        self.stall("onewitharts", "020-b", 2.5)
+        self.send = lambda argv: subprocess.CompletedProcess(argv, 1, "", "boom")
+        self.watch()
+        self.serve.STUCK_FAILS.clear()
+        del self.send
+        self.watch(43)
+        self.assertEqual(len(self.texts), 1)
+        self.assertTrue(self.texts[0].startswith("2 stalled jobs"), self.texts[0])
+
+    def test_a_text_time_written_during_the_tick_starts_the_gap(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+
+        def cause(*a):
+            (self.base / "watch.json").write_text(json.dumps({"last_text": self.NOW}))
+            return "stuck"
+        with mock.patch.object(serve, "stall_cause", side_effect=cause):
+            self.watch()
+        self.assertEqual(self.texts, [])
+
+    def test_a_text_that_could_not_be_sent_for_want_of_a_handle_starts_no_gap(self):
+        self.sessions = 3
+        self.stall("billmeez", "010-a", 4)
+        self.stall("onewitharts", "020-b", 2.5)
+        with mock.patch.object(serve, "alert_missing", return_value="alert-to.txt"):
+            self.watch()
+        self.watch(43)
+        self.assertEqual(self.texts, ["onewitharts job 020-b has been stalled for 3 hours: "
+                                      "stalled: no board or job-dir change. API credit spent today: $0.00."])
+
     def test_todays_spend_starts_at_pacific_midnight_on_both_clock_change_days(self):
         utc = lambda *a: datetime(*a, tzinfo=timezone.utc).timestamp()
         for now, midnight in ((utc(2026, 11, 1, 20), utc(2026, 11, 1, 7)), (utc(2027, 3, 14, 19), utc(2027, 3, 14, 8))):
@@ -35621,6 +35681,8 @@ class WatcherTest(unittest.TestCase):
         self.watch()
         self.stall("billmeez", "010-a", 3.5)
         self.watch(1)
+        self.assertEqual(len(self.texts), 1)
+        self.watch(180)
         self.assertEqual(len(self.texts), 2)
 
     def test_a_stall_under_three_hours_or_in_cool_down_is_not_texted(self):
