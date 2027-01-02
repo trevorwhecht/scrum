@@ -436,7 +436,11 @@ def t_board(a):
 
 
 def t_job(a):
-    job = next((j for j in jobs_of(a.get("project")) if j.get("id") == a.get("job_id")), None)
+    jobs, want = jobs_of(a.get("project")), str(a.get("job_id"))
+    job = next((j for j in jobs if j.get("id") == want), None)
+    if not job and want.isdigit():  # a bare job number, when only one id carries it
+        same = [j for j in jobs if str(j.get("id")).startswith(f"{want}-")]
+        job = same[0] if len(same) == 1 else None
     if not job:
         raise ToolError(f"no job {a.get('job_id')!r} on {a.get('project')}")
     return brief(job, full=True)
@@ -2571,18 +2575,21 @@ def _words(record):
 
 
 def _shown(draft_id, record, note="", **entry):
-    """The reply holding a draft's exact words, recorded as the words read."""
+    """The reply holding a draft's exact words, recorded as the words read. note is the connector's, then Message
+    Helper's own note and vector_note from the record."""
     read = _words(record)
     _draft_state(lambda state: state.setdefault(draft_id, {}).update(entry, read=read))
     out = {"draft_id": draft_id, "person": read["person"], "channel": read["channel"], "message": read["text"]}
     if "subject" in read:
         out["subject"] = read["subject"]
+    note = "; ".join(n for n in (note, record.get("note"), record.get("vector_note")) if isinstance(n, str) and n)
     return json.dumps({**out, "note": note} if note else out, ensure_ascii=False)
 
 
-def _new_draft(query, channel, about, new_email=None):
+def _new_draft(query, channel, about, new_email=None, no_vector=False):
     """(Message Helper's new draft record, its connector state entry). new_email is {subject, to, body} for a new
-    Gmail email (message_helper draft --new), whose body is his own words kept verbatim."""
+    Gmail email (message_helper draft --new), whose body is his own words kept verbatim. no_vector is his word that
+    they cannot give vector art (--no-vector)."""
     text = "\n".join(about)
     argv = ["draft", f"--channel={channel}"]
     if new_email:
@@ -2590,11 +2597,14 @@ def _new_draft(query, channel, about, new_email=None):
         argv += [f"--{k}={new_email[k]}" for k in ("to", "body") if new_email.get(k)]
     if text:
         argv.append(f"--about={text}")
+    if no_vector:
+        argv.append("--no-vector")
     out = _helper_json("message_draft", [*argv, "--", query])
     if out.get("status") != "drafted":
         names = out.get("matches") or out.get("closest")
         raise ToolError(f"no draft: {out.get('reason') or out.get('status')}" + (f" {names}" if names else ""))
-    return out, {"query": query, "channel": channel, "about": about, **({"new_email": new_email} if new_email else {})}
+    return out, {"query": query, "channel": channel, "about": about, **({"new_email": new_email} if new_email else {}),
+                 **({"no_vector": True} if no_vector else {})}
 
 
 def _retire(old_id, new_id):
@@ -2617,6 +2627,7 @@ def t_message_draft(a):
     import board  # beside this file
     draft_id, about, channel = (str(a.get(k) or "").strip() for k in ("draft_id", "about", "channel"))
     subject, to, body = (str(a.get(k) or "").strip() for k in ("subject", "to", "body"))
+    no_vector = a.get("no_vector") is True
     if not draft_id:
         if subject or to or body:
             if channel != "gmail" or not subject or not (about or body):
@@ -2624,13 +2635,13 @@ def t_message_draft(a):
             if to_self(_message_query(a), to) and printing_mode():  # job 3158: an email to himself waits
                 return park_reply(f"Email to you: {subject}: {body or about}", "Not drafted", drafted=False)
             out, entry = _new_draft(_message_query(a), channel, [about] if about else [],
-                                    {"subject": subject, "to": to, "body": body})
+                                    {"subject": subject, "to": to, "body": body}, no_vector=no_vector)
             return _shown(out["id"], out, **entry)
         if channel not in MESSAGE_CHANNELS or not about:
             raise ToolError("a new draft needs query, channel (text, instagram or gmail) and about")
         if channel == "gmail" and to_self(_message_query(a)) and printing_mode():  # job 3158
             return park_reply(f"Email to you: {about}", "Not drafted", drafted=False)
-        out, entry = _new_draft(_message_query(a), channel, [about])
+        out, entry = _new_draft(_message_query(a), channel, [about], no_vector=no_vector)
         return _shown(out["id"], out, **entry)
     if a.get("query") or channel or subject or to or body:
         raise ToolError("pass draft_id alone, or with about to redraft it; query and channel start a new draft")
@@ -2657,7 +2668,8 @@ def t_message_draft(a):
     new_email = was.get("new_email")
     if new_email and new_email.get("body"):
         raise ToolError("that email holds his own words, so it is not redrafted from facts; draft it again with the new body")
-    out, entry = _new_draft(was["query"], was["channel"], [*was["about"], about], new_email)
+    out, entry = _new_draft(was["query"], was["channel"], [*was["about"], about], new_email,
+                            no_vector or bool(was.get("no_vector")))
     _retire(draft_id, out["id"])
     return _shown(out["id"], out, **entry)
 
@@ -3309,14 +3321,16 @@ TOOLS = {
                       "words. query, channel and about make a draft; draft_id with about redrafts it with the new facts "
                       "added and retires the old one; draft_id alone shows its stored words. A new email (channel gmail) "
                       "also takes subject, and body (his own words, kept as written) or about; to is one of the "
-                      "person's own addresses. Read the returned subject and words aloud to him.",
+                      "person's own addresses. Set no_vector when he says they cannot give vector art. Read the returned "
+                      "subject and words aloud to him, and any note.",
                       {"query": {"type": "string", "description": f"Who: a name, nickname or company, at most {CONTACTS_QUERY_MAX} characters"},
                        "channel": {"type": "string", "enum": list(MESSAGE_CHANNELS)},
                        "about": {"type": "string", "description": "The facts and how he wants them to feel, not the wording"},
                        "draft_id": {"type": "string"},
                        "subject": {"type": "string", "description": "A new email's one line subject"},
                        "to": {"type": "string", "description": "A new email's address, default the person's first"},
-                       "body": {"type": "string", "description": "A new email's exact words, a pipe table stays plain text"}},
+                       "body": {"type": "string", "description": "A new email's exact words, a pipe table stays plain text"},
+                       "no_vector": {"type": "boolean", "description": "true when the customer said they have no vector art, so none is asked for"}},
                       [], RW),
     "message_send": (t_message_send, "Send a Message Helper draft to its person, only after he said yes to the words "
                      "message_draft showed; a reply to a vendor's email needs no yes. Pass its draft_id, person, channel and exact words, "
