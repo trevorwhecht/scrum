@@ -18,11 +18,12 @@ def run(calls, pre=""):
     esc = next(l for l in text.splitlines() if l.startswith("const esc = "))
     block = text[text.index(START):text.index(END)]
     script = (
-        "const els = {githubBtn: {textContent: 'GitHub'}, githubTitle: {textContent: 'GitHub'}, githubBody: {innerHTML: ''}};\n"
+        "const els = {githubBtn: {textContent: 'GitHub'}, githubTitle: {textContent: 'GitHub'}, githubBody: {innerHTML: ''},\n"
+        "  pointsTitle: {textContent: 'Points'}, pointsBody: {innerHTML: ''}};\n"
         "const $ = id => els[id] || null;\n"
         f"{pre}\n{esc}\n{block}\n"
         f"(async () => {{ {calls}\n"
-        "console.log(JSON.stringify({btn: els.githubBtn.textContent, title: els.githubTitle.textContent, body: els.githubBody.innerHTML})); })();")
+        "console.log(JSON.stringify({btn: els.githubBtn.textContent, title: els.githubTitle.textContent, body: els.githubBody.innerHTML, ptitle: els.pointsTitle.textContent, pbody: els.pointsBody.innerHTML})); })();")
     return json.loads(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout)
 
 
@@ -161,6 +162,82 @@ class GithubHeatmapTest(unittest.TestCase):
         block = text[text.index(START):text.index(END)]
         script = f"const $ = () => null;\n{esc}\n{block}\nrenderGithub({json.dumps(data(UP))}); renderGithubBtn(null); console.log('ok');"
         self.assertEqual(subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout.strip(), "ok")
+
+
+def points(counts, **extra):
+    """counts as /api/points-calendar weeks from Sunday 2026-11-01."""
+    d = data(counts)
+    for w in d["weeks"]:
+        for day in w:
+            day.update(jobs=0, unsized=0, own=0)
+    return {"weeks": d["weeks"], "total": sum(counts), "first_pass_rate": 0.724, **extra}
+
+
+class PointsGraphTest(unittest.TestCase):
+    def test_squares_line_headline_and_first_pass(self):
+        out = run(f"renderPoints({json.dumps(points(UP))});")
+        self.assertEqual(out["ptitle"], "38 points finished in the last 5 weeks")
+        body = out["pbody"]
+        self.assertEqual(len(re.findall(r'<span class="ghcell l\d" tabindex="0"', body)), 35)
+        self.assertRegex(body, r'Less<span class="ghkey l0">.*More')
+        self.assertIn("Weekly totals · peak 10", body)
+        self.assertIn('aria-label="Weekly points, 5 weeks, peak 10"', body)
+        self.assertIn("Last 7 days: 10 · 4-week weekly average: 7 · 43% up · First pass, last 7 days: 72%</p>", body)
+        self.assertEqual(out["title"], "GitHub")  # the contributions headline is its own
+        self.assertEqual(out["body"], "")
+
+    def test_no_first_pass_shows_a_dash(self):
+        body = run(f"renderPoints({json.dumps(points(UP, first_pass_rate=None))});")["pbody"]
+        self.assertIn("First pass, last 7 days: —</p>", body)
+
+    def test_day_text(self):
+        d = points([307, 1, 0])
+        d["weeks"][0][0].update(jobs=12, unsized=3, own=40)
+        d["weeks"][0][1].update(jobs=1, own=1)
+        labels = re.findall(r'<span class="ghcell[^>]*aria-label="([^"]+)"',
+                            run(f"renderPoints({json.dumps(d)});")["pbody"])
+        self.assertEqual(labels, [
+            "307 points on November 1st · 12 jobs finished · 3 with no points · scrum&#39;s own: 40 points",
+            "1 point on November 2nd · 1 job finished · 0 with no points · scrum&#39;s own: 1 point",
+            "No points on November 3rd · 0 jobs finished · 0 with no points · scrum&#39;s own: 0 points"])
+
+    def test_unread_projects_are_named(self):
+        body = run(f"renderPoints({json.dumps(points(UP, skipped=['billmeez', 'a<b']))});")["pbody"]
+        self.assertIn('<p class="error">Not counted, could not be read: billmeez, a&lt;b</p>', body)
+        self.assertNotIn("Not counted", run(f"renderPoints({json.dumps(points(UP, skipped=[]))});")["pbody"])
+
+    def test_empty_and_error(self):
+        empty = run(f"renderPoints({json.dumps({'weeks': [], 'total': 0, 'first_pass_rate': None})});")
+        self.assertEqual(empty["ptitle"], "Points")
+        self.assertEqual(empty["pbody"], '<p class="note">No finished jobs yet</p>')
+        failed = run("renderPoints(null);")["pbody"]
+        self.assertIn("Couldn&#39;t read points: the dashboard server did not answer", failed)
+        self.assertNotIn("<svg", failed)
+
+    def test_contribution_wording_unchanged(self):
+        body = run(f"renderGithub({json.dumps(data(UP))});")["body"]
+        self.assertIn('aria-label="Weekly contributions, 5 weeks, peak 10"', body)
+        self.assertNotIn("First pass", body)
+
+    def test_older_response_dropped(self):
+        old, new = json.dumps(points(DOWN)), json.dumps(points(UP))
+        out = run("const a = loadPoints(), b = loadPoints();\n"
+                  f"waits[1]({{ok: true, json: async () => ({new})}}); await b;\n"
+                  f"waits[0]({{ok: true, json: async () => ({old})}}); await a;",
+                  "const waits = []; const timed = () => new Promise(r => waits.push(r));")
+        self.assertEqual(out["ptitle"], "38 points finished in the last 5 weeks")
+
+    def test_fetched_on_open_only_and_sits_above_contributions(self):
+        text = DASHBOARD.read_text()
+        self.assertEqual(text.count('timed("api/points-calendar"'), 1)
+        self.assertIn('$("githubBtn").addEventListener("click", loadPoints);', text)
+        self.assertNotRegex(text, r"\nloadPoints\(\);")
+        dlg = text[text.index('<dialog id="github"'):]
+        dlg = dlg[:dlg.index("</dialog>")]
+        order = [dlg.index(f'id="{i}"') for i in ("pointsTitle", "pointsBody", "githubTitle", "githubBody")]
+        self.assertEqual(order, sorted(order))
+        # only the weeks with data get a column, never 53 empty ones
+        self.assertIn(".ghgrid{display:grid;grid-template-columns:28px;grid-auto-columns:11px;", text)
 
 
 class GithubGraphTest(unittest.TestCase):

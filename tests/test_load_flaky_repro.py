@@ -123,13 +123,16 @@ class LoadFlakyReproTest(unittest.TestCase):
         self.assertIn("other/keep", serve.RUNS, "a run the test did not add is left alone")
 
     def test_retry_survives_a_slow_good_load(self):
-        """Criterion 4: the one load meant to succeed (the third GET of /ok-third) finishes 12 s late, past
-        LOAD_CAP=8: its headers and the first bytes come at once (so Page.navigate returns and the cap starts), the
-        rest of the page 12 s later. It must still be waited for and shot."""
+        """Criterion 4: the one load meant to succeed (the third GET of /ok-third) finishes 5 s late, past the
+        HUNG_CAP of the loads meant to hang: its headers and the first bytes come at once (so Page.navigate returns and
+        the cap starts), the rest of the page 5 s later. It must still be waited for and shot."""
         real_get = test_render.Page.do_GET
+        delay = 5
+        self.assertGreater(delay, test_render.RenderChromeTest.HUNG_CAP)
+        self.assertLessEqual(delay, 5, "a longer delay only makes this test slower")
 
         class LateBody:
-            """The handler's wfile: the first write (the headers) goes out at once; the body's second half 12 s later."""
+            """The handler's wfile: the first write (the headers) goes out at once; the body's second half later."""
             def __init__(self, raw):
                 self.raw, self.writes = raw, 0
 
@@ -140,7 +143,7 @@ class LoadFlakyReproTest(unittest.TestCase):
                 half = len(data) // 2
                 self.raw.write(data[:half])
                 self.raw.flush()
-                time.sleep(12)  # the injected fault: the good load's page ends 12 s late
+                time.sleep(delay)  # the injected fault: the good load's page ends late
                 return self.raw.write(data[half:])
 
             def __getattr__(self, name):

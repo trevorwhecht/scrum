@@ -13904,6 +13904,23 @@ class AutoResumeTest(unittest.TestCase):
             self.assertEqual(self.sweep(), ["c0"], "again next call, not once per stage")
         self.assertEqual(s.AUTO_RESUME["p/c0"][0], 2)
 
+    def test_auto_resume_long_parked_check_queue_stall_joins_the_line(self):
+        s = self.serve
+        parked = lambda minutes: [{"id": "c0", "stage": "check", "stalled": True, "parent": "bb",
+                                   "reason": "stalled: waiting on the Check queue",
+                                   "updatedAt": datetime.fromtimestamp(time.time() - minutes * 60, timezone.utc)
+                                   .strftime("%Y-%m-%dT%H:%M:%SZ")}]
+        with mock.patch.object(s, "queue_free", return_value=False):  # somebody is always waiting
+            self.jobs = parked(29)
+            self.assertEqual(self.sweep(), [])
+            self.jobs = parked(31)
+            with mock.patch.object(s, "resume_refusal", return_value=s.Refusal(s.board.MACHINE_WAIT + " free RAM")):
+                self.assertEqual(self.sweep(), [], "a machine gate still holds it")
+            self.jobs = [{k: v for k, v in parked(31)[0].items() if k != "updatedAt"}]
+            self.assertEqual(self.sweep(), [], "no updatedAt: age unknown, so held")
+            self.jobs = parked(31) + [{**parked(31)[0], "id": "c1"}]
+            self.assertEqual(self.sweep(), ["c0"], "one per call")
+
     def test_queue_free_checks_every_check_lock_slot(self):
         import fcntl
         s = self.serve
@@ -19234,6 +19251,28 @@ class IdleClaimTest(unittest.TestCase):
                     mock.patch.object(s, "passed_full"):
                 self.assertIs(s.shop_pass("ic", self.repo, self.root, 0.0, []), False)
         self.assertEqual(reads["heavy"], 1)
+
+    def shop_order(self, **fields):
+        """The job ids shop_pass tries, in order: every job is a main job, so none is sent and it goes on to the next."""
+        s, b = self.serve, self.board
+        self.write(kids={"002-plain": ["a.py"], "003-red": ["b.py"], "004-cust": ["c.py"]})
+        (self.root / "jobs" / "003-red" / "feature.md").write_text("RED MAIN: 6 tests fail\n")
+        pool = [{**j, **fields.get(j["id"][4:], {}), "lane": "fast"} for j in self.jobs() if j.get("parent")]
+        worker = mock.Mock(alias="shopmac", max=4)
+        with mock.patch.object(s, "shop_held_pool", return_value=pool), \
+                mock.patch.object(b, "shop_project_excluded", return_value=False), \
+                mock.patch.object(b, "shop_tunnel_port", return_value=None), \
+                mock.patch.object(s, "shop_worker", return_value=(x for x in [(worker, "acct")])), \
+                mock.patch.object(s, "auto_continue", return_value=None), mock.patch.object(s, "passed_over"), \
+                mock.patch.object(b, "tag_runs_on", return_value="main") as tried:
+            s.shop_pass("ic", self.repo, self.root, 0.0, [])
+        return [c.args[1] for c in tried.call_args_list]
+
+    def test_red_main_child_goes_to_the_shop_before_a_lower_numbered_child(self):
+        self.assertEqual(self.shop_order(), ["003-red", "002-plain", "004-cust"])
+
+    def test_customer_job_goes_to_the_shop_before_a_red_main_child(self):
+        self.assertEqual(self.shop_order(cust={"customer_waiting": True}), ["004-cust", "003-red", "002-plain"])
 
     def cause(self, cause):
         s = self.serve
@@ -35738,6 +35777,56 @@ class StallFirstTest(unittest.TestCase):
         self.stall("billmeez", "010-three", 3)
         self.stall("onewitharts", "020-nine", 9)
         self.assertEqual(self.tick(), ["020-nine"])
+
+    def test_a_limit_held_stall_resumed_first_is_logged_and_ends_the_pass(self):
+        self.stall("billmeez", "010-three", 3)
+        self.stall("onewitharts", "020-nine", 9)
+        path = self.roots["onewitharts"] / "board.json"
+        job = json.loads(path.read_text())["jobs"][0]
+        path.write_text(json.dumps({"jobs": [{**job, "limitResetAt": time.time() - 600}]}))
+        with mock.patch.object(serve, "resume_job", return_value="log") as resume, \
+                mock.patch.object(serve.board, "log_process") as log:
+            serve.stall_first_tick()
+        self.assertEqual([c.args[2]["id"] for c in resume.call_args_list], ["020-nine"])
+        self.assertEqual([(c.args[0], c.kwargs["job"]) for c in log.call_args_list if c.args[0] == "Watcher"],
+                         [("Watcher", "020-nine")])
+
+    def limit_held_first_pass(self, room=True, billing=None, **fields):
+        """stall_first_tick with 020-nine limit-held longest: the ids resumed and the ids its Watcher rows name."""
+        self.stall("billmeez", "010-three", 3)
+        self.stall("onewitharts", "020-nine", 9)
+        path = self.roots["onewitharts"] / "board.json"
+        job = json.loads(path.read_text())["jobs"][0]
+        path.write_text(json.dumps({"jobs": [{**job, "limitResetAt": time.time() - 600, **fields}]}))
+        with mock.patch.object(serve, "resume_job", return_value="log") as resume, \
+                mock.patch.object(serve, "take_room", return_value=room), \
+                mock.patch.object(serve, "BILLING", billing or {}), \
+                mock.patch.object(serve.board, "log_process") as log:
+            serve.stall_first_tick()
+        return ([c.args[2]["id"] for c in resume.call_args_list],
+                [c.kwargs["job"] for c in log.call_args_list if c.args[0] == "Watcher"])
+
+    def test_a_limit_held_stall_waiting_for_a_slot_is_not_logged_and_the_next_stall_is_tried(self):
+        self.assertEqual(self.limit_held_first_pass(room=False), ([], []))
+        self.assertEqual(serve.STALL_TRIED, {"onewitharts/020-nine", "billmeez/010-three"})
+
+    def test_a_billing_probe_waiting_for_a_slot_is_not_logged_and_the_next_stall_is_tried(self):
+        self.assertEqual(self.limit_held_first_pass(room=False, billing={"probe_at": 0}, billingHold=True), ([], []))
+        self.assertEqual(serve.STALL_TRIED, {"onewitharts/020-nine", "billmeez/010-three"})
+
+    def test_a_billing_probe_resumed_first_is_logged_and_ends_the_pass(self):
+        self.assertEqual(self.limit_held_first_pass(billing={"probe_at": 0}, billingHold=True),
+                         (["020-nine"], ["020-nine"]))
+
+    def test_a_held_job_waiting_for_a_slot_keeps_the_pass_busy_past_one_waiting_for_its_reset(self):
+        self.stall("onewitharts", "020-nine", 9)
+        root = self.roots["onewitharts"]
+        job = json.loads((root / "board.json").read_text())["jobs"][0]
+        jobs = [{**job, "limitResetAt": time.time() - 600},
+                {**job, "id": "021-later", "account": "acct", "limitResetAt": time.time() + 9000}]
+        (root / "board.json").write_text(json.dumps({"jobs": jobs}))
+        with mock.patch.object(serve, "take_room", return_value=False):
+            self.assertIs(serve.auto_resume("onewitharts", root, jobs), True)
 
     def test_a_paused_or_running_stall_is_not_tried_first(self):
         self.stall("onewitharts", "020-old", 3)
