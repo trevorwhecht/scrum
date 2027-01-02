@@ -784,7 +784,7 @@ class ShopTickTest(unittest.TestCase):
             {"id": "053-d", "stage": "done", "shop": "4545", "worker": "shopmac", "reason": self.PARK},
             {"id": "054-m", "stage": "cloud", "shop": "4646", "account": "main", "worker": "mac2", "reason": self.PARK}])
         pids = {"050-x": 5050, "051-y": 5151, "054-m": 5454}
-        self.sh.start.side_effect = lambda project, job_id, prompt, account, model, alias: pids[job_id]
+        self.sh.start.side_effect = lambda project, job_id, prompt, account, model, alias, artifact: pids[job_id]
         flag = self.base / "cooldown"
         resume = lambda: s.shop_resume_parked("mm", self.projects["mm"], root)
         with mock.patch.dict(os.environ, SCRUM_COOLDOWN=str(flag)), \
@@ -804,8 +804,8 @@ class ShopTickTest(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 self.assertEqual(resume(), 2)
             self.assertEqual(self.sh.start.call_args_list, [
-                mock.call("mm", "050-x", "/trevskills-scrum resume 050-x", "main", model="m-050-x", alias="shopmac"),
-                mock.call("mm", "051-y", "/trevskills-scrum resume 051-y", "owa", model="m-051-y", alias="shopmac")])
+                mock.call("mm", "050-x", "/trevskills-scrum resume 050-x", "main", model="m-050-x", alias="shopmac", artifact=False),
+                mock.call("mm", "051-y", "/trevskills-scrum resume 051-y", "owa", model="m-051-y", alias="shopmac", artifact=False)])
             self.assertEqual(out.getvalue(), "shop: mm: 050-x: resumed on shopmac (pid 5050)\n"
                                              "shop: mm: 051-y: resumed on shopmac (pid 5151)\n")
             for job_id, pid in (("050-x", "5050"), ("051-y", "5151")):
@@ -820,7 +820,7 @@ class ShopTickTest(unittest.TestCase):
             self.sh.start.assert_not_called()
             (self.base / "cooldown-mac2").unlink()
 
-            def aborted(project, job_id, prompt, account, model, alias):  # Trevor aborted it while the start ran
+            def aborted(project, job_id, prompt, account, model, alias, artifact):  # Trevor aborted it while the start ran
                 with self.board.locked_board(root) as b:
                     self.board.find(b, job_id)["stage"] = "aborted"
                 return 5454
@@ -2659,6 +2659,23 @@ class ShopTickTest(unittest.TestCase):
         self.assertIs(self.tick()[0], True)
         self.assertEqual(self.sh.start.call_args.kwargs["attachments"], f"{self.projects['mm']}/scrum/attachments")
 
+    def test_dispatch_and_resume_give_the_artifact_tool_only_to_pick_page_jobs(self):
+        """Job 3696: shop.start gets artifact=board.publishes_pick_page, on a dispatch and on a parked resume."""
+        root = self.project("mm", self.runall({"id": "043-a"}))
+        with mock.patch.object(self.board, "publishes_pick_page", return_value=True) as pick:
+            self.assertIs(self.tick()[0], True)
+            self.assertIs(self.sh.start.call_args.kwargs["artifact"], True)
+            self.serve.SHOP_COOL_SYNCED.clear()
+            self.addCleanup(self.serve.SHOP_COOL_SYNCED.clear)
+            self.serve.SHOP_COOL_SYNCED["shopmac"] = False
+            with self.board.locked_board(root) as b:
+                self.board.find(b, "043-a")["reason"] = self.board.COOLDOWN_PARK
+            self.sh.start.reset_mock()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.serve.shop_resume_parked("mm", self.projects["mm"], root), 1)
+            self.assertIs(self.sh.start.call_args.kwargs["artifact"], True)
+        self.assertEqual({c.args[2] for c in pick.call_args_list}, {"043-a"})
+
     # --- criterion 4: the steps and the mark ---
     def test_dispatch_marks_job_cloud_with_pid_and_account(self):
         self.limit(limit=3, why="raised to 3: 10 min with room")  # job 3106: at 2 the second slot is a quick job's
@@ -2674,7 +2691,7 @@ class ShopTickTest(unittest.TestCase):
                 mock.call.profile_copy("mm", str(repo), alias="shopmac"),
                 mock.call.start("mm", "043-a", "/trevskills-scrum cloud-job 043-a Fix the widget\n\n\n## Pre-written spec"
                                 "\n\n# Spec\n## Likely files\n- `src/a.py`\n", "owa", model="sonnet", alias="shopmac", backlog=[],
-                                attachments=str(root / "attachments"))])
+                                attachments=str(root / "attachments"), artifact=False)])
             job = self.job(root, "043-a")
             self.assertEqual((job["stage"], job["shop"], job["account"], job["worker"]),
                          ("cloud", "4242", "owa", "shopmac"))
@@ -2691,7 +2708,7 @@ class ShopTickTest(unittest.TestCase):
             self.assertIs(self.tick("nn")[0], True)
             self.assertEqual(self.sh.start.call_args, mock.call(
                 "nn", "050-q", "/trevskills-scrum cloud-job 050-q Fix the widget\n", "owa", model="sonnet",
-                alias="shopmac", backlog=[], attachments=str(root / "attachments")))
+                alias="shopmac", backlog=[], attachments=str(root / "attachments"), artifact=False))
             job = self.job(root, "050-q")
             self.assertEqual((job["stage"], job["shop"], job["account"], job["worker"]),
                          ("cloud", "4242", "owa", "shopmac"))

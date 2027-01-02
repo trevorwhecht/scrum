@@ -7209,7 +7209,8 @@ def shop_pass(project, repo, root, t0, calls) -> bool:
     except (OSError, ValueError):
         return fail("feature.md")
     pid = timed("start", shop.start, repo.name, job_id, prompt, account, model=board.orchestrator_model(root, job_id),
-                alias=alias, backlog=shop_tracked_tests(root), attachments=str(Path(root) / "attachments"))  # job 2475
+                alias=alias, backlog=shop_tracked_tests(root), attachments=str(Path(root) / "attachments"),  # job 2475
+                artifact=board.publishes_pick_page(root, job, job_id))
     if pid is None:
         return fail("start")
     try:
@@ -14237,7 +14238,8 @@ def shop_resume_parked(project, repo, root) -> int:
         if board.shop_task(root, job):
             prompt += SHOP_TASK_RESUME.format(id=job_id)
         pid = shop.start(Path(repo).name, job_id, prompt, job.get("account") or board.accounts()[0].name,
-                         model=board.orchestrator_model(root, job_id), alias=alias)
+                         model=board.orchestrator_model(root, job_id), alias=alias,
+                         artifact=board.publishes_pick_page(root, job, job_id))
         if pid is None:
             print(f"shop: {project}: {job_id}: resume failed on {alias}", file=sys.stderr, flush=True)
             continue
