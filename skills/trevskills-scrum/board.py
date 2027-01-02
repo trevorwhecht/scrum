@@ -7934,8 +7934,8 @@ def guard_mutants_report(wt, base: str, timeout: int = 600, limit: int = 480, te
     """(missed, left_out): each added `and`/`or` operand, `except`, chained-comparison half, bare call, string entry or
     regex alternative (see `guard_mutations`) in the diff
     base...HEAD's non-test .py files, and each added `&&`/`||` operand, `.filter(...)` call, `if (...) return` or
-    call statement in its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no test caught, as
-    `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
+    call statement in its non-test .ts/.tsx files (the first 20 such TS changes; `left_out` counts the rest), that no
+    test caught, as `file:line what`, sorted. Every mutation is written into a temp copy of wt (node_modules linked, not copied) and
     the job's related tests (`related_tests` for .py; for each changed .ts/.tsx file its own jest
     `--findRelatedTests` list) run there with gh,
     osascript and `git push` stubbed (job 3162's mutation run reached the real gh); a non-zero exit means a test
