@@ -7260,7 +7260,7 @@ def import_time_settings(source):
     found, todo = set(), [ast.parse(source)]
     while todo:
         node = todo.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             continue
         todo.extend(ast.iter_child_nodes(node))
         pairs = []
@@ -7283,9 +7283,12 @@ class MachineSettingGuardTest(unittest.TestCase):
     def test_reads_only_import_time_settings(self):
         source = ('os.environ["SCRUM_SWAP_PCT"] = "1"\nif True:\n    os.environ.setdefault("SCRUM_FREE_RAM", "2")\n'
                   'os.environ.update({"SCRUM_CPU_BUSY_PCT": "3"}, SCRUM_CPU_LOAD_PCT="4")\n'
-                  'def f():\n    os.environ["SCRUM_SWAP_PCT"] = "9"\n')
-        self.assertEqual(import_time_settings(source), {("SCRUM_SWAP_PCT", "'1'"), ("SCRUM_FREE_RAM", "'2'"),
-                                                        ("SCRUM_CPU_BUSY_PCT", "'3'"), ("SCRUM_CPU_LOAD_PCT", "'4'")})
+                  'def f():\n    os.environ["SCRUM_SWAP_PCT"] = "9"\n'
+                  'class T:\n    os.environ["SCRUM_SWAP_PCT"] = "5"\n'
+                  '    def setUp(self):\n        os.environ["SCRUM_SWAP_PCT"] = "8"\n')
+        self.assertEqual(import_time_settings(source), {("SCRUM_SWAP_PCT", "'1'"), ("SCRUM_SWAP_PCT", "'5'"),
+                                                        ("SCRUM_FREE_RAM", "'2'"), ("SCRUM_CPU_BUSY_PCT", "'3'"),
+                                                        ("SCRUM_CPU_LOAD_PCT", "'4'")})
 
     def test_no_two_test_files_set_a_machine_setting_differently(self):
         values = {}
