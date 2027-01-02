@@ -2403,7 +2403,8 @@ def _saved_messages(days):
 def _messages_reply(out, digest, notes=()):
     """out as the first block, then why texts or calls are missing (job 3109), then notes."""
     names = digest.get("unavailable") if isinstance(digest, dict) else None
-    if isinstance(names, list) and ("text" in names or "calls" in names):  # job 3109: say why, and what to switch on
+    sources = [n.get("source") for n in names if isinstance(n, dict)] if isinstance(names, list) else []
+    if "text" in sources or "calls" in sources:  # job 3109: say why, and what to switch on
         why = ("Texts or calls could not be read because the connector has no Full Disk Access. Turn it on for "
                f"{sys.executable} in System Settings, Privacy & Security, Full Disk Access, then restart the connector.")
         notes = [why, *notes]

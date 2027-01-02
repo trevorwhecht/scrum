@@ -3651,8 +3651,11 @@ class BridgeTest(unittest.TestCase):
 
     def test_scrum_messages_explains_unavailable(self):
         """Job 3109: texts or calls in `unavailable` also get plain words: which setting, for which program."""
+        def entries(names):
+            return [{"source": n, "reason": "could not be read"} for n in names]
+
         def saved(names):
-            self.save_list(unavailable=names)
+            self.save_list(unavailable=entries(names))
             return self.call("scrum_messages", {})
 
         def live(out):
@@ -3664,9 +3667,9 @@ class BridgeTest(unittest.TestCase):
                 return self.call("scrum_messages", {"days": 8})
 
         for names in (["text"], ["calls"], ["gmail", "text", "calls"]):
-            for r in (saved(names), live(json.dumps({"people": [], "unavailable": names}))):
+            for r in (saved(names), live(json.dumps({"people": [], "unavailable": entries(names)}))):
                 self.assertFalse(r["isError"])
-                self.assertEqual(json.loads(r["content"][0]["text"])["unavailable"], names)
+                self.assertEqual(json.loads(r["content"][0]["text"])["unavailable"], entries(names))
                 self.assertEqual(len(r["content"]), 2, names)
                 words = r["content"][1]["text"]
                 self.assertIn("the connector has no Full Disk Access", words)
@@ -3674,7 +3677,7 @@ class BridgeTest(unittest.TestCase):
                 self.assertIn(sys.executable, words)
         for names in (["gmail"], []):
             self.assertEqual(len(saved(names)["content"]), 1, names)
-        for out in ('{"people": [], "unavailable": ["gmail"]}', '{"people": [], "unavailable": []}', '{"people": []}',
+        for out in ('{"people": [], "unavailable": [{"source": "gmail", "reason": "x"}]}', '{"people": [], "unavailable": []}', '{"people": []}',
                     '{"unavailable": "text"}'):
             content = live(out)["content"]
             self.assertEqual(len(content), 1, out)
