@@ -20014,6 +20014,24 @@ class DigestTrevorTest(unittest.TestCase):
         stamp = self.day.isoformat(timespec="seconds")
         self.assertEqual(self.section(text, "## Chat"), [f'- {stamp} 0.9: "{ask}"', "  matched: repo/104-d (done)"])
 
+    def test_chat_matched_only_his_own_words(self):
+        """Job 3662: words after ` Screenshot: `, ` Screenshot text: ` or ` Video: `, or in a trailing HTML comment, are
+        not his, so a job sharing only those is not listed; 6 of his own words still are, and the quote prints whole."""
+        self.digest("001")
+        tails = {"shot": " Screenshot: /Users/me/scrum/attachments/one two/shot.png",
+                 "text": " Screenshot text: Order Progress Blanks Ordered Films Printed Shipped",
+                 "video": " Video: /Users/me/Desktop/screen recordings/clip one.mov",
+                 "comment": " <!-- added from the phone by the connector tool -->"}
+        asks = {k: f"scrum {k} I don't want to bother anyone{t}" for k, t in tails.items()}
+        for i, (k, t) in enumerate(tails.items()):
+            self.job(self.root, f"10{i}-{k}", "done", f"Something else.{t}\n")
+        self.job(self.root, "200-own", "done", "Trevor: I dont want to bother anyone.\n")
+        self.transcript("a.jsonl", *(self.user(a) for a in asks.values()))
+        _, text = self.run_trevor("001")
+        stamp = self.day.isoformat(timespec="seconds")
+        self.assertEqual(self.section(text, "## Chat"),
+                         [line for a in asks.values() for line in (f'- {stamp} 0.9: "{a}"', "  matched: repo/200-own (done)")])
+
     def test_chat_matched_any_registered_project_with_stage(self):
         """Job 1551: matches come from this project and every registered one, each job with its board stage (an
         aborted job included, `?` off the board); an unregistered repo is never read."""

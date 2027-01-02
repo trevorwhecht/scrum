@@ -4612,6 +4612,7 @@ TREVOR_CONTEXT_MAX = 300  # chars of the assistant message a chat quote replied 
 TREVOR_QUOTE_MAX = 400
 TREVOR_SKIP_PREFIXES = ("<command-", "<local-command", "Caveat:")
 TREVOR_MATCH_WORDS = 6  # words in a row a job's feature.md must share with a chat quote to be listed under it
+TREVOR_ATTACHMENT_RE = re.compile(r" (?:Screenshot|Screenshot text|Video): ")  # what follows is not his words
 
 
 def jev_rank_path() -> Path:
@@ -4699,11 +4700,13 @@ def _trevor_words(text):
 def _trevor_matches(root, quotes):
     """{quote: [`<repo>/<job id> (<stage>)`]}: every job, in this project then each registered one (projects()), whose
     jobs/*/feature.md holds TREVOR_MATCH_WORDS words of the quote in a row (_trevor_words folds case and punctuation).
-    <stage> is the job's board stage, `?` when it is off the board; an unreadable board or feature.md is skipped. A
-    quote shorter than that matches nothing."""
+    <stage> is the job's board stage, `?` when it is off the board; an unreadable board or feature.md is skipped. Only
+    his own words are compared: a quote loses its trailing HTML comments and everything from the first attachment
+    label (TREVOR_ATTACHMENT_RE), though it stays the key whole. Fewer than 6 words of his match nothing."""
     n, grams = TREVOR_MATCH_WORDS, {}
     for q in quotes:
-        w = _trevor_words(q)
+        own = TREVOR_ATTACHMENT_RE.split(re.sub(r"(\s*<!--(?:(?!-->).)*-->)+\s*$", "", q), maxsplit=1)[0]
+        w = _trevor_words(own)
         for i in range(len(w) - n + 1):
             grams.setdefault(tuple(w[i:i + n]), set()).add(q)
     out, firsts = {q: [] for q in quotes}, {g[0] for g in grams}
