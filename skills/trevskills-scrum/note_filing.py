@@ -13,14 +13,16 @@ The plan is {"batch": id, "notes": [{"note": id, "facts": [fact, ...]}], "answer
 
 The whole plan is checked first, and a bad one changes nothing. Then a fact in the home memory folder is saved at once (a
 new note through notes.save, as memory_save does; a note that exists, line by line), and so is a fact in an existing .md
-file under ~/Developer/mechanical, whose new line goes at the end of its section; every fact in a repo goes into one
-knowledge save job for that project and batch; a heavy clash he must settle gets a job of its own; an unclear note stays
+file under ~/Developer/mechanical, whose new line goes at the end of its section (a table row under the section's last row)
+and whose parts.pdf is made again when its parts.md changed; every fact in a repo goes into one knowledge save job for that
+project and batch; a heavy clash he must settle gets a job of its own; an unclear note stays
 open with its question. What is left to do is stored in the batch before any of it is done, so finish() completes a filing
 that was cut short, and never does a step twice.
 """
 import argparse
 import hashlib
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -33,6 +35,7 @@ import note_queue  # noqa: E402
 import notes  # noqa: E402
 
 NOTE_SECTION_MAX = 40  # lines in one section of a file; past it the job merges the lines that say the same thing
+PDF_TIMEOUT = 90  # seconds; md-pdf.py gives Chrome 60
 OUTCOMES = ("already", "detail", "new", "contradiction", "unclear")
 
 
@@ -57,9 +60,10 @@ def section_of(lines: list[str], heading: str = "", line: str = "") -> tuple[str
     return "", 0
 
 
-def section_end(lines: list[str], heading: str) -> int:
-    """The index after the last non-blank line of the section named heading, which the lines hold."""
-    inside, end, fenced = False, 0, False
+def section_end(lines: list[str], heading: str, row: bool = False) -> int:
+    """The index after the last non-blank line of the section named heading, which the lines hold; for a table row, after
+    the section's last table row when it has one, since words may follow the table."""
+    inside, end, table, fenced = False, 0, 0, False
     for i, text in enumerate(lines):
         fenced ^= text.lstrip().startswith("```")
         if text.startswith("#") and not fenced:
@@ -68,7 +72,9 @@ def section_end(lines: list[str], heading: str) -> int:
             inside = text.lstrip("#").strip() == heading
         if inside and text.strip():
             end = i + 1
-    return end
+            if text.lstrip().startswith("|") and not fenced:
+                table = end
+    return table if row and table else end
 
 
 def in_memory(path: Path) -> bool:
@@ -221,15 +227,30 @@ def save_memory(batch: dict, step: dict) -> None:
         with notes.locked(path.parent):
             if not step["before"]:
                 lines = path.read_text(encoding="utf-8").split("\n")
-                end = len(lines) if in_memory(path) else section_end(lines, step["section"])
-                text, rest = "\n".join(lines[:end]).rstrip("\n"), "\n".join(lines[end:]).rstrip("\n")
                 mark = note_contradiction.split_line(line)[0]
+                end = len(lines) if in_memory(path) else section_end(lines, step["section"], row=mark.strip() == "|")
+                text, rest = "\n".join(lines[:end]).rstrip("\n"), "\n".join(lines[end:]).rstrip("\n")
                 last = note_contradiction.split_line(text.split("\n")[-1])[0]
                 joins = mark and (last == mark or mark.strip() == last.strip() == "|")  # the list or table goes on
                 note_queue.write(path, text + ("\n" if joins else "\n\n") + line + "\n" + (rest + "\n" if rest else ""))
             elif (found := note_queue.swap_line(path, step["before"], line)) != 1:
                 raise ValueError(f"note {step['note']}: the line {step['before']!r} is now in the file {found} times")
     log(batch, step, "updated" if step["before"] else "saved")
+
+
+def remake_pdf(path: Path) -> None:
+    """Make parts.pdf again beside a parts.md under ~/Developer/mechanical that was changed in place, as that folder's
+    CLAUDE.md asks. The .md is saved by then, so a failure is only printed: Chrome can also write the whole PDF, then exit 2."""
+    if path.name != "parts.md" or in_memory(path):
+        return
+    script = notes.home() / ".claude" / "scripts" / "md-pdf.py"
+    try:
+        out = subprocess.run([sys.executable, str(script), str(path)], capture_output=True, text=True, timeout=PDF_TIMEOUT)
+        why = (out.stderr.strip() or f"exit {out.returncode}").splitlines()[-1] if out.returncode else ""
+    except (OSError, subprocess.SubprocessError) as e:
+        why = str(e)
+    if why:
+        print(f"{path.with_suffix('.pdf')} may be out of date: {why}", file=sys.stderr)
 
 
 def job_for(root: Path, title: str, feature: str) -> str:
@@ -341,10 +362,16 @@ def apply(plan: dict, today: str | None = None) -> list[str]:
         batch = note_queue.read_batch(plan.get("batch"))
         if batch["state"] == "claimed":
             steps = check(plan, batch, today or time.strftime("%Y-%m-%d"))
-            for s in steps:
-                if s["do"] == "memory":
-                    save_memory(batch, s)
-            note_queue.set_steps(batch["id"], steps, plan.get("answers") or [])
+            saved = {}  # an ordered set: one PDF per file, however many facts it took
+            try:
+                for s in steps:
+                    if s["do"] == "memory":
+                        save_memory(batch, s)
+                        saved[s["file"]] = True
+                note_queue.set_steps(batch["id"], steps, plan.get("answers") or [])
+            finally:
+                for file in saved:
+                    remake_pdf(Path(file))
         return finish(batch["id"])
 
 
@@ -419,6 +446,7 @@ def undo_change(change_id: str) -> dict:
             raise ValueError(f"no such file: {path}; nothing was changed")
         with notes.locked(path.parent):  # the lock save_memory holds
             note_queue.undo(change_id)
+        remake_pdf(path)
         return {"job": None}
     with note_queue.locked():  # the check, the job and the log line are one step
         rows = _log_rows()

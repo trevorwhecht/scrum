@@ -816,6 +816,111 @@ class ChatFolderTest(FilingCase):
         self.apply([self.line("| Gasket | no |", section="Parts")])
         self.assertEqual(self.truck.read_text(), "## Parts\n| Part | Got |\n|---|---|\n| Gasket | no |\n")
 
+    def test_a_row_goes_under_its_table_when_words_follow_it(self):
+        start = ("## Last done\n| Item | Date |\n|---|---|\n| Battery | |\n\nOdometer: 161,272 miles.\n```\n| not a row |\n```\n\n"
+                 "## Sources\n- manual\n")
+        self.truck.write_text(start)
+        self.apply([self.line("| Brake pads | 2027-01-01 |", section="Last done")])
+        self.assertEqual(self.truck.read_text(), "## Last done\n| Item | Date |\n|---|---|\n| Battery | |\n| Brake pads | 2027-01-01 |\n\n"
+                         "Odometer: 161,272 miles.\n```\n| not a row |\n```\n\n## Sources\n- manual\n")
+        note_filing.undo_change(self.log()[0]["id"])
+        self.assertEqual(self.truck.read_text(), start)
+
+    def test_a_row_for_a_section_with_no_table_goes_at_its_end(self):
+        self.apply([self.line("| Battery | 2027 |")])
+        self.assertEqual(self.truck.read_text(), self.START.replace("- 2026: rack replaced\n", "- 2026: rack replaced\n\n| Battery | 2027 |\n"))
+
+    def test_a_hash_in_a_code_block_does_not_end_the_section(self):
+        self.truck.write_text("## History\n```\n# a comment\n```\n- 2026: rack replaced\n\n## Sources\n- manual\n")
+        self.apply([self.line()])
+        self.assertEqual(self.truck.read_text(), "## History\n```\n# a comment\n```\n- 2026: rack replaced\n"
+                         "- 2019: rear diff oil changed\n\n## Sources\n- manual\n")
+
+    def test_a_memory_file_that_is_no_md_is_refused(self):
+        other = self.memory / "hats.txt"
+        other.write_text("- Hats go out Friday\n")
+        with self.assertRaisesRegex(ValueError, "no registered project"):
+            self.apply([{"outcome": "detail", "file": str(other), "before": "- Hats go out Friday", "after": "- Hats go out Monday"}])
+        self.assertEqual(other.read_text(), "- Hats go out Friday\n")
+
+    def test_a_list_line_goes_after_the_words_under_a_table(self):
+        self.truck.write_text("## Last done\n| Item |\n|---|\n| Battery |\n\n- Odometer: 161,272\n\n## Sources\n- manual\n")
+        self.apply([self.line("- Tires: new", section="Last done")])
+        self.assertEqual(self.truck.read_text(), "## Last done\n| Item |\n|---|\n| Battery |\n\n- Odometer: 161,272\n- Tires: new\n\n"
+                         "## Sources\n- manual\n")
+
+    def pdf_script(self, body="open(p[:-3] + '.pdf', 'w').write(open(p).read())"):
+        """A stand-in for ~/.claude/scripts/md-pdf.py (no Chrome): notes each file it was run on, then runs body."""
+        script = self.tmp / "home" / ".claude" / "scripts" / "md-pdf.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text(f"import sys\np = sys.argv[1]\nopen({str(self.tmp / 'runs')!r}, 'a').write(p + '\\n')\n{body}\n")
+        runs = self.tmp / "runs"
+        return lambda: runs.read_text().splitlines() if runs.exists() else []
+
+    def test_a_parts_list_gets_its_pdf_again_on_save_and_undo(self):
+        runs = self.pdf_script()
+        parts, pdf = self.truck.with_name("parts.md"), self.truck.with_name("parts.pdf")
+        start = "## Job parts\n| Part | Got |\n|---|---|\n| Speakers | |\n"
+        parts.write_text(start)
+        self.apply([self.row(), self.row(file=str(parts), before="| Speakers | |", after="| Speakers | yes |"),
+                    self.line("| Gasket | no |", file=str(parts), section="Job parts")])
+        self.assertEqual(runs(), [str(parts)])  # once for both facts, and never for maintenance.md
+        self.assertEqual(pdf.read_text(), "## Job parts\n| Part | Got |\n|---|---|\n| Speakers | yes |\n| Gasket | no |\n")
+        truck, speakers, gasket = (r["id"] for r in self.log())
+        note_filing.undo_change(truck)
+        self.assertEqual(len(runs()), 1)
+        note_filing.undo_change(speakers)
+        self.assertEqual(len(runs()), 2)
+        note_filing.undo_change(gasket)
+        self.assertEqual((len(runs()), pdf.read_text()), (3, start))
+
+    def test_a_memory_note_named_parts_makes_no_pdf(self):
+        runs = self.pdf_script()
+        note = self.memory / "parts.md"
+        note.write_text("---\nname: parts\ndescription: Parts\n---\n\n- Parts come Friday\n")
+        self.apply([{"outcome": "detail", "file": str(note), "before": "- Parts come Friday", "after": "- Parts come Friday at 9"}])
+        self.assertIn("- Parts come Friday at 9", note.read_text())
+        self.assertEqual(runs(), [])
+
+    def test_a_pdf_that_fails_never_stops_the_filing_or_the_undo(self):
+        parts = self.truck.with_name("parts.md")
+        parts.write_text("| Speakers | |\n")
+        fact = self.row(file=str(parts), before="| Speakers | |", after="| Speakers | yes |")
+        for why, body in (("no script", None), ("Chrome is gone", "sys.exit('Chrome is gone')")):
+            with self.subTest(why), contextlib.redirect_stderr(io.StringIO()) as err:
+                if body:
+                    self.pdf_script(body)
+                    self.batch("got the speakers, all four")
+                self.apply([fact])
+                self.assertEqual((parts.read_text(), self.status()), ("| Speakers | yes |\n", ["done"]))
+                self.assertEqual(note_filing.undo_change(self.log()[-1]["id"]), {"job": None})
+                self.assertEqual(parts.read_text(), "| Speakers | |\n")
+                self.assertEqual(err.getvalue().count("parts.pdf may be out of date"), 2)
+                self.assertIn("Chrome is gone" if body else "md-pdf.py", err.getvalue())
+
+    def test_a_pdf_that_hangs_is_given_up(self):
+        parts = self.truck.with_name("parts.md")
+        parts.write_text("| Speakers | |\n")
+        self.pdf_script("import time; time.sleep(600)")
+        with mock.patch.object(note_filing, "PDF_TIMEOUT", 1), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.apply([self.row(file=str(parts), before="| Speakers | |", after="| Speakers | yes |")])
+        self.assertEqual((parts.read_text(), self.status()), ("| Speakers | yes |\n", ["done"]))
+        self.assertIn("timed out", err.getvalue())
+
+    def test_a_filing_that_stops_part_way_still_makes_the_pdf(self):
+        runs = self.pdf_script()
+        parts = self.truck.with_name("parts.md")
+        parts.write_text("| Speakers | |\n")
+        real = note_filing.save_memory
+
+        def save(batch, step):
+            if step["file"] == str(self.truck):
+                raise OSError("disk full")
+            real(batch, step)
+        with mock.patch.object(note_filing, "save_memory", save), self.assertRaisesRegex(OSError, "disk full"):
+            self.apply([self.row(file=str(parts), before="| Speakers | |", after="| Speakers | yes |"), self.row()])
+        self.assertEqual((runs(), self.truck.with_name("parts.pdf").read_text()), ([str(parts)], "| Speakers | yes |\n"))
+
     def test_only_an_existing_md_file_in_the_chat_folder_with_no_secret(self):
         developer = self.tmp / "home" / "Developer"
         stray = developer / "investing" / "truck.md"
