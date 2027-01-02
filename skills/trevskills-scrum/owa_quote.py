@@ -10,8 +10,9 @@ mockups. A copy makes one new quote. Every outcome it understands is a plain sen
 not turn it into a job that redoes the edit by hand.
 
 Routes (only these, none sends the customer anything): GET /api/quotes/agent/lines, POST /api/quotes/agent/update (a
-body with `lines: []` writes nothing), POST /api/quotes/agent/clone, GET /api/quotes/agent/link?mockups=1 and the
-unconfirmed preview of POST /api/orders/agent/discount.
+body with `lines: []` writes nothing), POST /api/quotes/agent/clone, GET /api/quotes/agent/link?mockups=1, the
+unconfirmed preview of POST /api/orders/agent/discount and, through owa_center.py after a save or a copy, the public GET
+/api/orders/<n>/public and the photo and mockup files (no token).
 
 Stdlib only. Env: SCRUM_OWA_URL (the app; with --dev it must be localhost or 127.0.0.1), SCRUM_OWA_DIR (the onewitharts
 checkout holding .env.prod, or .env.local with --dev), SCRUM_OWA_QUOTE_DIR (snapshots, locks and the copy record).
@@ -21,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import owa_center  # noqa: E402
 from ink_label import owa_dir  # noqa: E402
 from mcp_bridge import OWA_URL  # noqa: E402
 
@@ -489,6 +491,15 @@ def verify(plan, before_prints, after_prints, before_lines, after_lines):
     return problems, urls
 
 
+def centering(api, order):
+    """The lines to list for the whole order's prints: off center, not measured, or that the check did not run."""
+    try:
+        rows = owa_center.check(api.base, order, api.deadline, owa_center.load_pixels)
+    except Exception as e:  # noqa: BLE001 - the save stands; whatever stopped the check is said, never taken as a pass
+        return [f"centering not checked ({e}): run owa_center.py --order={order} and look before showing the quote"]
+    return [line for status, line in rows if status in ("off", "unmeasured")]
+
+
 def report(order, say, old_total, new_total, link, problems, urls):
     head = "Saved, but check the mockup:" if problems else "Saved."
     out = [head, *(f"- {p}" for p in problems), f"Changed: {say}.", f"Total: {money(old_total)} to {money(new_total)}",
@@ -505,6 +516,7 @@ def after_save(api, args, plan, old_total, before_lines, before_prints, say):
         return (f"Saved, but check the mockup: the quote could not be read back ({e}). Changed: {say}. "
                 f"Open quote {args.order} and look before sending it.")
     problems, urls = verify(plan, before_prints, after_prints, before_lines, after_lines)
+    problems += centering(api, args.order)
     return report(args.order, say, old_total, new_total, link, problems, urls)
 
 
@@ -611,6 +623,7 @@ def copy_quote(api, args, base, deadline):
                if p.get("problem") or not p.get("mockupUrl")]
     except NoAnswer:
         bad = ["- the mockups could not be read"]
+    bad += [f"- {problem}" for problem in centering(api, new)]
     head = f"Copied quote {args.order} as quote {new}." if not bad else f"Copied quote {args.order} as quote {new}, but check the mockup:"
     return "\n".join([head, *bad, f"Link: {obj['link']}", f"Source total: {source}", f"New total: {new_total}"])
 

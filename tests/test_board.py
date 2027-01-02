@@ -14706,6 +14706,63 @@ class ReviewPlanTest(unittest.TestCase):
         self.assertEqual(out, {"spawn": ["ux", "ui", "code"], "since": since})
         self.assertEqual(self.files(2), ["review-security.md"])
 
+    # --- job 3690: a tests-only fix carries an earlier render ---
+    def fix_round_two(self, path="tests/test_page.py", **reviews):
+        """Round 1 reviewed web/page.html plus a test file; the fix then changes only `path`, moving HEAD."""
+        self.commit(path, "a = 1\n")
+        since = self.ui_round_one(code="CHANGES", **reviews)
+        self.commit(path, "a = 2\n")
+        return since
+
+    def test_review_plan_carries_render_over_tests_only_fix(self):
+        since = self.fix_round_two()
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["code"], "since": since})
+        self.assertEqual(self.read(2, "ui"), self.CARRIED)
+        self.assertEqual(self.read(2, "ux"), self.CARRIED)
+
+    def test_review_plan_tests_only_fix_needs_a_passing_rendered_yes(self):
+        for ui in ("VERDICT: CHANGES\nRendered: yes — price row visible\n",
+                   "VERDICT: PASS\nRendered: blocked — no Chrome\n",
+                   "VERDICT: PASS\nRendered: no — server down\n",
+                   "VERDICT: PASS\nRendered: n/a — no rendered change: x\n"):
+            with self.subTest(ui=ui):
+                self.setUp()
+                since = self.fix_round_two(ui=ui)
+                out = board.cmd_review_plan(self.root, self.job, incremental=True)
+                self.assertEqual(out, {"spawn": ["ui", "code"], "since": since})
+
+    def test_review_plan_ignores_an_earlier_changes_render(self):
+        self.commit("tests/test_page.py", "a = 1\n")
+        self.ui_round_one(ui="VERDICT: CHANGES\nRendered: yes - price row visible\n")
+        head = self.commit("tests/test_page.py", "a = 2\n")
+        d = self.rdir(2)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "head.txt").write_text(head + "\n")
+        for role in ("security", "ux", "ui", "code"):
+            (d / f"review-{role}.md").write_text("VERDICT: PASS\n")
+        board.cmd_set(self.root, self.job, ["round=3"])
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ui"], "since": head})
+
+    def test_review_plan_tests_only_fix_still_spawns_on_fix_now(self):
+        since = self.fix_round_two()
+        (self.rdir(1) / "decision.md").write_text("REWORK\n## Rulings\n- fix-now — the UI reviewer must look again\n")
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ui", "code"], "since": since})
+
+    def test_review_plan_spawns_ui_when_fix_changes_an_e2e_spec(self):
+        since = self.fix_round_two(path="e2e/page.spec.ts")
+        out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ux", "ui", "code"], "since": since})
+
+    def test_review_plan_spawns_ui_when_tests_only_check_errors(self):
+        since = self.fix_round_two()
+        with mock.patch.object(board, "_tests_only_since", side_effect=ValueError("git failed")):
+            out = board.cmd_review_plan(self.root, self.job, incremental=True)
+        self.assertEqual(out, {"spawn": ["ux", "ui", "code"], "since": since})
+        self.assertEqual(self.files(2), ["review-security.md"])
+
 
 E2E_CMD = ("E2E_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind((\"\",0));print(s.getsockname()[1])') "
            "npm run test:e2e")
